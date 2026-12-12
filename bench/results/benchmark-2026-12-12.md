@@ -47,9 +47,13 @@ The table in the README was written against an earlier build. Running it on 2026
 | 20-tool catalog saving | -42% | **-40%** |
 | payload row 2 | 114 ms · ~123 tok · -98.8% | **149 ms · ~175 tok, -98.3%** |
 
-The token block in the envelope grew after those numbers were taken (the per-run `stats.tokens` and
-the session projection), which moves every `chars / 4` figure up by ~28 tokens. The percentages that
-survive are -88% (42 real tools), -90% (120 tools) and -63% (42 tools at the default budget).
+Two different things grew after those numbers were taken, and calling both of them "+28" is what made
+the earlier text wrong. The `tools/list` schema (rows 1a-1e) gained ~28 tokens: 654 to 682, 2,055 to
+2,083, 2,059 to 2,087. The scenarios that measure the output envelope (rows 2-5) gained +50 to +52,
+because the per-run `stats.tokens` block and the session projection added digits to the envelope that
+every `chars / 4` estimate is computed from: 123 to 175, 70 to 120, 75 to 125, 74 to 124. The
+percentages that survive are -88% (42 real tools), -90% (120 tools) and -63% (42 tools at the default
+budget).
 
 Wall-clock varies between runs by 9%-39% (see [`compare-2026-12-11T22-32-47-841Z.json`](./compare-2026-12-11T22-32-47-841Z.json), which reports
 `reproducible: false` for exactly this reason). Treat the `ms` column as illustrative of this machine,
