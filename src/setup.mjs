@@ -210,7 +210,9 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   // `~/.kiro/settings/mcp.json`, and a project `.kiro/settings/mcp.json` overrides it. Entries live
   // under `mcpServers` as `{command, args, env}`; `type` and `disabled` are optional (Kiro's own file
   // carries both forms), so the entry stays minimal. `autoApprove` is never written: approving an MCP
-  // tool automatically is the user's decision, not ours.
+  // tool automatically is the user's decision, not ours. A signed-in Kiro CLI 3.10.2 lists this file as
+  // its `default` scope (`kiro-cli mcp list`); its `global` and `workspace` scopes are other stores, so
+  // `mcp list global` says nothing about this file.
   target('kiro', 'Kiro', ['.kiro', 'settings', 'mcp.json'], 'json', { detect: ['.kiro'] }),
   target('opencode', 'opencode', ['.config', 'opencode', 'opencode.jsonc'], 'jsonc', {
     detect: [join('.config', 'opencode')],

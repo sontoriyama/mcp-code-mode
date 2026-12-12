@@ -96,17 +96,35 @@ the server to one project.
 Kiro reads one user-level file on every platform, `~/.kiro/settings/mcp.json`, with `mcpServers` and the
 same flat entry; a project `.kiro/settings/mcp.json` overrides it. `type` and `disabled` are optional
 fields — Kiro's own configuration carries both forms — so the entry stays minimal, and `autoApprove` is
-never written: approving an MCP tool automatically is your decision. `kiro-cli mcp add --scope global`
-edits the same file, so the two never disagree (its `--agent <AGENT>` flag instead targets that agent's
-own configuration, which is a different file).
+never written: approving an MCP tool automatically is your decision.
 
-Checked against Kiro CLI 3.10.2 (built 2026-12-10): the CLI's settings root is `~/.kiro/settings` — it
-opens `~/.kiro/settings/cli.json` on start-up, and its own path resolver
-(`crates/chat-cli/src/util/paths.rs`) builds `settings/mcp.json` next to it. What could not be observed
-is the CLI *reading* that file, because Kiro checks the session first: every `kiro-cli mcp` subcommand
-(`list`, `status`, `add`) answers `You are not logged in, please log in with kiro-cli login` before it
-touches the configuration. `--doctor` is unaffected, since it only reads the file. So `--setup` proves
-the entry is written where Kiro looks; proving that Kiro consumes it needs one signed-in session.
+**Confirmed against a signed-in Kiro CLI 3.10.2** (built 2026-12-10). `kiro-cli mcp list` prints, from
+this file:
+
+```
+🤖 default:
+
+  kiro_default
+    • bright-data  uvx
+    • codegraph    codegraph
+    • codemode     mcp-code-mode
+    • exa          npx
+    • fetch        uvx (disabled)
+```
+
+So the file is the **default** scope, the one the `kiro_default` agent reads — including the `(disabled)`
+marker of a server the user had disabled, which is this tool's proof that it is parsing that exact file.
+Its `global` and `workspace` scopes are separate stores: `kiro-cli mcp list global` reports no servers
+here even with `codemode` sitting in this file, and `mcp list workspace` only lists the workspace agents.
+A server added with `kiro-cli mcp add --scope global` therefore lives somewhere else, and
+`kiro-cli mcp list` — no scope, or `--scope default` — is the check that covers what `--setup` writes.
+Its `--agent <AGENT>` flag targets that agent's own configuration, another file again.
+
+Before signing in, every `kiro-cli mcp` subcommand answers `You are not logged in, please log in with
+kiro-cli login` and never reaches the configuration; `--doctor` is unaffected, since it only reads the
+file. Confirmed as well: the CLI's settings root is `~/.kiro/settings` — it opens
+`~/.kiro/settings/cli.json` on start-up, and its own path resolver
+(`crates/chat-cli/src/util/paths.rs`) builds `settings/mcp.json` next to it.
 
 ### The VS Code extension agents
 

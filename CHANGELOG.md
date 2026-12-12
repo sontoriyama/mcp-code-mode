@@ -38,10 +38,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the nested `{source: "custom", command: {path, args}}` form was replaced by the standard one in
   zed-industries/zed#33539. That file is JSONC, so it is only rewritten when it is plain JSON: a `//`
   comment would be lost otherwise. Kiro reads one user-level `~/.kiro/settings/mcp.json` on every
-  platform (`mcpServers`, flat entry, project file overrides it), the same file
-  `kiro-cli mcp add --scope global` edits; `type` and `disabled` are optional there, so the entry stays
-  minimal. Neither entry carries `autoApprove`: auto-approving MCP tools stays the user's decision.
-  `--doctor` reports both, with `missing-file` when the client is not installed.
+  platform (`mcpServers`, flat entry, project file overrides it), and a signed-in Kiro CLI 3.10.2 lists
+  the entry from it under its `default` scope — its `global` and `workspace` scopes are different stores,
+  so `kiro-cli mcp list` is the check that covers this file. `type` and `disabled` are optional there, so
+  the entry stays minimal. Neither entry carries `autoApprove`: auto-approving MCP tools stays the user's
+  decision. `--doctor` reports both, with `missing-file` when the client is not installed.
 
 - **`--setup` writes the entry for Roo Code, Cline and Kilo Code.** Roo Code and Cline are VS Code
   extensions and read neither the user `mcp.json` nor each other's file: each keeps `mcpServers` in
