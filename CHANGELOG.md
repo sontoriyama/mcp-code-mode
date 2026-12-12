@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`--setup` writes the entry for VS Code and Windsurf.** VS Code keeps its server map under
+  `servers`, not `mcpServers`, and every stdio entry carries `"type": "stdio"`; `--setup` now knows
+  both, follows the platform's user-config location (`%APPDATA%\Code\User` on Windows,
+  `Library/Application Support/Code/User` on macOS, `.config/Code/User` on Linux), and leaves foreign
+  servers and foreign top-level keys (`inputs`, for example) untouched. Windsurf reads
+  `~/.codeium/windsurf/mcp_config.json` in the usual `mcpServers` form. `--doctor` reports both, and
+  the entry written by hand into a workspace `.vscode/mcp.json` is the same object.
+
 ## [0.12.3] - 2026-12-12
 
 Documentation only: the numbers this project quotes now match what it produces.

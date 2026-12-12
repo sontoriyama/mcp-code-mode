@@ -24,6 +24,12 @@ command = "mcp-code-mode"
 args = ["--serve-mcp"]
 ```
 
+VS Code requires the transport inside the entry, so there it gains one field:
+
+```json
+{ "type": "stdio", "command": "mcp-code-mode", "args": ["--serve-mcp"] }
+```
+
 ## Supported agents
 
 | `--agents` | Agent | File | Form |
@@ -33,7 +39,15 @@ args = ["--serve-mcp"]
 | `cursor` | Cursor | `~/.cursor/mcp.json` (`mcpServers`) | JSON |
 | `gemini` | Gemini CLI / Antigravity | `~/.gemini/settings.json` (`mcpServers`) | JSON |
 | `pi` | Pi | `~/.pi/agent/mcp.json` (`mcpServers`) | JSON |
+| `vscode` | VS Code | `%APPDATA%\Code\User\mcp.json`, or `~/Library/Application Support/Code/User/mcp.json` (macOS) / `~/.config/Code/User/mcp.json` (Linux), key `servers` | JSON |
+| `windsurf` | Windsurf | `~/.codeium/windsurf/mcp_config.json` (`mcpServers`) | JSON |
 | `opencode` | opencode | `~/.config/opencode/opencode.jsonc` | reported `unsupported` |
+
+VS Code is the one agent that does not call its server map `mcpServers`: it uses `servers`, and its
+entries carry `"type": "stdio"`. Its user-level file is the default; the same object works verbatim in
+a workspace `.vscode/mcp.json` if you prefer to scope the server to one project. On Windows the path
+comes from `%APPDATA%`, so a redirected roaming profile or a OneDrive profile is followed rather than
+assumed to sit under `%USERPROFILE%`.
 
 `opencode.jsonc` allows comments; rewriting it would silently drop them, so `--setup` reports it as
 `unsupported` instead of guessing. Add the entry by hand.

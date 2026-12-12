@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
@@ -509,6 +509,127 @@ test('commandResolves: a PATH file without execute permission is not runnable (P
     assert.equal(commandResolves('tool', env), false, 'a non-executable file is not a command');
     chmodSync(tool, 0o755);
     assert.equal(commandResolves('tool', env), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+const vscodeSpec = KNOWN_MCP_TARGETS.find((t) => t.id === 'vscode');
+
+test('setup: VS Code keeps its servers under "servers" and needs the stdio transport field', () => {
+  const home = makeHome();
+  try {
+    const filePath = targetPath(vscodeSpec, home);
+    mkdirSync(join(filePath, '..'), { recursive: true });
+    writeFileSync(filePath, JSON.stringify({
+      servers: { other: { type: 'stdio', command: 'other-server', args: ['--x'] } },
+      inputs: [{ id: 'token', type: 'promptString' }],
+    }, null, 2) + '\n');
+
+    const out = setupMcpEntries({ command, agents: ['vscode'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, filePath);
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.servers.codemode, { command, args: ['--serve-mcp'], type: 'stdio' });
+    assert.deepEqual(parsed.servers.other, { type: 'stdio', command: 'other-server', args: ['--x'] });
+    assert.deepEqual(parsed.inputs, [{ id: 'token', type: 'promptString' }], 'a foreign top-level key must survive');
+    assert.equal(parsed.mcpServers, undefined, 'VS Code does not read mcpServers');
+
+    assert.equal(setupMcpEntries({ command, agents: ['vscode'], homeDir: home }).results[0].status, 'up-to-date');
+    assert.equal(describeMcpEntry({ command, targetId: 'vscode', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a VS Code entry without its type field is a conflict, not silently accepted', () => {
+  const home = makeHome();
+  try {
+    const filePath = targetPath(vscodeSpec, home);
+    mkdirSync(join(filePath, '..'), { recursive: true });
+    writeFileSync(filePath, JSON.stringify({
+      servers: { codemode: { command, args: ['--serve-mcp'] } },
+    }, null, 2) + '\n');
+
+    const blocked = setupMcpEntries({ command, agents: ['vscode'], homeDir: home });
+    assert.equal(blocked.results[0].status, 'conflict');
+    assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).servers.codemode.type, undefined, 'a conflict writes nothing');
+
+    const forced = setupMcpEntries({ command, agents: ['vscode'], homeDir: home, force: true });
+    assert.equal(forced.results[0].status, 'updated');
+    assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).servers.codemode.type, 'stdio');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: the VS Code config path follows each platform layout', () => {
+  const home = makeHome();
+  try {
+    assert.equal(targetPath(vscodeSpec, home, 'win32'), join(home, 'AppData', 'Roaming', 'Code', 'User', 'mcp.json'));
+    assert.equal(targetPath(vscodeSpec, home, 'darwin'), join(home, 'Library', 'Application Support', 'Code', 'User', 'mcp.json'));
+    assert.equal(targetPath(vscodeSpec, home, 'linux'), join(home, '.config', 'Code', 'User', 'mcp.json'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a redirected APPDATA decides the VS Code path on Windows', () => {
+  const home = makeHome();
+  const appData = join(home, 'redirected-appdata');
+  const previous = process.env.APPDATA;
+  try {
+    process.env.APPDATA = appData;
+    assert.equal(
+      targetPath(vscodeSpec, homedir(), 'win32'),
+      join(appData, 'Code', 'User', 'mcp.json'),
+      'a roaming profile or OneDrive redirect moves the real APPDATA outside the profile',
+    );
+    assert.equal(
+      targetPath(vscodeSpec, home, 'win32'),
+      join(home, 'AppData', 'Roaming', 'Code', 'User', 'mcp.json'),
+      'an injected home must never reach outside itself',
+    );
+  } finally {
+    if (previous === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = previous;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Windsurf gets the entry in its own mcp_config.json', () => {
+  const home = makeHome();
+  try {
+    const filePath = writeHomeFile(home, ['.codeium', 'windsurf', 'mcp_config.json'], JSON.stringify({
+      mcpServers: { other: { command: 'other-server' } },
+    }, null, 2) + '\n');
+
+    const out = setupMcpEntries({ command, agents: ['windsurf'], homeDir: home });
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, join(home, '.codeium', 'windsurf', 'mcp_config.json'));
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.mcpServers.codemode, entry);
+    assert.deepEqual(parsed.mcpServers.other, { command: 'other-server' });
+    assert.equal(describeMcpEntry({ command, targetId: 'windsurf', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a VS Code install is targeted without --agents', () => {
+  const home = makeHome();
+  try {
+    const filePath = targetPath(vscodeSpec, home);
+    mkdirSync(join(filePath, '..'), { recursive: true });
+    writeFileSync(filePath, '{}\n');
+
+    assert.deepEqual(detectedTargets(home).map((t) => t.id), ['vscode']);
+    const out = setupMcpEntries({ command, homeDir: home });
+    assert.deepEqual(out.results.map((r) => r.target), ['vscode']);
+    assert.equal(out.results[0].status, 'added');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

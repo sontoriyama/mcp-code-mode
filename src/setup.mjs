@@ -22,9 +22,35 @@ export const SERVER_NAME = 'codemode';
 export const DEFAULT_COMMAND = 'mcp-code-mode';
 export const DEFAULT_ARGS = Object.freeze(['--serve-mcp']);
 
+// A target is one agent's config file. Fields:
+//   relPath    home-relative path (POSIX layout; overridden by `paths` where the OS decides)
+//   paths      { win32, darwin, linux } segment arrays for configs that do not live under one name
+//   container  the JSON key holding the server map; `mcpServers` unless the agent invented its own
+//   entryType  a `type` field the agent requires inside each entry (`stdio` for VS Code)
+//   detect     directories (home-relative) whose presence means "this agent is installed here"
 function target(id, label, parts, form, extra = {}) {
   return Object.freeze({ id, label, relPath: join(...parts), form, ...extra });
 }
+
+// VS Code keeps its user config under the platform's application-data directory, so a single
+// home-relative path cannot describe it. On Windows that directory is APPDATA, which a roaming
+// profile or a OneDrive redirect can move outside the profile, so it is read from the environment —
+// but only when the caller did not inject its own home. Segments, not strings: they are joined with
+// the platform's own separator when resolved.
+const VSCODE_USER = {
+  win32: {
+    env: 'APPDATA',
+    under: ['Code', 'User', 'mcp.json'],
+    fallback: ['AppData', 'Roaming', 'Code', 'User', 'mcp.json'],
+  },
+  darwin: { under: ['Library', 'Application Support', 'Code', 'User', 'mcp.json'] },
+  linux: { under: ['.config', 'Code', 'User', 'mcp.json'] },
+};
+const VSCODE_INSTALL = {
+  win32: { env: 'APPDATA', under: ['Code'], fallback: ['AppData', 'Roaming', 'Code'] },
+  darwin: { under: ['Library', 'Application Support', 'Code'] },
+  linux: { under: ['.config', 'Code'] },
+};
 
 // Ordered by how likely a user has it installed; `detect` is the directory whose presence means
 // "this agent exists on this machine" (`.claude.json` also counts, it is the file itself).
@@ -34,6 +60,19 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   target('cursor', 'Cursor', ['.cursor', 'mcp.json'], 'json', { detect: ['.cursor'] }),
   target('gemini', 'Gemini CLI / Antigravity', ['.gemini', 'settings.json'], 'json', { detect: ['.gemini'] }),
   target('pi', 'Pi', ['.pi', 'agent', 'mcp.json'], 'json', { detect: ['.pi'] }),
+  // VS Code calls the server map `servers`, not `mcpServers`, and every stdio entry carries its
+  // transport in `type`. Both are its documented schema for the user-level file and for a
+  // workspace `.vscode/mcp.json`.
+  target('vscode', 'VS Code', ['.config', 'Code', 'User', 'mcp.json'], 'json', {
+    paths: VSCODE_USER,
+    container: 'servers',
+    entryType: 'stdio',
+    detect: [],
+    pathsToDetect: VSCODE_INSTALL,
+  }),
+  target('windsurf', 'Windsurf', ['.codeium', 'windsurf', 'mcp_config.json'], 'json', {
+    detect: [join('.codeium', 'windsurf')],
+  }),
   target('opencode', 'opencode', ['.config', 'opencode', 'opencode.jsonc'], 'jsonc', {
     detect: [join('.config', 'opencode')],
     unsupported: 'opencode.jsonc may contain comments, and rewriting it would drop them; add the entry by hand',
@@ -44,6 +83,17 @@ const TARGET_BY_ID = new Map(KNOWN_MCP_TARGETS.map((t) => [t.id, t]));
 
 export function buildServerEntry({ command = DEFAULT_COMMAND, args = DEFAULT_ARGS } = {}) {
   return { command, args: [...args] };
+}
+
+// The entry an agent actually accepts: identical everywhere except the transport field a few
+// schemas require (VS Code rejects a stdio server without `type`).
+function entryFor(spec, { command = DEFAULT_COMMAND, args = DEFAULT_ARGS } = {}) {
+  const entry = buildServerEntry({ command, args });
+  return spec.entryType ? { ...entry, type: spec.entryType } : entry;
+}
+
+function containerOf(spec) {
+  return spec.container ?? 'mcpServers';
 }
 
 function isPlainObject(value) {
@@ -164,7 +214,7 @@ export function commandResolves(command, env = process.env) {
   return false;
 }
 
-function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRun }) {
+function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRun, container = 'mcpServers' }) {
   let root;
   if (text === null) {
     root = {};
@@ -191,19 +241,19 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
         message: `refusing to modify ${filePath}: the document root is not a JSON object`,
       };
     }
-    if (root.mcpServers !== undefined && !isPlainObject(root.mcpServers)) {
+    if (root[container] !== undefined && !isPlainObject(root[container])) {
       return {
         ok: false,
         status: 'unparseable',
         target: spec.id,
         label: spec.label,
         path: filePath,
-        message: `refusing to modify ${filePath}: mcpServers is not an object`,
+        message: `refusing to modify ${filePath}: ${container} is not an object`,
       };
     }
   }
 
-  const servers = isPlainObject(root.mcpServers) ? root.mcpServers : {};
+  const servers = isPlainObject(root[container]) ? root[container] : {};
   const before = Object.hasOwn(servers, serverName) ? servers[serverName] : undefined;
   const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
 
@@ -212,7 +262,7 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
   }
 
   const conflict = before !== undefined && !force;
-  const nextRoot = { ...root, mcpServers: { ...servers, [serverName]: entry } };
+  const nextRoot = { ...root, [container]: { ...servers, [serverName]: entry } };
   const eol = text !== null && text.includes('\r\n') ? '\r\n' : '\n';
   let serialized = JSON.stringify(nextRoot, null, text === null ? '  ' : detectIndent(text));
   if (eol === '\r\n') serialized = serialized.replace(/\n/g, '\r\n');
@@ -234,12 +284,12 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
   }
   if (!sameJson(verify, nextRoot)) return verifyFailed('the serialized config is not the object it should be');
   for (const key of Object.keys(root)) {
-    if (key === 'mcpServers') continue;
+    if (key === container) continue;
     if (!sameJson(verify[key], root[key])) return verifyFailed(`top-level key "${key}" would change`);
   }
   for (const key of Object.keys(servers)) {
     if (key === serverName) continue;
-    if (!sameJson(verify.mcpServers[key], servers[key])) return verifyFailed(`server "${key}" would change`);
+    if (!sameJson(verify[container][key], servers[key])) return verifyFailed(`server "${key}" would change`);
   }
 
   if (conflict) {
@@ -408,13 +458,30 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
   return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
 }
 
-export function targetPath(target, homeDir = homedir()) {
-  return join(homeDir, target.relPath);
+// A layout is either a plain segment list or `{ env, under, fallback }`: `env` names the variable
+// that holds the real base (Windows APPDATA), `fallback` is the path used when it is unset or when
+// the caller injected its own home directory.
+function resolveLayout(layout, homeDir) {
+  const under = layout.under ?? layout;
+  if (layout.env && homeDir === homedir()) {
+    const base = process.env[layout.env];
+    if (base) return join(base, ...under);
+  }
+  return join(homeDir, ...(layout.fallback ?? under));
 }
 
-export function detectedTargets(homeDir = homedir()) {
+// `platform` is injectable so the layout of every OS is testable from any OS.
+export function targetPath(target, homeDir = homedir(), platform = process.platform) {
+  const layout = target.paths?.[platform];
+  if (!layout) return join(homeDir, target.relPath);
+  return resolveLayout(layout, homeDir);
+}
+
+export function detectedTargets(homeDir = homedir(), platform = process.platform) {
   return KNOWN_MCP_TARGETS.filter((t) => {
-    if (existsSync(targetPath(t, homeDir))) return true;
+    if (existsSync(targetPath(t, homeDir, platform))) return true;
+    const byPlatform = t.pathsToDetect?.[platform];
+    if (byPlatform) return existsSync(resolveLayout(byPlatform, homeDir));
     return (t.detect ?? []).some((rel) => existsSync(join(homeDir, rel)));
   });
 }
@@ -523,7 +590,16 @@ export function setupMcpEntries({
         message: `could not read ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
       };
     }
-    const common = { spec, filePath, text, entry, serverName, force, dryRun };
+    const common = {
+      spec,
+      filePath,
+      text,
+      entry: entryFor(spec, { command, args }),
+      serverName,
+      force,
+      dryRun,
+      container: containerOf(spec),
+    };
     return spec.form === 'toml' ? setupTomlTarget(common) : setupJsonTarget(common);
   });
   // Un agente no soportado se informa, pero no convierte en fallo una corrida correcta.
@@ -544,8 +620,9 @@ export function describeMcpEntry({
   args = DEFAULT_ARGS,
 } = {}) {
   const spec = TARGET_BY_ID.get(targetId);
-  const entry = buildServerEntry({ command, args });
   if (!spec) throw new Error(`unknown agent: ${targetId}`);
+  const entry = entryFor(spec, { command, args });
+  const container = containerOf(spec);
   const filePath = targetPath(spec, homeDir);
   const base = { id: spec.id, label: spec.label, path: filePath };
   if (spec.unsupported) return { ...base, status: 'unsupported', message: spec.unsupported };
@@ -585,10 +662,10 @@ export function describeMcpEntry({
   }
   // A config we cannot read is not an empty config: reporting `missing` would invite --setup to
   // overwrite a file it does not understand.
-  if (!isPlainObject(root) || (root.mcpServers !== undefined && !isPlainObject(root.mcpServers))) {
+  if (!isPlainObject(root) || (root[container] !== undefined && !isPlainObject(root[container]))) {
     return { ...base, status: 'unparseable' };
   }
-  const servers = isPlainObject(root.mcpServers) ? root.mcpServers : {};
+  const servers = isPlainObject(root[container]) ? root[container] : {};
   if (!Object.hasOwn(servers, serverName)) {
     return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
   }
