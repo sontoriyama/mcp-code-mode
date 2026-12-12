@@ -1242,6 +1242,10 @@ test('setup: an empty or relative LM Studio pointer leaves the default home in c
     assert.equal(targetPath(lmStudioSpec, home), fallback, 'a relative pointer must not be followed');
     writeHomeFile(home, ['.lmstudio-home-pointer'], 'not a path at all');
     assert.equal(targetPath(lmStudioSpec, home), fallback, 'nor must anything that is not an absolute path');
+    // Windows editors like to save UTF-8 with a byte-order mark, which would hide the path from isAbsolute
+    // and drop the entry into the default directory the app does not read.
+    writeHomeFile(home, ['.lmstudio-home-pointer'], '\uFEFF' + join(home, 'moved-home') + '\n');
+    assert.equal(targetPath(lmStudioSpec, home), join(home, 'moved-home', 'mcp.json'), 'a BOM is not part of the path');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
