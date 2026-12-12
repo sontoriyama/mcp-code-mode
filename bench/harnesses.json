@@ -1,5 +1,5 @@
 {
-  "$comment": "Headless distribution probes: which locally installed agents can actually reach the codemode MCP server. `headless` is the agent's own non-interactive flag set; {prompt} is replaced by the probe text. `skillTarget` maps to --install-skill.",
+  "$comment": "Headless distribution probes: which locally installed agents can actually reach the codemode MCP server. `headless` is the agent's own non-interactive flag set; {prompt} is replaced by the probe text. A row with no `headless` but with `connectArgs` is a connection probe: the agent's own MCP client is asked what it loaded, and the run passes only when its output carries `connectExpect` (name the server, not just the state). `skillTarget` maps to --install-skill.",
   "promptFile": "prompts/probe.md",
   "harnesses": [
     {
@@ -55,7 +55,7 @@
       "bin": "kilo",
       "versionArgs": ["--version"],
       "connectArgs": ["mcp", "list"],
-      "connectExpect": "connected",
+      "connectExpect": "codemode connected",
       "mcpTarget": "kilo-code",
       "notes": "Kilo Code 7.x keeps MCP in ~/.config/kilo/kilo.jsonc, one file the VS Code extension and this CLI share. `kilo mcp list` makes its own client spawn the server, so a `connected` line is the consumption proof; running code inside it needs a model, so the nonce probe does not apply."
     }

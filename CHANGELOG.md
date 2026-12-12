@@ -22,7 +22,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   decision. `--doctor` reports all three, and all eleven targets report `ok` on this machine.
 - **`bench/harnesses.json` accepts a connection probe.** A row without `headless` but with
   `connectArgs`/`connectExpect` is verified through the agent's own MCP client instead of a prompt,
-  and the verdict needs the expected word in the output — exit 0 alone proves nothing. Recorded as
+  and the verdict needs the expected text in the output — exit 0 alone proves nothing, and the
+  expectation names the server (`codemode connected`) so that another server being connected cannot
+  pass for this one. Colour codes are stripped before matching, because an agent colourises the
+  status word. Recorded as
   `probe: "connection"` in the run record. Kilo Code is the first such row: `kilo mcp list` reports
   `✓ codemode connected` on Kilo CLI 7.5.5 and `✗ codemode failed / MCP error -32000: Connection
   closed` against a broken command in an isolated config, so the line tracks the server and not the

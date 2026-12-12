@@ -94,14 +94,18 @@ test('harness-probe: a run record measures the probe, not its own --version spaw
 });
 
 test('harness-probe: a connection probe needs the expected word, not just exit 0', () => {
-  const row = { id: 'kilo', bin: 'kilo', connectArgs: ['mcp', 'list'], connectExpect: 'connected' };
+  const row = { id: 'kilo', bin: 'kilo', connectArgs: ['mcp', 'list'], connectExpect: 'codemode connected' };
   assert.equal(isConnectProbe(row), true, 'a row without a headless prompt is a connection probe');
   assert.equal(isConnectProbe({ headless: ['run', '{prompt}'] }), false);
 
-  assert.equal(connectVerdict(row, { status: 0, stdout: '\u001b[32m\u2713\u001b[39m codemode connected', stderr: '' }), true);
+  assert.equal(connectVerdict(row, { status: 0, stdout: '\u001b[34m\u25cf\u001b[39m  \u001b[32m\u2713\u001b[39m codemode \u001b[90mconnected\u001b[39m', stderr: '' }), true, 'the colour codes between the name and the state must not hide the match');
   assert.equal(connectVerdict(row, { status: 0, stdout: 'codemode failed', stderr: '' }), false, 'a silent or failed listing is not proof');
   assert.equal(connectVerdict(row, { status: 1, stdout: 'codemode connected', stderr: '' }), false);
-  assert.equal(connectVerdict({ connectArgs: ['mcp', 'list'] }, { status: 0, stdout: 'connected' }), false, 'a row without connectExpect proves nothing');
+  assert.equal(connectVerdict({ connectArgs: ['mcp', 'list'] }, { status: 0, stdout: 'codemode connected' }), false, 'a row without connectExpect proves nothing');
+  // Gemini gate 119: another server connected is not this server connected.
+  const otherOnly = '\u001b[32m\u2713\u001b[39m github connected\n\u001b[31m\u2717\u001b[39m codemode failed';
+  assert.equal(connectVerdict(row, { status: 0, stdout: otherOnly, stderr: '' }), false, 'a different server being connected must not pass');
+  assert.equal(connectVerdict({ connectExpect: 'connected' }, { status: 0, stdout: otherOnly }), true, 'which is exactly why the expectation names the server');
 });
 
 test('harness-probe: a connection probe runs its own command and records the probe kind', () => {

@@ -104,16 +104,22 @@ function fullArgv(harness, prompt, { flatten }) {
 // Some agents have no headless prompt mode, but their own MCP client can still be asked what it
 // loaded. That answer is the fact a distribution probe is after: the client read the entry and
 // spawned the server. The verdict needs the expected word in the output, not just exit 0 — a
-// command that prints nothing and exits 0 would otherwise be recorded as proof.
+// command that prints nothing and exits 0 would otherwise be recorded as proof — and the expectation
+// has to name the server, because the same output also lists every other server the user has.
 export function isConnectProbe(harness) {
   const headless = Array.isArray(harness.headless) ? harness.headless : [];
   return headless.length === 0;
 }
 
+// An agent colourises the status word, so the raw bytes carry escape codes between the server name
+// and the state; matching the text people see means stripping them first.
+const ANSI = /\u001b\[[0-9;]*m/g;
+
 export function connectVerdict(harness, { status, stdout, stderr }) {
   const expect = harness.connectExpect;
   if (typeof expect !== 'string' || expect.length === 0) return false;
-  return status === 0 && `${stdout ?? ''}${stderr ?? ''}`.includes(expect);
+  const text = `${stdout ?? ''}${stderr ?? ''}`.replace(ANSI, '');
+  return status === 0 && text.includes(expect);
 }
 
 // cmd.exe treats | < > & as operators, so every argument is quoted and an embedded double quote
