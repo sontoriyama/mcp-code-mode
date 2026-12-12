@@ -16,4 +16,4 @@ enviar-a-gemi*.md
 dist/
 
 # Notas de trabajo del arnés ODD (no son del producto: no se versionan)
-odd/
+/odd/
