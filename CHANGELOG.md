@@ -11,16 +11,21 @@ Documentation only: the numbers this project quotes now match what it produces.
 
 Running `node bench/benchmark.mjs --markdown` did not reproduce the table in the README. The static
 schema was ~682 tokens, not ~654; the payload row was -98.3%, not -98.8%; the 20-tool saving was
--40%, not -42%. Those figures were taken before the envelope grew (`stats.tokens` and the session
-projection added ~28 characters-worth of digits to every `chars / 4` estimate) and were never
-re-run. `PROMOTION.md` carried an even older build (-91%, 532 tokens, -92%).
+-40%, not -42%. The growth has two separate causes, and they were being reported as one: the
+`tools/list` schema scenarios (1a-1e) moved by ~28 tokens (654 to 682, 2,055 to 2,083, 2,059 to
+2,087), while the scenarios that measure the output envelope (2, 3, 4, 5) moved by +50 to +52 (123
+to 175, 70 to 120, 75 to 125, 74 to 124) as `stats.tokens` and the session projection added digits
+to every `chars / 4` estimate. None of those figures had been re-run. `PROMOTION.md` carried an even
+older build (-91%, 532 tokens, -92%).
 
 ### Fixed
 
 - **The README table carries the reproduced numbers**, with the raw output committed at
   `bench/results/benchmark-2026-12-12.md` and the date in the baseline line.
-- **The cold-start figure has a source**: a 7-run median with a date instead of an unsourced ~140 ms.
-- **`PROMOTION.md` no longer quotes a build that no longer exists.**
+- **The cold-start figure has a source**: 7 measured runs, with the command and the raw output
+  committed alongside the rest of the benchmark, instead of an unsourced ~140 ms.
+- **`PROMOTION.md` no longer quotes a build that no longer exists**, and says which catalog budget
+  the -90% belongs to.
 - **The Harness Fit table says what it is**: a design target probed against `pi` alone, which came
   back negative, not a measurement of every listed product.
 

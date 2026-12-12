@@ -13,7 +13,7 @@
 **Los 4 números verificables (reproducidos el 2026-12-12 con `npm run bench`; salida cruda en
 `bench/results/benchmark-2026-12-12.md`):**
 1. **42 herramientas reales (GitHub MCP + Filesystem MCP):** `21.9 KB` (~5,618 tok/turno) -> **3 herramientas estáticas · `2.7 KB` (~682 tok/turno) = -88% tokens de schema en cada turno** (0 spawns hasta el primer uso con `--catalog-limit 0`).
-2. **Catálogo grande (120 herramientas):** `-90%` tokens de schema por turno.
+2. **Catálogo grande (120 herramientas, con `--catalog-limit 0`):** `-90%` tokens de schema por turno. Con el presupuesto por defecto (`6000`) la misma fila da `-69%` (fila 1d del benchmark).
 3. **10 llamadas MCP de ~4 KB + filtrado en RAM:** `10 turnos` -> **1 turno, -98.3% tokens de payload**, y ahora visible en cada respuesta con `stats: { toolCalls: 10, turnsSaved: 9 }`.
 4. **Honestidad radical:** en el propio README y benchmark se muestra el caso donde NO conviene (1 llamada simple -> gana llamada directa) y se aclara que es un **runner local, NO una sandbox de seguridad**.
 

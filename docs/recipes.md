@@ -6,7 +6,7 @@ Copy-paste setups for connecting `@sontoriyama/mcp-code-mode` to popular MCP hos
 > ```bash
 > npm install -g @sontoriyama/mcp-code-mode
 > ```
-> Global installation gives ~140 ms CLI cold starts and avoids `npx` download latency or npm `min-release-age` blocks inside MCP hosts. If you prefer zero-install `npx`, replace `"command": "mcp-code-mode"` with `"command": "npx"` and prepend `"-y", "@sontoriyama/mcp-code-mode"` to `"args"`.
+> Global installation avoids `npx` download latency or npm `min-release-age` blocks inside MCP hosts. On Windows the installed `mcp-code-mode` is a `.cmd` shim, so use `entrypoint.directCommand` from `--doctor` when startup matters. Cold-start figures for the reference machine, with the raw runs, are in [`bench/results/benchmark-2026-12-12.md`](../bench/results/benchmark-2026-12-12.md). If you prefer zero-install `npx`, replace `"command": "mcp-code-mode"` with `"command": "npx"` and prepend `"-y", "@sontoriyama/mcp-code-mode"` to `"args"`.
 
 ## 0. Create your upstream MCP file
 

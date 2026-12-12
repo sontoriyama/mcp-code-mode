@@ -51,6 +51,46 @@ The token block in the envelope grew after those numbers were taken (the per-run
 the session projection), which moves every `chars / 4` figure up by ~28 tokens. The percentages that
 survive are -88% (42 real tools), -90% (120 tools) and -63% (42 tools at the default budget).
 
-Wall-clock varies between runs by 9%-39% (see `compare-2026-12-11T22-32-47-841Z.json`, which reports
+Wall-clock varies between runs by 9%-39% (see [`compare-2026-12-11T22-32-47-841Z.json`](./compare-2026-12-11T22-32-47-841Z.json), which reports
 `reproducible: false` for exactly this reason). Treat the `ms` column as illustrative of this machine,
 not as a guarantee.
+
+## Cold start (direct `node`, no upstream)
+
+The README quotes a cold-start median. `bench/benchmark.mjs` does not measure it (its `ms` column is a
+full CLI invocation *with* an upstream spawn), so here is the run that produced the figure, kept in
+this file rather than in the README alone.
+
+Command, one warm-up call discarded, then 7 measured calls (Node's own `performance.now()` around a
+synchronous spawn of the packaged entry point):
+
+```bash
+node -e '
+const { execFileSync } = require("node:child_process");
+const { performance } = require("node:perf_hooks");
+const runs = [];
+const t = () => { const s = performance.now(); execFileSync(process.execPath, ["src/run.mjs", "--version"], { stdio: "ignore" }); return performance.now() - s; };
+t();
+for (let i = 1; i <= 7; i += 1) { const ms = t(); runs.push(ms); console.log(`run ${i}: ${ms.toFixed(1)} ms`); }
+const sorted = [...runs].sort((a, b) => a - b);
+console.log(`median: ${sorted[3].toFixed(1)} ms`);
+console.log(`min: ${sorted[0].toFixed(1)} ms  max: ${sorted[6].toFixed(1)} ms`);
+'
+```
+
+Raw output (0.12.3, this machine, 2026-12-12):
+
+```
+run 1: 145.8 ms
+run 2: 136.5 ms
+run 3: 216.4 ms
+run 4: 181.2 ms
+run 5: 155.6 ms
+run 6: 177.7 ms
+run 7: 146.7 ms
+median: 155.6 ms
+min: 136.5 ms  max: 216.4 ms
+```
+
+Median ~156 ms, spread 137-216 ms across 7 runs: the same 9%-39% wall-clock variance as the scenarios
+above, and the reason the README says "median ... over 7 runs" instead of quoting one number.
