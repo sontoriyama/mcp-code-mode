@@ -24,7 +24,7 @@ command = "mcp-code-mode"
 args = ["--serve-mcp"]
 ```
 
-VS Code requires the transport inside the entry, so there it gains one field:
+VS Code writes the transport inside every stdio entry it creates, so there the entry gains one field:
 
 ```json
 { "type": "stdio", "command": "mcp-code-mode", "args": ["--serve-mcp"] }

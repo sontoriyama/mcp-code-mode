@@ -60,9 +60,9 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   target('cursor', 'Cursor', ['.cursor', 'mcp.json'], 'json', { detect: ['.cursor'] }),
   target('gemini', 'Gemini CLI / Antigravity', ['.gemini', 'settings.json'], 'json', { detect: ['.gemini'] }),
   target('pi', 'Pi', ['.pi', 'agent', 'mcp.json'], 'json', { detect: ['.pi'] }),
-  // VS Code calls the server map `servers`, not `mcpServers`, and every stdio entry carries its
-  // transport in `type`. Both are its documented schema for the user-level file and for a
-  // workspace `.vscode/mcp.json`.
+  // VS Code calls the server map `servers`, not `mcpServers`, and its profile file is
+  // `{ servers, inputs, sandbox }` where every stdio entry carries `type: 'stdio'` (read from the file
+  // VS Code 1.143.1 writes on this machine). A workspace `.vscode/mcp.json` takes the same shape.
   target('vscode', 'VS Code', ['.config', 'Code', 'User', 'mcp.json'], 'json', {
     paths: VSCODE_USER,
     container: 'servers',
@@ -86,7 +86,9 @@ export function buildServerEntry({ command = DEFAULT_COMMAND, args = DEFAULT_ARG
 }
 
 // The entry an agent actually accepts: identical everywhere except the transport field a few
-// schemas require (VS Code rejects a stdio server without `type`).
+// schemas carry. VS Code writes `type` in every stdio entry it creates and infers it from `command`
+// when it is absent, so writing it explicitly costs nothing and matches what VS Code itself produces.
+// Windsurf's shipped schema sets `additionalProperties: false`, so it must not gain one.
 function entryFor(spec, { command = DEFAULT_COMMAND, args = DEFAULT_ARGS } = {}) {
   const entry = buildServerEntry({ command, args });
   return spec.entryType ? { ...entry, type: spec.entryType } : entry;

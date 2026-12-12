@@ -516,7 +516,7 @@ test('commandResolves: a PATH file without execute permission is not runnable (P
 
 const vscodeSpec = KNOWN_MCP_TARGETS.find((t) => t.id === 'vscode');
 
-test('setup: VS Code keeps its servers under "servers" and needs the stdio transport field', () => {
+test('setup: VS Code keeps its servers under "servers" and carries the stdio transport field', () => {
   const home = makeHome();
   try {
     const filePath = targetPath(vscodeSpec, home);
