@@ -41,6 +41,9 @@ VS Code writes the transport inside every stdio entry it creates, so there the e
 | `pi` | Pi | `~/.pi/agent/mcp.json` (`mcpServers`) | JSON |
 | `vscode` | VS Code | `%APPDATA%\Code\User\mcp.json`, or `~/Library/Application Support/Code/User/mcp.json` (macOS) / `~/.config/Code/User/mcp.json` (Linux), key `servers` | JSON |
 | `windsurf` | Windsurf | `~/.codeium/windsurf/mcp_config.json` (`mcpServers`) | JSON |
+| `roo-code` | Roo Code | `%APPDATA%\Code\User\globalStorage\rooveterinaryinc.roo-cline\settings\mcp_settings.json` (`mcpServers`; `Library/Application Support` / `.config` on macOS and Linux) | JSON |
+| `cline` | Cline | `…\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json` (`mcpServers`) | JSON |
+| `kilo-code` | Kilo Code (extension and CLI) | `~/.config/kilo/kilo.jsonc`, or the `kilo.json` you already have (`mcp`) | JSON, `unsupported` if it holds comments |
 | `opencode` | opencode | `~/.config/opencode/opencode.jsonc` | reported `unsupported` |
 
 VS Code is the one agent that does not call its server map `mcpServers`: it uses `servers`, and its
@@ -51,6 +54,28 @@ assumed to sit under `%USERPROFILE%`.
 
 `opencode.jsonc` allows comments; rewriting it would silently drop them, so `--setup` reports it as
 `unsupported` instead of guessing. Add the entry by hand.
+
+### The VS Code extension agents
+
+Roo Code, Cline and Kilo Code are VS Code extensions, and none of them reads the `mcp.json` VS Code
+itself uses. Roo Code and Cline keep their servers in the extension's own global storage (table
+above), and a project `.roo/mcp.json` overrides Roo Code's global file. Both are detected from
+`.vscode/extensions/<id>-<version>`, because an installed extension may not have written its settings
+directory yet. Their entries are deliberately minimal — no `alwaysAllow`, no `autoApprove`: approving
+an MCP tool automatically is your decision, not ours, and `--force` would replace such a list.
+
+Kilo Code 7.x moved MCP out of the extension store into one config file that the extension and its
+CLI share, `~/.config/kilo/kilo.jsonc`, and it takes an argv array with the transport named:
+
+```json
+{ "mcp": { "codemode": { "type": "local", "command": ["mcp-code-mode", "--serve-mcp"] } } }
+```
+
+That file is JSONC. `--setup` rewrites it only when it is plain JSON and reports `unsupported` when a
+comment would be lost; if you already keep your servers in `kilo.json` (the filename the CLI
+recommends), that is the file it writes and no second config is created.
+
+Roo Code 3.54.0 is the last release: its upstream announced the shutdown on 2026-05-15.
 
 Without `--agents`, only agents whose config file or directory exists are touched — installing for
 agents you do not have would be noise in files they may never read.

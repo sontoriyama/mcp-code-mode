@@ -48,6 +48,16 @@
       "headless": ["run", "{prompt}"],
       "mcpTarget": "opencode",
       "notes": "JSONC config; --setup reports it unsupported, so this probe measures the gap."
+    },
+    {
+      "id": "kilo",
+      "label": "Kilo Code (CLI)",
+      "bin": "kilo",
+      "versionArgs": ["--version"],
+      "connectArgs": ["mcp", "list"],
+      "connectExpect": "connected",
+      "mcpTarget": "kilo-code",
+      "notes": "Kilo Code 7.x keeps MCP in ~/.config/kilo/kilo.jsonc, one file the VS Code extension and this CLI share. `kilo mcp list` makes its own client spawn the server, so a `connected` line is the consumption proof; running code inside it needs a model, so the nonce probe does not apply."
     }
   ]
 }

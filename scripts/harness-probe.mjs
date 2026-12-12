@@ -101,6 +101,21 @@ function fullArgv(harness, prompt, { flatten }) {
   return [harness.bin, ...probeArgv(harness, prompt, { flatten })];
 }
 
+// Some agents have no headless prompt mode, but their own MCP client can still be asked what it
+// loaded. That answer is the fact a distribution probe is after: the client read the entry and
+// spawned the server. The verdict needs the expected word in the output, not just exit 0 — a
+// command that prints nothing and exits 0 would otherwise be recorded as proof.
+export function isConnectProbe(harness) {
+  const headless = Array.isArray(harness.headless) ? harness.headless : [];
+  return headless.length === 0;
+}
+
+export function connectVerdict(harness, { status, stdout, stderr }) {
+  const expect = harness.connectExpect;
+  if (typeof expect !== 'string' || expect.length === 0) return false;
+  return status === 0 && `${stdout ?? ''}${stderr ?? ''}`.includes(expect);
+}
+
 // cmd.exe treats | < > & as operators, so every argument is quoted and an embedded double quote
 // becomes an apostrophe: the probe prompt has no code in it, only prose.
 //
@@ -211,11 +226,9 @@ function main() {
   }
 
   if (opts.mode === 'print') {
-    console.log(JSON.stringify(harnesses.map((h) => ({
-      id: h.id,
-      argv: fullArgv(h, prompt.text, { flatten }),
-      promptMode: flatten ? 'single-line' : 'verbatim',
-    })), null, 2));
+    console.log(JSON.stringify(harnesses.map((h) => (isConnectProbe(h) && Array.isArray(h.connectArgs)
+      ? { id: h.id, argv: [h.bin, ...h.connectArgs], promptMode: 'none (connection probe)' }
+      : { id: h.id, argv: fullArgv(h, prompt.text, { flatten }), promptMode: flatten ? 'single-line' : 'verbatim' })), null, 2));
     return 0;
   }
 
@@ -231,7 +244,14 @@ function main() {
       writeRecord(opts.bank, runId, harness, record);
       continue;
     }
-    const argv = probeArgv(harness, prompt.text, { flatten });
+    const connect = isConnectProbe(harness);
+    if (connect && (!Array.isArray(harness.connectArgs) || harness.connectArgs.length === 0)) {
+      const record = { ...base, skipped: true, reason: 'the manifest row declares neither `headless` nor `connectArgs`' };
+      summary.push(record);
+      writeRecord(opts.bank, runId, harness, record);
+      continue;
+    }
+    const argv = connect ? [...harness.connectArgs] : probeArgv(harness, prompt.text, { flatten });
     const startedAt = new Date().toISOString();
     const startedMs = Date.now();
     const out = runProcess(harness, argv, { timeout: opts.timeoutMs });
@@ -241,10 +261,12 @@ function main() {
     const durationMs = Date.now() - startedMs;
     const record = {
       ...base,
+      probe: connect ? 'connection' : 'prompt',
       version: version(harness),
-      argv: fullArgv(harness, prompt.text, { flatten }),
+      argv: connect ? [harness.bin, ...argv] : fullArgv(harness, prompt.text, { flatten }),
+      ...(connect ? { connectExpect: harness.connectExpect ?? null } : {}),
       commandLine: invocation(harness, argv).args.length === 0 ? invocation(harness, argv).file : null,
-      promptMode: flatten ? 'single-line' : 'verbatim',
+      promptMode: connect ? 'none' : (flatten ? 'single-line' : 'verbatim'),
       startedAt,
       finishedAt,
       durationMs,
@@ -258,7 +280,7 @@ function main() {
       ...(out.error ? { error: { message: out.error.message, code: out.error.code ?? null } } : {}),
     };
     writeRecord(opts.bank, runId, harness, record);
-    summary.push({ ...record, stdout: undefined, stderr: undefined, ok: out.status === 0 });
+    summary.push({ ...record, stdout: undefined, stderr: undefined, ok: connect ? connectVerdict(harness, out) : out.status === 0 });
   }
 
   const dir = join(opts.bank, 'runs', runId);

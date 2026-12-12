@@ -9,6 +9,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`--setup` writes the entry for Roo Code, Cline and Kilo Code.** Roo Code and Cline are VS Code
+  extensions and read neither the user `mcp.json` nor each other's file: each keeps `mcpServers` in
+  its own global storage (`rooveterinaryinc.roo-cline/settings/mcp_settings.json`,
+  `saoudrizwan.claude-dev/settings/cline_mcp_settings.json`), and detection falls back to
+  `.vscode/extensions/<id>-<version>` because an installed extension may not have written its
+  settings directory yet. Kilo Code 7.x moved MCP out of the extension store into
+  `~/.config/kilo/kilo.jsonc`, which the extension and its CLI share, and takes one argv array with
+  the transport named (`{"type": "local", "command": ["mcp-code-mode", "--serve-mcp"]}`); the file is
+  JSONC, so it is only rewritten when it is plain JSON, and an existing `kilo.json` wins over the
+  default. Entries carry no `alwaysAllow`/`autoApprove`: auto-approving MCP tools stays the user's
+  decision. `--doctor` reports all three, and all eleven targets report `ok` on this machine.
+- **`bench/harnesses.json` accepts a connection probe.** A row without `headless` but with
+  `connectArgs`/`connectExpect` is verified through the agent's own MCP client instead of a prompt,
+  and the verdict needs the expected word in the output — exit 0 alone proves nothing. Recorded as
+  `probe: "connection"` in the run record. Kilo Code is the first such row: `kilo mcp list` reports
+  `✓ codemode connected` on Kilo CLI 7.5.5 and `✗ codemode failed / MCP error -32000: Connection
+  closed` against a broken command in an isolated config, so the line tracks the server and not the
+  manifest.
 - **`--setup` writes the entry for VS Code and Windsurf.** VS Code keeps its server map under
   `servers`, not `mcpServers`, and every stdio entry carries `"type": "stdio"`; `--setup` now knows
   both, follows the platform's user-config location (`%APPDATA%\Code\User` on Windows,

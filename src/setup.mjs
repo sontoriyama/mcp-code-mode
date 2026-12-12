@@ -5,7 +5,7 @@
 // foreign servers, foreign keys and (for JSON) the file's own indentation and line endings are
 // preserved, and an existing entry that differs is a conflict unless --force is passed.
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter as pathSeparator, dirname, join } from 'node:path';
 
@@ -52,6 +52,27 @@ const VSCODE_INSTALL = {
   linux: { under: ['.config', 'Code'] },
 };
 
+// A VS Code extension keeps its own data under the editor's globalStorage, not in the `mcp.json`
+// VS Code itself reads: one directory per extension id, then whatever layout the extension chose.
+const VSCODE_GLOBAL_STORAGE = {
+  win32: { env: 'APPDATA', under: ['Code', 'User', 'globalStorage'], fallback: ['AppData', 'Roaming', 'Code', 'User', 'globalStorage'] },
+  darwin: { under: ['Library', 'Application Support', 'Code', 'User', 'globalStorage'] },
+  linux: { under: ['.config', 'Code', 'User', 'globalStorage'] },
+};
+
+function globalStorageLayout(...parts) {
+  const layout = {};
+  for (const [platform, entry] of Object.entries(VSCODE_GLOBAL_STORAGE)) {
+    layout[platform] = {
+      ...entry,
+      under: [...entry.under, ...parts],
+      // The fallback is the path used when the caller injected its own home: it needs the same tail.
+      ...(entry.fallback ? { fallback: [...entry.fallback, ...parts] } : {}),
+    };
+  }
+  return layout;
+}
+
 // Ordered by how likely a user has it installed; `detect` is the directory whose presence means
 // "this agent exists on this machine" (`.claude.json` also counts, it is the file itself).
 export const KNOWN_MCP_TARGETS = Object.freeze([
@@ -73,6 +94,33 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   target('windsurf', 'Windsurf', ['.codeium', 'windsurf', 'mcp_config.json'], 'json', {
     detect: [join('.codeium', 'windsurf')],
   }),
+  // Roo Code 3.54.0 (the last release; upstream announced the shutdown on 2026-05-15) keeps the
+  // global server list in the extension's global storage, and a project `.roo/mcp.json` overrides it.
+  // `alwaysAllow` is deliberately absent: auto-approving MCP tools is the user's decision, not ours.
+  target('roo-code', 'Roo Code', ['.config', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json'], 'json', {
+    paths: globalStorageLayout('rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json'),
+    detect: [],
+    detectExtension: { dir: ['.vscode', 'extensions'], prefix: 'rooveterinaryinc.roo-cline-' },
+  }),
+  // Cline 4.1.28 uses `cline_mcp_settings.json` in the same globalStorage layout; `autoApprove` is
+  // left empty for the same reason Roo gets no `alwaysAllow`.
+  target('cline', 'Cline', ['.config', 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json'], 'json', {
+    paths: globalStorageLayout('saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json'),
+    detect: [],
+    detectExtension: { dir: ['.vscode', 'extensions'], prefix: 'saoudrizwan.claude-dev-' },
+  }),
+  // Kilo Code 7.x moved its servers out of the extension store into one shared config file the CLI
+  // and the extension both read (`~/.config/kilo/kilo.jsonc`, top-level `mcp` key). The file is
+  // JSONC, so it is only rewritten when it is plain JSON: a comment would be lost otherwise.
+  target('kilo-code', 'Kilo Code', ['.config', 'kilo', 'kilo.jsonc'], 'json', {
+    container: 'mcp',
+    argv: true,
+    entryType: 'local',
+    jsonc: true,
+    altPaths: [['.config', 'kilo', 'kilo.json']],
+    detect: [join('.config', 'kilo')],
+    detectExtension: { dir: ['.vscode', 'extensions'], prefix: 'kilocode.kilo-code-' },
+  }),
   target('opencode', 'opencode', ['.config', 'opencode', 'opencode.jsonc'], 'jsonc', {
     detect: [join('.config', 'opencode')],
     unsupported: 'opencode.jsonc may contain comments, and rewriting it would drop them; add the entry by hand',
@@ -89,7 +137,10 @@ export function buildServerEntry({ command = DEFAULT_COMMAND, args = DEFAULT_ARG
 // schemas carry. VS Code writes `type` in every stdio entry it creates and infers it from `command`
 // when it is absent, so writing it explicitly costs nothing and matches what VS Code itself produces.
 // Windsurf's shipped schema sets `additionalProperties: false`, so it must not gain one.
+// Kilo (and the config dialect it inherited) takes one argv array instead of a command plus an
+// argument list, and requires the transport to be named.
 function entryFor(spec, { command = DEFAULT_COMMAND, args = DEFAULT_ARGS } = {}) {
+  if (spec.argv) return { type: spec.entryType ?? 'local', command: [command, ...args] };
   const entry = buildServerEntry({ command, args });
   return spec.entryType ? { ...entry, type: spec.entryType } : entry;
 }
@@ -224,6 +275,17 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
     try {
       root = JSON.parse(text);
     } catch (e) {
+      if (spec.jsonc) {
+        return {
+          ok: false,
+          status: 'unsupported',
+          written: false,
+          target: spec.id,
+          label: spec.label,
+          path: filePath,
+          message: `refusing to modify ${filePath}: it is not plain JSON (it may hold comments), and rewriting it would drop them; add the entry by hand`,
+        };
+      }
       return {
         ok: false,
         status: 'unparseable',
@@ -473,10 +535,26 @@ function resolveLayout(layout, homeDir) {
 }
 
 // `platform` is injectable so the layout of every OS is testable from any OS.
+// Kilo documents two global filenames (`kilo.json` is the one its CLI recommends, `kilo.jsonc` is
+// what an existing install may already have). The file the user already has wins over the default.
 export function targetPath(target, homeDir = homedir(), platform = process.platform) {
   const layout = target.paths?.[platform];
-  if (!layout) return join(homeDir, target.relPath);
-  return resolveLayout(layout, homeDir);
+  const primary = layout ? resolveLayout(layout, homeDir) : join(homeDir, target.relPath);
+  for (const alt of target.altPaths ?? []) {
+    const altPath = join(homeDir, ...alt);
+    if (existsSync(altPath) && !existsSync(primary)) return altPath;
+  }
+  return primary;
+}
+
+// An extension is installed but may never have written its settings directory, so the install
+// directory (`.vscode/extensions/<id>-<version>`) is the thing that says "this agent is here".
+function extensionInstalled({ dir, prefix }, homeDir) {
+  try {
+    return readdirSync(join(homeDir, ...dir)).some((name) => name.startsWith(prefix));
+  } catch {
+    return false;
+  }
 }
 
 export function detectedTargets(homeDir = homedir(), platform = process.platform) {
@@ -484,6 +562,7 @@ export function detectedTargets(homeDir = homedir(), platform = process.platform
     if (existsSync(targetPath(t, homeDir, platform))) return true;
     const byPlatform = t.pathsToDetect?.[platform];
     if (byPlatform) return existsSync(resolveLayout(byPlatform, homeDir));
+    if (t.detectExtension && extensionInstalled(t.detectExtension, homeDir)) return true;
     return (t.detect ?? []).some((rel) => existsSync(join(homeDir, rel)));
   });
 }
@@ -660,6 +739,9 @@ export function describeMcpEntry({
   try {
     root = JSON.parse(text);
   } catch {
+    if (spec.jsonc) {
+      return { ...base, status: 'unsupported', message: `${filePath} is not plain JSON (it may hold comments); add the entry by hand` };
+    }
     return { ...base, status: 'unparseable' };
   }
   // A config we cannot read is not an empty config: reporting `missing` would invite --setup to

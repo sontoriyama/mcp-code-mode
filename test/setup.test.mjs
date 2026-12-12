@@ -650,3 +650,143 @@ test('setup: a VS Code install is targeted without --agents', () => {
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+// --- Familia B: the VS Code extension agents (Roo Code, Cline, Kilo Code) ---
+
+const specFor = (id) => KNOWN_MCP_TARGETS.find((t) => t.id === id);
+const rooSpec = specFor('roo-code');
+const clineSpec = specFor('cline');
+const kiloSpec = specFor('kilo-code');
+
+test('setup: Roo Code gets the entry in its global mcp_settings.json and keeps the user servers', () => {
+  const home = makeHome();
+  try {
+    assert.equal(
+      targetPath(rooSpec, home, 'win32'),
+      join(home, 'AppData', 'Roaming', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json'),
+    );
+    const filePath = writeHomeFile(home, [
+      'AppData', 'Roaming', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json',
+    ], JSON.stringify({
+      mcpServers: { artemis: { command: 'python.exe', args: ['-m', 'mcp_server'], alwaysAllow: [], timeout: 120 } },
+    }, null, 2) + '\n');
+
+    const out = setupMcpEntries({ command, agents: ['roo-code'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, filePath);
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.mcpServers.codemode, { command, args: ['--serve-mcp'] }, 'Roo takes command + args');
+    assert.deepEqual(parsed.mcpServers.artemis, { command: 'python.exe', args: ['-m', 'mcp_server'], alwaysAllow: [], timeout: 120 });
+    assert.equal(parsed.mcpServers.codemode.alwaysAllow, undefined, 'no MCP tool is auto-approved on the user behalf');
+
+    assert.equal(setupMcpEntries({ command, agents: ['roo-code'], homeDir: home }).results[0].status, 'up-to-date');
+    assert.equal(describeMcpEntry({ command, targetId: 'roo-code', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Cline writes cline_mcp_settings.json and leaves the Roo Code file alone', () => {
+  const home = makeHome();
+  try {
+    const rooPath = writeHomeFile(home, [
+      'AppData', 'Roaming', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json',
+    ], JSON.stringify({ mcpServers: {} }, null, 2) + '\n');
+    const rooBefore = readFileSync(rooPath, 'utf8');
+
+    const out = setupMcpEntries({ command, agents: ['cline'], homeDir: home });
+    assert.equal(out.results[0].status, 'created', 'the file did not exist yet');
+    const clinePath = targetPath(clineSpec, home);
+    assert.equal(out.results[0].path, clinePath);
+    assert.ok(clinePath.includes(join('globalStorage', 'saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json')));
+
+    const parsed = JSON.parse(readFileSync(clinePath, 'utf8'));
+    assert.deepEqual(parsed.mcpServers.codemode, { command, args: ['--serve-mcp'] });
+    assert.equal(parsed.mcpServers.codemode.autoApprove, undefined, 'autoApprove is the user choice');
+    assert.equal(readFileSync(rooPath, 'utf8'), rooBefore, 'a target writes only its own file');
+    assert.equal(describeMcpEntry({ command, targetId: 'cline', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Kilo Code gets a local server under "mcp" in argv form, keeping the other keys', () => {
+  const home = makeHome();
+  try {
+    const filePath = writeHomeFile(home, ['.config', 'kilo', 'kilo.jsonc'], JSON.stringify({
+      $schema: 'https://app.kilo.ai/config.json',
+      permission: { bash: 'allow' },
+    }, null, 2));
+
+    const out = setupMcpEntries({ command, agents: ['kilo-code'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, filePath);
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.mcp.codemode, { type: 'local', command: [command, '--serve-mcp'] });
+    assert.equal(parsed.mcp.codemode.args, undefined, 'Kilo takes one argv array, not command + args');
+    assert.equal(parsed.$schema, 'https://app.kilo.ai/config.json');
+    assert.deepEqual(parsed.permission, { bash: 'allow' });
+    assert.equal(parsed.mcpServers, undefined, 'Kilo 7.x does not read mcpServers');
+
+    assert.equal(setupMcpEntries({ command, agents: ['kilo-code'], homeDir: home }).results[0].status, 'up-to-date');
+    assert.equal(describeMcpEntry({ command, targetId: 'kilo-code', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a Kilo config carrying comments is reported unsupported and left byte-identical', () => {
+  const home = makeHome();
+  try {
+    const original = '{\n  // the CLI recommends this file\n  "permission": { "bash": "allow" }\n}\n';
+    const filePath = writeHomeFile(home, ['.config', 'kilo', 'kilo.jsonc'], original);
+
+    const out = setupMcpEntries({ command, agents: ['kilo-code'], homeDir: home });
+    assert.equal(out.ok, true, 'an unsupported target does not fail the run');
+    assert.equal(out.results[0].status, 'unsupported');
+    assert.equal(out.results[0].written, false);
+    assert.match(out.results[0].message, /may hold comments/);
+    assert.equal(readFileSync(filePath, 'utf8'), original, 'rewriting it would drop the comment');
+
+    const probe = describeMcpEntry({ command, targetId: 'kilo-code', homeDir: home });
+    assert.equal(probe.status, 'unsupported');
+    assert.match(probe.message, /may hold comments/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Kilo prefers the kilo.json the user already has over the default kilo.jsonc', () => {
+  const home = makeHome();
+  try {
+    assert.equal(targetPath(kiloSpec, home), join(home, '.config', 'kilo', 'kilo.jsonc'), 'the packaged default');
+    const userFile = writeHomeFile(home, ['.config', 'kilo', 'kilo.json'], '{\n  "mcp": {}\n}\n');
+    assert.equal(targetPath(kiloSpec, home), userFile, 'the file that already exists wins');
+
+    const out = setupMcpEntries({ command, agents: ['kilo-code'], homeDir: home });
+    assert.equal(out.results[0].path, userFile);
+    assert.deepEqual(JSON.parse(readFileSync(userFile, 'utf8')).mcp.codemode, { type: 'local', command: [command, '--serve-mcp'] });
+    assert.equal(existsSync(join(home, '.config', 'kilo', 'kilo.jsonc')), false, 'no second config is created');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: an installed extension is enough to target Roo Code and Cline without --agents', () => {
+  const home = makeHome();
+  try {
+    // No config files exist yet: only the extension directories are there, as on a fresh install.
+    mkdirSync(join(home, '.vscode', 'extensions', 'rooveterinaryinc.roo-cline-3.54.0'), { recursive: true });
+    mkdirSync(join(home, '.vscode', 'extensions', 'saoudrizwan.claude-dev-4.1.28'), { recursive: true });
+    assert.deepEqual(detectedTargets(home).map((t) => t.id), ['roo-code', 'cline']);
+
+    const out = setupMcpEntries({ command, homeDir: home });
+    assert.deepEqual(out.results.map((r) => `${r.target}:${r.status}`), ['roo-code:created', 'cline:created']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

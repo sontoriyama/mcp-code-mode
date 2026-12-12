@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { parseArgs, quoteForCmd, buildCmdLine, probeArgv } from '../scripts/harness-probe.mjs';
+import { parseArgs, quoteForCmd, buildCmdLine, probeArgv, isConnectProbe, connectVerdict } from '../scripts/harness-probe.mjs';
 
 const SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'harness-probe.mjs');
 
@@ -88,6 +88,48 @@ test('harness-probe: a run record measures the probe, not its own --version spaw
     assert.match(record.stdout, /probe ok/);
     assert.ok(record.durationMs < 1000, `durationMs ${record.durationMs} must not include the --version spawn`);
     assert.equal(record.argv[0], process.execPath, 'the record carries the executable it actually ran');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('harness-probe: a connection probe needs the expected word, not just exit 0', () => {
+  const row = { id: 'kilo', bin: 'kilo', connectArgs: ['mcp', 'list'], connectExpect: 'connected' };
+  assert.equal(isConnectProbe(row), true, 'a row without a headless prompt is a connection probe');
+  assert.equal(isConnectProbe({ headless: ['run', '{prompt}'] }), false);
+
+  assert.equal(connectVerdict(row, { status: 0, stdout: '\u001b[32m\u2713\u001b[39m codemode connected', stderr: '' }), true);
+  assert.equal(connectVerdict(row, { status: 0, stdout: 'codemode failed', stderr: '' }), false, 'a silent or failed listing is not proof');
+  assert.equal(connectVerdict(row, { status: 1, stdout: 'codemode connected', stderr: '' }), false);
+  assert.equal(connectVerdict({ connectArgs: ['mcp', 'list'] }, { status: 0, stdout: 'connected' }), false, 'a row without connectExpect proves nothing');
+});
+
+test('harness-probe: a connection probe runs its own command and records the probe kind', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-probe-'));
+  try {
+    writeFileSync(join(dir, 'probe.md'), 'probe');
+    writeFileSync(join(dir, 'harnesses.json'), JSON.stringify({
+      promptFile: 'probe.md',
+      harnesses: [{
+        id: 'conn',
+        label: 'Connection stub',
+        bin: process.execPath,
+        versionArgs: ['-e', 'console.log("9.9.9")'],
+        connectArgs: ['-e', 'console.log("codemode connected")'],
+        connectExpect: 'connected',
+        mcpTarget: 'kilo-code',
+      }],
+    }));
+    const res = spawnSync(process.execPath, [SCRIPT, '--run', 'conn', '--manifest', join(dir, 'harnesses.json'), '--bank', dir, '--timeout', '60'], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    const record = JSON.parse(readFileSync(join(dir, 'runs', out.runId, 'conn.json'), 'utf8'));
+    assert.equal(record.probe, 'connection');
+    assert.equal(record.promptMode, 'none');
+    assert.match(record.stdout, /codemode connected/);
+    assert.deepEqual(record.argv.slice(1), ['-e', 'console.log("codemode connected")']);
+    assert.equal(record.connectExpect, 'connected');
+    assert.equal(out.summary[0].ok, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
