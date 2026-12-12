@@ -619,6 +619,22 @@ test('setup: Windsurf gets the entry in its own mcp_config.json', () => {
   }
 });
 
+test('setup: the install directory alone is enough to target VS Code', () => {
+  const home = makeHome();
+  try {
+    // VS Code is installed but has not written its mcp.json yet: detection has to come from the
+    // application directory, not from the config file.
+    mkdirSync(join(home, 'AppData', 'Roaming', 'Code'), { recursive: true });
+    assert.equal(existsSync(targetPath(vscodeSpec, home, 'win32')), false, 'the config file does not exist yet');
+    assert.deepEqual(detectedTargets(home, 'win32').map((t) => t.id), ['vscode']);
+
+    mkdirSync(join(home, '.config', 'Code'), { recursive: true });
+    assert.ok(detectedTargets(home, 'linux').map((t) => t.id).includes('vscode'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('setup: a VS Code install is targeted without --agents', () => {
   const home = makeHome();
   try {
