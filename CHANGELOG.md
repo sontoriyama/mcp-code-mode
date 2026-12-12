@@ -9,6 +9,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`--setup` writes the entry for GitHub Copilot.** VS Code's configuration reference separates two
+  formats: a profile `mcp.json` (or a workspace `.vscode/mcp.json`) holds the deprecated Local
+  harness's editor-managed `servers` format, which the Copilot harness only forwards eligible entries
+  from, while new configurations belong in `$COPILOT_HOME/mcp-config.json` (`~/.copilot/mcp-config.json`
+  when the variable is unset) under a top-level `mcpServers`. That native file is what `--agents
+  copilot` writes, and the GitHub Copilot CLI reads the same one. `type` is a common field for every
+  server there (`stdio` for a command, `http` for Streamable HTTP, `sse` for legacy SSE), so the entry
+  carries `type: "stdio"`. `--doctor` reports it, and the `vscode` target keeps writing the profile
+  file unchanged.
+
+- **The Windsurf and Cline destinations are the current upstream ones.** Windsurf became Devin Desktop,
+  whose MCP config is `~/.config/devin/mcp_config.json` (`%APPDATA%\devin\mcp_config.json` on
+  Windows); that is the file `--setup` writes now, and a machine that still has
+  `~/.codeium/windsurf/mcp_config.json` keeps it, because that is the file its build reads. Cline moved
+  `cline_mcp_settings.json` out of the editor's global storage to the shared
+  `~/.cline/data/settings/cline_mcp_settings.json`, which its VS Code extension, its CLI and its
+  JetBrains plugin all read; the globalStorage copy is now only a one-time import source, so nothing is
+  written there any more. Its entries are written in the wrapped `{"transport": {"type": "stdio", …}}`
+  shape Cline 4.x uses, and the flat shape it used before still parses, so an existing entry in either
+  shape is reported `ok` instead of `differs`. Verified against a real client: `cline config mcp` on
+  Cline CLI 3.0.76 lists `codemode [stdio]` from that file.
+
 - **`--setup` writes the entry for Zed and Kiro.** Zed keeps its MCP servers in `context_servers`
   inside the same `settings.json` that holds every other editor preference
   (`%APPDATA%\Zed\settings.json` on Windows, `~/.config/zed/settings.json` on macOS and Linux, with
@@ -31,7 +53,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the transport named (`{"type": "local", "command": ["mcp-code-mode", "--serve-mcp"]}`); the file is
   JSONC, so it is only rewritten when it is plain JSON, and an existing `kilo.json` wins over the
   default. Entries carry no `alwaysAllow`/`autoApprove`: auto-approving MCP tools stays the user's
-  decision. `--doctor` reports all three, and every writable target (ten of eleven) reports `ok` on this machine.
+  decision. `--doctor` reports all three, and every writable target (eleven of thirteen) reports `ok`
+  on this machine; `roo-code` is `missing` because its editor is gone, `zed` is `missing-file` because
+  Zed is not installed, and `opencode` is `unsupported`.
 - **`bench/harnesses.json` accepts a connection probe.** A row without `headless` but with
   `connectArgs`/`connectExpect` is verified through the agent's own MCP client instead of a prompt,
   and the verdict needs the expected text in the output — exit 0 alone proves nothing, and the
@@ -46,9 +70,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `servers`, not `mcpServers`, and every stdio entry carries `"type": "stdio"`; `--setup` now knows
   both, follows the platform's user-config location (`%APPDATA%\Code\User` on Windows,
   `Library/Application Support/Code/User` on macOS, `.config/Code/User` on Linux), and leaves foreign
-  servers and foreign top-level keys (`inputs`, for example) untouched. Windsurf reads
-  `~/.codeium/windsurf/mcp_config.json` in the usual `mcpServers` form. `--doctor` reports both, and
-  the entry written by hand into a workspace `.vscode/mcp.json` is the same object.
+  servers and foreign top-level keys (`inputs`, for example) untouched. Windsurf keeps its servers in
+  one `mcp_config.json` in the usual `mcpServers` form (see the Devin Desktop entry above for the
+  current location; the `.codeium` file is still the one written when it already exists). `--doctor`
+  reports both, and the entry written by hand into a workspace `.vscode/mcp.json` is the same object.
+
+### Fixed
+
+- **The Roo Code and Cline setup tests no longer hardcode `AppData/Roaming`.** They resolve the config
+  path through `targetPath()`, so the file each test writes is the file the implementation would write
+  on that platform, instead of one test writing a Windows-shaped path and asserting about it elsewhere.
+  The Roo Code test also pins the Windows, macOS and Linux layouts. Measured on the final tree: 252
+  tests, 250 pass and 2 skipped on Ubuntu 22.04, and 246 pass and 6 skipped on Windows 10 (the four
+  extra skips are the POSIX-only cases).
 
 ## [0.12.3] - 2026-12-12
 

@@ -21,8 +21,14 @@ function makeHome() {
 }
 
 function writeHomeFile(home, parts, content) {
-  const filePath = join(home, ...parts);
-  mkdirSync(join(filePath, '..'), { recursive: true });
+  return writeFileAt(join(home, ...parts), content);
+}
+
+// The platform-dependent targets have to be driven through targetPath(): hardcoding an
+// `AppData/Roaming` tail here would make the test write one file and assert about another one on
+// Linux and macOS, which is how a green suite hides a broken path.
+function writeFileAt(filePath, content) {
+  mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, content);
   return filePath;
 }
@@ -515,6 +521,7 @@ test('commandResolves: a PATH file without execute permission is not runnable (P
 });
 
 const vscodeSpec = KNOWN_MCP_TARGETS.find((t) => t.id === 'vscode');
+const copilotSpec = KNOWN_MCP_TARGETS.find((t) => t.id === 'copilot');
 
 test('setup: VS Code keeps its servers under "servers" and carries the stdio transport field', () => {
   const home = makeHome();
@@ -599,20 +606,104 @@ test('setup: a redirected APPDATA decides the VS Code path on Windows', () => {
   }
 });
 
-test('setup: Windsurf gets the entry in its own mcp_config.json', () => {
+test('setup: the Copilot harness gets a portable entry in its own mcp-config.json', () => {
   const home = makeHome();
   try {
-    const filePath = writeHomeFile(home, ['.codeium', 'windsurf', 'mcp_config.json'], JSON.stringify({
+    const filePath = writeFileAt(targetPath(copilotSpec, home), JSON.stringify({
+      mcpServers: { other: { command: 'other-server' } },
+    }, null, 2) + '\n');
+
+    const out = setupMcpEntries({ command, agents: ['copilot'], homeDir: home });
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, filePath);
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(
+      parsed.mcpServers.codemode,
+      { command, args: ['--serve-mcp'], type: 'local' },
+      'the Copilot CLI documents `local` for a command server, and a live mcp-config.json uses it',
+    );
+    assert.deepEqual(parsed.mcpServers.other, { command: 'other-server' }, 'a foreign server must survive');
+    assert.equal(parsed.servers, undefined, 'the editor-managed servers key is not the portable one');
+    assert.equal(describeMcpEntry({ command, targetId: 'copilot', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: COPILOT_HOME decides the Copilot path, and an injected home never escapes it', () => {
+  const home = makeHome();
+  const redirect = join(home, 'redirected-copilot-home');
+  const previous = process.env.COPILOT_HOME;
+  try {
+    process.env.COPILOT_HOME = redirect;
+    assert.equal(
+      targetPath(copilotSpec, homedir(), process.platform),
+      join(redirect, 'mcp-config.json'),
+      'the harness reads $COPILOT_HOME directly, so the entry has to follow it',
+    );
+    assert.equal(
+      targetPath(copilotSpec, home),
+      join(home, '.copilot', 'mcp-config.json'),
+      'an injected home must never reach outside itself',
+    );
+  } finally {
+    if (previous === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Windsurf (Devin Desktop) gets the entry in the Devin mcp_config.json', () => {
+  const spec = KNOWN_MCP_TARGETS.find((t) => t.id === 'windsurf');
+  const home = makeHome();
+  try {
+    const filePath = writeFileAt(targetPath(spec, home), JSON.stringify({
       mcpServers: { other: { command: 'other-server' } },
     }, null, 2) + '\n');
 
     const out = setupMcpEntries({ command, agents: ['windsurf'], homeDir: home });
     assert.equal(out.results[0].status, 'added');
-    assert.equal(out.results[0].path, join(home, '.codeium', 'windsurf', 'mcp_config.json'));
+    assert.equal(out.results[0].path, filePath);
+
+    assert.equal(
+      targetPath(spec, home, 'win32'),
+      join(home, 'AppData', 'Roaming', 'devin', 'mcp_config.json'),
+      'Devin Desktop reads its Cortex-managed config from the Devin directory, not from .codeium',
+    );
+    assert.equal(targetPath(spec, home, 'darwin'), join(home, '.config', 'devin', 'mcp_config.json'));
+    assert.equal(targetPath(spec, home, 'linux'), join(home, '.config', 'devin', 'mcp_config.json'));
 
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
     assert.deepEqual(parsed.mcpServers.codemode, entry);
     assert.deepEqual(parsed.mcpServers.other, { command: 'other-server' });
+    assert.equal(describeMcpEntry({ command, targetId: 'windsurf', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a Windsurf-era mcp_config.json keeps being the file written', () => {
+  const spec = KNOWN_MCP_TARGETS.find((t) => t.id === 'windsurf');
+  const home = makeHome();
+  try {
+    // A build that still reads the old location must not be migrated behind its user's back.
+    const legacyPath = writeHomeFile(home, ['.codeium', 'windsurf', 'mcp_config.json'], JSON.stringify({
+      mcpServers: { other: { command: 'other-server' } },
+    }, null, 2) + '\n');
+
+    const out = setupMcpEntries({ command, agents: ['windsurf'], homeDir: home });
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, legacyPath);
+
+    const devinCandidates = [
+      join(home, '.config', 'devin', 'mcp_config.json'),
+      join(home, 'AppData', 'Roaming', 'devin', 'mcp_config.json'),
+    ];
+    assert.ok(devinCandidates.every((p) => !existsSync(p)), 'no second config is created next to the one already in use');
+
+    const parsed = JSON.parse(readFileSync(legacyPath, 'utf8'));
+    assert.deepEqual(parsed.mcpServers.codemode, entry);
     assert.equal(describeMcpEntry({ command, targetId: 'windsurf', homeDir: home }).status, 'ok');
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -665,9 +756,15 @@ test('setup: Roo Code gets the entry in its global mcp_settings.json and keeps t
       targetPath(rooSpec, home, 'win32'),
       join(home, 'AppData', 'Roaming', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json'),
     );
-    const filePath = writeHomeFile(home, [
-      'AppData', 'Roaming', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json',
-    ], JSON.stringify({
+    assert.equal(
+      targetPath(rooSpec, home, 'darwin'),
+      join(home, 'Library', 'Application Support', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json'),
+    );
+    assert.equal(
+      targetPath(rooSpec, home, 'linux'),
+      join(home, '.config', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json'),
+    );
+    const filePath = writeFileAt(targetPath(rooSpec, home), JSON.stringify({
       mcpServers: { artemis: { command: 'python.exe', args: ['-m', 'mcp_server'], alwaysAllow: [], timeout: 120 } },
     }, null, 2) + '\n');
 
@@ -691,22 +788,60 @@ test('setup: Roo Code gets the entry in its global mcp_settings.json and keeps t
 test('setup: Cline writes cline_mcp_settings.json and leaves the Roo Code file alone', () => {
   const home = makeHome();
   try {
-    const rooPath = writeHomeFile(home, [
-      'AppData', 'Roaming', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json',
-    ], JSON.stringify({ mcpServers: {} }, null, 2) + '\n');
+    const rooPath = writeFileAt(targetPath(rooSpec, home), JSON.stringify({ mcpServers: {} }, null, 2) + '\n');
     const rooBefore = readFileSync(rooPath, 'utf8');
 
     const out = setupMcpEntries({ command, agents: ['cline'], homeDir: home });
     assert.equal(out.results[0].status, 'created', 'the file did not exist yet');
     const clinePath = targetPath(clineSpec, home);
     assert.equal(out.results[0].path, clinePath);
-    assert.ok(clinePath.includes(join('globalStorage', 'saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json')));
+    assert.ok(clinePath.includes(join('.cline', 'data', 'settings', 'cline_mcp_settings.json')));
+    assert.equal(
+      clinePath.includes('globalStorage'),
+      false,
+      'since Cline 4.0.0 the file is shared by the extension, the CLI and JetBrains, and the globalStorage copy is only a one-time import source',
+    );
 
     const parsed = JSON.parse(readFileSync(clinePath, 'utf8'));
-    assert.deepEqual(parsed.mcpServers.codemode, { command, args: ['--serve-mcp'] });
+    assert.deepEqual(
+      parsed.mcpServers.codemode,
+      { transport: { type: 'stdio', command, args: ['--serve-mcp'] } },
+      'Cline 4.x reads the transport-wrapped entry, which is what its own migration writes',
+    );
     assert.equal(parsed.mcpServers.codemode.autoApprove, undefined, 'autoApprove is the user choice');
     assert.equal(readFileSync(rooPath, 'utf8'), rooBefore, 'a target writes only its own file');
     assert.equal(describeMcpEntry({ command, targetId: 'cline', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a transport-wrapped Cline entry is the same entry, not a conflict', () => {
+  const home = makeHome();
+  try {
+    // Cline's own migration rewrites an entry into this shape, so a real installation holds it.
+    writeFileAt(targetPath(clineSpec, home), JSON.stringify({
+      mcpServers: { codemode: { transport: { type: 'stdio', command, args: ['--serve-mcp'] } } },
+    }, null, 2) + '\n');
+
+    assert.equal(describeMcpEntry({ command, targetId: 'cline', homeDir: home }).status, 'ok');
+    assert.equal(setupMcpEntries({ command, agents: ['cline'], homeDir: home }).results[0].status, 'up-to-date');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Cline still accepts the flat entry it wrote before 4.x', () => {
+  const home = makeHome();
+  try {
+    // The flat shape is the legacy arm of Cline's own schema and stays valid, so an existing entry in
+    // that shape is not something --setup should call a conflict and overwrite.
+    writeFileAt(targetPath(clineSpec, home), JSON.stringify({
+      mcpServers: { codemode: { command, args: ['--serve-mcp'] } },
+    }, null, 2) + '\n');
+
+    assert.equal(describeMcpEntry({ command, targetId: 'cline', homeDir: home }).status, 'ok');
+    assert.equal(setupMcpEntries({ command, agents: ['cline'], homeDir: home }).results[0].status, 'up-to-date');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

@@ -40,9 +40,10 @@ VS Code writes the transport inside every stdio entry it creates, so there the e
 | `gemini` | Gemini CLI / Antigravity | `~/.gemini/settings.json` (`mcpServers`) | JSON |
 | `pi` | Pi | `~/.pi/agent/mcp.json` (`mcpServers`) | JSON |
 | `vscode` | VS Code | `%APPDATA%\Code\User\mcp.json`, or `~/Library/Application Support/Code/User/mcp.json` (macOS) / `~/.config/Code/User/mcp.json` (Linux), key `servers` | JSON |
-| `windsurf` | Windsurf | `~/.codeium/windsurf/mcp_config.json` (`mcpServers`) | JSON |
+| `copilot` | GitHub Copilot | `~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json` when the variable is set (`mcpServers`; entries carry `"type": "local"`) | JSON |
+| `windsurf` | Windsurf (Devin Desktop) | `~/.config/devin/mcp_config.json`, or `%APPDATA%\devin\mcp_config.json` on Windows (`mcpServers`); a machine that already has `~/.codeium/windsurf/mcp_config.json` keeps it | JSON |
 | `roo-code` | Roo Code | `%APPDATA%\Code\User\globalStorage\rooveterinaryinc.roo-cline\settings\mcp_settings.json` (`mcpServers`; `Library/Application Support` / `.config` on macOS and Linux) | JSON |
-| `cline` | Cline | `…\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json` (`mcpServers`) | JSON |
+| `cline` | Cline | `~/.cline/data/settings/cline_mcp_settings.json` (`mcpServers`; each entry is `{"transport": {"type": "stdio", "command", "args"}}`) | JSON |
 | `kilo-code` | Kilo Code (extension and CLI) | `~/.config/kilo/kilo.jsonc`, or the `kilo.json` you already have (`mcp`) | JSON, `unsupported` if it holds comments |
 | `zed` | Zed | `%APPDATA%\Zed\settings.json`, or `~/.config/zed/settings.json` (macOS and Linux), key `context_servers` | JSON, `unsupported` if it holds comments |
 | `kiro` | Kiro | `~/.kiro/settings/mcp.json` (`mcpServers`; a project `.kiro/settings/mcp.json` overrides it) | JSON |
@@ -54,6 +55,22 @@ a workspace `.vscode/mcp.json` if you prefer to scope the server to one project.
 comes from `%APPDATA%`, so a redirected roaming profile or a OneDrive profile is followed rather than
 assumed to sit under `%USERPROFILE%`.
 
+VS Code's own reference now calls that profile file the deprecated Local harness's editor-managed
+`servers` format: the Copilot harness does not read it directly, it only forwards eligible definitions
+from it, and new Copilot configurations belong in `$COPILOT_HOME/mcp-config.json`
+(`~/.copilot/mcp-config.json` when the variable is unset), which is what `--agents copilot` writes —
+the same file the GitHub Copilot CLI reads. Both are written, because the profile file is still what a
+Local-harness session and the extension ecosystem use. See the
+[VS Code MCP configuration reference](https://code.visualstudio.com/docs/agents/reference/mcp-configuration).
+
+That shared file has one upstream ambiguity worth knowing about: VS Code's reference names the
+discriminator of a command server `"type": "stdio"`, while
+[GitHub's Copilot CLI reference](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers)
+names it `"type": "local"`, and `local` is what the other server in this machine's
+`~/.copilot/mcp-config.json` carries. `--setup` writes `"type": "local"`, because the CLI documents
+it as part of the local-server shape and it is the only form observed in a real file. Both pages are
+cited here so the choice can be re-checked against whichever client you actually use.
+
 `opencode.jsonc` allows comments; rewriting it would silently drop them, so `--setup` reports it as
 `unsupported` instead of guessing. Add the entry by hand.
 
@@ -63,7 +80,7 @@ Zed is the third client that does not use `mcpServers`: its server map is `conte
 same `settings.json` that holds every other Zed preference, and an entry is a flat
 `{command, args, env}` with no transport field (Zed infers `stdio` from `command`). The nested
 `{source: "custom", command: {path, args}}` form is gone — upstream replaced it with the standard one in
-[zed-industries/zed#33539](https://github.com/zed-industries/zed/pull/33539), merged 2025-06-30. On
+[zed-industries/zed#33539](https://github.com/zed-industries/zed/pull/33539). On
 Windows the file lives under `%APPDATA%\Zed`, so a redirected roaming profile is followed; on Linux
 `XDG_CONFIG_HOME` wins over `~/.config` when it is set.
 
@@ -80,16 +97,38 @@ Kiro reads one user-level file on every platform, `~/.kiro/settings/mcp.json`, w
 same flat entry; a project `.kiro/settings/mcp.json` overrides it. `type` and `disabled` are optional
 fields — Kiro's own configuration carries both forms — so the entry stays minimal, and `autoApprove` is
 never written: approving an MCP tool automatically is your decision. `kiro-cli mcp add --scope global`
-edits the same file, so the two never disagree.
+edits the same file, so the two never disagree (its `--agent <AGENT>` flag instead targets that agent's
+own configuration, which is a different file).
+
+Checked against Kiro CLI 3.10.2 (built 2026-12-10): the CLI's settings root is `~/.kiro/settings` — it
+opens `~/.kiro/settings/cli.json` on start-up, and its own path resolver
+(`crates/chat-cli/src/util/paths.rs`) builds `settings/mcp.json` next to it. What could not be observed
+is the CLI *reading* that file, because Kiro checks the session first: every `kiro-cli mcp` subcommand
+(`list`, `status`, `add`) answers `You are not logged in, please log in with kiro-cli login` before it
+touches the configuration. `--doctor` is unaffected, since it only reads the file. So `--setup` proves
+the entry is written where Kiro looks; proving that Kiro consumes it needs one signed-in session.
 
 ### The VS Code extension agents
 
 Roo Code, Cline and Kilo Code are VS Code extensions, and none of them reads the `mcp.json` VS Code
-itself uses. Roo Code and Cline keep their servers in the extension's own global storage (table
-above), and a project `.roo/mcp.json` overrides Roo Code's global file. Both are detected from
-`.vscode/extensions/<id>-<version>`, because an installed extension may not have written its settings
-directory yet. Their entries are deliberately minimal — no `alwaysAllow`, no `autoApprove`: approving
-an MCP tool automatically is your decision, not ours, and `--force` would replace such a list.
+itself uses. Roo Code keeps its servers in the extension's own global storage (table above), and a
+project `.roo/mcp.json` overrides that global file. Cline moved out of that layout: its settings now
+live in `~/.cline/data/settings/cline_mcp_settings.json`, the shared Cline data directory that the VS
+Code extension, the CLI and the JetBrains plugin all read, and the globalStorage copy
+(`…/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`) is only a one-time import source — which
+is why `--setup` no longer writes it. Cline's schema has two accepted shapes for one server: the
+current `{"transport": {"type": "stdio", "command", "args"}}` it now writes itself, and the flat
+`{command, args}` it wrote before 4.x, which still parses as the legacy form. `--setup` writes the
+wrapped one and treats either shape as the same entry, so an existing flat entry is neither a conflict
+nor a `differs`.
+
+Measured on this machine with Cline CLI 3.0.76: `cline config mcp` prints
+`Configured MCP servers (C:\Users\goku\.cline\data\settings\cline_mcp_settings.json):` followed by
+`codemode [stdio]`, and the same listing works against an isolated `CLINE_DIR` holding either shape —
+so a real Cline client reads both the path and the entry. Both are detected from `.vscode/extensions/<id>-<version>`,
+because an installed extension may not have written its settings directory yet. Their entries are
+deliberately minimal — no `alwaysAllow`, no `autoApprove`: approving an MCP tool automatically is your
+decision, not ours, and `--force` would replace such a list.
 
 Kilo Code 7.x moved MCP out of the extension store into one config file that the extension and its
 CLI share, `~/.config/kilo/kilo.jsonc`, and it takes an argv array with the transport named:

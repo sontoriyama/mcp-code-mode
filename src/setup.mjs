@@ -78,6 +78,29 @@ const ZED_INSTALL = {
   linux: { env: 'XDG_CONFIG_HOME', under: ['zed'], fallback: ['.config', 'zed'] },
 };
 
+// Devin Desktop (the product Windsurf became) keeps its MCP config in the Devin configuration
+// directory: `%APPDATA%\devin` on Windows and `~/.config/devin`, or `$XDG_CONFIG_HOME/devin`, on macOS
+// and Linux. Environment-read for the same reason as VS Code and Zed.
+const DEVIN_USER = {
+  win32: { env: 'APPDATA', under: ['devin', 'mcp_config.json'], fallback: ['AppData', 'Roaming', 'devin', 'mcp_config.json'] },
+  darwin: { env: 'XDG_CONFIG_HOME', under: ['devin', 'mcp_config.json'], fallback: ['.config', 'devin', 'mcp_config.json'] },
+  linux: { env: 'XDG_CONFIG_HOME', under: ['devin', 'mcp_config.json'], fallback: ['.config', 'devin', 'mcp_config.json'] },
+};
+
+// Copilot — the harness in VS Code and the GitHub Copilot CLI — reads one user-level file on every
+// platform: `$COPILOT_HOME/mcp-config.json`, or `~/.copilot/mcp-config.json` when the variable is
+// unset. The three platforms share the same layout, so one frozen entry serves all three keys.
+const COPILOT_LAYOUT = Object.freeze({
+  env: 'COPILOT_HOME',
+  under: ['mcp-config.json'],
+  fallback: ['.copilot', 'mcp-config.json'],
+});
+const COPILOT_USER = Object.freeze({
+  win32: COPILOT_LAYOUT,
+  darwin: COPILOT_LAYOUT,
+  linux: COPILOT_LAYOUT,
+});
+
 function globalStorageLayout(...parts) {
   const layout = {};
   for (const [platform, entry] of Object.entries(VSCODE_GLOBAL_STORAGE)) {
@@ -101,7 +124,10 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   target('pi', 'Pi', ['.pi', 'agent', 'mcp.json'], 'json', { detect: ['.pi'] }),
   // VS Code calls the server map `servers`, not `mcpServers`, and its profile file is
   // `{ servers, inputs, sandbox }` where every stdio entry carries `type: 'stdio'` (read from the file
-  // VS Code 1.143.1 writes on this machine). A workspace `.vscode/mcp.json` takes the same shape.
+  // VS Code writes on this machine). A workspace `.vscode/mcp.json` takes the same shape.
+  // Upstream now calls this the deprecated Local harness's editor-managed format: the Copilot harness
+  // does not read these files directly, it only forwards eligible definitions from them, and its
+  // native destination is the `copilot` target below.
   target('vscode', 'VS Code', ['.config', 'Code', 'User', 'mcp.json'], 'json', {
     paths: VSCODE_USER,
     container: 'servers',
@@ -109,8 +135,33 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
     detect: [],
     pathsToDetect: VSCODE_INSTALL,
   }),
-  target('windsurf', 'Windsurf', ['.codeium', 'windsurf', 'mcp_config.json'], 'json', {
-    detect: [join('.codeium', 'windsurf')],
+  // Copilot's own destination, per VS Code's MCP configuration reference: `$COPILOT_HOME/mcp-config.json`
+  // (`~/.copilot/mcp-config.json` when the variable is unset), with a top-level `mcpServers` object.
+  // The page is explicit that new configurations belong here and not in `.vscode/mcp.json` or a profile
+  // `mcp.json`: those hold the deprecated Local harness's editor-managed `servers` format, and
+  // definitions are only forwarded from them when they are eligible. The GitHub Copilot CLI reads the
+  // same file, so one entry serves both.
+  //
+  // The two upstream references disagree on the discriminator for a command server: VS Code's page
+  // documents `type: 'stdio'`, and GitHub's Copilot CLI page documents `type: 'local'` in the same
+  // file, which is also the value a live `~/.copilot/mcp-config.json` on this machine carries for its
+  // other server. `local` is written, because the CLI documents it as part of the local-server shape
+  // and it is the only form observed in a real file; both pages are cited in `docs/setup.md`.
+  target('copilot', 'GitHub Copilot', ['.copilot', 'mcp-config.json'], 'json', {
+    paths: COPILOT_USER,
+    entryType: 'local',
+    detect: ['.copilot'],
+  }),
+  // Windsurf became Devin Desktop, and the MCP config moved with it: Cascade opens the Cortex-managed
+  // file in the Devin configuration directory (`~/.config/devin/mcp_config.json`, `%APPDATA%\devin\
+  // mcp_config.json` on Windows), and `~/.codeium/windsurf/mcp_config.json` is only a discovery source
+  // the editor feeds into VS Code. A machine that still has the old file keeps it: that is the file
+  // its build reads, and moving it is the user's call. Deliberately no `type` field: like every other
+  // `mcp_config.json`, the transport comes from `command`.
+  target('windsurf', 'Windsurf (Devin Desktop)', ['.config', 'devin', 'mcp_config.json'], 'json', {
+    paths: DEVIN_USER,
+    altPaths: [['.codeium', 'windsurf', 'mcp_config.json']],
+    detect: [join('.codeium', 'windsurf'), join('.config', 'devin'), join('AppData', 'Roaming', 'devin')],
   }),
   // Roo Code 3.54.0 (the last release; upstream announced the shutdown on 2026-05-15) keeps the
   // global server list in the extension's global storage, and a project `.roo/mcp.json` overrides it.
@@ -120,11 +171,15 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
     detect: [],
     detectExtension: { dir: ['.vscode', 'extensions'], prefix: 'rooveterinaryinc.roo-cline-' },
   }),
-  // Cline 4.1.28 uses `cline_mcp_settings.json` in the same globalStorage layout; `autoApprove` is
-  // left empty for the same reason Roo gets no `alwaysAllow`.
-  target('cline', 'Cline', ['.config', 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json'], 'json', {
-    paths: globalStorageLayout('saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json'),
-    detect: [],
+  // Cline 4.x moved its MCP settings out of the editor's global storage: since 4.0.0 the file lives in
+  // the shared Cline data directory, which the VS Code extension, the CLI and the JetBrains plugin all
+  // read. The old globalStorage copy is imported once and never read again, so writing it would be
+  // writing where Cline no longer looks. `autoApprove` is left empty for the same reason Roo gets no
+  // `alwaysAllow`.
+  target('cline', 'Cline', ['.cline', 'data', 'settings', 'cline_mcp_settings.json'], 'json', {
+    nest: 'transport',
+    entryType: 'stdio',
+    detect: ['.cline'],
     detectExtension: { dir: ['.vscode', 'extensions'], prefix: 'saoudrizwan.claude-dev-' },
   }),
   // Kilo Code 7.x moved its servers out of the extension store into one shared config file the CLI
@@ -141,7 +196,7 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   }),
   // Zed calls its server map `context_servers`, not `mcpServers`, and each entry is a flat
   // `{command, args, env}` with no transport field: the nested `{source: "custom", command: {path,
-  // args}}` form was replaced by the standard one in zed-industries/zed#33539 (merged 2025-06-30).
+  // args}}` form was replaced by the standard one in zed-industries/zed#33539.
   // Its settings file is JSONC and is the same file that holds every other Zed setting, so foreign
   // keys must survive byte for byte.
   target('zed', 'Zed', ['.config', 'zed', 'settings.json'], 'json', {
@@ -178,7 +233,22 @@ export function buildServerEntry({ command = DEFAULT_COMMAND, args = DEFAULT_ARG
 function entryFor(spec, { command = DEFAULT_COMMAND, args = DEFAULT_ARGS } = {}) {
   if (spec.argv) return { type: spec.entryType ?? 'local', command: [command, ...args] };
   const entry = buildServerEntry({ command, args });
+  // Some clients moved to a wrapped entry — Cline 4.x reads `{transport: {type, command, args}}` and
+  // its own migration rewrites entries into that shape — while still accepting the flat one.
+  if (spec.nest) return { [spec.nest]: { type: spec.entryType ?? 'stdio', ...entry } };
   return spec.entryType ? { ...entry, type: spec.entryType } : entry;
+}
+
+// Both shapes name the same server, so neither is a conflict. Targets that carry `nest` are compared
+// on the command and its arguments only, which is what every accepted shape has in common.
+function comparableEntry(spec, value) {
+  if (!spec.nest || !isPlainObject(value)) return value;
+  const inner = isPlainObject(value.transport) ? value.transport : value;
+  return { command: inner.command, args: inner.args };
+}
+
+function sameEntry(spec, stored, expected) {
+  return sameJson(comparableEntry(spec, stored), comparableEntry(spec, expected));
 }
 
 function containerOf(spec) {
@@ -357,7 +427,7 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
   const before = Object.hasOwn(servers, serverName) ? servers[serverName] : undefined;
   const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
 
-  if (before !== undefined && sameJson(before, entry)) {
+  if (before !== undefined && sameEntry(spec, before, entry)) {
     return { ok: true, status: 'up-to-date', written: false, ...base };
   }
 
@@ -790,6 +860,13 @@ export function describeMcpEntry({
     return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
   }
   if (sameJson(servers[serverName], entry)) {
+    return { ...base, status: 'ok', entry, commandResolved: commandResolves(command) };
+  }
+  // Cline's own migration rewrites an entry as `{transport: {type: 'stdio', command, args}}`, and a
+  // real installation ends up holding both shapes side by side. An entry that says the same thing in
+  // either shape is not a conflict: calling it one would push the user to rewrite a config that
+  // already works.
+  if (sameEntry(spec, servers[serverName], entry)) {
     return { ...base, status: 'ok', entry, commandResolved: commandResolves(command) };
   }
   return { ...base, status: 'differs', entry, commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
