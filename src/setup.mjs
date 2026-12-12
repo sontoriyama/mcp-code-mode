@@ -861,13 +861,10 @@ export function describeMcpEntry({
   if (!Object.hasOwn(servers, serverName)) {
     return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
   }
-  if (sameJson(servers[serverName], entry)) {
-    return { ...base, status: 'ok', entry, commandResolved: commandResolves(command) };
-  }
   // Cline's own migration rewrites an entry as `{transport: {type: 'stdio', command, args}}`, and a
   // real installation ends up holding both shapes side by side. An entry that says the same thing in
   // either shape is not a conflict: calling it one would push the user to rewrite a config that
-  // already works.
+  // already works. `sameEntry` is a plain comparison for every target that does not wrap its entry.
   if (sameEntry(spec, servers[serverName], entry)) {
     return { ...base, status: 'ok', entry, commandResolved: commandResolves(command) };
   }
