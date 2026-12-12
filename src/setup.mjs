@@ -60,6 +60,24 @@ const VSCODE_GLOBAL_STORAGE = {
   linux: { under: ['.config', 'Code', 'User', 'globalStorage'] },
 };
 
+// Zed keeps its user settings per platform: `%APPDATA%\Zed\settings.json` on Windows (read from the
+// environment for the same reason as VS Code) and `~/.config/zed/settings.json` on macOS and Linux,
+// where XDG_CONFIG_HOME wins when it is set. `settings.json` is JSONC, so it is only rewritten when it
+// is plain JSON: a `//` comment would be lost otherwise, exactly as with Kilo Code.
+// macOS deliberately carries no `env`: `config_dir()` in `crates/paths/src/paths.rs` reads
+// XDG_CONFIG_HOME only for Linux/FreeBSD and otherwise hardcodes `home_dir/.config/zed`, so honouring
+// XDG on macOS would write a file Zed never opens.
+const ZED_USER = {
+  win32: { env: 'APPDATA', under: ['Zed', 'settings.json'], fallback: ['AppData', 'Roaming', 'Zed', 'settings.json'] },
+  darwin: { under: ['.config', 'zed', 'settings.json'] },
+  linux: { env: 'XDG_CONFIG_HOME', under: ['zed', 'settings.json'], fallback: ['.config', 'zed', 'settings.json'] },
+};
+const ZED_INSTALL = {
+  win32: { env: 'APPDATA', under: ['Zed'], fallback: ['AppData', 'Roaming', 'Zed'] },
+  darwin: { under: ['.config', 'zed'] },
+  linux: { env: 'XDG_CONFIG_HOME', under: ['zed'], fallback: ['.config', 'zed'] },
+};
+
 function globalStorageLayout(...parts) {
   const layout = {};
   for (const [platform, entry] of Object.entries(VSCODE_GLOBAL_STORAGE)) {
@@ -121,6 +139,24 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
     detect: [join('.config', 'kilo')],
     detectExtension: { dir: ['.vscode', 'extensions'], prefix: 'kilocode.kilo-code-' },
   }),
+  // Zed calls its server map `context_servers`, not `mcpServers`, and each entry is a flat
+  // `{command, args, env}` with no transport field: the nested `{source: "custom", command: {path,
+  // args}}` form was replaced by the standard one in zed-industries/zed#33539 (merged 2025-06-30).
+  // Its settings file is JSONC and is the same file that holds every other Zed setting, so foreign
+  // keys must survive byte for byte.
+  target('zed', 'Zed', ['.config', 'zed', 'settings.json'], 'json', {
+    paths: ZED_USER,
+    container: 'context_servers',
+    jsonc: true,
+    detect: [],
+    pathsToDetect: ZED_INSTALL,
+  }),
+  // Kiro (the AWS agentic IDE and its CLI) reads one user-level file on every platform,
+  // `~/.kiro/settings/mcp.json`, and a project `.kiro/settings/mcp.json` overrides it. Entries live
+  // under `mcpServers` as `{command, args, env}`; `type` and `disabled` are optional (Kiro's own file
+  // carries both forms), so the entry stays minimal. `autoApprove` is never written: approving an MCP
+  // tool automatically is the user's decision, not ours.
+  target('kiro', 'Kiro', ['.kiro', 'settings', 'mcp.json'], 'json', { detect: ['.kiro'] }),
   target('opencode', 'opencode', ['.config', 'opencode', 'opencode.jsonc'], 'jsonc', {
     detect: [join('.config', 'opencode')],
     unsupported: 'opencode.jsonc may contain comments, and rewriting it would drop them; add the entry by hand',

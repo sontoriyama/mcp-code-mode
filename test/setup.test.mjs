@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
   buildServerEntry,
@@ -786,6 +786,156 @@ test('setup: an installed extension is enough to target Roo Code and Cline witho
 
     const out = setupMcpEntries({ command, homeDir: home });
     assert.deepEqual(out.results.map((r) => `${r.target}:${r.status}`), ['roo-code:created', 'cline:created']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// --- Familia C: Zed and Kiro ---
+
+const zedSpec = specFor('zed');
+const kiroSpec = specFor('kiro');
+
+test('setup: Zed gets the entry under "context_servers" in its own settings.json', () => {
+  const home = makeHome();
+  try {
+    // The file lives where targetPath says on this platform (its own test pins every layout), so the
+    // assertion does not turn red just because the suite runs on Linux or macOS.
+    const filePath = targetPath(zedSpec, home);
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, JSON.stringify({
+      theme: 'One Dark',
+      vim_mode: true,
+      context_servers: { context7: { command: 'npx', args: ['-y', '@upstash/context7-mcp'] } },
+    }, null, 2) + '\n');
+
+    const out = setupMcpEntries({ command, agents: ['zed'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, filePath);
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.context_servers.codemode, { command, args: ['--serve-mcp'] }, 'Zed takes command + args');
+    assert.equal(parsed.context_servers.codemode.type, undefined, 'no transport field: Zed infers stdio from command');
+    assert.equal(parsed.mcpServers, undefined, 'Zed reads context_servers, not mcpServers');
+    assert.deepEqual(parsed.context_servers.context7, { command: 'npx', args: ['-y', '@upstash/context7-mcp'] });
+    assert.equal(parsed.theme, 'One Dark', 'settings keys outside the server map are untouched');
+    assert.equal(parsed.vim_mode, true);
+
+    assert.equal(setupMcpEntries({ command, agents: ['zed'], homeDir: home }).results[0].status, 'up-to-date');
+    assert.equal(describeMcpEntry({ command, targetId: 'zed', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: the Zed settings path follows each platform layout, and a redirected APPDATA is followed', () => {
+  const home = makeHome();
+  const appData = join(home, 'redirected-appdata');
+  const xdg = join(home, 'xdg-config');
+  const previous = process.env.APPDATA;
+  const previousXdg = process.env.XDG_CONFIG_HOME;
+  try {
+    assert.equal(targetPath(zedSpec, home, 'win32'), join(home, 'AppData', 'Roaming', 'Zed', 'settings.json'));
+    assert.equal(targetPath(zedSpec, home, 'darwin'), join(home, '.config', 'zed', 'settings.json'), 'Zed keeps ~/.config on macOS');
+    assert.equal(targetPath(zedSpec, home, 'linux'), join(home, '.config', 'zed', 'settings.json'));
+
+    process.env.APPDATA = appData;
+    assert.equal(
+      targetPath(zedSpec, homedir(), 'win32'),
+      join(appData, 'Zed', 'settings.json'),
+      'a roaming profile or OneDrive redirect moves the real APPDATA outside the profile',
+    );
+    assert.equal(
+      targetPath(zedSpec, home, 'win32'),
+      join(home, 'AppData', 'Roaming', 'Zed', 'settings.json'),
+      'an injected home must never reach outside itself',
+    );
+
+    // XDG_CONFIG_HOME is honoured on Linux and deliberately not on macOS: Zed's own `config_dir()`
+    // reads it only for Linux/FreeBSD and hardcodes `~/.config/zed` everywhere else.
+    process.env.XDG_CONFIG_HOME = xdg;
+    assert.equal(
+      targetPath(zedSpec, homedir(), 'linux'),
+      join(xdg, 'zed', 'settings.json'),
+      'XDG_CONFIG_HOME wins over ~/.config on Linux',
+    );
+    assert.equal(
+      targetPath(zedSpec, homedir(), 'darwin'),
+      join(homedir(), '.config', 'zed', 'settings.json'),
+      'macOS must not follow XDG: Zed never reads that file there',
+    );
+  } finally {
+    if (previous === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = previous;
+    if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = previousXdg;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Zed settings carrying comments are reported unsupported and left byte-identical', () => {
+  const home = makeHome();
+  try {
+    const original = '{\n  // Zed settings are JSONC\n  "theme": "One Dark"\n}\n';
+    const filePath = targetPath(zedSpec, home);
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, original);
+
+    const out = setupMcpEntries({ command, agents: ['zed'], homeDir: home });
+    assert.equal(out.ok, true, 'an unsupported target does not fail the run');
+    assert.equal(out.results[0].status, 'unsupported');
+    assert.equal(out.results[0].written, false);
+    assert.match(out.results[0].message, /may hold comments/);
+    assert.equal(readFileSync(filePath, 'utf8'), original, 'rewriting it would drop the comment');
+
+    const probe = describeMcpEntry({ command, targetId: 'zed', homeDir: home });
+    assert.equal(probe.status, 'unsupported');
+    assert.match(probe.message, /may hold comments/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Kiro gets the entry in ~/.kiro/settings/mcp.json and keeps the user servers', () => {
+  const home = makeHome();
+  try {
+    const foreign = {
+      fetch: { command: 'uvx', args: ['mcp-server-fetch'], env: {}, disabled: true, autoApprove: [] },
+      exa: { command: 'npx', args: ['-y', 'exa-mcp-server'], env: { EXA_API_KEY: 'placeholder' }, autoApprove: ['web_search'] },
+    };
+    const filePath = writeHomeFile(home, ['.kiro', 'settings', 'mcp.json'], JSON.stringify({ mcpServers: foreign }, null, 2) + '\n');
+
+    const out = setupMcpEntries({ command, agents: ['kiro'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, filePath);
+    assert.equal(out.results[0].path, targetPath(kiroSpec, home), 'the user-level file every platform shares');
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.mcpServers.codemode, { command, args: ['--serve-mcp'] });
+    assert.equal(parsed.mcpServers.codemode.autoApprove, undefined, 'auto-approving its tools is the user decision');
+    assert.equal(parsed.mcpServers.codemode.disabled, undefined, 'a new entry is not written disabled');
+    assert.deepEqual(parsed.mcpServers.fetch, foreign.fetch, 'a foreign entry keeps env, disabled and autoApprove');
+    assert.deepEqual(parsed.mcpServers.exa, foreign.exa);
+
+    assert.equal(setupMcpEntries({ command, agents: ['kiro'], homeDir: home }).results[0].status, 'up-to-date');
+    assert.equal(describeMcpEntry({ command, targetId: 'kiro', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a Zed config directory or a Kiro settings directory is enough to target them without --agents', () => {
+  const home = makeHome();
+  try {
+    // Neither agent has written its config file yet: the directories are there, as on a fresh install.
+    mkdirSync(dirname(targetPath(zedSpec, home)), { recursive: true });
+    mkdirSync(join(home, '.kiro', 'settings'), { recursive: true });
+    assert.deepEqual(detectedTargets(home).map((t) => t.id), ['zed', 'kiro']);
+
+    const out = setupMcpEntries({ command, homeDir: home });
+    assert.deepEqual(out.results.map((r) => `${r.target}:${r.status}`), ['zed:created', 'kiro:created']);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
