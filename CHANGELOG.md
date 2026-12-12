@@ -9,6 +9,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`--setup` writes the entry for Zed and Kiro.** Zed keeps its MCP servers in `context_servers`
+  inside the same `settings.json` that holds every other editor preference
+  (`%APPDATA%\Zed\settings.json` on Windows, `~/.config/zed/settings.json` on macOS and Linux, with
+  `XDG_CONFIG_HOME` honoured), and each entry is a flat `{command, args, env}` with no transport field —
+  the nested `{source: "custom", command: {path, args}}` form was replaced by the standard one in
+  zed-industries/zed#33539. That file is JSONC, so it is only rewritten when it is plain JSON: a `//`
+  comment would be lost otherwise. Kiro reads one user-level `~/.kiro/settings/mcp.json` on every
+  platform (`mcpServers`, flat entry, project file overrides it), the same file
+  `kiro-cli mcp add --scope global` edits; `type` and `disabled` are optional there, so the entry stays
+  minimal. Neither entry carries `autoApprove`: auto-approving MCP tools stays the user's decision.
+  `--doctor` reports both, with `missing-file` when the client is not installed.
+
 - **`--setup` writes the entry for Roo Code, Cline and Kilo Code.** Roo Code and Cline are VS Code
   extensions and read neither the user `mcp.json` nor each other's file: each keeps `mcpServers` in
   its own global storage (`rooveterinaryinc.roo-cline/settings/mcp_settings.json`,

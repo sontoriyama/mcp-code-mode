@@ -44,16 +44,43 @@ VS Code writes the transport inside every stdio entry it creates, so there the e
 | `roo-code` | Roo Code | `%APPDATA%\Code\User\globalStorage\rooveterinaryinc.roo-cline\settings\mcp_settings.json` (`mcpServers`; `Library/Application Support` / `.config` on macOS and Linux) | JSON |
 | `cline` | Cline | `…\globalStorage\saoudrizwan.claude-dev\settings\cline_mcp_settings.json` (`mcpServers`) | JSON |
 | `kilo-code` | Kilo Code (extension and CLI) | `~/.config/kilo/kilo.jsonc`, or the `kilo.json` you already have (`mcp`) | JSON, `unsupported` if it holds comments |
+| `zed` | Zed | `%APPDATA%\Zed\settings.json`, or `~/.config/zed/settings.json` (macOS and Linux), key `context_servers` | JSON, `unsupported` if it holds comments |
+| `kiro` | Kiro | `~/.kiro/settings/mcp.json` (`mcpServers`; a project `.kiro/settings/mcp.json` overrides it) | JSON |
 | `opencode` | opencode | `~/.config/opencode/opencode.jsonc` | reported `unsupported` |
 
-VS Code is the one agent that does not call its server map `mcpServers`: it uses `servers`, and its
-entries carry `"type": "stdio"`. Its user-level file is the default; the same object works verbatim in
+VS Code calls its server map `servers`, not `mcpServers`, and its entries carry `"type": "stdio"`. Its
+user-level file is the default; the same object works verbatim in
 a workspace `.vscode/mcp.json` if you prefer to scope the server to one project. On Windows the path
 comes from `%APPDATA%`, so a redirected roaming profile or a OneDrive profile is followed rather than
 assumed to sit under `%USERPROFILE%`.
 
 `opencode.jsonc` allows comments; rewriting it would silently drop them, so `--setup` reports it as
 `unsupported` instead of guessing. Add the entry by hand.
+
+### Zed and Kiro
+
+Zed is the third client that does not use `mcpServers`: its server map is `context_servers`, inside the
+same `settings.json` that holds every other Zed preference, and an entry is a flat
+`{command, args, env}` with no transport field (Zed infers `stdio` from `command`). The nested
+`{source: "custom", command: {path, args}}` form is gone — upstream replaced it with the standard one in
+[zed-industries/zed#33539](https://github.com/zed-industries/zed/pull/33539), merged 2025-06-30. On
+Windows the file lives under `%APPDATA%\Zed`, so a redirected roaming profile is followed; on Linux
+`XDG_CONFIG_HOME` wins over `~/.config` when it is set.
+
+Because that file is JSONC and carries the user's whole editor configuration, `--setup` refuses to
+rewrite it if it holds a `//` comment: the comment would be lost, and so would the user's trust in the
+tool. Zed also writes a project `.zed/settings.json`, which takes the same shape if you prefer to scope
+the server to one project.
+
+```json
+{ "context_servers": { "codemode": { "command": "mcp-code-mode", "args": ["--serve-mcp"] } } }
+```
+
+Kiro reads one user-level file on every platform, `~/.kiro/settings/mcp.json`, with `mcpServers` and the
+same flat entry; a project `.kiro/settings/mcp.json` overrides it. `type` and `disabled` are optional
+fields — Kiro's own configuration carries both forms — so the entry stays minimal, and `autoApprove` is
+never written: approving an MCP tool automatically is your decision. `kiro-cli mcp add --scope global`
+edits the same file, so the two never disagree.
 
 ### The VS Code extension agents
 
