@@ -19,7 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the transport named (`{"type": "local", "command": ["mcp-code-mode", "--serve-mcp"]}`); the file is
   JSONC, so it is only rewritten when it is plain JSON, and an existing `kilo.json` wins over the
   default. Entries carry no `alwaysAllow`/`autoApprove`: auto-approving MCP tools stays the user's
-  decision. `--doctor` reports all three, and all eleven targets report `ok` on this machine.
+  decision. `--doctor` reports all three, and every writable target (ten of eleven) reports `ok` on this machine.
 - **`bench/harnesses.json` accepts a connection probe.** A row without `headless` but with
   `connectArgs`/`connectExpect` is verified through the agent's own MCP client instead of a prompt,
   and the verdict needs the expected text in the output — exit 0 alone proves nothing, and the
