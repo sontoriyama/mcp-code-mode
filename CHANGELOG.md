@@ -9,6 +9,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`--setup` writes the entry for Jan and LM Studio, and reports Cherry Studio instead of guessing.** Jan
+  reads one `mcp_config.json` inside its data folder — `%APPDATA%\Jan\data` on Windows,
+  `~/Library/Application Support/Jan/data` on macOS, `~/.local/share/Jan/data` on Linux, where a redirected
+  `%APPDATA%` is followed, `$JAN_DATA_FOLDER` names the folder itself and `$XDG_DATA_HOME` moves the base it is derived from — under
+  a top-level `mcpServers`. Its loader branches on `type` only for `http` and `sse`, so the entry carries no
+  transport field, and `active: false` is what disables a server at boot, so nothing is written to enable
+  it; `command` and `args` are separate and both required. The file is plain JSON: created as
+  `{"mcpServers": {…}}` when absent, and an existing one keeps its `mcpSettings` object and every server it
+  already had. LM Studio keeps `mcp.json` at the root of its home (`~/.lmstudio/mcp.json`, and
+  `%USERPROFILE%\.lmstudio\mcp.json` on Windows) under `mcpServers`, and its own documentation says it
+  "currently follows Cursor's `mcp.json` notation" — a flat `{command, args, env?}`, no transport field.
+  That home can be moved, and a moved installation records where it went in `~/.lmstudio-home-pointer`, a
+  one-line file holding an absolute path, which `--setup` follows when it resolves and ignores when the
+  line is empty or not absolute — a relative one would resolve against the working directory — and it is also
+  what detection notices, since a moved installation that has never written `mcp.json` has no other trace in the
+  home. On this machine the
+  pointer names `%USERPROFILE%\.cache\lm-studio`, and the `mcp.json` LM Studio reads is there while
+  `~/.lmstudio` does not exist at all. Cherry Studio has no configuration file to merge an entry into — v2
+  keeps its servers in the `mcp_server` table of `Data/cherrystudio.sqlite` and v1 kept them in its renderer
+  store — so `--agents cherry-studio` reports `unsupported` with that reason and writes nothing: a reported
+  target, never a failed run. `--doctor` reports all three.
+
 - **`--setup` writes the entry for GitHub Copilot.** VS Code's configuration reference separates two
   formats: a profile `mcp.json` (or a workspace `.vscode/mcp.json`) holds the deprecated Local
   harness's editor-managed `servers` format, which the Copilot harness only forwards eligible entries

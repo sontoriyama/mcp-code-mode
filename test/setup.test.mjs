@@ -1075,3 +1075,224 @@ test('setup: a Zed config directory or a Kiro settings directory is enough to ta
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+const janSpec = specFor('jan');
+const lmStudioSpec = specFor('lm-studio');
+const cherrySpec = specFor('cherry-studio');
+
+// The data folder each OS gives Jan, written out here so the assertion names the real address instead of
+// repeating whatever the layout code happens to compute.
+const JAN_DATA_TAIL = {
+  win32: ['AppData', 'Roaming', 'Jan', 'data', 'mcp_config.json'],
+  darwin: ['Library', 'Application Support', 'Jan', 'data', 'mcp_config.json'],
+  linux: ['.local', 'share', 'Jan', 'data', 'mcp_config.json'],
+};
+
+test('setup: the Jan path is its data folder on every platform, not the Electron user data directory', () => {
+  const home = makeHome();
+  try {
+    assert.equal(targetPath(janSpec, home, 'win32'), join(home, ...JAN_DATA_TAIL.win32));
+    assert.equal(targetPath(janSpec, home, 'darwin'), join(home, ...JAN_DATA_TAIL.darwin));
+    assert.equal(targetPath(janSpec, home, 'linux'), join(home, ...JAN_DATA_TAIL.linux));
+    assert.equal(targetPath(janSpec, home), join(home, ...JAN_DATA_TAIL[process.platform]));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Jan gets the entry in mcp_config.json and keeps mcpSettings and the servers it had', () => {
+  const home = makeHome();
+  try {
+    const bundled = {
+      command: 'npx',
+      args: ['-y', 'search-mcp-server@latest'],
+      env: { BRIDGE_HOST: '127.0.0.1', BRIDGE_PORT: '17389' },
+      active: false,
+      official: true,
+    };
+    const mcpSettings = { timeout: 30, proxyUrl: 'http://127.0.0.1:1080' };
+    const filePath = writeFileAt(
+      targetPath(janSpec, home),
+      JSON.stringify({ mcpSettings, mcpServers: { 'Jan Browser MCP': bundled } }, null, 2) + '\n',
+    );
+
+    const out = setupMcpEntries({ command, agents: ['jan'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, filePath);
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.mcpServers.codemode, { command, args: ['--serve-mcp'] });
+    assert.equal(parsed.mcpServers.codemode.type, undefined, 'Jan branches on type only for http and sse');
+    assert.equal(parsed.mcpServers.codemode.active, undefined, 'Jan runs an entry without active; enabling servers is the user decision');
+    assert.deepEqual(parsed.mcpServers['Jan Browser MCP'], bundled, 'a bundled entry keeps env and its own active flag');
+    assert.deepEqual(parsed.mcpSettings, mcpSettings, 'the sibling mcpSettings object must survive untouched');
+
+    assert.equal(setupMcpEntries({ command, agents: ['jan'], homeDir: home }).results[0].status, 'up-to-date');
+    assert.equal(describeMcpEntry({ command, targetId: 'jan', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: JAN_DATA_FOLDER and XDG_DATA_HOME decide the Jan path, and an injected home never escapes it', () => {
+  const home = makeHome();
+  const moved = join(home, 'moved-data');
+  const xdg = join(home, 'xdg');
+  const previousJan = process.env.JAN_DATA_FOLDER;
+  const previousXdg = process.env.XDG_DATA_HOME;
+  try {
+    process.env.JAN_DATA_FOLDER = moved;
+    assert.equal(
+      targetPath(janSpec, homedir(), process.platform),
+      join(moved, 'mcp_config.json'),
+      'Jan reads $JAN_DATA_FOLDER as the data folder itself',
+    );
+    process.env.XDG_DATA_HOME = xdg;
+    assert.equal(
+      targetPath(janSpec, homedir(), 'linux'),
+      join(moved, 'mcp_config.json'),
+      '$JAN_DATA_FOLDER wins over $XDG_DATA_HOME',
+    );
+    delete process.env.JAN_DATA_FOLDER;
+    assert.equal(
+      targetPath(janSpec, homedir(), 'linux'),
+      join(xdg, 'Jan', 'data', 'mcp_config.json'),
+      'on Linux the data directory follows $XDG_DATA_HOME',
+    );
+    assert.equal(
+      targetPath(janSpec, home),
+      join(home, ...JAN_DATA_TAIL[process.platform]),
+      'an injected home must never reach outside itself',
+    );
+
+    // Windows moves %APPDATA% with a roaming profile or a OneDrive redirect, and the data folder follows it.
+    const appData = join(home, 'roaming');
+    const previousAppData = process.env.APPDATA;
+    try {
+      process.env.APPDATA = appData;
+      assert.equal(
+        targetPath(janSpec, homedir(), 'win32'),
+        join(appData, 'Jan', 'data', 'mcp_config.json'),
+        'a redirected %APPDATA% must be followed, as VS Code and Zed already do',
+      );
+      process.env.JAN_DATA_FOLDER = moved;
+      assert.equal(
+        targetPath(janSpec, homedir(), 'win32'),
+        join(moved, 'mcp_config.json'),
+        '$JAN_DATA_FOLDER still wins over %APPDATA%',
+      );
+      delete process.env.JAN_DATA_FOLDER;
+    } finally {
+      if (previousAppData === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = previousAppData;
+    }
+  } finally {
+    if (previousJan === undefined) delete process.env.JAN_DATA_FOLDER;
+    else process.env.JAN_DATA_FOLDER = previousJan;
+    if (previousXdg === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = previousXdg;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: LM Studio follows ~/.lmstudio-home-pointer, and ~/.lmstudio when there is no pointer', () => {
+  const home = makeHome();
+  const moved = join(home, '.cache', 'lm-studio');
+  try {
+    assert.equal(
+      targetPath(lmStudioSpec, home, 'darwin'),
+      join(home, '.lmstudio', 'mcp.json'),
+      'the home is ~/.lmstudio on every platform, because the path is built from the user home',
+    );
+    assert.equal(targetPath(lmStudioSpec, home, 'linux'), join(home, '.lmstudio', 'mcp.json'));
+
+    // A moved installation records the new home in a one-line file; a CRLF ending must not end up in the path.
+    writeHomeFile(home, ['.lmstudio-home-pointer'], moved + '\r\n');
+    assert.equal(targetPath(lmStudioSpec, home), join(moved, 'mcp.json'));
+
+    const filePath = writeFileAt(join(moved, 'mcp.json'), JSON.stringify({ mcpServers: { existing: { command: 'other' } } }, null, 2) + '\n');
+    const out = setupMcpEntries({ command, agents: ['lm-studio'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, filePath, 'the entry goes where the pointer says the app reads');
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.mcpServers.codemode, { command, args: ['--serve-mcp'] });
+    assert.equal(parsed.mcpServers.codemode.type, undefined, 'LM Studio follows the Cursor notation: no transport field');
+    assert.deepEqual(parsed.mcpServers.existing, { command: 'other' }, 'a server the user already had must survive');
+    assert.equal(existsSync(join(home, '.lmstudio', 'mcp.json')), false, 'no file in the default directory the app does not read');
+    assert.equal(describeMcpEntry({ command, targetId: 'lm-studio', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: an empty or relative LM Studio pointer leaves the default home in charge', () => {
+  const home = makeHome();
+  try {
+    const fallback = join(home, '.lmstudio', 'mcp.json');
+    writeHomeFile(home, ['.lmstudio-home-pointer'], '   \n');
+    assert.equal(targetPath(lmStudioSpec, home), fallback);
+    writeHomeFile(home, ['.lmstudio-home-pointer'], '');
+    assert.equal(targetPath(lmStudioSpec, home), fallback);
+    // A relative path would resolve against the working directory, so the entry would land wherever the
+    // command happened to be run from; the default home is the only safe answer.
+    writeHomeFile(home, ['.lmstudio-home-pointer'], join('relative', 'lm-studio'));
+    assert.equal(targetPath(lmStudioSpec, home), fallback, 'a relative pointer must not be followed');
+    writeHomeFile(home, ['.lmstudio-home-pointer'], 'not a path at all');
+    assert.equal(targetPath(lmStudioSpec, home), fallback, 'nor must anything that is not an absolute path');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Cherry Studio is reported unsupported and nothing is written for it', () => {
+  const home = makeHome();
+  try {
+    const out = setupMcpEntries({ command, agents: ['cherry-studio'], homeDir: home });
+    assert.equal(out.ok, true, 'an unsupported agent is reported, never a failed run');
+    assert.equal(out.results[0].status, 'unsupported');
+    assert.equal(out.results[0].written, false);
+    assert.match(out.results[0].message, /Import from JSON/);
+    assert.equal(existsSync(targetPath(cherrySpec, home)), false, 'its database is never created or touched');
+    assert.equal(describeMcpEntry({ command, targetId: 'cherry-studio', homeDir: home }).status, 'unsupported');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: the LM Studio pointer alone is enough to detect it, before its mcp.json exists', () => {
+  const home = makeHome();
+  const moved = join(home, 'moved-home');
+  try {
+    // A moved installation that has never written mcp.json: no ~/.lmstudio and, on macOS or Linux, no
+    // application-data directory either. The pointer is the only trace it left in the home.
+    writeHomeFile(home, ['.lmstudio-home-pointer'], moved + '\n');
+    assert.deepEqual(detectedTargets(home).map((t) => t.id), ['lm-studio']);
+
+    const out = setupMcpEntries({ command, homeDir: home });
+    assert.deepEqual(out.results.map((r) => `${r.target}:${r.status}`), ['lm-studio:created']);
+    assert.equal(out.results[0].path, join(moved, 'mcp.json'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a Jan data folder, an LM Studio home or a Cherry Studio install is enough to target them', () => {
+  const home = makeHome();
+  try {
+    mkdirSync(join(home, 'AppData', 'Roaming', 'Jan'), { recursive: true });
+    mkdirSync(join(home, '.lmstudio'), { recursive: true });
+    mkdirSync(join(home, '.config', 'CherryStudio'), { recursive: true });
+    assert.deepEqual(detectedTargets(home).map((t) => t.id), ['jan', 'lm-studio', 'cherry-studio']);
+
+    const out = setupMcpEntries({ command, homeDir: home });
+    assert.deepEqual(
+      out.results.map((r) => `${r.target}:${r.status}`),
+      ['jan:created', 'lm-studio:created', 'cherry-studio:unsupported'],
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

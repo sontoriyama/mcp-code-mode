@@ -7,7 +7,7 @@
 import { randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter as pathSeparator, dirname, join } from 'node:path';
+import { delimiter as pathSeparator, dirname, isAbsolute, join } from 'node:path';
 
 // A caller mistake (bad --agents) must not be reported as an internal failure, and the reverse.
 export class SetupUsageError extends Error {
@@ -100,6 +100,46 @@ const COPILOT_USER = Object.freeze({
   darwin: COPILOT_LAYOUT,
   linux: COPILOT_LAYOUT,
 });
+
+// Jan (janhq/jan) reads its MCP servers from `mcp_config.json` inside its data folder: `%APPDATA%\Jan\data`
+// on Windows, `~/Library/Application Support/Jan/data` on macOS and `~/.local/share/Jan/data` on Linux,
+// where `XDG_DATA_HOME` moves the base. `JAN_DATA_FOLDER` overrides the folder itself on every platform
+// (`resolve_jan_data_folder()` in `src-tauri/src/core/app/commands.rs`), and Settings > General > Jan Data
+// Folder moves it for the user, which no environment variable can see: the file's own presence is the only
+// witness, so a relocated folder that already holds a config is reported as a missing file instead of
+// written blind into a place the app does not read.
+const JAN_DATA = {
+  win32: {
+    bases: [
+      { env: 'JAN_DATA_FOLDER', under: ['mcp_config.json'] },
+      // `%APPDATA%` moves with a roaming profile or a OneDrive redirect, and the data folder moves with it.
+      { env: 'APPDATA', under: ['Jan', 'data', 'mcp_config.json'] },
+    ],
+    fallback: ['AppData', 'Roaming', 'Jan', 'data', 'mcp_config.json'],
+  },
+  darwin: { bases: [{ env: 'JAN_DATA_FOLDER', under: ['mcp_config.json'] }], fallback: ['Library', 'Application Support', 'Jan', 'data', 'mcp_config.json'] },
+  // Linux has two: the data folder itself, and the data directory base it is derived from. They are not
+  // interchangeable — `$XDG_DATA_HOME/Jan/data` is where `dirs::data_dir()` puts it — so the order here is
+  // the order Jan itself resolves them in.
+  linux: {
+    bases: [
+      { env: 'JAN_DATA_FOLDER', under: ['mcp_config.json'] },
+      { env: 'XDG_DATA_HOME', under: ['Jan', 'data', 'mcp_config.json'] },
+    ],
+    fallback: ['.local', 'share', 'Jan', 'data', 'mcp_config.json'],
+  },
+};
+
+// Cherry Studio has no configuration file to merge an entry into: v1.x persisted its server list in the
+// renderer's Redux store (localStorage under the Electron userData directory) and v2.x moved it into the
+// `mcp_server` table of `<userData>/Data/cherrystudio.sqlite`. This target's path is that database, the
+// place the servers actually live, and it exists so `--agents cherry-studio` explains the situation instead
+// of failing as an unknown value and so `--agents all` reports it honestly.
+const CHERRY_STUDIO_DATA = {
+  win32: { env: 'APPDATA', under: ['CherryStudio', 'Data', 'cherrystudio.sqlite'], fallback: ['AppData', 'Roaming', 'CherryStudio', 'Data', 'cherrystudio.sqlite'] },
+  darwin: { under: ['Library', 'Application Support', 'CherryStudio', 'Data', 'cherrystudio.sqlite'] },
+  linux: { env: 'XDG_CONFIG_HOME', under: ['CherryStudio', 'Data', 'cherrystudio.sqlite'], fallback: ['.config', 'CherryStudio', 'Data', 'cherrystudio.sqlite'] },
+};
 
 function globalStorageLayout(...parts) {
   const layout = {};
@@ -214,6 +254,40 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   // its `default` scope (`kiro-cli mcp list`); its `global` and `workspace` scopes are other stores, so
   // `mcp list global` says nothing about this file.
   target('kiro', 'Kiro', ['.kiro', 'settings', 'mcp.json'], 'json', { detect: ['.kiro'] }),
+  // Jan reads one `mcp_config.json` inside its data folder: a top-level `mcpServers` object, and a flat
+  // `{command, args, env?}` entry. Its loader branches on `type` only for `http`/`sse`, so a stdio server
+  // carries no transport field, and `active: false` is what disables a server at boot — an entry without the
+  // field runs, so nothing is written to enable it. `command` and `args` are separate and both required
+  // (either one missing makes the entry unreadable). The file is parsed with `serde_json`, so it is plain
+  // JSON: a created file is `{"mcpServers": {…}}` and nothing else, and an existing file keeps its
+  // `mcpSettings` and every server it already had.
+  target('jan', 'Jan', ['.local', 'share', 'Jan', 'data', 'mcp_config.json'], 'json', {
+    paths: JAN_DATA,
+    detect: [join('AppData', 'Roaming', 'Jan'), join('Library', 'Application Support', 'Jan'), join('.local', 'share', 'Jan')],
+  }),
+  // LM Studio documents one `mcp.json` at the root of its home directory, `~/.lmstudio/mcp.json` on macOS
+  // and Linux and `%USERPROFILE%\.lmstudio\mcp.json` on Windows, with a top-level `mcpServers` object; the
+  // vendor's own post says it "currently follows Cursor's `mcp.json` notation", which is a flat
+  // `{command, args, env?}` with no transport field. The layout is the same on every platform because the
+  // path is built from the user's home, not from an application-data directory. That home can be moved, and
+  // a moved installation records where it went in `~/.lmstudio-home-pointer`, one line holding an absolute
+  // path: on this machine it names `%USERPROFILE%\.cache\lm-studio`, and the `mcp.json` LM Studio reads is
+  // there while `~/.lmstudio` does not exist at all. The pointer therefore decides the path when it
+  // resolves, and the default directory is only the answer when it does not.
+  target('lm-studio', 'LM Studio', ['.lmstudio', 'mcp.json'], 'json', {
+    pointer: { file: ['.lmstudio-home-pointer'], under: ['mcp.json'] },
+    // The pointer counts as a trace of its own: a moved installation that has never written `mcp.json` has
+    // neither `~/.lmstudio` nor, on macOS and Linux, an application-data directory to notice it by.
+    detect: ['.lmstudio', '.lmstudio-home-pointer', join('AppData', 'Roaming', 'LM Studio'), join('Library', 'Application Support', 'LM Studio'), join('.config', 'LM Studio')],
+  }),
+  // Cherry Studio stores its MCP servers in its own database rather than in a configuration file, so there
+  // is nothing for `--setup` to write: the entry has to come in through the app's own import. Reported as
+  // `unsupported` (never as a failure of the run), exactly like opencode's comment-carrying config.
+  target('cherry-studio', 'Cherry Studio', ['.config', 'CherryStudio', 'Data', 'cherrystudio.sqlite'], 'json', {
+    paths: CHERRY_STUDIO_DATA,
+    unsupported: 'Cherry Studio keeps its MCP servers in its own database, not in a JSON file (v2.x: the mcp_server table of cherrystudio.sqlite; v1.x: its renderer store), so there is nothing to merge an entry into; add the server in Cherry Studio, or use its Import from JSON',
+    detect: [join('AppData', 'Roaming', 'CherryStudio'), join('AppData', 'Roaming', 'CherryStudioDev'), join('Library', 'Application Support', 'CherryStudio'), join('.config', 'CherryStudio')],
+  }),
   target('opencode', 'opencode', ['.config', 'opencode', 'opencode.jsonc'], 'jsonc', {
     detect: [join('.config', 'opencode')],
     unsupported: 'opencode.jsonc may contain comments, and rewriting it would drop them; add the entry by hand',
@@ -630,22 +704,48 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
   return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
 }
 
-// A layout is either a plain segment list or `{ env, under, fallback }`: `env` names the variable
-// that holds the real base (Windows APPDATA), `fallback` is the path used when it is unset or when
-// the caller injected its own home directory.
+// A layout is either a plain segment list or `{ env, under, fallback }`: `env` names the variable that
+// holds the real base (Windows APPDATA), `fallback` is the path used when it is unset or when the caller
+// injected its own home directory.
+// Some targets need more than one variable, each with its own tail: Jan's data folder is the value of
+// `$JAN_DATA_FOLDER` as given, while `$XDG_DATA_HOME` gets `Jan/data` appended, so a single `under` shared
+// by both would be wrong for one of them. Those targets list the candidates in `bases`, in the order the
+// program itself resolves them; every other target keeps the single `{ env, under }` shape.
 function resolveLayout(layout, homeDir) {
   const under = layout.under ?? layout;
-  if (layout.env && homeDir === homedir()) {
-    const base = process.env[layout.env];
-    if (base) return join(base, ...under);
+  if (homeDir === homedir()) {
+    const bases = layout.bases ?? (layout.env ? [{ env: layout.env, under }] : []);
+    for (const base of bases) {
+      const value = process.env[base.env];
+      if (value) return join(value, ...base.under);
+    }
   }
   return join(homeDir, ...(layout.fallback ?? under));
+}
+
+// A target that can sit inside a moved home directory names the file that records where it went.
+// Nothing else is guessed from it: an empty or unreadable pointer leaves the default path in charge, and
+// so does anything that is not an absolute path — `join('relative/dir', 'mcp.json')` is still relative, so
+// following it would write wherever the command happened to be run from instead of into the app's home.
+function pointerPath(target, homeDir) {
+  const pointer = target.pointer;
+  if (!pointer) return null;
+  let text;
+  try {
+    text = readText(join(homeDir, ...pointer.file));
+  } catch {
+    return null;
+  }
+  const dir = text === null ? '' : text.trim().split(/\r?\n/)[0].trim();
+  return dir && isAbsolute(dir) ? join(dir, ...pointer.under) : null;
 }
 
 // `platform` is injectable so the layout of every OS is testable from any OS.
 // Kilo documents two global filenames (`kilo.json` is the one its CLI recommends, `kilo.jsonc` is
 // what an existing install may already have). The file the user already has wins over the default.
 export function targetPath(target, homeDir = homedir(), platform = process.platform) {
+  const aimed = pointerPath(target, homeDir);
+  if (aimed) return aimed;
   const layout = target.paths?.[platform];
   const primary = layout ? resolveLayout(layout, homeDir) : join(homeDir, target.relPath);
   for (const alt of target.altPaths ?? []) {

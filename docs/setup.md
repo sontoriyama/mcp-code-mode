@@ -47,6 +47,9 @@ VS Code writes the transport inside every stdio entry it creates, so there the e
 | `kilo-code` | Kilo Code (extension and CLI) | `~/.config/kilo/kilo.jsonc`, or the `kilo.json` you already have (`mcp`) | JSON, `unsupported` if it holds comments |
 | `zed` | Zed | `%APPDATA%\Zed\settings.json`, or `~/.config/zed/settings.json` (macOS and Linux), key `context_servers` | JSON, `unsupported` if it holds comments |
 | `kiro` | Kiro | `~/.kiro/settings/mcp.json` (`mcpServers`; a project `.kiro/settings/mcp.json` overrides it) | JSON |
+| `jan` | Jan | `%APPDATA%\Jan\data\mcp_config.json`, or `~/Library/Application Support/Jan/data/mcp_config.json` (macOS) / `~/.local/share/Jan/data/mcp_config.json` (Linux) (`mcpServers`; `$JAN_DATA_FOLDER`, and `$XDG_DATA_HOME` on Linux, move the folder) | JSON |
+| `lm-studio` | LM Studio | `~/.lmstudio/mcp.json`, or the home `~/.lmstudio-home-pointer` names (`mcpServers`) | JSON |
+| `cherry-studio` | Cherry Studio | its own database, `Data/cherrystudio.sqlite` | reported `unsupported` |
 | `opencode` | opencode | `~/.config/opencode/opencode.jsonc` | reported `unsupported` |
 
 VS Code calls its server map `servers`, not `mcpServers`, and its entries carry `"type": "stdio"`. Its
@@ -126,6 +129,37 @@ file. Confirmed as well: the CLI's settings root is `~/.kiro/settings` — it op
 `~/.kiro/settings/cli.json` on start-up, and its own path resolver
 (`crates/chat-cli/src/util/paths.rs`) builds `settings/mcp.json` next to it.
 
+### Jan, LM Studio and Cherry Studio
+
+Jan reads one `mcp_config.json` inside its data folder — `%APPDATA%\Jan\data` on Windows,
+`~/Library/Application Support/Jan/data` on macOS, `~/.local/share/Jan/data` on Linux — under a top-level
+`mcpServers`, and a stdio entry is a flat `{command, args, env?}`: its loader branches on `type` only for
+`http` and `sse`, so no transport field is written. `active: false` is what disables a server at boot, and
+an entry without the field runs, so nothing is written to enable it. The file is plain JSON: when it is
+absent `--setup` creates `{"mcpServers": {…}}`, and when it exists the sibling `mcpSettings` object and
+every server already in it survive untouched. `$JAN_DATA_FOLDER` names the data folder itself on every
+platform and `$XDG_DATA_HOME` moves the base it is derived from on Linux; Settings > General > Jan Data
+Folder can move the folder where no variable is visible, so an installation configured that way reports
+its file as missing instead of having one written somewhere Jan would not read.
+
+```json
+{ "mcpServers": { "codemode": { "command": "mcp-code-mode", "args": ["--serve-mcp"] } } }
+```
+
+LM Studio keeps one `mcp.json` at the root of its home, `~/.lmstudio/mcp.json` (`%USERPROFILE%\.lmstudio\
+mcp.json` on Windows), and its own documentation says it follows the Cursor `mcp.json` notation: a flat
+`{command, args, env?}`, no transport field. That home can be moved, and a moved installation records
+where it went in `~/.lmstudio-home-pointer`, a one-line file holding the absolute path — on this machine
+it names `%USERPROFILE%\.cache\lm-studio`, and the `mcp.json` LM Studio reads is there while
+`~/.lmstudio` does not exist at all. `--setup` follows the pointer when it resolves and writes the default
+`~/.lmstudio` only when it does not: an empty file, or a line that is not an absolute path, is ignored,
+because a relative one would resolve against whatever directory the command was run from.
+
+Cherry Studio has no configuration file for its MCP servers: v2 stores them in the `mcp_server` table of
+`Data/cherrystudio.sqlite` in its user data directory, and v1 kept them in its renderer store, so there is
+no JSON object to merge an entry into. `--setup` reports the target as `unsupported` — never as a failure
+of the run — and writes nothing; add the server in Cherry Studio itself, or use its Import from JSON.
+
 ### The VS Code extension agents
 
 Roo Code, Cline and Kilo Code are VS Code extensions, and none of them reads the `mcp.json` VS Code
@@ -141,7 +175,7 @@ wrapped one and treats either shape as the same entry, so an existing flat entry
 nor a `differs`.
 
 Measured on this machine with Cline CLI 3.0.76: `cline config mcp` prints
-`Configured MCP servers (C:\Users\goku\.cline\data\settings\cline_mcp_settings.json):` followed by
+`Configured MCP servers (%USERPROFILE%\.cline\data\settings\cline_mcp_settings.json):` followed by
 `codemode [stdio]`, and the same listing works against an isolated `CLINE_DIR` holding either shape —
 so a real Cline client reads both the path and the entry. Both are detected from `.vscode/extensions/<id>-<version>`,
 because an installed extension may not have written its settings directory yet. Their entries are
