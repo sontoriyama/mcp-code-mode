@@ -106,8 +106,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The Roo Code test also pins the Windows, macOS and Linux layouts. Measured on the final tree: 260
   tests, 258 pass and 2 skipped on Ubuntu 22.04, and 254 pass and 6 skipped on Windows 10 (the four
   extra skips are the POSIX-only cases). The same list also runs on `macos-latest` in GitHub Actions,
-  with Node 20, 22 and 24 plus the packed binary, and those four jobs were green on `7a08fff` — so the
-  suite is executed on macOS too, in a runner rather than on a Mac here. What that still does not cover
+  with Node 20, 22 and 24 plus the packed binary, and those four jobs passed on `2465d24`, the run whose
+  whole 16-job matrix is green — so the suite is executed on macOS too, in a runner rather than on a Mac
+  here. What that still does not cover
   is whether Zed reads a `settings.json` on macOS: Zed is not installed in that runner either.
 
 ## [0.12.3] - 2026-12-12
