@@ -51,6 +51,7 @@ VS Code writes the transport inside every stdio entry it creates, so there the e
 | `kiro` | Kiro | `~/.kiro/settings/mcp.json` (`mcpServers`; a project `.kiro/settings/mcp.json` overrides it) | JSON |
 | `jan` | Jan | `%APPDATA%\Jan\data\mcp_config.json`, or `~/Library/Application Support/Jan/data/mcp_config.json` (macOS) / `~/.local/share/Jan/data/mcp_config.json` (Linux) (`mcpServers`; `$JAN_DATA_FOLDER` names the folder itself, the `data_folder` Jan records in its own `settings.json` moves it, and `$XDG_DATA_HOME` moves the base on Linux) | JSON |
 | `lm-studio` | LM Studio | `~/.lmstudio/mcp.json`, or the home `~/.lmstudio-home-pointer` names (`mcpServers`) | JSON |
+| `anythingllm` | AnythingLLM Desktop | `%APPDATA%\anythingllm-desktop\storage\plugins\anythingllm_mcp_servers.json`, or `~/Library/Application Support/anythingllm-desktop/storage/plugins/anythingllm_mcp_servers.json` (macOS) / `~/.config/anythingllm-desktop/storage/plugins/anythingllm_mcp_servers.json` (Linux; `$XDG_CONFIG_HOME` overrides `~/.config`) (`mcpServers`) | JSON |
 | `cherry-studio` | Cherry Studio | its own database, `Data/cherrystudio.sqlite` | reported `unsupported` |
 | `opencode` | opencode | `~/.config/opencode/opencode.jsonc` | reported `unsupported` |
 
@@ -296,12 +297,12 @@ Statuses: `created`, `added`, `updated`, `up-to-date`, `conflict`, `unparseable`
 The table above is the whole list: `--setup --agents <name>` rejects any id that is not in it. Two families
 are missing from it on purpose, and nothing here guesses on their behalf.
 
-**Family E — servers and self-hosted UIs: Open WebUI, AnythingLLM, LibreChat, OpenHands.** Their MCP
-configuration lives in their own database or admin UI, not in a JSON file this command could edit and then
-verify byte-for-byte. Point them at the server yourself: `mcp-code-mode --serve-mcp` for a stdio-capable
-host, or `mcp-code-mode --serve-mcp --http` plus the URL it prints for a host that only speaks HTTP.
-AnythingLLM 1.11.1 is installed on the machine this was written on and has not been measured yet, so treat
-that row as untested rather than unsupported.
+**Family E — servers and self-hosted UIs: Open WebUI, LibreChat, OpenHands (and Docker/server AnythingLLM).**
+Their MCP configuration lives in their own database, container volume, or admin UI, not in a standard local
+JSON file this command can locate reliably. Point them at the server yourself: `mcp-code-mode --serve-mcp`
+for a stdio-capable host, or `mcp-code-mode --serve-mcp --http` plus the URL it prints for a host that only
+speaks HTTP. (AnythingLLM Desktop keeps a standard local `storage/plugins/anythingllm_mcp_servers.json` and
+is supported via `--agents anythingllm`.)
 
 **Family F — apps with no writable local config we could prove: ChatGPT, the Copilot app, Postman,
 JetBrains.** These are configured in the app's own settings, and for ChatGPT the MCP server must be

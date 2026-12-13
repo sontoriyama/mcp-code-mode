@@ -1656,3 +1656,44 @@ test('doctor: deduplicates repeated commandWarning strings into top-level mcpWar
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+const anythingllmSpec = KNOWN_MCP_TARGETS.find((t) => t.id === 'anythingllm');
+const ANYTHINGLLM_TAIL = {
+  win32: ['AppData', 'Roaming', 'anythingllm-desktop', 'storage', 'plugins', 'anythingllm_mcp_servers.json'],
+  darwin: ['Library', 'Application Support', 'anythingllm-desktop', 'storage', 'plugins', 'anythingllm_mcp_servers.json'],
+  linux: ['.config', 'anythingllm-desktop', 'storage', 'plugins', 'anythingllm_mcp_servers.json'],
+};
+
+test('setup: anythingllm resolves platform paths, detects install dir, and writes flat mcpServers', () => {
+  const home = makeHome();
+  try {
+    assert.ok(anythingllmSpec, 'anythingllm must be registered in KNOWN_MCP_TARGETS');
+    assert.equal(targetPath(anythingllmSpec, home, 'win32'), join(home, ...ANYTHINGLLM_TAIL.win32));
+    assert.equal(targetPath(anythingllmSpec, home, 'darwin'), join(home, ...ANYTHINGLLM_TAIL.darwin));
+    assert.equal(targetPath(anythingllmSpec, home, 'linux'), join(home, ...ANYTHINGLLM_TAIL.linux));
+
+    // Detection triggers on the anythingllm-desktop directory even before plugins/ exists
+    const installDir = dirname(dirname(dirname(targetPath(anythingllmSpec, home))));
+    mkdirSync(installDir, { recursive: true });
+    assert.deepEqual(detectedTargets(home).map((t) => t.id), ['anythingllm']);
+
+    const filePath = writeFileAt(
+      targetPath(anythingllmSpec, home),
+      JSON.stringify({ mcpServers: { context7: { command: 'npx', args: ['-y', '@upstash/context7-mcp'] } } }, null, 2) + '\n',
+    );
+    const out = setupMcpEntries({ command, agents: ['anythingllm'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, filePath);
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.mcpServers.codemode, { command, args: ['--serve-mcp'] });
+    assert.equal(parsed.mcpServers.codemode.type, undefined);
+    assert.deepEqual(parsed.mcpServers.context7, { command: 'npx', args: ['-y', '@upstash/context7-mcp'] });
+
+    assert.equal(setupMcpEntries({ command, agents: ['anythingllm'], homeDir: home }).results[0].status, 'up-to-date');
+    assert.equal(describeMcpEntry({ command, targetId: 'anythingllm', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

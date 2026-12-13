@@ -16,12 +16,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   entry and the `--direct-node` entry as `status: "ok"`, tagging the latter with `mode: "direct-node"` and
   emitting no wrapper warning.
 
-- **`--setup` and `--doctor` support the `claude-desktop` target.** Writes a flat `{command, args}` entry
-  under `mcpServers` in `claude_desktop_config.json` (`%APPDATA%\Claude\claude_desktop_config.json` on
-  Windows, `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, and
-  `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json` or `~/.config/Claude/claude_desktop_config.json` on
-  Linux), bringing the supported targets table to 18 with the same atomic, backed-up, idempotent, symlink-safe
-  guarantees.
+- **`--setup` and `--doctor` support the `claude-desktop` and `anythingllm` targets.** Both write a flat
+  `{command, args}` entry under `mcpServers` with the same atomic, backed-up, idempotent, symlink-safe
+  guarantees, bringing the supported targets table to 19:
+  - `claude-desktop`: `%APPDATA%\Claude\claude_desktop_config.json` on Windows,
+    `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, and
+    `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json` or `~/.config/Claude/claude_desktop_config.json` on Linux.
+  - `anythingllm` (AnythingLLM Desktop, verified against `Mintplex-Labs/anything-llm`
+    `server/utils/MCP/hypervisor/index.js` and AnythingLLM Desktop 1.11.1):
+    `%APPDATA%\anythingllm-desktop\storage\plugins\anythingllm_mcp_servers.json` on Windows,
+    `~/Library/Application Support/anythingllm-desktop/storage/plugins/anythingllm_mcp_servers.json` on macOS,
+    and `$XDG_CONFIG_HOME/anythingllm-desktop/storage/plugins/anythingllm_mcp_servers.json` or
+    `~/.config/anythingllm-desktop/storage/plugins/anythingllm_mcp_servers.json` on Linux.
 
 ### Changed
 

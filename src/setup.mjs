@@ -197,6 +197,21 @@ const CLAUDE_DESKTOP_INSTALL = {
   linux: { env: 'XDG_CONFIG_HOME', under: ['Claude'], fallback: ['.config', 'Claude'] },
 };
 
+// AnythingLLM Desktop stores its MCP server definitions in
+// `storage/plugins/anythingllm_mcp_servers.json` inside its Electron userData directory
+// (verified against Mintplex-Labs/anything-llm `server/utils/MCP/hypervisor/index.js` and
+// AnythingLLM Desktop 1.11.1): top-level `mcpServers`, flat `{command, args, env?}` entries.
+const ANYTHINGLLM_USER = {
+  win32: { env: 'APPDATA', under: ['anythingllm-desktop', 'storage', 'plugins', 'anythingllm_mcp_servers.json'], fallback: ['AppData', 'Roaming', 'anythingllm-desktop', 'storage', 'plugins', 'anythingllm_mcp_servers.json'] },
+  darwin: { under: ['Library', 'Application Support', 'anythingllm-desktop', 'storage', 'plugins', 'anythingllm_mcp_servers.json'] },
+  linux: { env: 'XDG_CONFIG_HOME', under: ['anythingllm-desktop', 'storage', 'plugins', 'anythingllm_mcp_servers.json'], fallback: ['.config', 'anythingllm-desktop', 'storage', 'plugins', 'anythingllm_mcp_servers.json'] },
+};
+const ANYTHINGLLM_INSTALL = {
+  win32: { env: 'APPDATA', under: ['anythingllm-desktop'], fallback: ['AppData', 'Roaming', 'anythingllm-desktop'] },
+  darwin: { under: ['Library', 'Application Support', 'anythingllm-desktop'] },
+  linux: { env: 'XDG_CONFIG_HOME', under: ['anythingllm-desktop'], fallback: ['.config', 'anythingllm-desktop'] },
+};
+
 // Ordered by how likely a user has it installed; `detect` is the directory whose presence means
 // "this agent exists on this machine" (`.claude.json` also counts, it is the file itself).
 export const KNOWN_MCP_TARGETS = Object.freeze([
@@ -327,6 +342,14 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
     // The pointer counts as a trace of its own: a moved installation that has never written `mcp.json` has
     // neither `~/.lmstudio` nor, on macOS and Linux, an application-data directory to notice it by.
     detect: ['.lmstudio', '.lmstudio-home-pointer', join('AppData', 'Roaming', 'LM Studio'), join('Library', 'Application Support', 'LM Studio'), join('.config', 'LM Studio')],
+  }),
+  // AnythingLLM Desktop reads `storage/plugins/anythingllm_mcp_servers.json` under its Electron
+  // userData directory (`%APPDATA%\anythingllm-desktop`, `~/Library/Application Support/anythingllm-desktop`,
+  // or `$XDG_CONFIG_HOME/anythingllm-desktop`). Plain JSON, top-level `mcpServers`, flat `{command, args, env?}`.
+  target('anythingllm', 'AnythingLLM Desktop', ['.config', 'anythingllm-desktop', 'storage', 'plugins', 'anythingllm_mcp_servers.json'], 'json', {
+    paths: ANYTHINGLLM_USER,
+    detect: [],
+    pathsToDetect: ANYTHINGLLM_INSTALL,
   }),
   // Cherry Studio stores its MCP servers in its own database rather than in a configuration file, so there
   // is nothing for `--setup` to write: the entry has to come in through the app's own import. Reported as
