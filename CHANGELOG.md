@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.13.0] - 2026-12-13
 
 ### Added
 
@@ -135,6 +135,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   whole 16-job matrix is green — so the suite is executed on macOS too, in a runner rather than on a Mac
   here. What that still does not cover
   is whether Zed reads a `settings.json` on macOS: Zed is not installed in that runner either.
+
+### Documentation
+
+- **The README says what this is good at and where it stops, in the same place.** A `What It Is Good At` section
+  now lists only claims the repository can reproduce (bench rows including the one where a direct call wins, zero
+  dependencies, re-filterable spills, atomic `--setup`, offline operation, the CI matrix). The
+  `Explicit Limitations & Security Model` section grew from three bullets to ten: the Windows `.cmd` wrapper that a
+  host cannot spawn, the 17 config targets and why families E and F are not among them, the parts that are design
+  intent rather than measurement (Harness Fit beyond `pi`, Zed reading `settings.json` on macOS, Cherry Studio's
+  unconfirmed store), token counts as `chars/4` estimates, one event loop per batch, an unauthenticated HTTP
+  server, and the fact that `--setup`'s exit code says nothing about whether the host booted the server.
+- **`docs/setup.md` gained `Targets this does not write`**: families E (Open WebUI, AnythingLLM, LibreChat,
+  OpenHands) and F (ChatGPT, Claude desktop app, Copilot app, Postman, JetBrains) are hand-configured, with the
+  Claude desktop app named as the closest of them because its `claude_desktop_config.json` is documented in
+  `docs/recipes.md` and still not written by `--setup`.
 
 ## [0.12.3] - 2026-12-12
 
