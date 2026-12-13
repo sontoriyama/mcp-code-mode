@@ -4,7 +4,7 @@
 // parse or a definition it did not write. Only its own `codemode` entry is created or updated:
 // foreign servers, foreign keys and (for JSON) the file's own indentation and line endings are
 // preserved, and an existing entry that differs is a conflict unless --force is passed.
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
@@ -212,6 +212,23 @@ const ANYTHINGLLM_INSTALL = {
   linux: { env: 'XDG_CONFIG_HOME', under: ['anythingllm-desktop'], fallback: ['.config', 'anythingllm-desktop'] },
 };
 
+// Chatbox (chatboxai/chatbox) keeps every setting in one `config.json` under its Electron userData
+// directory (`%APPDATA%\xyz.chatboxapp.app`, `~/Library/Application Support/xyz.chatboxapp.app`, or
+// `$XDG_CONFIG_HOME/xyz.chatboxapp.app`). MCP arrived in 1.14 and lives in `settings.mcp.servers`, an
+// ARRAY of `{id, name, enabled, transport}` rather than a server map; a stdio transport is
+// `{type: 'stdio', command, args, env?}`. The app's main process creates it with
+// `spawn(command, args)` and no shell, so on Windows an npm `.cmd` shim is not runnable there.
+const CHATBOX_USER = {
+  win32: { env: 'APPDATA', under: ['xyz.chatboxapp.app', 'config.json'], fallback: ['AppData', 'Roaming', 'xyz.chatboxapp.app', 'config.json'] },
+  darwin: { under: ['Library', 'Application Support', 'xyz.chatboxapp.app', 'config.json'] },
+  linux: { env: 'XDG_CONFIG_HOME', under: ['xyz.chatboxapp.app', 'config.json'], fallback: ['.config', 'xyz.chatboxapp.app', 'config.json'] },
+};
+const CHATBOX_INSTALL = {
+  win32: { env: 'APPDATA', under: ['xyz.chatboxapp.app'], fallback: ['AppData', 'Roaming', 'xyz.chatboxapp.app'] },
+  darwin: { under: ['Library', 'Application Support', 'xyz.chatboxapp.app'] },
+  linux: { env: 'XDG_CONFIG_HOME', under: ['xyz.chatboxapp.app'], fallback: ['.config', 'xyz.chatboxapp.app'] },
+};
+
 // Ordered by how likely a user has it installed; `detect` is the directory whose presence means
 // "this agent exists on this machine" (`.claude.json` also counts, it is the file itself).
 export const KNOWN_MCP_TARGETS = Object.freeze([
@@ -351,6 +368,15 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
     detect: [],
     pathsToDetect: ANYTHINGLLM_INSTALL,
   }),
+  // Chatbox (MCP since 1.14) keeps its servers in `settings.mcp.servers`, an ARRAY rather than a map, so it
+  // is written by the dedicated array writer below; the entry carries an `id`, a `name`, an `enabled`
+  // switch and a nested `transport`. See CHATBOX_USER for the storage details.
+  target('chatbox', 'Chatbox', ['.config', 'xyz.chatboxapp.app', 'config.json'], 'json', {
+    paths: CHATBOX_USER,
+    arrayContainer: ['settings', 'mcp', 'servers'],
+    detect: [],
+    pathsToDetect: CHATBOX_INSTALL,
+  }),
   // Cherry Studio stores its MCP servers in its own database rather than in a configuration file, so there
   // is nothing for `--setup` to write: the entry has to come in through the app's own import. Reported as
   // `unsupported` (never as a failure of the run), exactly like opencode's comment-carrying config.
@@ -396,6 +422,55 @@ function comparableEntry(spec, value) {
 
 function sameEntry(spec, stored, expected) {
   return sameJson(comparableEntry(spec, stored), comparableEntry(spec, expected));
+}
+
+// Chatbox's server list is an array, not a map, so it has its own reader/writer. The path is fixed:
+// `settings.mcp.servers`. `id` is the app's key and `enabled` is the user's on/off switch: neither says
+// which server an entry names, so neither turns a correct entry into a conflict, and a server the user
+// switched off stays off when the entry is refreshed.
+const CHATBOX_MCP_PATH = Object.freeze(['settings', 'mcp', 'servers']);
+
+function sameChatboxTransport(stored, command, args) {
+  const transport = isPlainObject(stored) && isPlainObject(stored.transport) ? stored.transport : null;
+  if (!transport || transport.type !== 'stdio') return false;
+  return sameJson(
+    { command: transport.command, args: Array.isArray(transport.args) ? transport.args : [] },
+    { command, args: [...args] },
+  );
+}
+
+function sameChatboxServer(stored, { name, command, args }) {
+  return isPlainObject(stored) && stored.name === name && sameChatboxTransport(stored, command, args);
+}
+
+// Returns the array, says which part of the path is absent, or refuses a path that is not what it must be.
+function readChatboxServers(root) {
+  const keys = CHATBOX_MCP_PATH;
+  let node = root;
+  for (let i = 0; i < keys.length; i++) {
+    if (!Object.hasOwn(node, keys[i])) return { servers: [] };
+    if (i === keys.length - 1) {
+      if (!Array.isArray(node[keys[i]])) return { error: `${keys.join('.')} is not an array` };
+      return { servers: node[keys[i]] };
+    }
+    if (!isPlainObject(node[keys[i]])) return { error: `${keys.slice(0, i + 1).join('.')} is not an object` };
+    node = node[keys[i]];
+  }
+  return { servers: [] };
+}
+
+// Copies the document, creating only the containers the path needs and leaving every other key alone.
+function withChatboxServers(root, servers) {
+  const keys = CHATBOX_MCP_PATH;
+  const next = { ...root };
+  let node = next;
+  for (let i = 0; i < keys.length - 1; i++) {
+    const child = isPlainObject(node[keys[i]]) ? { ...node[keys[i]] } : {};
+    node[keys[i]] = child;
+    node = child;
+  }
+  node[keys[keys.length - 1]] = servers;
+  return next;
 }
 
 function containerOf(spec) {
@@ -705,6 +780,86 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
       ...base,
       message: `could not write ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
     };
+  }
+  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
+}
+
+// Chatbox's writer: same guarantees as the map targets (atomic write, backup, idempotent, --force for a
+// different entry, verification before writing), but over an array element at `settings.mcp.servers`.
+function setupChatboxTarget({ spec, filePath, text, serverName, command, args, force, dryRun, directNode = false }) {
+  const refuse = (status, message) => ({ ok: false, status, written: false, target: spec.id, label: spec.label, path: filePath, message });
+  let root;
+  if (text === null) {
+    root = {};
+  } else {
+    try {
+      root = JSON.parse(text);
+    } catch (e) {
+      return refuse('unparseable', `refusing to modify ${filePath}: not valid JSON (${e instanceof Error ? e.message : String(e)})`);
+    }
+    if (!isPlainObject(root)) return refuse('unparseable', `refusing to modify ${filePath}: the document root is not a JSON object`);
+  }
+  const read = readChatboxServers(root);
+  if (read.error) return refuse('unparseable', `refusing to modify ${filePath}: ${read.error}`);
+
+  const servers = read.servers;
+  const index = servers.findIndex((s) => isPlainObject(s) && s.name === serverName);
+  const existing = index === -1 ? undefined : servers[index];
+  const id = typeof existing?.id === 'string' && existing.id ? existing.id : randomUUID();
+  const enabled = typeof existing?.enabled === 'boolean' ? existing.enabled : true;
+  const entry = { id, name: serverName, enabled, transport: { type: 'stdio', command, args: [...args] } };
+  const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
+
+  if (existing !== undefined && sameChatboxServer(existing, { name: serverName, command, args })) {
+    return { ok: true, status: 'up-to-date', written: false, ...base, entry: existing };
+  }
+  if (existing !== undefined && !force) {
+    return {
+      ok: false,
+      status: 'conflict',
+      written: false,
+      ...base,
+      message: `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`,
+      fix: `mcp-code-mode --setup --agents ${spec.id}${directNode ? ' --direct-node' : ''} --force`,
+    };
+  }
+
+  const nextServers = index === -1 ? [...servers, entry] : servers.map((s, i) => (i === index ? entry : s));
+  const nextRoot = withChatboxServers(root, nextServers);
+  const eol = text !== null && text.includes('\r\n') ? '\r\n' : '\n';
+  let serialized = JSON.stringify(nextRoot, null, text === null ? '  ' : detectIndent(text));
+  if (eol === '\r\n') serialized = serialized.replace(/\n/g, '\r\n');
+  serialized += eol;
+
+  // Verify before writing: the output parses back to the intended object, and removing our own element
+  // from both sides leaves two identical documents (our containers are created on both sides, so an
+  // absent `settings.mcp.servers` and an empty one compare equal).
+  const verifyFailed = (why) => ({ ok: false, status: 'verify-failed', ...base, message: `refusing to write ${filePath}: ${why}` });
+  let verify;
+  try {
+    verify = JSON.parse(serialized);
+  } catch {
+    return verifyFailed('the serialized config does not parse back as JSON');
+  }
+  if (!sameJson(verify, nextRoot)) return verifyFailed('the serialized config is not the object it should be');
+  const newIndex = index === -1 ? servers.length : index;
+  const beforeDoc = withChatboxServers(root, servers.filter((_, i) => i !== index));
+  const verified = readChatboxServers(verify);
+  if (verified.error) return verifyFailed('the serialized config lost its server array');
+  const afterDoc = withChatboxServers(verify, verified.servers.filter((_, i) => i !== newIndex));
+  if (!sameJson(beforeDoc, afterDoc)) return verifyFailed('the edit would change another part of the configuration');
+
+  const status = index !== -1 ? 'updated' : (text === null ? 'created' : 'added');
+  const preview = {
+    bytesBefore: text === null ? 0 : Buffer.byteLength(text, 'utf8'),
+    bytesAfter: Buffer.byteLength(serialized, 'utf8'),
+  };
+  if (dryRun) return { ok: true, status, written: false, dryRun: true, preview, ...base };
+  let backup;
+  try {
+    backup = commit({ filePath, next: serialized, previous: text });
+  } catch (e) {
+    return { ok: false, status: 'error', written: false, ...base, message: `could not write ${filePath}: ${e instanceof Error ? e.message : String(e)}` };
   }
   return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
 }
@@ -1053,6 +1208,9 @@ export function setupMcpEntries({
         message: `could not read ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
       };
     }
+    if (spec.arrayContainer) {
+      return setupChatboxTarget({ spec, filePath, text, serverName, command: effectiveCommand, args: effectiveArgs, force, dryRun, directNode });
+    }
     const common = {
       spec,
       filePath,
@@ -1073,6 +1231,38 @@ export function setupMcpEntries({
     ...(results.length === 0 ? { message: 'no known agent configuration was detected; pass --agents <csv> or --agents all' } : {}),
     results,
   };
+}
+
+// Read-only probe for Chatbox: finds our element in `settings.mcp.servers` by name and says whether its
+// transport matches, without writing anything.
+function describeChatboxEntry({ spec, filePath, text, serverName, command, args, directResolved }) {
+  const base = { id: spec.id, label: spec.label, path: filePath };
+  const warn = (cmd) => {
+    const warning = commandWarningFor(cmd);
+    return warning ? { commandWarning: warning } : {};
+  };
+  if (text === null) return { ...base, ...warn(command), status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
+  let root;
+  try {
+    root = JSON.parse(text);
+  } catch {
+    return { ...base, ...warn(command), status: 'unparseable' };
+  }
+  if (!isPlainObject(root)) return { ...base, ...warn(command), status: 'unparseable' };
+  const read = readChatboxServers(root);
+  if (read.error) return { ...base, ...warn(command), status: 'unparseable' };
+  const existing = read.servers.find((s) => isPlainObject(s) && s.name === serverName);
+  if (existing === undefined) {
+    return { ...base, ...warn(command), status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+  }
+  const present = warn(entryCommandOf(existing, command));
+  if (sameChatboxServer(existing, { name: serverName, command, args })) {
+    return { ...base, ...present, status: 'ok', entry: existing, commandResolved: commandResolves(command) };
+  }
+  if (directResolved && sameChatboxServer(existing, { name: serverName, command: directResolved.command, args: directResolved.args })) {
+    return { ...base, ...present, status: 'ok', mode: 'direct-node', entry: existing, commandResolved: commandResolves(directResolved.command) };
+  }
+  return { ...base, ...present, status: 'differs', fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
 }
 
 // Read-only probe used by --doctor: says what the entry looks like without writing anything.
@@ -1099,6 +1289,9 @@ export function describeMcpEntry({
     return warning ? { commandWarning: warning } : {};
   };
   if (spec.unsupported) return { ...base, status: 'unsupported', message: spec.unsupported };
+  if (spec.arrayContainer) {
+    return describeChatboxEntry({ spec, filePath, text: readText(filePath), serverName, command, args, directResolved });
+  }
   const text = readText(filePath);
   if (text === null) return { ...base, ...warn(command), status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
   if (spec.form === 'toml') {

@@ -1697,3 +1697,142 @@ test('setup: anythingllm resolves platform paths, detects install dir, and write
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+const chatboxSpec = KNOWN_MCP_TARGETS.find((t) => t.id === 'chatbox');
+const CHATBOX_TAIL = {
+  win32: ['AppData', 'Roaming', 'xyz.chatboxapp.app', 'config.json'],
+  darwin: ['Library', 'Application Support', 'xyz.chatboxapp.app', 'config.json'],
+  linux: ['.config', 'xyz.chatboxapp.app', 'config.json'],
+};
+const chatboxServer = (parsed, name = 'codemode') => parsed.settings.mcp.servers.find((s) => s.name === name);
+
+test('setup: Chatbox writes settings.mcp.servers as an array, idempotently and with a stable id', () => {
+  const home = makeHome();
+  try {
+    assert.ok(chatboxSpec, 'chatbox must be registered in KNOWN_MCP_TARGETS');
+    assert.equal(targetPath(chatboxSpec, home, 'win32'), join(home, ...CHATBOX_TAIL.win32));
+    assert.equal(targetPath(chatboxSpec, home, 'darwin'), join(home, ...CHATBOX_TAIL.darwin));
+    assert.equal(targetPath(chatboxSpec, home, 'linux'), join(home, ...CHATBOX_TAIL.linux));
+
+    const out = setupMcpEntries({ command, agents: ['chatbox'], homeDir: home });
+    assert.equal(out.ok, true, out.results[0].message ?? '');
+    assert.equal(out.results[0].status, 'created');
+    const filePath = targetPath(chatboxSpec, home);
+    assert.equal(out.results[0].path, filePath);
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.equal(Array.isArray(parsed.settings.mcp.servers), true, 'Chatbox keeps an array, not a server map');
+    assert.equal(parsed.settings.mcp.servers.length, 1);
+    const codemode = chatboxServer(parsed);
+    assert.equal(codemode.name, 'codemode');
+    assert.equal(codemode.enabled, true);
+    assert.equal(typeof codemode.id, 'string');
+    assert.ok(codemode.id.length >= 8);
+    assert.deepEqual(codemode.transport, { type: 'stdio', command, args: ['--serve-mcp'] }, 'no shell is involved, so the transport carries command + args');
+
+    const before = readFileSync(filePath, 'utf8');
+    const second = setupMcpEntries({ command, agents: ['chatbox'], homeDir: home });
+    assert.equal(second.results[0].status, 'up-to-date');
+    assert.equal(readFileSync(filePath, 'utf8'), before, 'an up-to-date entry must not rewrite the file');
+    assert.equal(chatboxServer(JSON.parse(before)).id, codemode.id, 'the app id survives a refresh');
+    assert.equal(describeMcpEntry({ command, targetId: 'chatbox', homeDir: home }).status, 'ok');
+
+    mkdirSync(dirname(filePath), { recursive: true });
+    assert.deepEqual(detectedTargets(home).map((t) => t.id), ['chatbox']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Chatbox keeps foreign servers, user keys and a switched-off codemode; --force keeps its id', () => {
+  const home = makeHome();
+  try {
+    const other = { id: 'keep-1', name: 'other', enabled: true, transport: { type: 'stdio', command: 'other', args: ['--x'] } };
+    const original = JSON.stringify({
+      settings: {
+        theme: 'dark',
+        mcp: {
+          servers: [other, { id: 'off-1', name: 'codemode', enabled: false, transport: { type: 'stdio', command: '/old', args: [] } }],
+          enabledBuiltinServers: ['fetch'],
+        },
+      },
+      windowState: { width: 1 },
+    }, null, 2) + '\n';
+    const filePath = writeFileAt(targetPath(chatboxSpec, home), original);
+
+    const blocked = setupMcpEntries({ command, agents: ['chatbox'], homeDir: home });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.results[0].status, 'conflict');
+    assert.match(blocked.results[0].fix, /--force/);
+    assert.equal(readFileSync(filePath, 'utf8'), original, 'a conflict must leave the file untouched');
+
+    const forced = setupMcpEntries({ command, agents: ['chatbox'], homeDir: home, force: true });
+    assert.equal(forced.ok, true, forced.results[0].message ?? '');
+    assert.equal(forced.results[0].status, 'updated');
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    const codemode = chatboxServer(parsed);
+    assert.equal(codemode.id, 'off-1', 'the app id is the app key, not something --force should churn');
+    assert.equal(codemode.enabled, false, 'enabled is the user on/off switch, not part of the entry identity');
+    assert.deepEqual(codemode.transport, { type: 'stdio', command, args: ['--serve-mcp'] });
+    assert.deepEqual(parsed.settings.mcp.servers.find((s) => s.name === 'other'), other);
+    assert.deepEqual(parsed.settings.mcp.enabledBuiltinServers, ['fetch']);
+    assert.equal(parsed.settings.theme, 'dark');
+    assert.deepEqual(parsed.windowState, { width: 1 });
+
+    assert.equal(describeMcpEntry({ command, targetId: 'chatbox', homeDir: home }).status, 'ok', 'a switched-off entry is still a correct entry');
+    assert.equal(setupMcpEntries({ command, agents: ['chatbox'], homeDir: home }).results[0].status, 'up-to-date');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Chatbox --direct-node writes node plus the absolute script, and --doctor recognises it', () => {
+  const home = makeHome();
+  try {
+    const direct = resolveDirectNodeEntry();
+    const out = setupMcpEntries({ agents: ['chatbox'], homeDir: home, directNode: true });
+    assert.equal(out.ok, true, out.results[0].message ?? '');
+    const parsed = JSON.parse(readFileSync(targetPath(chatboxSpec, home), 'utf8'));
+    const transport = chatboxServer(parsed).transport;
+    assert.equal(transport.command, direct.command);
+    assert.deepEqual(transport.args, direct.args, 'a host that spawns without a shell needs node, not the .cmd shim');
+    const described = describeMcpEntry({ targetId: 'chatbox', homeDir: home });
+    assert.equal(described.status, 'ok');
+    assert.equal(described.mode, 'direct-node');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: Chatbox refuses a path that is not the expected array and leaves the file untouched', () => {
+  const home = makeHome();
+  try {
+    const original = JSON.stringify({ settings: { mcp: { servers: { codemode: {} } } } }, null, 2) + '\n';
+    const filePath = writeFileAt(targetPath(chatboxSpec, home), original);
+    const out = setupMcpEntries({ command, agents: ['chatbox'], homeDir: home });
+    assert.equal(out.ok, false);
+    assert.equal(out.results[0].status, 'unparseable');
+    assert.match(out.results[0].message, /settings\.mcp\.servers is not an array/);
+    assert.equal(readFileSync(filePath, 'utf8'), original);
+    assert.equal(describeMcpEntry({ command, targetId: 'chatbox', homeDir: home }).status, 'unparseable');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('describeMcpEntry: Chatbox reports missing-file, missing and differs without writing', () => {
+  const home = makeHome();
+  try {
+    assert.equal(describeMcpEntry({ command, targetId: 'chatbox', homeDir: home }).status, 'missing-file');
+    writeFileAt(targetPath(chatboxSpec, home), JSON.stringify({ settings: { mcp: { servers: [] } } }, null, 2) + '\n');
+    assert.equal(describeMcpEntry({ command, targetId: 'chatbox', homeDir: home }).status, 'missing');
+    const filePath = targetPath(chatboxSpec, home);
+    writeFileAt(filePath, JSON.stringify({ settings: { mcp: { servers: [{ id: 'x', name: 'codemode', enabled: true, transport: { type: 'stdio', command: '/old', args: [] } }] } } }, null, 2) + '\n');
+    const differs = describeMcpEntry({ command, targetId: 'chatbox', homeDir: home });
+    assert.equal(differs.status, 'differs');
+    assert.match(differs.fix, /--force$/);
+    assert.equal(readFileSync(filePath, 'utf8').includes('/old'), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
