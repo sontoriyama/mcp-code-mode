@@ -14,7 +14,7 @@ The missing bridge for MCP hosts and CLI harnesses without full native Code Mode
 > **Doesn't Claude Code or `pi` already do this?**
 > - **Use `mcp-code-mode` for:** **Cursor, Claude Desktop, Windsurf, Codex CLI** (MCP hosts without native Code Mode), **Claude Code** when you want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only harnesses (e.g. **Command Code**, which also has a native `codemode` for MCP-only batches — see the Harness Fit row), harnesses with lazy MCP loading (e.g. **Antigravity**) needing 1-turn batched `gh`/CLI/API/MCP fan-outs with `mapBounded` + `spill.read()`, and zero-dep CI/cron scripts.
 > - **Skip it if:** your harness already has full native Code Mode **enabled** with deferred MCP catalogs (e.g., `pi`, `pig` 1.7+ with `+codemode` turned on) and you do not need Node APIs or portable `.mjs` scripts — or if you only connect one tiny server (< 8 simple tools).
-> - **Stability:** CLI flags, envelope schema, and defaults are strictly additive across `0.7.x+` until `1.0.0` (verified on every commit across Ubuntu, macOS, and Windows × Node 20, 22, and 24, plus Bun on Ubuntu and Windows).
+> - **Stability:** CLI flags, envelope schema, `mcp-code-mode/lib`, and defaults follow Semantic Versioning from `1.0.0` onward (verified on every commit across Ubuntu, macOS, and Windows × Node 20, 22, and 24, plus Bun on Ubuntu and Windows).
 
 ![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-90% schema tokens), 10x MCP calls batched in 1 turn (-98.3%), and lossless disk spill](https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/assets/demo.gif)
 
@@ -76,7 +76,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (pin @0.13.0 for deterministic CI)
+# 1. Install globally (pin @1.0.0 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
@@ -101,7 +101,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "0.13.0",
+  "version": "1.0.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -262,7 +262,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "0.13.0",
+  "version": "1.0.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
