@@ -1832,6 +1832,10 @@ test('describeMcpEntry: Chatbox reports missing-file, missing and differs withou
     assert.equal(differs.status, 'differs');
     assert.match(differs.fix, /--force$/);
     assert.equal(readFileSync(filePath, 'utf8').includes('/old'), true);
+
+    // Non-array transport.args must not be coerced to [] and falsely treated as matching.
+    writeFileAt(filePath, JSON.stringify({ settings: { mcp: { servers: [{ id: 'x', name: 'codemode', enabled: true, transport: { type: 'stdio', command, args: null } }] } } }, null, 2) + '\n');
+    assert.equal(describeMcpEntry({ command, args: [], targetId: 'chatbox', homeDir: home }).status, 'differs');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

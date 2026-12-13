@@ -432,9 +432,9 @@ const CHATBOX_MCP_PATH = Object.freeze(['settings', 'mcp', 'servers']);
 
 function sameChatboxTransport(stored, command, args) {
   const transport = isPlainObject(stored) && isPlainObject(stored.transport) ? stored.transport : null;
-  if (!transport || transport.type !== 'stdio') return false;
+  if (!transport || transport.type !== 'stdio' || !Array.isArray(transport.args)) return false;
   return sameJson(
-    { command: transport.command, args: Array.isArray(transport.args) ? transport.args : [] },
+    { command: transport.command, args: transport.args },
     { command, args: [...args] },
   );
 }
@@ -444,8 +444,7 @@ function sameChatboxServer(stored, { name, command, args }) {
 }
 
 // Returns the array, says which part of the path is absent, or refuses a path that is not what it must be.
-function readChatboxServers(root) {
-  const keys = CHATBOX_MCP_PATH;
+function readChatboxServers(root, keys = CHATBOX_MCP_PATH) {
   let node = root;
   for (let i = 0; i < keys.length; i++) {
     if (!Object.hasOwn(node, keys[i])) return { servers: [] };
@@ -460,8 +459,7 @@ function readChatboxServers(root) {
 }
 
 // Copies the document, creating only the containers the path needs and leaving every other key alone.
-function withChatboxServers(root, servers) {
-  const keys = CHATBOX_MCP_PATH;
+function withChatboxServers(root, servers, keys = CHATBOX_MCP_PATH) {
   const next = { ...root };
   let node = next;
   for (let i = 0; i < keys.length - 1; i++) {
@@ -799,7 +797,8 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
     }
     if (!isPlainObject(root)) return refuse('unparseable', `refusing to modify ${filePath}: the document root is not a JSON object`);
   }
-  const read = readChatboxServers(root);
+  const arrayPath = spec.arrayContainer ?? CHATBOX_MCP_PATH;
+  const read = readChatboxServers(root, arrayPath);
   if (read.error) return refuse('unparseable', `refusing to modify ${filePath}: ${read.error}`);
 
   const servers = read.servers;
@@ -825,7 +824,7 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
   }
 
   const nextServers = index === -1 ? [...servers, entry] : servers.map((s, i) => (i === index ? entry : s));
-  const nextRoot = withChatboxServers(root, nextServers);
+  const nextRoot = withChatboxServers(root, nextServers, arrayPath);
   const eol = text !== null && text.includes('\r\n') ? '\r\n' : '\n';
   let serialized = JSON.stringify(nextRoot, null, text === null ? '  ' : detectIndent(text));
   if (eol === '\r\n') serialized = serialized.replace(/\n/g, '\r\n');
@@ -834,7 +833,7 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
   // Verify before writing: the output parses back to the intended object, and removing our own element
   // from both sides leaves two identical documents (our containers are created on both sides, so an
   // absent `settings.mcp.servers` and an empty one compare equal).
-  const verifyFailed = (why) => ({ ok: false, status: 'verify-failed', ...base, message: `refusing to write ${filePath}: ${why}` });
+  const verifyFailed = (why) => ({ ok: false, status: 'verify-failed', written: false, ...base, message: `refusing to write ${filePath}: ${why}` });
   let verify;
   try {
     verify = JSON.parse(serialized);
@@ -843,10 +842,10 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
   }
   if (!sameJson(verify, nextRoot)) return verifyFailed('the serialized config is not the object it should be');
   const newIndex = index === -1 ? servers.length : index;
-  const beforeDoc = withChatboxServers(root, servers.filter((_, i) => i !== index));
-  const verified = readChatboxServers(verify);
+  const beforeDoc = withChatboxServers(root, servers.filter((_, i) => i !== index), arrayPath);
+  const verified = readChatboxServers(verify, arrayPath);
   if (verified.error) return verifyFailed('the serialized config lost its server array');
-  const afterDoc = withChatboxServers(verify, verified.servers.filter((_, i) => i !== newIndex));
+  const afterDoc = withChatboxServers(verify, verified.servers.filter((_, i) => i !== newIndex), arrayPath);
   if (!sameJson(beforeDoc, afterDoc)) return verifyFailed('the edit would change another part of the configuration');
 
   const status = index !== -1 ? 'updated' : (text === null ? 'created' : 'added');
@@ -1249,7 +1248,7 @@ function describeChatboxEntry({ spec, filePath, text, serverName, command, args,
     return { ...base, ...warn(command), status: 'unparseable' };
   }
   if (!isPlainObject(root)) return { ...base, ...warn(command), status: 'unparseable' };
-  const read = readChatboxServers(root);
+  const read = readChatboxServers(root, spec.arrayContainer ?? CHATBOX_MCP_PATH);
   if (read.error) return { ...base, ...warn(command), status: 'unparseable' };
   const existing = read.servers.find((s) => isPlainObject(s) && s.name === serverName);
   if (existing === undefined) {

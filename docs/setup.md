@@ -188,7 +188,7 @@ own indentation and line endings. Chatbox's main process creates the transport w
 and **no shell**, so on Windows the npm `.cmd` shim cannot start: use `--setup --agents chatbox
 --direct-node`, which writes `node.exe` plus the absolute path to `src/run.mjs`.
 
-#### The command on Windows
+### The command on Windows
 
 `--setup` writes the command it was given, and on Windows a name like `mcp-code-mode` usually resolves to
 `mcp-code-mode.cmd`: npm installs a batch file, next to a POSIX shell script with no extension. A batch file
