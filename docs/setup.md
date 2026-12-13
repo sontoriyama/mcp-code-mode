@@ -47,7 +47,7 @@ VS Code writes the transport inside every stdio entry it creates, so there the e
 | `kilo-code` | Kilo Code (extension and CLI) | `~/.config/kilo/kilo.jsonc`, or the `kilo.json` you already have (`mcp`) | JSON, `unsupported` if it holds comments |
 | `zed` | Zed | `%APPDATA%\Zed\settings.json`, or `~/.config/zed/settings.json` (macOS and Linux), key `context_servers` | JSON, `unsupported` if it holds comments |
 | `kiro` | Kiro | `~/.kiro/settings/mcp.json` (`mcpServers`; a project `.kiro/settings/mcp.json` overrides it) | JSON |
-| `jan` | Jan | `%APPDATA%\Jan\data\mcp_config.json`, or `~/Library/Application Support/Jan/data/mcp_config.json` (macOS) / `~/.local/share/Jan/data/mcp_config.json` (Linux) (`mcpServers`; `$JAN_DATA_FOLDER`, and `$XDG_DATA_HOME` on Linux, move the folder) | JSON |
+| `jan` | Jan | `%APPDATA%\Jan\data\mcp_config.json`, or `~/Library/Application Support/Jan/data/mcp_config.json` (macOS) / `~/.local/share/Jan/data/mcp_config.json` (Linux) (`mcpServers`; `$JAN_DATA_FOLDER` names the folder itself, the `data_folder` Jan records in its own `settings.json` moves it, and `$XDG_DATA_HOME` moves the base on Linux) | JSON |
 | `lm-studio` | LM Studio | `~/.lmstudio/mcp.json`, or the home `~/.lmstudio-home-pointer` names (`mcpServers`) | JSON |
 | `cherry-studio` | Cherry Studio | its own database, `Data/cherrystudio.sqlite` | reported `unsupported` |
 | `opencode` | opencode | `~/.config/opencode/opencode.jsonc` | reported `unsupported` |
@@ -137,10 +137,14 @@ Jan reads one `mcp_config.json` inside its data folder — `%APPDATA%\Jan\data` 
 `http` and `sse`, so no transport field is written. `active: false` is what disables a server at boot, and
 an entry without the field runs, so nothing is written to enable it. The file is plain JSON: when it is
 absent `--setup` creates `{"mcpServers": {…}}`, and when it exists the sibling `mcpSettings` object and
-every server already in it survive untouched. `$JAN_DATA_FOLDER` names the data folder itself on every
-platform and `$XDG_DATA_HOME` moves the base it is derived from on Linux; Settings > General > Jan Data
-Folder can move the folder where no variable is visible, so an installation configured that way reports
-its file as missing instead of having one written somewhere Jan would not read.
+every server already in it survive untouched. The data folder is resolved in the order Jan resolves it —
+`$JAN_DATA_FOLDER` when it is set, then the `data_folder` field of `settings.json` beside the default data
+folder (the file Settings › General › Jan Data Folder rewrites, and the one no environment variable can
+see), then `dirs::data_dir()/Jan/data`; `$XDG_DATA_HOME` moves the base that default is derived from on
+Linux. A recorded folder wins over the default exactly as it does in the app, which is what keeps the entry
+out of a folder Jan never opens: a machine whose data folder had been moved used to be written in
+`%APPDATA%\Jan\data` and reported `ok` there. A `settings.json` that is missing, unparsable, empty, or whose
+`data_folder` is not an absolute path records nothing, and the default answers instead.
 
 ```json
 { "mcpServers": { "codemode": { "command": "mcp-code-mode", "args": ["--serve-mcp"] } } }

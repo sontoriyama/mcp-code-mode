@@ -1196,6 +1196,97 @@ test('setup: JAN_DATA_FOLDER and XDG_DATA_HOME decide the Jan path, and an injec
   }
 });
 
+// Jan's Settings > General > Jan Data Folder does not move an environment variable: it writes `data_folder`
+// into `settings.json`, beside the default data folder, and `resolve_jan_data_folder()` reads that field
+// between `$JAN_DATA_FOLDER` and `dirs::data_dir()/Jan/data`. A user who relocated the folder therefore has
+// a Jan that reads a file the default path never sees, while the default path being complete and correct
+// used to make `--doctor` call the target `ok`.
+const JAN_SETTINGS_TAIL = {
+  win32: ['AppData', 'Roaming', 'Jan', 'settings.json'],
+  darwin: ['Library', 'Application Support', 'Jan', 'settings.json'],
+  linux: ['.local', 'share', 'Jan', 'settings.json'],
+};
+
+test('setup: the data folder Jan recorded in its own settings.json decides where its entry goes', () => {
+  const home = makeHome();
+  const relocated = join(home, 'relocated-data');
+  try {
+    writeHomeFile(home, JAN_SETTINGS_TAIL.win32, JSON.stringify({ data_folder: relocated }));
+    assert.equal(
+      targetPath(janSpec, home, 'win32'),
+      join(relocated, 'mcp_config.json'),
+      'Jan reads <data_folder>/mcp_config.json, and data_folder is the folder its own settings name',
+    );
+    assert.equal(
+      targetPath(janSpec, home, 'darwin'),
+      join(home, ...JAN_DATA_TAIL.darwin),
+      'each platform reads its own settings file: this one was only written for Windows',
+    );
+    writeHomeFile(home, JAN_SETTINGS_TAIL.darwin, JSON.stringify({ data_folder: relocated }));
+    assert.equal(targetPath(janSpec, home, 'darwin'), join(relocated, 'mcp_config.json'));
+    writeHomeFile(home, JAN_SETTINGS_TAIL.linux, JSON.stringify({ data_folder: relocated }));
+    assert.equal(targetPath(janSpec, home, 'linux'), join(relocated, 'mcp_config.json'));
+    // Windows editors save UTF-8 with a byte-order mark, which is not part of the JSON and would otherwise
+    // hide the recorded folder and drop the entry back into the default one.
+    writeHomeFile(home, JAN_SETTINGS_TAIL.win32, '\uFEFF' + JSON.stringify({ data_folder: join(home, 'bom-data') }));
+    assert.equal(targetPath(janSpec, home, 'win32'), join(home, 'bom-data', 'mcp_config.json'), 'a BOM is not part of the JSON');
+    writeHomeFile(home, JAN_SETTINGS_TAIL.win32, JSON.stringify({ data_folder: relocated }));
+
+    // --setup writes and --doctor reads, so both must resolve the same file.
+    const out = setupMcpEntries({ command, agents: ['jan'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'created');
+    assert.equal(out.results[0].path, join(relocated, 'mcp_config.json'));
+    assert.equal(
+      existsSync(join(home, ...JAN_DATA_TAIL[process.platform])),
+      false,
+      'nothing may be written into the default folder Jan does not read',
+    );
+    assert.equal(describeMcpEntry({ command, targetId: 'jan', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a settings.json that records nothing usable leaves Jan in its default data folder', () => {
+  const home = makeHome();
+  const fallback = join(home, ...JAN_DATA_TAIL[process.platform]);
+  try {
+    const unusable = [
+      '{}',
+      '{ not json',
+      JSON.stringify({ data_folder: '' }),
+      '   ',
+      JSON.stringify({ data_folder: 'relative/folder' }),
+      JSON.stringify({ data_folder: 42 }),
+    ];
+    for (const settings of unusable) {
+      writeHomeFile(home, JAN_SETTINGS_TAIL[process.platform], settings);
+      assert.equal(targetPath(janSpec, home), fallback, `"${settings}" must not move the path`);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: $JAN_DATA_FOLDER still wins over the data folder Jan recorded', () => {
+  const home = makeHome();
+  const moved = join(home, 'env-wins');
+  const previousJan = process.env.JAN_DATA_FOLDER;
+  try {
+    process.env.JAN_DATA_FOLDER = moved;
+    // Jan checks the variable before it opens settings.json, so the answer cannot depend on what the
+    // record holds on the machine running this test.
+    assert.equal(targetPath(janSpec, homedir(), process.platform), join(moved, 'mcp_config.json'));
+    assert.equal(targetPath(janSpec, homedir(), 'win32'), join(moved, 'mcp_config.json'));
+    assert.equal(targetPath(janSpec, homedir(), 'linux'), join(moved, 'mcp_config.json'));
+  } finally {
+    if (previousJan === undefined) delete process.env.JAN_DATA_FOLDER;
+    else process.env.JAN_DATA_FOLDER = previousJan;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('setup: LM Studio follows ~/.lmstudio-home-pointer, and ~/.lmstudio when there is no pointer', () => {
   const home = makeHome();
   const moved = join(home, '.cache', 'lm-studio');

@@ -100,6 +100,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`--setup` resolves Jan's data folder the way Jan does, so the entry lands in the file Jan opens.** Jan
+  checks `$JAN_DATA_FOLDER`, then the `data_folder` field of its own `settings.json` — the file Settings ›
+  General › Jan Data Folder rewrites — and only then falls back to `dirs::data_dir()/Jan/data`; that order is
+  `resolve_jan_data_folder()` reading `resolve_config_file_path()`, with `settings.json` as
+  `CONFIGURATION_FILE_NAME`, in `src-tauri/src/core/app/commands.rs` and `core/app/constants.rs` of Jan
+  v0.8.8. The target knew the first and the last and nothing of the middle one, so an installation whose
+  data folder had been moved got the entry written into `%APPDATA%\Jan\data\mcp_config.json` — a file the
+  app never reads — while `--doctor` reported that target `ok`, because the default file was there and
+  complete. A recorded folder that is missing, unparsable, empty or not an absolute path records nothing
+  and leaves the default in charge, and a UTF-8 byte-order mark does not hide the JSON. Measured on Jan
+  0.8.8 for Windows with the folders this machine records: before the fix the app logged five servers
+  started and never mentioned `codemode`; after it, `Starting MCP server codemode`.
+
 - **The Roo Code and Cline setup tests no longer hardcode `AppData/Roaming`.** They resolve the config
   path through `targetPath()`, so the file each test writes is the file the implementation would write
   on that platform, instead of one test writing a Windows-shaped path and asserting about it elsewhere.

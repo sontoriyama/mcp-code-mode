@@ -103,27 +103,46 @@ const COPILOT_USER = Object.freeze({
 
 // Jan (janhq/jan) reads its MCP servers from `mcp_config.json` inside its data folder: `%APPDATA%\Jan\data`
 // on Windows, `~/Library/Application Support/Jan/data` on macOS and `~/.local/share/Jan/data` on Linux,
-// where `XDG_DATA_HOME` moves the base. `JAN_DATA_FOLDER` overrides the folder itself on every platform
-// (`resolve_jan_data_folder()` in `src-tauri/src/core/app/commands.rs`), and Settings > General > Jan Data
-// Folder moves it for the user, which no environment variable can see: the file's own presence is the only
-// witness, so a relocated folder that already holds a config is reported as a missing file instead of
-// written blind into a place the app does not read.
+// where `XDG_DATA_HOME` moves the base.
+//
+// Jan resolves that folder itself, in this order (`resolve_jan_data_folder()` and `resolve_config_file_path()`
+// in `src-tauri/src/core/app/commands.rs`, constants in `core/app/constants.rs`):
+//   1. `$JAN_DATA_FOLDER` when it is set and not empty — the folder itself, every platform;
+//   2. `data_folder` inside `settings.json`, the app configuration file that sits beside the default data
+//      folder (`%APPDATA%\Jan\settings.json` on Windows) and that Settings > General > Jan Data Folder
+//      rewrites. No environment variable can see it;
+//   3. `dirs::data_dir()/<APP_NAME>/data`, the default below.
+// The three `bases` are that order, so a relocated install is written where its Jan actually reads, and the
+// default is only the answer when the app recorded nothing.
+const JAN_SETTINGS = {
+  win32: { env: 'APPDATA', under: ['Jan', 'settings.json'], fallback: ['AppData', 'Roaming', 'Jan', 'settings.json'] },
+  darwin: { under: ['Library', 'Application Support', 'Jan', 'settings.json'] },
+  linux: { env: 'XDG_DATA_HOME', under: ['Jan', 'settings.json'], fallback: ['.local', 'share', 'Jan', 'settings.json'] },
+};
 const JAN_DATA = {
   win32: {
     bases: [
       { env: 'JAN_DATA_FOLDER', under: ['mcp_config.json'] },
+      { record: { layout: JAN_SETTINGS.win32, key: 'data_folder' }, under: ['mcp_config.json'] },
       // `%APPDATA%` moves with a roaming profile or a OneDrive redirect, and the data folder moves with it.
       { env: 'APPDATA', under: ['Jan', 'data', 'mcp_config.json'] },
     ],
     fallback: ['AppData', 'Roaming', 'Jan', 'data', 'mcp_config.json'],
   },
-  darwin: { bases: [{ env: 'JAN_DATA_FOLDER', under: ['mcp_config.json'] }], fallback: ['Library', 'Application Support', 'Jan', 'data', 'mcp_config.json'] },
+  darwin: {
+    bases: [
+      { env: 'JAN_DATA_FOLDER', under: ['mcp_config.json'] },
+      { record: { layout: JAN_SETTINGS.darwin, key: 'data_folder' }, under: ['mcp_config.json'] },
+    ],
+    fallback: ['Library', 'Application Support', 'Jan', 'data', 'mcp_config.json'],
+  },
   // Linux has two: the data folder itself, and the data directory base it is derived from. They are not
   // interchangeable — `$XDG_DATA_HOME/Jan/data` is where `dirs::data_dir()` puts it — so the order here is
   // the order Jan itself resolves them in.
   linux: {
     bases: [
       { env: 'JAN_DATA_FOLDER', under: ['mcp_config.json'] },
+      { record: { layout: JAN_SETTINGS.linux, key: 'data_folder' }, under: ['mcp_config.json'] },
       { env: 'XDG_DATA_HOME', under: ['Jan', 'data', 'mcp_config.json'] },
     ],
     fallback: ['.local', 'share', 'Jan', 'data', 'mcp_config.json'],
@@ -704,6 +723,29 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
   return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
 }
 
+// The folder a program recorded in a settings file of its own, rather than in an environment variable: a
+// `record` base names the layout of that file and the field holding the folder. Only an absolute path is
+// followed — a relative one would resolve against the working directory — and a missing, unreadable or
+// unparsable file, or a field that is empty or not a string, records nothing.
+function recordedFolder(record, homeDir) {
+  let text;
+  try {
+    text = readText(resolveLayout(record.layout, homeDir));
+  } catch {
+    return null;
+  }
+  if (text === null) return null;
+  let parsed;
+  try {
+    // A byte-order mark is not part of the JSON and would hide the whole file from JSON.parse.
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch {
+    return null;
+  }
+  const dir = typeof parsed?.[record.key] === 'string' ? parsed[record.key].trim() : '';
+  return dir && isAbsolute(dir) ? dir : null;
+}
+
 // A layout is either a plain segment list or `{ env, under, fallback }`: `env` names the variable that
 // holds the real base (Windows APPDATA), `fallback` is the path used when it is unset or when the caller
 // injected its own home directory.
@@ -711,14 +753,21 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
 // `$JAN_DATA_FOLDER` as given, while `$XDG_DATA_HOME` gets `Jan/data` appended, so a single `under` shared
 // by both would be wrong for one of them. Those targets list the candidates in `bases`, in the order the
 // program itself resolves them; every other target keeps the single `{ env, under }` shape.
+// A base may also be a `record` (see `recordedFolder`), which reads the folder from the program's own
+// settings file. Environment variables are only consulted for the real home directory, so an injected home
+// can never escape itself, but a recorded folder is read from inside that home and stays testable.
 function resolveLayout(layout, homeDir) {
   const under = layout.under ?? layout;
-  if (homeDir === homedir()) {
-    const bases = layout.bases ?? (layout.env ? [{ env: layout.env, under }] : []);
-    for (const base of bases) {
-      const value = process.env[base.env];
-      if (value) return join(value, ...base.under);
+  const bases = layout.bases ?? (layout.env ? [{ env: layout.env, under }] : []);
+  for (const base of bases) {
+    if (base.record) {
+      const dir = recordedFolder(base.record, homeDir);
+      if (dir) return join(dir, ...base.under);
+      continue;
     }
+    if (homeDir !== homedir()) continue;
+    const value = process.env[base.env];
+    if (value) return join(value, ...base.under);
   }
   return join(homeDir, ...(layout.fallback ?? under));
 }
