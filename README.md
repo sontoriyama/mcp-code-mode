@@ -162,11 +162,57 @@ curl -s http://127.0.0.1:8787/mcp -H 'Content-Type: application/json' -H 'Accept
 
 `node scripts/build-binary.mjs` (needs [Bun](https://bun.sh)) produces `dist/mcp-code-mode[.exe]`, which runs without Node. `--version`, `-e`, `--serve-mcp`, `--serve-mcp --http` and `--doctor` work as in the npm package; `--print-skill` / `--install-skill` require the npm package and say so. Upstream CLIs (`gh`, `engram`, `moli`, `obscura`) are still looked up in PATH.
 
+### What It Is Good At
+
+Only claims this repository can reproduce:
+
+- **The savings are measured, not asserted.** Every number in [Measured Savings](#measured-savings-npm-run-bench) comes
+  from `npm run bench` and is archived under `bench/results/`, and the table keeps the row where calling a tool
+  directly wins. If a row stops reproducing, it is a bug in the README.
+- **Nothing to install but Node.** Zero dependencies, no build step, one process, `node src/run.mjs` and it runs.
+  The same code runs on Bun and ships as a single binary (`scripts/build-binary.mjs`).
+- **The output is inspectable and re-filterable.** Results are plain JSON; a payload too big for the context goes to a
+  `0600` spill file that `spill.read()` and `spill.grep()` page through without re-running a single tool call.
+- **`--setup` is atomic and reversible.** It backs the file up, writes the same bytes twice as a no-op, refuses a
+  config it cannot parse, and never removes an entry it did not write (see [`docs/setup.md`](./docs/setup.md)).
+- **It works offline and quietly.** No telemetry, no network beyond the MCP servers and CLIs you configure.
+- **The behaviour is pinned by tests.** The suite runs on Windows, macOS and Linux runners under Node 20, 22 and 24,
+  plus Bun, on every push and PR.
+
 ### Explicit Limitations & Security Model
+
+Where this project is weak, unverified, or deliberately out of scope — the same list we would want handed to us:
 
 - **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation and `--allow-tools` prevent accidental flag injection and unapproved tool calls, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
 - **MCP transports & scope:** Supports **local stdio** and **remote Streamable HTTP + legacy HTTP/SSE** MCP servers (`url`, `serverUrl` for Antigravity, or `httpUrl` for Gemini CLI; optional `headers`, `transport: "auto" | "http" | "sse"`, or `--mcp "alias=https://..."`) for `tools/list`, `tools/call`, `ping`, and `notifications/cancelled`. Entries missing both `command` and a URL are skipped with a stderr warning instead of aborting the rest of the config. No MCP `resources`/`prompts`, and no built-in interactive OAuth flow (pass static/bearer tokens via `headers`).
 - **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you install [`SKILL.md`](./SKILL.md) into its skills folder (run `mcp-code-mode --install-skill <all|commandcode|antigravity|pig>` or `mcp-code-mode --print-skill`) or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries). Skills are versioned via `skill_version` frontmatter: same-version content edits report `status: "drift"` with a `fix` hint in `--doctor` without failing `--skills error` (use `--skills strict` for byte-for-byte CI enforcement).
+- **Windows: a `bin` without an extension is a batch wrapper.** npm installs `mcp-code-mode` on Windows as
+  `mcp-code-mode.cmd` plus an extensionless POSIX script, and a batch file is not an executable image. Measured on
+  Jan 0.8.8: `command: "mcp-code-mode"` logs `Failed to run command codemode: program not found`, the absolute
+  `.cmd` fails the same way, and `cmd /c mcp-code-mode` quits immediately after starting. What does work there is
+  `node.exe` with an absolute path to `src/run.mjs`, or `npx -y @sontoriyama/mcp-code-mode`. `--setup` and
+  `--doctor` report this as `commandWarning` and write the entry exactly as asked: which form a given agent accepts
+  is that agent's business, not ours to guess.
+- **17 config targets, and the list is closed for now.** Families A–D are written by `--setup`; family E (Open
+  WebUI, AnythingLLM, LibreChat, OpenHands) and family F (ChatGPT, Claude desktop app, Copilot app, Postman,
+  JetBrains) are configured by hand, because we could not prove a writable local MCP file for them. An id outside
+  that table is rejected as unknown rather than guessed at, and the two in-table targets with no file we can safely
+  write (Cherry Studio, opencode) report `unsupported` — see
+  [`docs/setup.md`](./docs/setup.md#targets-this-does-not-write).
+- **Some of it is design intent, not measurement.** The [Harness Fit](#harness-fit) table is what we believe each
+  host needs, read from its documentation; only `pi` was probed directly, and it came back negative. Unverified
+  today: Zed reading its `settings.json` on macOS (no Mac here — CI runs the suite, not the app), and Cherry
+  Studio, where the SQLite store never appeared after a boot, so its `unsupported` verdict is a statement about the
+  config we could not find, not about the app's behaviour.
+- **Token counts are estimates.** The bench divides characters by 4 and reports `avoidedChars` as a lower bound on
+  payload never sent. Real tokenizer counts differ; treat the ratios as like-for-like between two shapes, not as a
+  promise about your model's bill.
+- **One process, one event loop.** Batching is synchronous orchestration: a slow upstream serialises the batch until
+  it answers or the host cancels the request. There are no worker threads and no wall-clock budget of our own.
+- **The HTTP server has no authentication** (`--serve-mcp --http`): bind it to loopback, or put a reverse proxy with
+  auth in front of it before it faces anything else.
+- **`--setup` proves nothing about the host.** It writes a file; whether that host boots the server is answered by
+  that host's own log, not by our exit code. On Jan the log line is `Starting MCP server codemode`.
 
 ---
 

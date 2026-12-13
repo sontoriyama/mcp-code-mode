@@ -272,6 +272,29 @@ The command prints one JSON report and exits `0` when every selected agent ended
 Statuses: `created`, `added`, `updated`, `up-to-date`, `conflict`, `unparseable`, `unsupported`,
 `unreadable`, `verify-failed`, `error`.
 
+## Targets this does not write
+
+The table above is the whole list: `--setup --agents <name>` rejects any id that is not in it. Two families
+are missing from it on purpose, and nothing here guesses on their behalf.
+
+**Family E — servers and self-hosted UIs: Open WebUI, AnythingLLM, LibreChat, OpenHands.** Their MCP
+configuration lives in their own database or admin UI, not in a JSON file this command could edit and then
+verify byte-for-byte. Point them at the server yourself: `mcp-code-mode --serve-mcp` for a stdio-capable
+host, or `mcp-code-mode --serve-mcp --http` plus the URL it prints for a host that only speaks HTTP.
+AnythingLLM 1.11.1 is installed on the machine this was written on and has not been measured yet, so treat
+that row as untested rather than unsupported.
+
+**Family F — apps with no writable local config we could prove: ChatGPT, the Claude desktop app, the Copilot
+app, Postman, JetBrains.** These are configured in the app's own settings, and for ChatGPT the MCP server must
+be reachable over the network, which means `--serve-mcp --http` behind a tunnel or a reverse proxy you control.
+One of them is closer than the rest: the Claude desktop app does keep a
+`claude_desktop_config.json` ([`docs/recipes.md`](./recipes.md#2-claude-desktop-claude_desktop_configjson)
+has the paths), and `--setup` does not write it yet — the recipe is manual.
+
+If you are unsure what a host received, do not trust our exit code: run `mcp-code-mode --doctor` to see the
+command the entry names, then read that host's own log. On Jan the confirming line is
+`Starting MCP server codemode`; a host that fails to spawn logs the reason itself.
+
 ## Checking without changing anything
 
 `mcp-code-mode --doctor` reports `mcpEntries`, one entry per known agent with `status`
