@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`--setup` and `--doctor` support the `chatbox` target.** Chatbox 1.25.0 (MCP since 1.14) keeps every setting
+  in one `config.json` under its Electron userData directory, and its MCP servers in `settings.mcp.servers` — an
+  **array**, not a server map — where each element is `{id, name, enabled, transport}` and a stdio transport is
+  `{type: "stdio", command, args, env?}`. `--setup` finds its own element by `name`, preserves the app's `id`, leaves
+  `enabled` as the user set it (a switched-off server stays off rather than becoming a conflict), keeps every other
+  server, `enabledBuiltinServers` and unrelated key untouched, and applies the usual atomic write, backup,
+  idempotency, `--force`, symlink and verification guarantees to the array. Paths:
+  `%APPDATA%\xyz.chatboxapp.app\config.json` on Windows,
+  `~/Library/Application Support/xyz.chatboxapp.app/config.json` on macOS, and
+  `$XDG_CONFIG_HOME/xyz.chatboxapp.app/config.json` or `~/.config/xyz.chatboxapp.app/config.json` on Linux. Chatbox
+  creates the transport with `spawn(command, args)` and no shell, so on Windows the npm `.cmd` shim cannot start;
+  use `--setup --agents chatbox --direct-node` there. Verified against `chatboxai/chatbox`
+  (`src/renderer/packages/mcp/{types,controller}.ts`, `src/renderer/components/settings/mcp/utils.ts`) and a live
+  `config.json` written by Chatbox 1.25.0 on Windows.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added

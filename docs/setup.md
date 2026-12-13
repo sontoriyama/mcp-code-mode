@@ -52,6 +52,7 @@ VS Code writes the transport inside every stdio entry it creates, so there the e
 | `jan` | Jan | `%APPDATA%\Jan\data\mcp_config.json`, or `~/Library/Application Support/Jan/data/mcp_config.json` (macOS) / `~/.local/share/Jan/data/mcp_config.json` (Linux) (`mcpServers`; `$JAN_DATA_FOLDER` names the folder itself, the `data_folder` Jan records in its own `settings.json` moves it, and `$XDG_DATA_HOME` moves the base on Linux) | JSON |
 | `lm-studio` | LM Studio | `~/.lmstudio/mcp.json`, or the home `~/.lmstudio-home-pointer` names (`mcpServers`) | JSON |
 | `anythingllm` | AnythingLLM Desktop | `%APPDATA%\anythingllm-desktop\storage\plugins\anythingllm_mcp_servers.json`, or `~/Library/Application Support/anythingllm-desktop/storage/plugins/anythingllm_mcp_servers.json` (macOS) / `~/.config/anythingllm-desktop/storage/plugins/anythingllm_mcp_servers.json` (Linux; `$XDG_CONFIG_HOME` overrides `~/.config`) (`mcpServers`) | JSON |
+| `chatbox` | Chatbox | `%APPDATA%\xyz.chatboxapp.app\config.json`, or `~/Library/Application Support/xyz.chatboxapp.app/config.json` (macOS) / `~/.config/xyz.chatboxapp.app/config.json` (Linux; `$XDG_CONFIG_HOME` overrides `~/.config`), under `settings.mcp.servers` (an array, not a server map) | JSON |
 | `cherry-studio` | Cherry Studio | its own database, `Data/cherrystudio.sqlite` | reported `unsupported` |
 | `opencode` | opencode | `~/.config/opencode/opencode.jsonc` | reported `unsupported` |
 
@@ -166,6 +167,26 @@ Cherry Studio has no configuration file for its MCP servers: v2 stores them in t
 `Data/cherrystudio.sqlite` in its user data directory, and v1 kept them in its renderer store, so there is
 no JSON object to merge an entry into. `--setup` reports the target as `unsupported` — never as a failure
 of the run — and writes nothing; add the server in Cherry Studio itself, or use its Import from JSON.
+
+### Chatbox
+
+Chatbox (chatboxai/chatbox) keeps every setting in one `config.json` under its Electron userData
+directory, and since 1.14 its MCP servers live in `settings.mcp.servers` — an **array**, not a server map.
+Each element carries the app's own `id`, a `name`, an `enabled` switch and a nested transport:
+
+```json
+{ "settings": { "mcp": { "servers": [
+  { "id": "…", "name": "codemode", "enabled": true,
+    "transport": { "type": "stdio", "command": "mcp-code-mode", "args": ["--serve-mcp"] } }
+] } } }
+```
+
+`--setup` finds our element by `name`, preserves its `id`, and leaves `enabled` as the user set it: a
+server switched off in Chatbox stays off, because that is the user's decision, not a conflict. Every other
+server, `enabledBuiltinServers` and every unrelated key survive untouched, and the write keeps the file's
+own indentation and line endings. Chatbox's main process creates the transport with `spawn(command, args)`
+and **no shell**, so on Windows the npm `.cmd` shim cannot start: use `--setup --agents chatbox
+--direct-node`, which writes `node.exe` plus the absolute path to `src/run.mjs`.
 
 #### The command on Windows
 
