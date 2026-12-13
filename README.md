@@ -4,7 +4,7 @@
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Bun compatible](https://img.shields.io/badge/bun-compatible-fbf0df)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~100 kB tarball](https://img.shields.io/badge/tarball-~100_kB-informational)
+![Size: ~180 kB tarball](https://img.shields.io/badge/tarball-~180_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **5 MCP servers inject ~5,600+ tool-schema tokens into every turn. `mcp-code-mode` collapses them into 3 static tools (~680 tokens with `--catalog-limit 0`, -88%; ~2,080 tokens at default budget, -63%) and batches multi-step MCP/CLI calls into 1 turn.**
