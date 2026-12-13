@@ -9,13 +9,18 @@ import {
   buildServerEntry,
   commandCandidates,
   commandResolves,
+  DEFAULT_RUN_SCRIPT,
   describeMcpEntry,
   detectedTargets,
+  resolveDirectNodeEntry,
   scriptWrapperCommand,
   setupMcpEntries,
+  SetupUsageError,
   targetPath,
   KNOWN_MCP_TARGETS,
 } from '../src/setup.mjs';
+import { runDoctor } from '../src/doctor.mjs';
+import { parseCliArgs } from '../src/run.mjs';
 
 function makeHome() {
   return mkdtempSync(join(tmpdir(), 'codemode-setup-'));
@@ -1499,6 +1504,154 @@ test('setup: a Jan data folder, an LM Studio home or a Cherry Studio install is 
       out.results.map((r) => `${r.target}:${r.status}`),
       ['jan:created', 'lm-studio:created', 'cherry-studio:unsupported'],
     );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+const claudeDesktopSpec = KNOWN_MCP_TARGETS.find((t) => t.id === 'claude-desktop');
+const CLAUDE_DESKTOP_TAIL = {
+  win32: ['AppData', 'Roaming', 'Claude', 'claude_desktop_config.json'],
+  darwin: ['Library', 'Application Support', 'Claude', 'claude_desktop_config.json'],
+  linux: ['.config', 'Claude', 'claude_desktop_config.json'],
+};
+
+test('setup: claude-desktop resolves platform paths, detects install dir, and writes flat mcpServers', () => {
+  const home = makeHome();
+  try {
+    assert.ok(claudeDesktopSpec, 'claude-desktop must be registered in KNOWN_MCP_TARGETS');
+    assert.equal(targetPath(claudeDesktopSpec, home, 'win32'), join(home, ...CLAUDE_DESKTOP_TAIL.win32));
+    assert.equal(targetPath(claudeDesktopSpec, home, 'darwin'), join(home, ...CLAUDE_DESKTOP_TAIL.darwin));
+    assert.equal(targetPath(claudeDesktopSpec, home, 'linux'), join(home, ...CLAUDE_DESKTOP_TAIL.linux));
+
+    const installDir = dirname(targetPath(claudeDesktopSpec, home));
+    mkdirSync(installDir, { recursive: true });
+    assert.deepEqual(detectedTargets(home).map((t) => t.id), ['claude-desktop']);
+
+    const filePath = writeFileAt(
+      targetPath(claudeDesktopSpec, home),
+      JSON.stringify({ preferences: { theme: 'dark' }, mcpServers: { existing: { command: 'other', args: [] } } }, null, 2) + '\n',
+    );
+    const out = setupMcpEntries({ command, agents: ['claude-desktop'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].path, filePath);
+
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.mcpServers.codemode, { command, args: ['--serve-mcp'] });
+    assert.equal(parsed.mcpServers.codemode.type, undefined);
+    assert.deepEqual(parsed.mcpServers.existing, { command: 'other', args: [] });
+    assert.deepEqual(parsed.preferences, { theme: 'dark' });
+
+    assert.equal(setupMcpEntries({ command, agents: ['claude-desktop'], homeDir: home }).results[0].status, 'up-to-date');
+    assert.equal(describeMcpEntry({ command, targetId: 'claude-desktop', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: --direct-node writes node executable + absolute run.mjs across target shapes without commandWarning', () => {
+  const home = makeHome();
+  try {
+    const out = setupMcpEntries({
+      agents: ['jan', 'kilo-code', 'cline', 'codex'],
+      homeDir: home,
+      directNode: true,
+    });
+    assert.equal(out.ok, true);
+    assert.equal(out.directNode, true);
+    assert.equal(out.commandWarning, undefined, 'node executable image must not emit a batch-wrapper warning');
+    assert.equal(out.entry.command, process.execPath);
+    assert.deepEqual(out.entry.args, [DEFAULT_RUN_SCRIPT, '--serve-mcp']);
+
+    const janParsed = JSON.parse(readFileSync(out.results[0].path, 'utf8'));
+    assert.deepEqual(janParsed.mcpServers.codemode, { command: process.execPath, args: [DEFAULT_RUN_SCRIPT, '--serve-mcp'] });
+
+    const kiloParsed = JSON.parse(readFileSync(out.results[1].path, 'utf8'));
+    assert.deepEqual(kiloParsed.mcp.codemode, { type: 'local', command: [process.execPath, DEFAULT_RUN_SCRIPT, '--serve-mcp'] });
+
+    const clineParsed = JSON.parse(readFileSync(out.results[2].path, 'utf8'));
+    assert.deepEqual(clineParsed.mcpServers.codemode, {
+      transport: { type: 'stdio', command: process.execPath, args: [DEFAULT_RUN_SCRIPT, '--serve-mcp'] },
+    });
+
+    const codexText = readFileSync(out.results[3].path, 'utf8');
+    assert.ok(codexText.includes(`command = ${tq(process.execPath)}`));
+    assert.ok(codexText.includes(tq(DEFAULT_RUN_SCRIPT)));
+
+    // Idempotent on second run
+    const second = setupMcpEntries({ agents: ['jan', 'codex'], homeDir: home, directNode: true });
+    assert.deepEqual(second.results.map((r) => r.status), ['up-to-date', 'up-to-date']);
+
+    // --doctor recognizes direct-node entries as ok (never differs, never commandWarning)
+    const janDoc = describeMcpEntry({ targetId: 'jan', homeDir: home });
+    assert.equal(janDoc.status, 'ok');
+    assert.equal(janDoc.mode, 'direct-node');
+    assert.equal(janDoc.commandWarning, undefined);
+    const codexDoc = describeMcpEntry({ targetId: 'codex', homeDir: home });
+    assert.equal(codexDoc.status, 'ok');
+    assert.equal(codexDoc.mode, 'direct-node');
+    assert.equal(codexDoc.commandWarning, undefined);
+
+    // Conflict fix hint preserves --direct-node
+    writeFileAt(out.results[0].path, JSON.stringify({ mcpServers: { codemode: { command: 'other', args: [] } } }, null, 2) + '\n');
+    const conflict = setupMcpEntries({ agents: ['jan'], homeDir: home, directNode: true });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.results[0].status, 'conflict');
+    assert.match(conflict.results[0].fix, /--direct-node --force/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: CLI --direct-node requires --setup and resolveDirectNodeEntry rejects missing script', () => {
+  assert.throws(() => parseCliArgs(['--direct-node']), /--direct-node requires --setup/);
+  const parsed = parseCliArgs(['--setup', '--direct-node', '--agents', 'jan']);
+  assert.equal(parsed.mode, 'setup');
+  assert.equal(parsed.directNode, true);
+  assert.equal(parsed.setupAgents, 'jan');
+
+  assert.throws(
+    () => resolveDirectNodeEntry({ scriptPath: join(tmpdir(), 'definitely-missing-run-mjs-99999.mjs') }),
+    (err) => err instanceof SetupUsageError && /npm package/.test(err.message),
+  );
+});
+
+test('doctor: deduplicates repeated commandWarning strings into top-level mcpWarnings', (t) => {
+  const home = makeHome();
+  try {
+    if (process.platform !== 'win32') {
+      const report = runDoctor({ version: 'test', homeDir: home, skillsPolicy: 'off' });
+      assert.equal(report.mcpWarnings, undefined, 'POSIX has no Windows batch wrappers');
+      return;
+    }
+    const binDir = join(home, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, 'mcp-code-mode.cmd'), '@echo off\r\n');
+    const prevPath = process.env.PATH;
+    const prevPathext = process.env.PATHEXT;
+    try {
+      process.env.PATH = binDir;
+      process.env.PATHEXT = '.EXE;.CMD;.BAT;.COM';
+      const report = runDoctor({ version: 'test', homeDir: home, skillsPolicy: 'off' });
+      assert.ok(report.mcpWarnings && Object.keys(report.mcpWarnings).length === 1, 'identical warnings are hoisted once');
+      assert.match(report.mcpWarnings.w1, /mcp-code-mode\.cmd/i);
+      const warned = report.mcpEntries.filter((e) => e.commandWarningRef);
+      assert.ok(warned.length >= 2, 'multiple writable entries share the single warning ref');
+      for (const entry of warned) {
+        assert.equal(entry.commandWarningRef, 'w1');
+        assert.equal(entry.commandWarning, undefined, 'full warning text is not duplicated per entry');
+      }
+      const unsupported = report.mcpEntries.filter((e) => e.status === 'unsupported');
+      for (const entry of unsupported) {
+        assert.equal(entry.commandWarningRef, undefined);
+      }
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevPathext === undefined) delete process.env.PATHEXT;
+      else process.env.PATHEXT = prevPathext;
+    }
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

@@ -7,7 +7,8 @@
 import { randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, isAbsolute, join } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // A caller mistake (bad --agents) must not be reported as an internal failure, and the reverse.
 export class SetupUsageError extends Error {
@@ -21,6 +22,14 @@ export class SetupUsageError extends Error {
 export const SERVER_NAME = 'codemode';
 export const DEFAULT_COMMAND = 'mcp-code-mode';
 export const DEFAULT_ARGS = Object.freeze(['--serve-mcp']);
+export const DEFAULT_RUN_SCRIPT = resolve(fileURLToPath(new URL('./run.mjs', import.meta.url)));
+
+export function resolveDirectNodeEntry({ args = DEFAULT_ARGS, execPath = process.execPath, scriptPath = DEFAULT_RUN_SCRIPT } = {}) {
+  if (!existsSync(scriptPath)) {
+    throw new SetupUsageError('--direct-node requires the npm package (src/run.mjs not found on disk); a standalone binary is already an executable image');
+  }
+  return { command: execPath, args: [scriptPath, ...args] };
+}
 
 // A target is one agent's config file. Fields:
 //   relPath    home-relative path (POSIX layout; overridden by `paths` where the OS decides)
@@ -173,10 +182,30 @@ function globalStorageLayout(...parts) {
   return layout;
 }
 
+// Claude Desktop keeps its MCP config in `claude_desktop_config.json` under the platform's
+// application-data directory: `%APPDATA%\Claude\claude_desktop_config.json` on Windows,
+// `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, and
+// `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json` (`~/.config/Claude/...`) on Linux.
+const CLAUDE_DESKTOP_USER = {
+  win32: { env: 'APPDATA', under: ['Claude', 'claude_desktop_config.json'], fallback: ['AppData', 'Roaming', 'Claude', 'claude_desktop_config.json'] },
+  darwin: { under: ['Library', 'Application Support', 'Claude', 'claude_desktop_config.json'] },
+  linux: { env: 'XDG_CONFIG_HOME', under: ['Claude', 'claude_desktop_config.json'], fallback: ['.config', 'Claude', 'claude_desktop_config.json'] },
+};
+const CLAUDE_DESKTOP_INSTALL = {
+  win32: { env: 'APPDATA', under: ['Claude'], fallback: ['AppData', 'Roaming', 'Claude'] },
+  darwin: { under: ['Library', 'Application Support', 'Claude'] },
+  linux: { env: 'XDG_CONFIG_HOME', under: ['Claude'], fallback: ['.config', 'Claude'] },
+};
+
 // Ordered by how likely a user has it installed; `detect` is the directory whose presence means
 // "this agent exists on this machine" (`.claude.json` also counts, it is the file itself).
 export const KNOWN_MCP_TARGETS = Object.freeze([
   target('claude', 'Claude Code', ['.claude.json'], 'json', { detect: ['.claude'] }),
+  target('claude-desktop', 'Claude Desktop', ['.config', 'Claude', 'claude_desktop_config.json'], 'json', {
+    paths: CLAUDE_DESKTOP_USER,
+    detect: [],
+    pathsToDetect: CLAUDE_DESKTOP_INSTALL,
+  }),
   target('codex', 'Codex CLI', ['.codex', 'config.toml'], 'toml', { detect: ['.codex'] }),
   target('cursor', 'Cursor', ['.cursor', 'mcp.json'], 'json', { detect: ['.cursor'] }),
   target('gemini', 'Gemini CLI / Antigravity', ['.gemini', 'settings.json'], 'json', { detect: ['.gemini'] }),
@@ -504,7 +533,7 @@ export function scriptWrapperCommand(command, env = process.env, { platform = pr
 }
 
 function wrapperWarning(command, wrapper) {
-  return `${command} resolves to ${wrapper.path}, a batch or PowerShell wrapper rather than an executable image: an agent that spawns the command without a shell cannot start it (Jan 0.8.8 on Windows reports "program not found"). The entry is written as asked; where an agent needs it, point the entry's command at node.exe with the absolute path to this package's script, or install an .exe shim.`;
+  return `${command} resolves to ${wrapper.path}, a batch or PowerShell wrapper rather than an executable image: an agent that spawns the command without a shell cannot start it (Jan 0.8.8 on Windows reports "program not found"). The entry is written as asked; where an agent needs it, re-run with --setup --direct-node (points command at node.exe with the absolute path to this package's script), or install an .exe shim.`;
 }
 
 function commandWarningFor(command, env = process.env) {
@@ -534,7 +563,7 @@ function tomlEntryCommand(text, fallback) {
   return value ? value : fallback;
 }
 
-function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRun, container = 'mcpServers' }) {
+function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRun, directNode = false, container = 'mcpServers' }) {
   let root;
   if (text === null) {
     root = {};
@@ -630,7 +659,7 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
       written: false,
       ...base,
       message: `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`,
-      fix: `mcp-code-mode --setup --agents ${spec.id} --force`,
+      fix: `mcp-code-mode --setup --agents ${spec.id}${directNode ? ' --direct-node' : ''} --force`,
     };
   }
 
@@ -703,7 +732,7 @@ function removeOwnTable(text, serverName) {
   return text.slice(0, start) + text.slice(end);
 }
 
-function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRun }) {
+function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRun, directNode = false }) {
   const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
   const src = text ?? '';
   const eol = src.includes('\r\n') ? '\r\n' : '\n';
@@ -746,7 +775,7 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
         written: false,
         ...base,
         message: `an existing [mcp_servers.${serverName}] table in ${filePath} differs from the packaged one; re-run with --force to replace it`,
-        fix: `mcp-code-mode --setup --agents ${spec.id} --force`,
+        fix: `mcp-code-mode --setup --agents ${spec.id}${directNode ? ' --direct-node' : ''} --force`,
       };
     }
     next = src.slice(0, header.index) + block + src.slice(end);
@@ -912,23 +941,28 @@ export function setupMcpEntries({
   serverName = SERVER_NAME,
   command = DEFAULT_COMMAND,
   args = DEFAULT_ARGS,
+  directNode = false,
   force = false,
   dryRun = false,
 } = {}) {
   const { targets, detected } = resolveSetupTargets({ agents, homeDir });
-  const entry = buildServerEntry({ command, args });
-  const commandResolved = commandResolves(command);
-  const commandWarning = commandWarningFor(command);
+  const resolved = directNode ? resolveDirectNodeEntry({ args }) : { command, args };
+  const effectiveCommand = resolved.command;
+  const effectiveArgs = resolved.args;
+  const entry = buildServerEntry({ command: effectiveCommand, args: effectiveArgs });
+  const commandResolved = commandResolves(effectiveCommand);
+  const commandWarning = commandWarningFor(effectiveCommand);
   const header = {
     serverName,
     entry,
     dryRun,
     detected,
+    ...(directNode ? { directNode: true } : {}),
     commandResolved,
     ...(commandWarning ? { commandWarning } : {}),
   };
   if (!commandResolved && !force) {
-    const message = `command "${command}" does not resolve on PATH; nothing was written. Install it (npm i -g @sontoriyama/mcp-code-mode) or pass an absolute path, and use --force to write the entry anyway.`;
+    const message = `command "${effectiveCommand}" does not resolve on PATH; nothing was written. Install it (npm i -g @sontoriyama/mcp-code-mode) or pass an absolute path, and use --force to write the entry anyway.`;
     return {
       ok: false,
       ...header,
@@ -1000,10 +1034,11 @@ export function setupMcpEntries({
       spec,
       filePath,
       text,
-      entry: entryFor(spec, { command, args }),
+      entry: entryFor(spec, { command: effectiveCommand, args: effectiveArgs }),
       serverName,
       force,
       dryRun,
+      directNode,
       container: containerOf(spec),
     };
     return spec.form === 'toml' ? setupTomlTarget(common) : setupJsonTarget(common);
@@ -1028,6 +1063,10 @@ export function describeMcpEntry({
   const spec = TARGET_BY_ID.get(targetId);
   if (!spec) throw new Error(`unknown agent: ${targetId}`);
   const entry = entryFor(spec, { command, args });
+  const directResolved = command === DEFAULT_COMMAND && existsSync(DEFAULT_RUN_SCRIPT)
+    ? resolveDirectNodeEntry({ args })
+    : null;
+  const directEntry = directResolved ? entryFor(spec, directResolved) : null;
   const container = containerOf(spec);
   const filePath = targetPath(spec, homeDir);
   const base = { id: spec.id, label: spec.label, path: filePath };
@@ -1064,6 +1103,16 @@ export function describeMcpEntry({
     if (withoutHeaderComment(current).trim() === withoutHeaderComment(expected).trim()) {
       return { ...base, ...recorded, status: 'ok', entry };
     }
+    if (directEntry) {
+      const directExpected = [
+        `[mcp_servers.${serverName}]`,
+        `command = ${tomlString(directEntry.command)}`,
+        `args = [${directEntry.args.map(tomlString).join(', ')}]`,
+      ].join(text.includes('\r\n') ? '\r\n' : '\n');
+      if (withoutHeaderComment(current).trim() === withoutHeaderComment(directExpected).trim()) {
+        return { ...base, ...recorded, status: 'ok', mode: 'direct-node', entry: directEntry };
+      }
+    }
     return { ...base, ...recorded, status: 'differs', entry, fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
   }
   let root;
@@ -1091,6 +1140,9 @@ export function describeMcpEntry({
   const present = warn(entryCommandOf(servers[serverName], command));
   if (sameEntry(spec, servers[serverName], entry)) {
     return { ...base, ...present, status: 'ok', entry, commandResolved: commandResolves(command) };
+  }
+  if (directEntry && sameEntry(spec, servers[serverName], directEntry)) {
+    return { ...base, ...present, status: 'ok', mode: 'direct-node', entry: directEntry, commandResolved: commandResolves(directResolved.command) };
   }
   return { ...base, ...present, status: 'differs', entry, commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
 }

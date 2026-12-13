@@ -492,6 +492,28 @@ export function runDoctor({
     && skillsOk,
   );
 
+  // Advisory only: whether each known agent can reach this server. A missing entry never fails
+  // --doctor by itself, and this probe writes nothing. Repeated commandWarning strings (e.g. npm's
+  // .cmd wrapper on Windows) are hoisted once into `mcpWarnings` so --doctor stays compact.
+  const warningIds = new Map();
+  const mcpWarnings = {};
+  const mcpEntries = KNOWN_MCP_TARGETS.map(({ id }) => {
+    try {
+      const described = describeMcpEntry({ targetId: id, homeDir });
+      if (!described.commandWarning) return described;
+      let ref = warningIds.get(described.commandWarning);
+      if (!ref) {
+        ref = `w${warningIds.size + 1}`;
+        warningIds.set(described.commandWarning, ref);
+        mcpWarnings[ref] = described.commandWarning;
+      }
+      const { commandWarning: _dropped, ...rest } = described;
+      return { ...rest, commandWarningRef: ref };
+    } catch (e) {
+      return { id, status: 'error', message: e instanceof Error ? e.message : String(e) };
+    }
+  });
+
   return {
     ok,
     version,
@@ -502,15 +524,8 @@ export function runDoctor({
     ...(mcpConfigCheck ? { mcpConfig: mcpConfigCheck } : {}),
     skillsPolicy,
     skills,
-    // Advisory only: whether each known agent can reach this server. A missing entry never fails
-    // --doctor by itself, and this probe writes nothing.
-    mcpEntries: KNOWN_MCP_TARGETS.map(({ id }) => {
-      try {
-        return describeMcpEntry({ targetId: id });
-      } catch (e) {
-        return { id, status: 'error', message: e instanceof Error ? e.message : String(e) };
-      }
-    }),
+    ...(warningIds.size > 0 ? { mcpWarnings } : {}),
+    mcpEntries,
     ...(skillsUnavailable ? { skillsNote: SKILLS_UNAVAILABLE_MESSAGE } : {}),
   };
 }
