@@ -11,6 +11,7 @@ import {
   commandResolves,
   describeMcpEntry,
   detectedTargets,
+  scriptWrapperCommand,
   setupMcpEntries,
   targetPath,
   KNOWN_MCP_TARGETS,
@@ -247,6 +248,117 @@ test('describeMcpEntry: reports ok, missing, differs and unsupported without wri
     assert.equal(describeMcpEntry({ command,  targetId: 'opencode', homeDir: home }).status, 'unsupported');
     assert.throws(() => describeMcpEntry({ command,  targetId: 'nope', homeDir: home }), /unknown agent/);
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a command that only resolves to a Windows batch wrapper is reported, not rewritten', () => {
+  const home = makeHome();
+  const bin = join(home, 'bin');
+  const env = { PATH: `${join(home, 'no-such-dir')};${bin}`, PATHEXT: '.COM;.EXE;.BAT;.CMD' };
+  try {
+    mkdirSync(bin, { recursive: true });
+    // Upper-cased on purpose: PATHEXT builds `mcp-code-mode.CMD`, and a case-sensitive filesystem (the Linux
+    // runner) only matches the name it is asked for.
+    writeFileAt(join(bin, 'mcp-code-mode.CMD'), '@echo off\r\n');
+    const shim = scriptWrapperCommand('mcp-code-mode', env, { platform: 'win32' });
+    assert.equal(shim.ext, '.cmd', 'the name resolves to the .cmd npm installs on Windows, which is not an executable image');
+    // Windows resolves names case-insensitively, so the candidate PATHEXT builds may come back upper-cased.
+    assert.equal(shim.path.toLowerCase(), join(bin, 'mcp-code-mode.cmd').toLowerCase());
+    assert.equal(
+      scriptWrapperCommand('mcp-code-mode', env, { platform: 'linux' }),
+      null,
+      'on POSIX the same file is a runnable script, not a wrapper: nothing to report',
+    );
+    // The loader tries PATHEXT in order, so a machine that also has a real image is not warned about.
+    writeFileAt(join(bin, 'mcp-code-mode.EXE'), '');
+    assert.equal(scriptWrapperCommand('mcp-code-mode', env, { platform: 'win32' }), null, '.EXE wins over .CMD');
+    rmSync(join(bin, 'mcp-code-mode.EXE'));
+    assert.equal(
+      scriptWrapperCommand(join(bin, 'mcp-code-mode.CMD'), env, { platform: 'win32' }).ext,
+      '.cmd',
+      'an absolute path is inspected the same way',
+    );
+    // A name the caller wrote with an extension of its own is taken as it is, even when PATHEXT does not list
+    // that extension: `foo.ps1` on PATH is there, and reporting it is the point.
+    writeFileAt(join(bin, 'script-only.ps1'), 'Write-Output 1\n');
+    assert.equal(
+      scriptWrapperCommand('script-only.ps1', env, { platform: 'win32' }).ext,
+      '.ps1',
+      'an explicit extension is not filtered through PATHEXT',
+    );
+    // A file with no extension at all is what npm also installs on Windows; the loader cannot run it.
+    writeFileAt(join(bin, 'extensionless-only'), '#!/bin/sh\n');
+    assert.equal(scriptWrapperCommand('extensionless-only', env, { platform: 'win32' }), null, 'no extension, no match');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: --setup and --doctor warn about a wrapper-only command and still write it as asked', { skip: process.platform !== 'win32' ? 'the wrapper is a Windows-only shape' : false }, () => {
+  const home = makeHome();
+  const bin = join(home, 'bin');
+  const previousPath = process.env.PATH;
+  const previousExt = process.env.PATHEXT;
+  try {
+    mkdirSync(bin, { recursive: true });
+    writeFileAt(join(bin, 'wrapper-only.cmd'), '@echo off\r\n');
+    // A real image for `node`, so the assertions below that the file's own command is *not* a wrapper come
+    // from resolving an executable, not from the name failing to resolve at all.
+    writeFileAt(join(bin, 'node.EXE'), '');
+    process.env.PATH = bin;
+    process.env.PATHEXT = '.COM;.EXE;.BAT;.CMD';
+
+    const out = setupMcpEntries({ command: 'wrapper-only', agents: ['jan'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'created');
+    assert.match(out.commandWarning, /wrapper-only\.cmd/i, 'the report names the file that cannot be spawned');
+    assert.match(out.commandWarning, /program not found/, 'and the failure an agent reports for it');
+
+    const written = JSON.parse(readFileSync(out.results[0].path, 'utf8'));
+    assert.deepEqual(
+      written.mcpServers.codemode,
+      { command: 'wrapper-only', args: ['--serve-mcp'] },
+      'the entry keeps the command the operator asked for: the warning is not a rewrite',
+    );
+
+    const described = describeMcpEntry({ command: 'wrapper-only', targetId: 'jan', homeDir: home });
+    assert.equal(described.status, 'ok');
+    assert.match(described.commandWarning, /wrapper-only\.cmd/i, '--doctor reports it too, from the same helper');
+
+    // The warning describes the command the file actually names: an entry the user already pointed at an
+    // image is not a false positive just because --setup's default command is a wrapper here.
+    writeFileAt(targetPath(janSpec, home), JSON.stringify({ mcpServers: { codemode: { command: 'node', args: ['--serve-mcp'] } } }, null, 2) + '\n');
+    const rewritten = describeMcpEntry({ command: 'wrapper-only', targetId: 'jan', homeDir: home });
+    assert.equal(rewritten.status, 'differs');
+    assert.equal(rewritten.commandWarning, undefined, 'the file names node, which is an executable image');
+    assert.equal(
+      describeMcpEntry({ command: 'wrapper-only', targetId: 'cherry-studio', homeDir: home }).commandWarning,
+      undefined,
+      'a target that is never written is not warned about a command it does not hold',
+    );
+
+    // A TOML target states its command in its own syntax: a Windows path in a basic string escapes its
+    // backslashes, and the report must name the path the app would actually run.
+    const shim = join(bin, 'wrapper-only.cmd');
+    writeHomeFile(home, ['.codex', 'config.toml'], `[mcp_servers.codemode]\ncommand = "${shim.replace(/\\/g, '\\\\')}"\nargs = ["--serve-mcp"]\n`);
+    const toml = describeMcpEntry({ command: 'wrapper-only', targetId: 'codex', homeDir: home });
+    assert.match(toml.commandWarning ?? '', /wrapper-only\.cmd/i, 'the TOML command line is read, not assumed');
+    assert.equal(toml.commandWarning.includes('\\\\'), false, 'and it is unescaped before it is reported');
+
+    // Kilo Code states the command as an argv array; the program is its first element.
+    writeHomeFile(
+      home,
+      ['.config', 'kilo', 'kilo.json'],
+      JSON.stringify({ mcp: { codemode: { type: 'local', command: ['node', '--serve-mcp'] } } }, null, 2) + '\n',
+    );
+    const kilo = describeMcpEntry({ command: 'wrapper-only', targetId: 'kilo-code', homeDir: home });
+    assert.equal(kilo.commandWarning, undefined, 'an argv array names its program in the first element');
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousExt === undefined) delete process.env.PATHEXT;
+    else process.env.PATHEXT = previousExt;
     rmSync(home, { recursive: true, force: true });
   }
 });

@@ -9,6 +9,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`--setup` and `--doctor` warn when the command they write can only be a Windows batch wrapper.** npm
+  installs a bin on Windows as `<name>.cmd`, next to a POSIX shell script with no extension, and a batch file
+  is not an executable image: a host that spawns the command without a shell fails. Measured on Jan 0.8.8 for
+  Windows, which logs `Failed to run command codemode: program not found` for `command: "mcp-code-mode"` and
+  starts the same server from `node.exe` with an absolute script path, while `mcp-code-mode.cmd` (bare or
+  absolute) and `cmd /c` fail as well. The report carries a `commandWarning` naming the wrapper, and the entry
+  is written exactly as asked: which form an agent accepts is that agent's business. `--doctor` describes the
+  command the file's own entry names — an entry already pointed at `node.exe` stays quiet — and says nothing
+  about a target that is never written. A name that resolves to a
+  real image is not warned about — `PATHEXT` order decides, so an installed `.EXE` keeps it quiet — and a file
+  with no extension on `PATH` no longer counts as resolved on Windows, because the loader appends one there.
+
 - **`--setup` writes the entry for Jan and LM Studio, and reports Cherry Studio instead of guessing.** Jan
   reads one `mcp_config.json` inside its data folder — `%APPDATA%\Jan\data` on Windows,
   `~/Library/Application Support/Jan/data` on macOS, `~/.local/share/Jan/data` on Linux, where a redirected

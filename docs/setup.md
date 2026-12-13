@@ -164,6 +164,29 @@ Cherry Studio has no configuration file for its MCP servers: v2 stores them in t
 no JSON object to merge an entry into. `--setup` reports the target as `unsupported` — never as a failure
 of the run — and writes nothing; add the server in Cherry Studio itself, or use its Import from JSON.
 
+#### The command on Windows
+
+`--setup` writes the command it was given, and on Windows a name like `mcp-code-mode` usually resolves to
+`mcp-code-mode.cmd`: npm installs a batch file, next to a POSIX shell script with no extension. A batch file
+is not an executable image, so a host that spawns the command without a shell cannot start it. Jan 0.8.8 is
+one: it logs `Failed to run command codemode: program not found` for that entry and starts the same server
+when the entry names `node.exe` with the absolute path to the script; `mcp-code-mode.cmd` (bare or absolute)
+and `cmd /c mcp-code-mode` do not work either. `--setup` and `--doctor` therefore report a `commandWarning`
+that names the wrapper, and leave the entry as asked, because which form each agent accepts is that agent's
+business. `--doctor` warns about the command the file's own entry names, so an entry already pointed at
+`node.exe` stays quiet and a target that is never written says nothing.
+
+```text
+mcp-code-mode resolves to C:\Users\you\.npm-global\mcp-code-mode.CMD, a batch or PowerShell wrapper rather
+than an executable image: … (Jan 0.8.8 on Windows reports "program not found"). The entry is written as
+asked; where an agent needs it, point the entry's command at node.exe with the absolute path to this
+package's script, or install an .exe shim.
+```
+
+A machine that also has a real image is not warned about — `PATHEXT` decides, in its own order — and a file
+with no extension on `PATH` is not counted as resolved on Windows at all, because the loader appends one
+there.
+
 ### The VS Code extension agents
 
 Roo Code, Cline and Kilo Code are VS Code extensions, and none of them reads the `mcp.json` VS Code

@@ -7,7 +7,7 @@
 import { randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter as pathSeparator, dirname, isAbsolute, join } from 'node:path';
+import { dirname, extname, isAbsolute, join } from 'node:path';
 
 // A caller mistake (bad --agents) must not be reported as an internal failure, and the reverse.
 export class SetupUsageError extends Error {
@@ -434,10 +434,12 @@ function isRegularFile(target) {
   }
 }
 
-// On POSIX a file on PATH that is not executable will fail the moment the host spawns it.
-function isRunnableFile(target) {
+// On POSIX a file on PATH that is not executable will fail the moment the host spawns it. The platform is a
+// parameter because the check follows the platform being resolved, not the one running it: asking about a
+// Windows path from POSIX must not require a POSIX execute bit.
+function isRunnableFile(target, platform = process.platform) {
   if (!isRegularFile(target)) return false;
-  if (process.platform === 'win32') return true;
+  if (platform === 'win32') return true;
   try {
     accessSync(target, fsConstants.X_OK);
     return true;
@@ -451,21 +453,85 @@ function isRunnableFile(target) {
 // with the same name is not a command).
 export function commandResolves(command, env = process.env) {
   if (!command) return false;
-  if (command.includes('/') || command.includes('\\') || /^[A-Za-z]:/.test(command)) {
+  if (isAbsoluteCommand(command)) {
     return isRunnableFile(command);
   }
+  return resolvedCommandPath(command, env) !== null;
+}
+
+function isAbsoluteCommand(command) {
+  return command.includes('/') || command.includes('\\') || /^[A-Za-z]:/.test(command);
+}
+
+// The first file on PATH that the name resolves to, in the order the platform's own loader tries them, so
+// `mcp-code-mode` answers with `.EXE` before `.CMD` exactly as Windows does. On Windows a name with no
+// extension at all is resolved by appending one of `PATHEXT`, so a file that has none is not something the
+// loader can run — npm installs one anyway, a POSIX shell script next to the `.cmd` — while a name the caller
+// wrote with an extension of its own (`.ps1`, say) is taken as it is.
+function resolvedCommandPath(command, env, platform = process.platform) {
   const pathVar = env.PATH ?? env.Path ?? '';
-  const names = commandCandidates(command, { platform: process.platform, pathext: env.PATHEXT });
-  for (const dir of String(pathVar).split(pathSeparator).filter(Boolean)) {
-    for (const name of names) {
+  // The separator belongs to the platform being resolved, not to the host running the check: a test that
+  // asks about Windows from POSIX hands over a `;`-separated PATH.
+  const separator = platform === 'win32' ? ';' : ':';
+  for (const dir of String(pathVar).split(separator).filter(Boolean)) {
+    for (const name of commandCandidates(command, { platform, pathext: env.PATHEXT })) {
+      if (platform === 'win32' && !extname(name)) continue;
+      const candidate = join(dir, name);
       try {
-        if (isRunnableFile(join(dir, name))) return true;
+        if (isRunnableFile(candidate, platform)) return candidate;
       } catch {
         // An unreadable PATH entry is simply not a match.
       }
     }
   }
-  return false;
+  return null;
+}
+
+// npm installs a bin on Windows as `<name>.cmd` (and a POSIX shell script with no extension), and neither is
+// an executable image: a host that spawns the command without a shell cannot start it. Jan 0.8.8 answers
+// `Failed to run command codemode: program not found` for exactly that entry, while the same server started
+// from `node.exe` and the script path. Reported, never rewritten: which form an agent accepts is that
+// agent's business, so the entry the user asked for is written as asked.
+const SCRIPT_WRAPPERS = Object.freeze(['.cmd', '.bat', '.ps1']);
+
+export function scriptWrapperCommand(command, env = process.env, { platform = process.platform } = {}) {
+  if (!command || platform !== 'win32') return null;
+  const resolved = isAbsoluteCommand(command) ? (isRunnableFile(command, platform) ? command : null) : resolvedCommandPath(command, env, platform);
+  if (!resolved) return null;
+  const lower = resolved.toLowerCase();
+  const ext = SCRIPT_WRAPPERS.find((candidate) => lower.endsWith(candidate));
+  return ext ? { path: resolved, ext } : null;
+}
+
+function wrapperWarning(command, wrapper) {
+  return `${command} resolves to ${wrapper.path}, a batch or PowerShell wrapper rather than an executable image: an agent that spawns the command without a shell cannot start it (Jan 0.8.8 on Windows reports "program not found"). The entry is written as asked; where an agent needs it, point the entry's command at node.exe with the absolute path to this package's script, or install an .exe shim.`;
+}
+
+function commandWarningFor(command, env = process.env) {
+  const wrapper = scriptWrapperCommand(command, env);
+  return wrapper ? wrapperWarning(command, wrapper) : null;
+}
+
+// The command an existing entry names, whatever shape that agent nests it in — Copilot and Cline keep it
+// under `transport`, and Kilo Code states it as an argv array (`["mcp-code-mode", "--serve-mcp"]`) — so a
+// warning describes the file `--doctor` is reading instead of the default command it was called with. A file
+// that names none falls back to that default, which is what `--setup` would write.
+function entryCommandOf(record, fallback) {
+  const raw = record?.command ?? record?.transport?.command;
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === 'string' && value ? value : fallback;
+}
+
+// Codex's TOML may hold the command as a basic (double-quoted) string, where a backslash escapes the next
+// character — a Windows path is written `"C:\\tools\\node.exe"` — or as a literal (single-quoted) one, where
+// it does not. Reading it back exactly as TOML does keeps the reported path the path the app would run.
+const TOML_COMMAND_LINE = /^\s*command\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/m;
+
+function tomlEntryCommand(text, fallback) {
+  const match = TOML_COMMAND_LINE.exec(text);
+  if (!match) return fallback;
+  const value = match[1] === undefined ? match[2] : match[1].replace(/\\(["\\])/g, '$1');
+  return value ? value : fallback;
 }
 
 function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRun, container = 'mcpServers' }) {
@@ -852,12 +918,14 @@ export function setupMcpEntries({
   const { targets, detected } = resolveSetupTargets({ agents, homeDir });
   const entry = buildServerEntry({ command, args });
   const commandResolved = commandResolves(command);
+  const commandWarning = commandWarningFor(command);
   const header = {
     serverName,
     entry,
     dryRun,
     detected,
     commandResolved,
+    ...(commandWarning ? { commandWarning } : {}),
   };
   if (!commandResolved && !force) {
     const message = `command "${command}" does not resolve on PATH; nothing was written. Install it (npm i -g @sontoriyama/mcp-code-mode) or pass an absolute path, and use --force to write the entry anyway.`;
@@ -963,9 +1031,14 @@ export function describeMcpEntry({
   const container = containerOf(spec);
   const filePath = targetPath(spec, homeDir);
   const base = { id: spec.id, label: spec.label, path: filePath };
+  // `unsupported` targets are never written, so a warning about the command says nothing about them.
+  const warn = (cmd) => {
+    const warning = spec.unsupported ? null : commandWarningFor(cmd);
+    return warning ? { commandWarning: warning } : {};
+  };
   if (spec.unsupported) return { ...base, status: 'unsupported', message: spec.unsupported };
   const text = readText(filePath);
-  if (text === null) return { ...base, status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
+  if (text === null) return { ...base, ...warn(command), status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
   if (spec.form === 'toml') {
     const header = tableHeaderRegExp(serverName).exec(text);
     if (!header) {
@@ -977,7 +1050,7 @@ export function describeMcpEntry({
           message: `"${serverName}" is defined with dotted keys in ${filePath}; --setup does not rewrite that form, edit it by hand`,
         };
       }
-      return { ...base, status: 'missing', fix: `mcp-code-mode --setup --agents ${spec.id}` };
+      return { ...base, ...warn(command), status: 'missing', fix: `mcp-code-mode --setup --agents ${spec.id}` };
     }
     const afterHeader = header.index + header[0].length;
     const end = findTableEnd(text, afterHeader);
@@ -987,10 +1060,11 @@ export function describeMcpEntry({
       `command = ${tomlString(entry.command)}`,
       `args = [${entry.args.map(tomlString).join(', ')}]`,
     ].join(text.includes('\r\n') ? '\r\n' : '\n');
+    const recorded = warn(tomlEntryCommand(current, command));
     if (withoutHeaderComment(current).trim() === withoutHeaderComment(expected).trim()) {
-      return { ...base, status: 'ok', entry };
+      return { ...base, ...recorded, status: 'ok', entry };
     }
-    return { ...base, status: 'differs', entry, fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
+    return { ...base, ...recorded, status: 'differs', entry, fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
   }
   let root;
   try {
@@ -999,23 +1073,24 @@ export function describeMcpEntry({
     if (spec.jsonc) {
       return { ...base, status: 'unsupported', message: `${filePath} is not plain JSON (it may hold comments); add the entry by hand` };
     }
-    return { ...base, status: 'unparseable' };
+    return { ...base, ...warn(command), status: 'unparseable' };
   }
   // A config we cannot read is not an empty config: reporting `missing` would invite --setup to
   // overwrite a file it does not understand.
   if (!isPlainObject(root) || (root[container] !== undefined && !isPlainObject(root[container]))) {
-    return { ...base, status: 'unparseable' };
+    return { ...base, ...warn(command), status: 'unparseable' };
   }
   const servers = isPlainObject(root[container]) ? root[container] : {};
   if (!Object.hasOwn(servers, serverName)) {
-    return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+    return { ...base, ...warn(command), status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
   }
   // Cline's own migration rewrites an entry as `{transport: {type: 'stdio', command, args}}`, and a
   // real installation ends up holding both shapes side by side. An entry that says the same thing in
   // either shape is not a conflict: calling it one would push the user to rewrite a config that
   // already works. `sameEntry` is a plain comparison for every target that does not wrap its entry.
+  const present = warn(entryCommandOf(servers[serverName], command));
   if (sameEntry(spec, servers[serverName], entry)) {
-    return { ...base, status: 'ok', entry, commandResolved: commandResolves(command) };
+    return { ...base, ...present, status: 'ok', entry, commandResolved: commandResolves(command) };
   }
-  return { ...base, status: 'differs', entry, commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
+  return { ...base, ...present, status: 'differs', entry, commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
 }
