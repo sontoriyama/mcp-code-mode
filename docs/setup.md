@@ -4,13 +4,14 @@ An agent can only use this server if its own configuration says so. `--setup` wr
 you, in the file each agent already reads, without touching anything else.
 
 ```bash
-mcp-code-mode --setup --dry-run          # what would change, on this machine, writing nothing
-mcp-code-mode --setup                    # every agent detected here
-mcp-code-mode --setup --agents claude,pi # only these
-mcp-code-mode --setup --agents all       # every supported agent, creating files when absent
+mcp-code-mode --setup --dry-run                    # what would change, on this machine, writing nothing
+mcp-code-mode --setup                              # every agent detected here
+mcp-code-mode --setup --agents claude,pi           # only these
+mcp-code-mode --setup --agents jan --direct-node   # write node.exe + absolute src/run.mjs (Windows hosts without a shell)
+mcp-code-mode --setup --agents all                 # every supported agent, creating files when absent
 ```
 
-The entry it writes is always the same:
+By default, the entry it writes is always the same:
 
 ```json
 { "command": "mcp-code-mode", "args": ["--serve-mcp"] }
@@ -35,6 +36,7 @@ VS Code writes the transport inside every stdio entry it creates, so there the e
 | `--agents` | Agent | File | Form |
 | --- | --- | --- | --- |
 | `claude` | Claude Code | `~/.claude.json` (`mcpServers`) | JSON |
+| `claude-desktop` | Claude Desktop | `%APPDATA%\Claude\claude_desktop_config.json`, or `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) / `~/.config/Claude/claude_desktop_config.json` (Linux; `$XDG_CONFIG_HOME` overrides `~/.config`) (`mcpServers`) | JSON |
 | `codex` | Codex CLI | `~/.codex/config.toml` (`[mcp_servers.codemode]`) | TOML |
 | `cursor` | Cursor | `~/.cursor/mcp.json` (`mcpServers`) | JSON |
 | `gemini` | Gemini CLI / Antigravity | `~/.gemini/settings.json` (`mcpServers`) | JSON |
@@ -171,16 +173,33 @@ of the run — and writes nothing; add the server in Cherry Studio itself, or us
 is not an executable image, so a host that spawns the command without a shell cannot start it. Jan 0.8.8 is
 one: it logs `Failed to run command codemode: program not found` for that entry and starts the same server
 when the entry names `node.exe` with the absolute path to the script; `mcp-code-mode.cmd` (bare or absolute)
-and `cmd /c mcp-code-mode` do not work either. `--setup` and `--doctor` therefore report a `commandWarning`
-that names the wrapper, and leave the entry as asked, because which form each agent accepts is that agent's
-business. `--doctor` warns about the command the file's own entry names, so an entry already pointed at
-`node.exe` stays quiet and a target that is never written says nothing.
+and `cmd /c mcp-code-mode` do not work either. `--setup` therefore reports a `commandWarning` that names the
+wrapper and leaves the default entry as asked, because which form each agent accepts is that agent's
+business.
+
+Pass `--direct-node` to opt into an executable image explicitly:
+
+```bash
+mcp-code-mode --setup --agents jan --direct-node --force
+```
+
+With `--direct-node`, `--setup` writes `process.execPath` (`node.exe` on Windows) as `command` and prepends
+the absolute path to this package's `src/run.mjs` in `args`, without changing the default behaviour for any
+other target. `--direct-node` requires the npm package (`src/run.mjs` on disk); a standalone binary is
+already an executable image.
+
+`--doctor` checks the command each file's own entry names, so an entry written with `--direct-node` (or
+pointed at `node.exe`) is reported as `status: "ok"`, `mode: "direct-node"` with no warning, and a target
+that is never written says nothing. When multiple targets share the same wrapper warning, `--doctor` hoists
+the full text once into a top-level `mcpWarnings` map (`{ "w1": "..." }`) and puts a compact
+`commandWarningRef: "w1"` on each affected row in `mcpEntries` instead of repeating the paragraph per agent.
 
 ```text
 mcp-code-mode resolves to C:\Users\you\.npm-global\mcp-code-mode.CMD, a batch or PowerShell wrapper rather
-than an executable image: … (Jan 0.8.8 on Windows reports "program not found"). The entry is written as
-asked; where an agent needs it, point the entry's command at node.exe with the absolute path to this
-package's script, or install an .exe shim.
+than an executable image: an agent that spawns the command without a shell cannot start it (Jan 0.8.8 on
+Windows reports "program not found"). The entry is written as asked; where an agent needs it, re-run with
+--setup --direct-node (points command at node.exe with the absolute path to this package's script), or
+install an .exe shim.
 ```
 
 A machine that also has a real image is not warned about — `PATHEXT` decides, in its own order — and a file
@@ -284,12 +303,9 @@ host, or `mcp-code-mode --serve-mcp --http` plus the URL it prints for a host th
 AnythingLLM 1.11.1 is installed on the machine this was written on and has not been measured yet, so treat
 that row as untested rather than unsupported.
 
-**Family F — apps with no writable local config we could prove: ChatGPT, the Claude desktop app, the Copilot
-app, Postman, JetBrains.** These are configured in the app's own settings, and for ChatGPT the MCP server must
-be reachable over the network, which means `--serve-mcp --http` behind a tunnel or a reverse proxy you control.
-One of them is closer than the rest: the Claude desktop app does keep a
-`claude_desktop_config.json` ([`docs/recipes.md`](./recipes.md#2-claude-desktop-claude_desktop_configjson)
-has the paths), and `--setup` does not write it yet — the recipe is manual.
+**Family F — apps with no writable local config we could prove: ChatGPT, the Copilot app, Postman,
+JetBrains.** These are configured in the app's own settings, and for ChatGPT the MCP server must be
+reachable over the network, which means `--serve-mcp --http` behind a tunnel or a reverse proxy you control.
 
 If you are unsure what a host received, do not trust our exit code: run `mcp-code-mode --doctor` to see the
 command the entry names, then read that host's own log. On Jan the confirming line is
@@ -299,7 +315,9 @@ command the entry names, then read that host's own log. On Jan the confirming li
 
 `mcp-code-mode --doctor` reports `mcpEntries`, one entry per known agent with `status`
 (`ok`, `missing`, `missing-file`, `differs`, `unparseable`, `unsupported`) and, when it applies, the
-`fix` command. It is advisory: a missing MCP entry never fails `--doctor` on its own.
+`fix` command. Entries written with `--direct-node` also report `ok` with `mode: "direct-node"`. Repeated
+wrapper warnings are deduplicated into a top-level `mcpWarnings` map and referenced via `commandWarningRef`
+on each affected row. It is advisory: a missing MCP entry never fails `--doctor` on its own.
 
 ## Skill file and MCP entry are different things
 

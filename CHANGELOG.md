@@ -5,6 +5,31 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`--setup --direct-node` flag for Windows hosts that cannot spawn `.cmd` shims.** Writes `process.execPath`
+  (`node.exe` on Windows) as `command` and prepends the absolute path to `src/run.mjs` in `args`, without
+  changing the default `mcp-code-mode` entry. Requires the npm package (`src/run.mjs` on disk); standalone
+  binaries are already executable images and report a usage error. `--doctor` recognizes both the default
+  entry and the `--direct-node` entry as `status: "ok"`, tagging the latter with `mode: "direct-node"` and
+  emitting no wrapper warning.
+
+- **`--setup` and `--doctor` support the `claude-desktop` target.** Writes a flat `{command, args}` entry
+  under `mcpServers` in `claude_desktop_config.json` (`%APPDATA%\Claude\claude_desktop_config.json` on
+  Windows, `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, and
+  `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json` or `~/.config/Claude/claude_desktop_config.json` on
+  Linux), bringing the supported targets table to 18 with the same atomic, backed-up, idempotent, symlink-safe
+  guarantees.
+
+### Changed
+
+- **`--doctor` deduplicates repeated `commandWarning` strings across `mcpEntries`.** When multiple configured
+  agents trigger the same wrapper warning (e.g. npm's `.cmd` shim on Windows), the full message is hoisted
+  once into a top-level `mcpWarnings` map (`{ "w1": "..." }`) and each affected row in `mcpEntries` carries a
+  compact `commandWarningRef` (`"w1"`) instead of repeating the full paragraph.
+
 ## [0.13.0] - 2026-12-13
 
 ### Added
