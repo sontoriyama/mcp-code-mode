@@ -39,6 +39,13 @@ const SERVER_INSTRUCTIONS = [
   'the envelope carries result, logs and, when too large, spill.path. Use read_spill only to page spilled text.',
 ].join(' ');
 
+const SERVER_INSTRUCTIONS_SANDBOX = [
+  'Code-mode runner (QuickJS-WASM sandbox): call run_code with { code, args? } to execute JavaScript inside an isolated',
+  'QuickJS-WASM sandbox (no fs/child_process/network). Inside the program use tools.<ns>.<tool>(input, opts), args,',
+  'mapBounded(items, n, fn), spill, await listTools(filter) and await callTool(name, args). Return a value and log with',
+  'console.log; the envelope carries result, logs and, when too large, spill.path. Use read_spill only to page spilled text.',
+].join(' ');
+
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 const rawExit = process.exit.bind(process);
 
@@ -120,9 +127,12 @@ export function createDispatcher({
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
   spillIndex = false,
+  sandbox = 'none',
+  sandboxOptions = {},
   sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false },
   stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
+  const serverInstructions = sandbox === 'quickjs' ? SERVER_INSTRUCTIONS_SANDBOX : SERVER_INSTRUCTIONS;
   const isAllowed = makeAllowMatcher(allowTools);
   const spill = createSpillHelper(outDir);
   const aliasTools = new Map();
@@ -208,7 +218,7 @@ export function createDispatcher({
       _meta: {
         'io.modelcontextprotocol/serverInfo': { name: SERVER_NAME, version },
       },
-      instructions: SERVER_INSTRUCTIONS,
+      instructions: serverInstructions,
       ttlMs: 3600000,
       cacheScope: 'public',
     };
@@ -221,7 +231,7 @@ export function createDispatcher({
       protocolVersion: LEGACY_VERSIONS.includes(requested) ? requested : LEGACY_VERSIONS[0],
       capabilities: { tools: {} },
       serverInfo: { name: SERVER_NAME, version },
-      instructions: SERVER_INSTRUCTIONS,
+      instructions: serverInstructions,
     };
   }
 
@@ -484,6 +494,8 @@ export function createDispatcher({
             timeoutMs: runTimeoutMs,
             signal: controller.signal,
             isolateProcess: true,
+            sandbox,
+            sandboxOptions,
             getUnavailable: () => [...runUnavailable],
             getToolCallCount: () => runToolCalls,
             getUpstreamChars: () => runUpstreamChars,
@@ -833,11 +845,13 @@ export async function runMcpServer({
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
   spillIndex = false,
+  sandbox = 'none',
+  sandboxOptions = {},
 }) {
   const stderrWrite = process.stderr.write.bind(process.stderr);
   const restoreStdio = guardStdout();
   const dispatcher = createDispatcher({
-    version, registry, mcpBridge, outDir, alwaysSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, stderrWrite,
+    version, registry, mcpBridge, outDir, alwaysSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions, stderrWrite,
   });
   let shuttingDown = false;
   let writeChain = Promise.resolve();

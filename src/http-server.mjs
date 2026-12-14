@@ -89,6 +89,8 @@ export async function startHttpServer({
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit,
   spillIndex = false,
+  sandbox = 'none',
+  sandboxOptions = {},
   stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
   if (!isLoopbackHost(host) && !allowRemote) {
@@ -96,7 +98,7 @@ export async function startHttpServer({
   }
   const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false };
   const dispatcherOptions = {
-    version, registry, mcpBridge, alwaysSpill, allowTools, timeoutMs, spillIndex, sessionStats, stderrWrite,
+    version, registry, mcpBridge, alwaysSpill, allowTools, timeoutMs, spillIndex, sandbox, sandboxOptions, sessionStats, stderrWrite,
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),
     ...(catalogLimit !== undefined ? { catalogLimit } : {}),

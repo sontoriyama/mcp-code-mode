@@ -18,6 +18,13 @@ import { setupMcpEntries, SetupUsageError } from './setup.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
 import { createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import {
+  DEFAULT_SANDBOX_MEMORY_MB,
+  DEFAULT_SANDBOX_STACK_KB,
+  parseSandboxMemoryMb,
+  parseSandboxMode,
+  parseSandboxStackKb,
+} from './sandbox/index.mjs';
+import {
   boundOutput,
   createSpillHelper,
   DEFAULT_MAX_CHARS,
@@ -139,6 +146,10 @@ export function parseCliArgs(argv, env = process.env) {
     setupAgents: null,
     directNode: false,
     allowTools: null,
+    sandbox: parseSandboxMode(env.CODEMODE_SANDBOX, 'CODEMODE_SANDBOX'),
+    sandboxMemoryMb: parseSandboxMemoryMb(env.CODEMODE_SANDBOX_MEMORY_MB, 'CODEMODE_SANDBOX_MEMORY_MB'),
+    sandboxStackKb: parseSandboxStackKb(env.CODEMODE_SANDBOX_STACK_KB, 'CODEMODE_SANDBOX_STACK_KB'),
+    allowCliPlugins: false,
     cacheDir: (env.CODEMODE_CACHE_DIR ?? '').trim() || null,
     cacheTtlMs: 0,
     noCache: false,
@@ -258,6 +269,25 @@ export function parseCliArgs(argv, env = process.env) {
       opts.allowTools = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     } else if (arg.startsWith('--allow-tools=')) {
       opts.allowTools = arg.slice('--allow-tools='.length).split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (arg === '--sandbox') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--sandbox requires a mode (none, quickjs)');
+      }
+      opts.sandbox = parseSandboxMode(argv[++i], '--sandbox');
+    } else if (arg.startsWith('--sandbox=')) {
+      opts.sandbox = parseSandboxMode(arg.slice('--sandbox='.length), '--sandbox');
+    } else if (arg === '--sandbox-memory-mb') {
+      if (i + 1 >= argv.length) throw new Error('--sandbox-memory-mb requires an integer (8..1024)');
+      opts.sandboxMemoryMb = parseSandboxMemoryMb(argv[++i], '--sandbox-memory-mb');
+    } else if (arg.startsWith('--sandbox-memory-mb=')) {
+      opts.sandboxMemoryMb = parseSandboxMemoryMb(arg.slice('--sandbox-memory-mb='.length), '--sandbox-memory-mb');
+    } else if (arg === '--sandbox-stack-kb') {
+      if (i + 1 >= argv.length) throw new Error('--sandbox-stack-kb requires an integer (64..8192)');
+      opts.sandboxStackKb = parseSandboxStackKb(argv[++i], '--sandbox-stack-kb');
+    } else if (arg.startsWith('--sandbox-stack-kb=')) {
+      opts.sandboxStackKb = parseSandboxStackKb(arg.slice('--sandbox-stack-kb='.length), '--sandbox-stack-kb');
+    } else if (arg === '--allow-cli-plugins') {
+      opts.allowCliPlugins = true;
     } else if (arg === '--timeout-ms') {
       if (i + 1 >= argv.length) throw new Error('--timeout-ms requires a positive integer');
       opts.timeoutMs = parsePositiveIntFlag('--timeout-ms', argv[++i]);
@@ -424,6 +454,11 @@ export function parseCliArgs(argv, env = process.env) {
   if (opts.mode !== 'serve-mcp' && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
     throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http)');
   }
+  if (opts.mode !== 'list-tools' && opts.sandbox === 'quickjs' && opts.plugins.length > 0 && !opts.allowCliPlugins) {
+    throw new Error(
+      `--sandbox quickjs disables host CLI plugins (${opts.plugins.join(', ')}) by default; pass --allow-cli-plugins to opt in explicitly`,
+    );
+  }
   if (opts.mode === 'serve-mcp') {
     if (!opts.http && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
       throw new Error('--host / --port / --allow-remote require --http');
@@ -533,6 +568,7 @@ function usageText() {
     '',
     'exit codes: 0 ok | 1 program/runtime error | 2 CLI/config error | 3 process.exit() blocked | 124 timeout',
     'plugins: opt-in since 0.5.0 via --plugins gh,engram or CODEMODE_PLUGINS=gh,engram (--no-default-plugins is a deprecated alias for --plugins=).',
+    'sandbox: optional QuickJS-WASM isolation via --sandbox quickjs (or CODEMODE_SANDBOX=quickjs), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Requires optional peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
     'cache: --cache <dir> reuses read-only tool results across runs (only tools whose upstream declares readOnlyHint: true); --cache-ttl <s> expires them; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
   ].join('\n');
 }
@@ -778,6 +814,11 @@ async function main() {
         timeoutMs: opts.timeoutMs,
         catalogLimit: opts.catalogLimit,
         spillIndex: opts.spillIndex,
+        sandbox: opts.sandbox,
+        sandboxOptions: {
+          memoryMb: opts.sandboxMemoryMb ?? DEFAULT_SANDBOX_MEMORY_MB,
+          stackKb: opts.sandboxStackKb ?? DEFAULT_SANDBOX_STACK_KB,
+        },
       });
     } catch (e) {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
@@ -810,6 +851,11 @@ async function main() {
       timeoutMs: opts.timeoutMs,
       catalogLimit: opts.catalogLimit,
       spillIndex: opts.spillIndex,
+      sandbox: opts.sandbox,
+      sandboxOptions: {
+        memoryMb: opts.sandboxMemoryMb ?? DEFAULT_SANDBOX_MEMORY_MB,
+        stackKb: opts.sandboxStackKb ?? DEFAULT_SANDBOX_STACK_KB,
+      },
     });
     return;
   }
@@ -1007,6 +1053,11 @@ async function main() {
         getUpstreamChars: () => cliUpstreamChars,
         getCacheStats: cache ? () => cache.stats() : undefined,
         isolateProcess: true,
+        sandbox: opts.sandbox,
+        sandboxOptions: {
+          memoryMb: opts.sandboxMemoryMb ?? DEFAULT_SANDBOX_MEMORY_MB,
+          stackKb: opts.sandboxStackKb ?? DEFAULT_SANDBOX_STACK_KB,
+        },
         emptySourceMessage: opts.mode === 'stdin'
           ? 'stdin program is empty'
           : opts.mode === 'body-file'

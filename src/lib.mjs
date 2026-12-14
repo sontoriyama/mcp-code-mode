@@ -20,6 +20,7 @@ import {
 } from './executor.mjs';
 import { createMcpBridge, loadMcpConfig } from './mcp-client.mjs';
 import { parseCatalogTimeoutMs } from './mcp-server.mjs';
+import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
 import { createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import { VERSION } from './version.mjs';
 
@@ -51,6 +52,13 @@ export async function runProgram(options = {}) {
   const { code, file, args = {}, config = {} } = options ?? {};
   const { hasCode, hasFile } = requireProgram(options ?? {});
   const cfg = config ?? {};
+  const sandbox = parseSandboxMode(cfg.sandbox, 'config.sandbox');
+  const plugins = Array.isArray(cfg.plugins) ? cfg.plugins : [];
+  if (sandbox === 'quickjs' && plugins.length > 0 && cfg.allowCliPlugins !== true) {
+    throw new SandboxConfigError(
+      `config.sandbox = "quickjs" disables host CLI plugins (${plugins.join(', ')}) by default; pass config.allowCliPlugins: true to opt in explicitly`,
+    );
+  }
 
   const maxChars = Number.isInteger(cfg.maxChars) ? cfg.maxChars : parseMaxChars();
   const timeoutMs = Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs > 0
@@ -87,7 +95,7 @@ export async function runProgram(options = {}) {
     ? createMcpBridge(mcpServers, callCacheHook ? { callCache: callCacheHook } : undefined)
     : null;
   const registry = createRegistry({
-    plugins: Array.isArray(cfg.plugins) ? cfg.plugins : [],
+    plugins,
     manifestPath: cfg.manifestPath || undefined,
     mcpBridge: mcpBridge || undefined,
   });
@@ -178,6 +186,8 @@ export async function runProgram(options = {}) {
       getCacheStats: cache ? () => cache.stats() : undefined,
       // An embedding must not hijack the host's process.stdout/process.exit.
       isolateProcess: false,
+      sandbox,
+      sandboxOptions: cfg.sandboxOptions ?? {},
       emptySourceMessage: hasFile ? 'program file is empty' : 'inline program is empty',
       // Nothing may reach the host's stderr either.
       log: () => {},

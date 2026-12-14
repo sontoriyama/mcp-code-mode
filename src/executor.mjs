@@ -21,6 +21,12 @@ import {
   resolveSpillTarget,
   SpillSecurityError,
 } from './spill.mjs';
+import {
+  parseSandboxMode,
+  SandboxConfigError,
+  SandboxImportError,
+  SandboxUnavailableError,
+} from './sandbox/index.mjs';
 import { BUILTIN_PLUGIN_NAMES, execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
 
 export { ensureOutDir, listSpills, resolveOutDirConfig, SpillSecurityError };
@@ -391,6 +397,9 @@ export function normalizeError(err, { includeStack = false } = {}) {
   }
   if (err instanceof ExecutionTimeoutError) {
     return { kind: 'timeout', name: safeErrorName(err, 'ExecutionTimeoutError'), timeoutMs: err.timeoutMs, message: err.message, ...stackField };
+  }
+  if (err instanceof SandboxUnavailableError || err instanceof SandboxConfigError || err instanceof SandboxImportError) {
+    return { kind: 'sandbox', name: safeErrorName(err, 'SandboxError'), code: err.code, message: err.message, ...stackField };
   }
   if (err instanceof Error) {
     return { kind: 'exception', name: safeErrorName(err, 'Error'), message: err.message, ...stackField };
@@ -1227,10 +1236,13 @@ export async function executeProgram({
   commitSessionStats,
   getCacheStats,
   isolateProcess = false,
+  sandbox = 'none',
+  sandboxOptions = {},
   emptySourceMessage,
   sourceError,
   log = (line) => console.error(line),
 } = {}) {
+  const sandboxMode = parseSandboxMode(sandbox, 'sandbox');
   const logs = [];
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
@@ -1302,69 +1314,103 @@ export async function executeProgram({
   const execMeta = { isModuleSyntax: mode === 'file' };
 
   try {
-    const originals = acquireGlobalHooks(ctx.isolateProcess);
-    hooksAcquired = true;
-    const scopedConsole = createScopedConsole(ctx, originals);
-
-    if (signal) {
-      if (signal.aborted) {
-        controller.abort(signal.reason);
-      } else {
-        signal.addEventListener('abort', abortFromOutside, { once: true });
-        listenerAttached = true;
+    if (sandboxMode === 'quickjs') {
+      if (sourceError) throw sourceError;
+      if (emptySourceMessage && String(source ?? '').trim().length === 0) {
+        throw new Error(emptySourceMessage);
       }
-    }
-    if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
-      timer = setTimeout(() => {
-        controller.abort(new ExecutionTimeoutError(timeoutMs, label));
-      }, timeoutMs);
-    }
-
-    const scope = {
-      tools: registry,
-      args,
-      spill: runSpill,
-      listTools,
-      callTool,
-      mapBounded: scopedMapBounded,
-      execTool: scopedExecTool,
-      execJson: scopedExecJson,
-      signal: runSignal,
-      console: scopedConsole,
-    };
-
-    result = await executionContext.run(ctx, async () => {
-      const programPromise = (async () => {
-        if (sourceError) throw sourceError;
-        if (emptySourceMessage && String(source ?? '').trim().length === 0) {
-          throw new Error(emptySourceMessage);
-        }
-        if (mode === 'file') {
-          const url = `${pathToFileURL(resolve(programPath)).href}?t=${Date.now()}`;
-          const mod = await import(url);
-          const run = mod.run ?? mod.default;
-          if (typeof run !== 'function') {
-            throw new Error('program must export run({ tools, args }) or a default function');
-          }
-          return run(scope);
-        }
-        return executeSourceCode(source, scope, execMeta);
-      })();
-
-      const aborted = new Promise((_resolve, reject) => {
-        if (controller.signal.aborted) {
-          reject(controller.signal.reason ?? new Error('aborted'));
-          return;
-        }
-        controller.signal.addEventListener(
-          'abort',
-          () => reject(controller.signal.reason ?? new Error('aborted')),
-          { once: true },
+      if (mode === 'file') {
+        throw new SandboxImportError(
+          '--sandbox quickjs does not support multi-file ESM imports (<program.mjs>); pass inline code (-e), stdin (-), --body-file, or MCP run_code',
         );
+      }
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort(signal.reason);
+        } else {
+          signal.addEventListener('abort', abortFromOutside, { once: true });
+          listenerAttached = true;
+        }
+      }
+      const { executeInQuickJS } = await import('./sandbox/quickjs-runner.mjs');
+      result = await executeInQuickJS({
+        source,
+        args,
+        callTool,
+        listTools,
+        spill: runSpill,
+        logs,
+        timeoutMs,
+        signal: runSignal,
+        label,
+        maxChars,
+        sandboxOptions,
       });
-      programPromise.catch(() => {});
-      return Promise.race([programPromise, aborted]);
-    });
+    } else {
+      const originals = acquireGlobalHooks(ctx.isolateProcess);
+      hooksAcquired = true;
+      const scopedConsole = createScopedConsole(ctx, originals);
+
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort(signal.reason);
+        } else {
+          signal.addEventListener('abort', abortFromOutside, { once: true });
+          listenerAttached = true;
+        }
+      }
+      if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          controller.abort(new ExecutionTimeoutError(timeoutMs, label));
+        }, timeoutMs);
+      }
+
+      const scope = {
+        tools: registry,
+        args,
+        spill: runSpill,
+        listTools,
+        callTool,
+        mapBounded: scopedMapBounded,
+        execTool: scopedExecTool,
+        execJson: scopedExecJson,
+        signal: runSignal,
+        console: scopedConsole,
+      };
+
+      result = await executionContext.run(ctx, async () => {
+        const programPromise = (async () => {
+          if (sourceError) throw sourceError;
+          if (emptySourceMessage && String(source ?? '').trim().length === 0) {
+            throw new Error(emptySourceMessage);
+          }
+          if (mode === 'file') {
+            const url = `${pathToFileURL(resolve(programPath)).href}?t=${Date.now()}`;
+            const mod = await import(url);
+            const run = mod.run ?? mod.default;
+            if (typeof run !== 'function') {
+              throw new Error('program must export run({ tools, args }) or a default function');
+            }
+            return run(scope);
+          }
+          return executeSourceCode(source, scope, execMeta);
+        })();
+
+        const aborted = new Promise((_resolve, reject) => {
+          if (controller.signal.aborted) {
+            reject(controller.signal.reason ?? new Error('aborted'));
+            return;
+          }
+          controller.signal.addEventListener(
+            'abort',
+            () => reject(controller.signal.reason ?? new Error('aborted')),
+            { once: true },
+          );
+        });
+        programPromise.catch(() => {});
+        return Promise.race([programPromise, aborted]);
+      });
+    }
   } catch (e) {
     failed = true;
     abortedByCaller = Boolean(signal?.aborted);
@@ -1445,6 +1491,7 @@ export async function executeProgram({
       ok: !failed,
       version,
       program: label,
+      ...(sandboxMode !== 'none' ? { sandbox: sandboxMode } : {}),
       startedAt,
       finishedAt,
       logs,
@@ -1464,6 +1511,7 @@ export async function executeProgram({
         ok: false,
         version,
         program: label,
+        ...(sandboxMode !== 'none' ? { sandbox: sandboxMode } : {}),
         startedAt,
         finishedAt,
         logs,
@@ -1599,6 +1647,7 @@ export async function executeProgram({
 
   return {
     ok: !failed,
+    sandbox: sandboxMode,
     timedOut,
     cancelled,
     exitBlocked,

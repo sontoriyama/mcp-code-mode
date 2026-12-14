@@ -5,6 +5,31 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-14
+
+### Added
+
+- **Optional QuickJS-WASM sandbox (`--sandbox quickjs` / `CODEMODE_SANDBOX=quickjs`) with zero core dependencies.**
+  Runs user code inside a fresh `quickjs-ng` WebAssembly `Runtime` + `Context` per execution (`-s FILESYSTEM=0`, no
+  `node:fs`, `node:child_process`, `process.env`, `fetch`, `WebAssembly`, or host ESM imports) while keeping
+  `@sontoriyama/mcp-code-mode` at 0 required `dependencies` via optional `peerDependencies`
+  (`quickjs-emscripten-core` + `@jitl/quickjs-ng-wasmfile-release-sync`) and an injectable `sandboxOptions.provider`
+  in `@sontoriyama/mcp-code-mode/lib`.
+  - **Fail-closed:** requesting `--sandbox quickjs` without the optional peers installed throws
+    `SandboxUnavailableError` (`code: "SANDBOX_UNAVAILABLE"`) with exact install instructions and never falls back to
+    host `AsyncFunction` execution. `<program.mjs>` multi-file ESM mode is rejected with `SandboxImportError`, and
+    host CLI plugins (`--plugins`) are disabled by default in sandbox mode unless `--allow-cli-plugins` is passed
+    explicitly.
+  - **Narrow JSON bridge & real concurrency:** exposes 4 temporary host primitives (captured in a closure and deleted
+    from `globalThis` before user code runs) alongside tamper-resistant captured JS intrinsics, guest-side
+    `mapBounded` with true host parallelism via `vm.newPromise()` + `executePendingJobs()` (no Asyncify re-entrancy
+    limits), `ToolCallError` revival, sync `spill.read/grep/list`, and host + guest `maxBridgeBytes` enforcement.
+  - **Resource limits & dual cancellation:** `--sandbox-memory-mb` (8..1024 MiB, default 64), `--sandbox-stack-kb`
+    (64..8192 KiB, default 512), `setInterruptHandler` for synchronous infinite loops, `AbortSignal` / `timeoutMs`
+    cancellation for in-flight host calls, and deterministic handle disposal.
+  - **Diagnostics & docs:** `--doctor` reports advisory `sandbox.quickjs` availability without failing when peers
+    are absent; documented in [`docs/sandbox.md`](./docs/sandbox.md) and [`SECURITY.md`](./SECURITY.md).
+
 ## [1.1.0] - 2026-12-13
 
 ### Added

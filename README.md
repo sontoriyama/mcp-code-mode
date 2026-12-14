@@ -76,7 +76,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (pin @1.1.0 for deterministic CI)
+# 1. Install globally (pin @1.2.0 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
@@ -101,7 +101,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -184,7 +184,7 @@ Only claims this repository can reproduce:
 
 Where this project is weak, unverified, or deliberately out of scope — the same list we would want handed to us:
 
-- **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation and `--allow-tools` prevent accidental flag injection and unapproved tool calls, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
+- **Optional QuickJS-WASM sandbox (`--sandbox quickjs`):** By default (`--sandbox none`), scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope) and `--allow-tools` is a tool-registry guardrail. Pass `--sandbox quickjs` (with optional peer packages `quickjs-emscripten-core` and `@jitl/quickjs-ng-wasmfile-release-sync`, keeping core at **0 dependencies**) to run user code inside an isolated QuickJS-ng WebAssembly runtime with memory/stack/CPU/bridge limits and host-enforced capability checks. See [`docs/sandbox.md`](./docs/sandbox.md) and [`SECURITY.md`](./SECURITY.md).
 - **MCP transports & scope:** Supports **local stdio** and **remote Streamable HTTP + legacy HTTP/SSE** MCP servers (`url`, `serverUrl` for Antigravity, or `httpUrl` for Gemini CLI; optional `headers`, `transport: "auto" | "http" | "sse"`, or `--mcp "alias=https://..."`) for `tools/list`, `tools/call`, `ping`, and `notifications/cancelled`. Entries missing both `command` and a URL are skipped with a stderr warning instead of aborting the rest of the config. No MCP `resources`/`prompts`, and no built-in interactive OAuth flow (pass static/bearer tokens via `headers`).
 - **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you install [`SKILL.md`](./SKILL.md) into its skills folder (run `mcp-code-mode --install-skill <all|commandcode|antigravity|pig>` or `mcp-code-mode --print-skill`) or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries). Skills are versioned via `skill_version` frontmatter: same-version content edits report `status: "drift"` with a `fix` hint in `--doctor` without failing `--skills error` (use `--skills strict` for byte-for-byte CI enforcement).
 - **Windows: a `bin` without an extension is a batch wrapper.** npm installs `mcp-code-mode` on Windows as
@@ -262,7 +262,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",

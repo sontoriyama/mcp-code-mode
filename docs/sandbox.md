@@ -1,0 +1,131 @@
+# Optional QuickJS-WASM Sandbox (`--sandbox quickjs`)
+
+`@sontoriyama/mcp-code-mode` defaults to `--sandbox none` (a fast, zero-dependency local runner). When you want **capability-based isolation** for untrusted or prompt-injected JavaScript without giving up zero core dependencies, Docker, or sub-100ms execution, opt in to `--sandbox quickjs`.
+
+## Design Goals
+
+1. **Zero core dependencies:** `@sontoriyama/mcp-code-mode` ships with `dependencies: {}` and zero install scripts. The QuickJS-ng WebAssembly runtime is declared via optional `peerDependencies` (`peerDependenciesMeta.*.optional = true`) and loaded lazily with dynamic `import()` only when `--sandbox quickjs` is requested. Users who do not enable the sandbox pay zero download, tarball, or cold-start cost.
+2. **Fail-closed by default:** If `--sandbox quickjs` (or `CODEMODE_SANDBOX=quickjs`, or `config.sandbox: 'quickjs'`) is requested and the optional peers are missing, execution aborts with `SandboxUnavailableError` (`code: 'SANDBOX_UNAVAILABLE'`) and exact install instructions. It **never** silently downgrades to host `AsyncFunction` execution.
+3. **Real capability boundary:** Inside `--sandbox quickjs`, `--allow-tools` is enforced on the host inside a narrow JSON bridge. Guest code has no access to `node:fs`, `node:child_process`, `process.env`, `require`, `fetch`, `WebAssembly`, or host ESM imports.
+
+## Installation
+
+Install the two optional peer packages alongside `@sontoriyama/mcp-code-mode` (neither has `preinstall`/`postinstall` scripts; the `.wasm` binary is bundled inside the npm tarball):
+
+```bash
+npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync
+```
+
+Verify availability with `--doctor` (advisory only — `--doctor` never fails when peers are not installed):
+
+```bash
+mcp-code-mode --doctor
+```
+
+```json
+"sandbox": {
+  "quickjs": {
+    "status": "available",
+    "engine": "quickjs-ng",
+    "packages": {
+      "quickjs-emscripten-core": true,
+      "@jitl/quickjs-ng-wasmfile-release-sync": true
+    }
+  }
+}
+```
+
+> **Why `quickjs-ng` + `release-sync` instead of `asyncify`?**
+> - `quickjs-ng` (`@jitl/quickjs-ng-wasmfile-release-sync`) is compiled with `-s FILESYSTEM=0`, supports ES2023/ES2024, and runs on both Node.js >= 20 and Bun (Linux, macOS, Windows) without `node:wasi`.
+> - Emscripten **Asyncify** doubles the `.wasm` size, slows execution to ~40%, and **only allows one active stack suspension at a time** — concurrent calls in `mapBounded(...)` or `Promise.all(...)` trigger fatal re-entrancy traps.
+> - `release-sync` supports native guest `async`/`await` and true host parallelism via `vm.newPromise()` + `runtime.executePendingJobs()` with zero WASM stack suspension.
+
+## Architecture: Host <-> Guest Bridge
+
+```text
++-------------------------------------------------------------------+
+| Host (Node.js >= 20 / Bun)                                        |
+|  - executeProgram() -> src/sandbox/quickjs-runner.mjs             |
+|  - Singleton cached QuickJSWASMModule (compiled once per process) |
+|  - Fresh QuickJSRuntime + QuickJSContext per execution            |
+|  - Enforces: --allow-tools, maxBridgeBytes (UTF-8), AbortSignal,  |
+|    timeoutMs, memoryLimit, maxStackSize, CLI plugin opt-in gate   |
++-------------------------------------------------------------------+
+         ^                                         |
+         | Narrow JSON-only boundary (4 primitives |
+         | captured in closure & deleted from      |
+         | globalThis before user code runs)       v
++-------------------------------------------------------------------+
+| Guest (QuickJS-ng WASM, -s FILESYSTEM=0)                          |
+|  - src/sandbox/quickjs-bootstrap.mjs                              |
+|  - Captures tamper-resistant intrinsics before user code runs     |
+|  - Exposes frozen globals: tools (Proxy), callTool, listTools,    |
+|    spill (read/grep/list), mapBounded (pure guest JS), args       |
+|    (deep-frozen), console (bounded), ToolCallError                |
+|  - Compiles user body via new AsyncFunction(...) (no IIFE splice) |
+|  - Serializes return value via safeJsonStringify(..., maxBytes)   |
++-------------------------------------------------------------------+
+```
+
+### Module Map
+
+| File | Responsibility |
+| :--- | :--- |
+| `src/sandbox/index.mjs` | Mode/limit parsers (`parseSandboxMode`, `parseSandboxMemoryMb`, `parseSandboxStackKb`), lazy `loadQuickJSModule` with singleton WASM cache and `/lib` `provider` injection, `probeQuickJSSandbox` for `--doctor`, typed errors (`SandboxUnavailableError`, `SandboxConfigError`, `SandboxImportError`). |
+| `src/sandbox/quickjs-bootstrap.mjs` | Pure ES2023 guest bootstrap executed in each fresh context before user code. Captures host primitives and built-in JS intrinsics (`JSON.stringify`, `Object.keys`, `Array.prototype.join`, etc.), deletes `__host_*` globals, defines `tools` Proxy, `ToolCallError` revival, sync `spill`, guest `mapBounded`, and one-shot `__codemode_run`. |
+| `src/sandbox/quickjs-runner.mjs` | Per-run `Runtime`/`Context` lifecycle, `setInterruptHandler`, `setMemoryLimit` / `setMaxStackSize`, deterministic micro-scheduler (`schedulePump`), `activeDeferreds` tracking, dual cancellation (`interruptHandler` + `Promise.race` + `AbortController`), host-side `Buffer.byteLength` enforcement, and reverse-order handle disposal in `finally`. |
+
+### Concurrency, Cancellation, and Zero Handle Leaks
+
+1. **Deterministic micro-scheduler (`schedulePump`):** Host async completions (`__host_callTool`, `__host_listTools`) resolve/reject their `QuickJSDeferredPromise`, immediately dispose temporary string handles, and schedule a single `queueMicrotask` flush of `runtime.executePendingJobs(-1)`.
+2. **Dual cancellation:**
+   - *Synchronous infinite loops (`while (true) {}`)* are cut by `runtime.setInterruptHandler(...)` checking `Date.now() > deadline || signal?.aborted`.
+   - *In-flight async host calls (`await tools.mcp.slow.op()`)* are cut by `Promise.race` against `timeoutMs` / `AbortSignal`, which aborts the derived `hostController` passed to `callTool`. A `disposed` guard ensures late host resolutions after disposal are ignored without touching freed WASM pointers.
+3. **Anti-OOM bridge protection:** `vm.dump()` is never used for user payloads. The guest serializes arguments and return values with a tamper-resistant `safeJsonStringify(value, maxBridgeBytes)` (supporting `BigInt` and `[Circular]` references) before crossing the boundary, and the host re-validates `Buffer.byteLength(str, 'utf8') <= maxBridgeBytes` before `JSON.parse()`.
+4. **Zero handle leaks:** Every host-created `QuickJSHandle` (including `__host_spill` return strings) is registered in `handlesToDispose`, and every pending promise is tracked in `activeDeferreds`. In `finally`, all handles and deferreds are disposed in reverse order before `vm.dispose()` and `runtime.dispose()`.
+
+## Usage
+
+### CLI
+
+```bash
+# Inline snippet in QuickJS-WASM sandbox
+mcp-code-mode --sandbox quickjs --mcp-config .mcp.json --allow-tools "mcp.github.get_*" \
+  -e 'return await mapBounded(args.ids, 4, (id) => tools.mcp.github.get_issue({ id }));' \
+  '{"ids":[1,2,3,4]}'
+
+# Custom resource limits (or via env: CODEMODE_SANDBOX=quickjs)
+mcp-code-mode --sandbox quickjs --sandbox-memory-mb 128 --sandbox-stack-kb 1024 -e 'return 6 * 7;'
+```
+
+### MCP Server (`--serve-mcp` / `--http`)
+
+```bash
+mcp-code-mode --serve-mcp --sandbox quickjs --mcp-config upstreams.json --allow-tools "mcp.github.*"
+```
+
+### Library (`@sontoriyama/mcp-code-mode/lib`)
+
+```js
+import { runProgram } from '@sontoriyama/mcp-code-mode/lib';
+
+const { envelope } = await runProgram({
+  code: 'return { answer: args.x * 2 };',
+  args: { x: 21 },
+  config: {
+    sandbox: 'quickjs',
+    sandboxOptions: {
+      memoryMb: 64,       // 8..1024 MiB
+      stackKb: 512,       // 64..8192 KiB
+      maxBridgeBytes: 1024 * 1024,
+      // provider: preloadedQuickJSModule, // optional: skip dynamic import()
+    },
+  },
+});
+```
+
+## Security Boundaries & Limitations
+
+- **No host CLI plugins by default:** Built-in CLI plugins (`gh`, `engram`, etc.) spawn host processes (`child_process`), so combining `--sandbox quickjs` with `--plugins` fails closed unless `--allow-cli-plugins` (`config.allowCliPlugins: true`) is passed explicitly. Raw `execTool`/`execJson` are never exposed in sandbox mode.
+- **No multi-file host ESM imports:** `<program.mjs>` file mode is rejected with `SandboxImportError` in `--sandbox quickjs`. Use inline (`-e`), stdin (`-`), `--body-file`, or MCP `run_code`.
+- **Upstream tool privileges:** The sandbox prevents untrusted guest JavaScript from escaping to the host or bypassing `--allow-tools`. Upstream MCP servers still execute with the permissions they were configured with — pair `--sandbox quickjs` with least-privilege `--allow-tools` rules.

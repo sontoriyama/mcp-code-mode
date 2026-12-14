@@ -1,0 +1,409 @@
+// Pure ES2023 guest bootstrap executed inside each fresh QuickJS-WASM Context
+// BEFORE user code runs. Captures the 4 narrow host primitives AND all required
+// JS intrinsics into a closure, deletes host hooks from globalThis, and installs
+// frozen capability-checked bindings: tools (Proxy), callTool, listTools, spill,
+// mapBounded, args, console, ToolCallError.
+
+export function buildGuestBootstrapSource({
+  maxBridgeBytes = 10 * 1024 * 1024,
+  maxLogChars = 16384,
+} = {}) {
+  const safeBridgeLimit = Number.isInteger(maxBridgeBytes) && maxBridgeBytes > 0
+    ? maxBridgeBytes
+    : 10 * 1024 * 1024;
+  const safeLogLimit = Number.isInteger(maxLogChars) && maxLogChars > 0
+    ? maxLogChars
+    : 16384;
+
+  return `(function __codemodeBootstrap() {
+  'use strict';
+
+  const MAX_BRIDGE_BYTES = ${safeBridgeLimit};
+  const MAX_LOG_CHARS = ${safeLogLimit};
+
+  // Capture tamper-resistant references to built-in intrinsics before user code runs.
+  const _jsonStringify = JSON.stringify;
+  const _jsonParse = JSON.parse;
+  const _objectKeys = Object.keys;
+  const _objectFreeze = Object.freeze;
+  const _objectIsFrozen = Object.isFrozen;
+  const _objectCreate = Object.create;
+  const _objectDefineProperty = Object.defineProperty;
+  const _arrayIsArray = Array.isArray;
+  const _arrayFrom = Array.from;
+  const _numberIsFinite = Number.isFinite;
+  const _mathMax = Math.max;
+  const _mathMin = Math.min;
+  const _mathFloor = Math.floor;
+  const _promiseAll = Promise.all.bind(Promise);
+  const _AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const _call = Function.prototype.call;
+  const _arrPush = Array.prototype.push;
+  const _arrPop = Array.prototype.pop;
+  const _arrJoin = Array.prototype.join;
+  const _arrIncludes = Array.prototype.includes;
+  const _strSlice = String.prototype.slice;
+  const _strTrim = String.prototype.trim;
+  const _SymbolIterator = Symbol.iterator;
+  const _RangeError = RangeError;
+  const _TypeError = TypeError;
+  const _Error = Error;
+  const _Proxy = Proxy;
+
+  const _callTool = globalThis.__host_callTool;
+  const _listTools = globalThis.__host_listTools;
+  const _spill = globalThis.__host_spill;
+  const _log = globalThis.__host_log;
+  const _argsJson = globalThis.__host_argsJson;
+  const _userSource = globalThis.__host_userSource;
+
+  delete globalThis.__host_callTool;
+  delete globalThis.__host_listTools;
+  delete globalThis.__host_spill;
+  delete globalThis.__host_log;
+  delete globalThis.__host_argsJson;
+  delete globalThis.__host_userSource;
+
+  function safeJsonStringify(value, maxBytes) {
+    const limit = typeof maxBytes === 'number' && maxBytes > 0 ? maxBytes : MAX_BRIDGE_BYTES;
+    const ancestors = [];
+    let total = 0;
+
+    function addLen(n) {
+      total += n;
+      if (total > limit) {
+        throw new _RangeError('Sandbox bridge payload exceeded maxBridgeBytes (' + limit + ')');
+      }
+    }
+
+    function encode(v) {
+      if (v === null) { addLen(4); return 'null'; }
+      const t = typeof v;
+      if (t === 'boolean') { const s = v ? 'true' : 'false'; addLen(s.length); return s; }
+      if (t === 'number') {
+        const s = _numberIsFinite(v) ? String(v) : 'null';
+        addLen(s.length);
+        return s;
+      }
+      if (t === 'bigint') {
+        const s = _jsonStringify(v.toString() + 'n');
+        addLen(s.length);
+        return s;
+      }
+      if (t === 'string') {
+        if (v.length > limit) {
+          throw new _RangeError('Sandbox bridge payload exceeded maxBridgeBytes (' + limit + ')');
+        }
+        const s = _jsonStringify(v);
+        addLen(s.length);
+        return s;
+      }
+      if (t === 'undefined' || t === 'function' || t === 'symbol') {
+        return undefined;
+      }
+      if (typeof v.toJSON === 'function') {
+        v = v.toJSON();
+        if (v === null || typeof v !== 'object') return encode(v);
+      }
+      if (_call.call(_arrIncludes, ancestors, v)) {
+        addLen(12);
+        return '"[Circular]"';
+      }
+      _call.call(_arrPush, ancestors, v);
+      try {
+        if (_arrayIsArray(v)) {
+          addLen(2);
+          const parts = [];
+          for (let i = 0; i < v.length; i++) {
+            if (i > 0) addLen(1);
+            const item = encode(v[i]);
+            if (item === undefined) {
+              addLen(4);
+              _call.call(_arrPush, parts, 'null');
+            } else {
+              _call.call(_arrPush, parts, item);
+            }
+          }
+          return '[' + _call.call(_arrJoin, parts, ',') + ']';
+        }
+        addLen(2);
+        const keys = _objectKeys(v);
+        const parts = [];
+        let first = true;
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          const encodedVal = encode(v[k]);
+          if (encodedVal === undefined) continue;
+          const encodedKey = _jsonStringify(k);
+          addLen(encodedKey.length + 1 + (first ? 0 : 1));
+          first = false;
+          _call.call(_arrPush, parts, encodedKey + ':' + encodedVal);
+        }
+        return '{' + _call.call(_arrJoin, parts, ',') + '}';
+      } finally {
+        _call.call(_arrPop, ancestors);
+      }
+    }
+
+    const out = encode(value);
+    return out === undefined ? 'null' : out;
+  }
+
+  function deepFreeze(obj) {
+    if (!obj || typeof obj !== 'object' || _objectIsFrozen(obj)) return obj;
+    const keys = _objectKeys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      deepFreeze(obj[keys[i]]);
+    }
+    return _objectFreeze(obj);
+  }
+
+  class ToolCallError extends _Error {
+    constructor(toolName, message, meta) {
+      super(message);
+      this.name = 'ToolCallError';
+      this.toolName = toolName;
+      if (meta && typeof meta === 'object') {
+        if (meta.server !== undefined) this.server = meta.server;
+        if (meta.code !== undefined) this.code = meta.code;
+        if (meta.isRetryable !== undefined) this.isRetryable = meta.isRetryable;
+        if (meta.exitCode !== undefined) this.exitCode = meta.exitCode;
+      }
+    }
+  }
+
+  function parseStructuredHostError(str) {
+    try {
+      const parsed = _jsonParse(str);
+      if (parsed && typeof parsed === 'object' && parsed.__mcpErr === true) {
+        if (parsed.name === 'ToolCallError') {
+          return new ToolCallError(parsed.toolName || 'unknown', parsed.message || 'Tool call failed', parsed);
+        }
+        const err = new _Error(parsed.message || 'Host error');
+        if (typeof parsed.name === 'string' && parsed.name) err.name = parsed.name;
+        if (parsed.code !== undefined) err.code = parsed.code;
+        return err;
+      }
+    } catch {
+      // Not structured JSON.
+    }
+    return null;
+  }
+
+  function reviveHostError(raw) {
+    if (typeof raw === 'string') {
+      return parseStructuredHostError(raw) || new _Error(raw);
+    }
+    if (raw instanceof _Error) {
+      const msg = typeof raw.message === 'string' ? raw.message : String(raw);
+      return parseStructuredHostError(msg) || raw;
+    }
+    return new _Error(String(raw));
+  }
+
+  function formatLogArg(v) {
+    if (typeof v === 'string') {
+      return v.length <= MAX_LOG_CHARS ? v : _call.call(_strSlice, v, 0, MAX_LOG_CHARS) + '…';
+    }
+    if (v === null || v === undefined || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') {
+      return String(v);
+    }
+    if (v instanceof _Error) {
+      return v.name + ': ' + v.message;
+    }
+    try {
+      const s = safeJsonStringify(v, MAX_LOG_CHARS);
+      return s.length <= MAX_LOG_CHARS ? s : _call.call(_strSlice, s, 0, MAX_LOG_CHARS) + '…';
+    } catch {
+      return '[Unserializable]';
+    }
+  }
+
+  function emitLog(level, parts) {
+    let text = '';
+    for (let i = 0; i < parts.length; i++) {
+      if (i > 0) text += ' ';
+      text += formatLogArg(parts[i]);
+      if (text.length > MAX_LOG_CHARS) {
+        text = _call.call(_strSlice, text, 0, MAX_LOG_CHARS) + '…';
+        break;
+      }
+    }
+    _log(level, text);
+  }
+
+  const sandboxConsole = _objectFreeze({
+    log: (...parts) => emitLog('log', parts),
+    info: (...parts) => emitLog('info', parts),
+    warn: (...parts) => emitLog('warn', parts),
+    error: (...parts) => emitLog('error', parts),
+    debug: (...parts) => emitLog('debug', parts),
+  });
+
+  async function callTool(name, input, opts) {
+    if (typeof name !== 'string' || _call.call(_strTrim, name).length === 0) {
+      throw new _TypeError('callTool(name, input, opts) requires a non-empty tool name');
+    }
+    const paramsJson = safeJsonStringify(input === undefined ? {} : input, MAX_BRIDGE_BYTES);
+    const safeOpts = {};
+    if (opts && typeof opts === 'object') {
+      if (typeof opts.timeout === 'number' && _numberIsFinite(opts.timeout) && opts.timeout > 0) {
+        safeOpts.timeout = _mathFloor(opts.timeout);
+      }
+    }
+    const optsJson = _jsonStringify(safeOpts);
+    let raw;
+    try {
+      raw = await _callTool(name, paramsJson, optsJson);
+    } catch (err) {
+      throw reviveHostError(err);
+    }
+    return raw === '' || raw === undefined ? null : _jsonParse(raw);
+  }
+
+  async function listTools(filter) {
+    const filterStr = filter === undefined || filter === null ? '' : String(filter);
+    let raw;
+    try {
+      raw = await _listTools(filterStr);
+    } catch (err) {
+      throw reviveHostError(err);
+    }
+    return raw === '' || raw === undefined ? [] : _jsonParse(raw);
+  }
+
+  function makeNamespaceProxy(prefix) {
+    return new _Proxy(_objectCreate(null), {
+      get(_target, prop) {
+        if (typeof prop === 'symbol') return undefined;
+        if (prop === 'then' || prop === 'catch' || prop === 'finally' || prop === 'toJSON') return undefined;
+        const nextPrefix = prefix ? prefix + '.' + prop : prop;
+        if (prefix === '' && prop === 'call') {
+          return callTool;
+        }
+        if (prefix === '' && prop === 'mcp') {
+          return makeNamespaceProxy('mcp');
+        }
+        const fn = function (input, opts) {
+          return callTool(nextPrefix, input, opts);
+        };
+        return new _Proxy(fn, {
+          get(_fnTarget, subProp) {
+            if (typeof subProp === 'symbol') return undefined;
+            if (subProp === 'then' || subProp === 'catch' || subProp === 'finally' || subProp === 'toJSON') return undefined;
+            return makeNamespaceProxy(nextPrefix)[subProp];
+          },
+          apply(_fnTarget, _thisArg, argList) {
+            return callTool(nextPrefix, argList[0], argList[1]);
+          },
+        });
+      },
+    });
+  }
+
+  const tools = makeNamespaceProxy('');
+
+  function invokeSpill(op, arg) {
+    const argsJson = arg === undefined ? 'undefined' : safeJsonStringify(arg, MAX_BRIDGE_BYTES);
+    let raw;
+    try {
+      raw = _spill(op, argsJson);
+    } catch (err) {
+      throw reviveHostError(err);
+    }
+    return raw === '' || raw === undefined ? null : _jsonParse(raw);
+  }
+
+  const spill = _objectFreeze({
+    read: (nameOrPathOrOpts) => invokeSpill('read', nameOrPathOrOpts),
+    grep: (opts) => invokeSpill('grep', opts),
+    list: (opts) => invokeSpill('list', opts),
+  });
+
+  async function mapBounded(items, concurrency, fn, opts) {
+    if (items === null || items === undefined || typeof items[_SymbolIterator] !== 'function') {
+      throw new _TypeError('mapBounded: items must be iterable');
+    }
+    if (typeof fn !== 'function') {
+      throw new _TypeError('mapBounded: fn must be a function');
+    }
+    const list = _arrayFrom(items);
+    if (list.length === 0) return [];
+    const limit = _mathMax(1, _mathMin(32, _mathFloor(Number(concurrency) || 1)));
+    const results = new Array(list.length);
+    const signal = opts && typeof opts === 'object' ? opts.signal : undefined;
+    let cursor = 0;
+    let failed = false;
+
+    async function worker() {
+      while (!failed) {
+        if (signal && signal.aborted) {
+          throw signal.reason || new _Error('aborted');
+        }
+        const idx = cursor++;
+        if (idx >= list.length) return;
+        results[idx] = await fn(list[idx], idx, signal);
+      }
+    }
+
+    const workers = [];
+    const count = _mathMin(limit, list.length);
+    for (let i = 0; i < count; i++) {
+      _call.call(_arrPush, workers, worker());
+    }
+    try {
+      await _promiseAll(workers);
+    } catch (err) {
+      failed = true;
+      throw err;
+    }
+    return results;
+  }
+
+  const args = deepFreeze(_jsonParse(_argsJson || '{}'));
+
+  const globals = {
+    tools,
+    args,
+    spill,
+    listTools,
+    callTool,
+    mapBounded,
+    console: sandboxConsole,
+    ToolCallError,
+  };
+  const globalKeys = _objectKeys(globals);
+  for (let i = 0; i < globalKeys.length; i++) {
+    const k = globalKeys[i];
+    _objectDefineProperty(globalThis, k, {
+      value: globals[k],
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
+  }
+
+  // Compile user source via AsyncFunction (no textual IIFE interpolation) so
+  // malformed closing braces cannot break out of the serialization wrapper.
+  _objectDefineProperty(globalThis, '__codemode_run', {
+    value: async function __codemode_run() {
+      delete globalThis.__codemode_run;
+      const userFn = new _AsyncFunction(
+        'tools',
+        'args',
+        'spill',
+        'listTools',
+        'callTool',
+        'mapBounded',
+        'console',
+        "'use strict';\\n" + _userSource,
+      );
+      const value = await userFn(tools, args, spill, listTools, callTool, mapBounded, sandboxConsole);
+      return safeJsonStringify(value, MAX_BRIDGE_BYTES);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+})();`;
+}

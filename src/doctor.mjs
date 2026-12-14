@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { loadMcpConfig } from './mcp-client.mjs';
 import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { describeMcpEntry, KNOWN_MCP_TARGETS } from './setup.mjs';
+import { probeQuickJSSandbox } from './sandbox/index.mjs';
 import { resolveOutDirConfig } from './spill.mjs';
 
 export const VALID_SKILLS_POLICIES = Object.freeze(['strict', 'error', 'warn', 'off']);
@@ -519,6 +520,7 @@ export function runDoctor({
     version,
     node: nodeCheck,
     entrypoint: getEntrypointInfo(),
+    sandbox: probeQuickJSSandbox(),
     catalogTimeoutMs,
     outDir: outDirCheck,
     ...(mcpConfigCheck ? { mcpConfig: mcpConfigCheck } : {}),

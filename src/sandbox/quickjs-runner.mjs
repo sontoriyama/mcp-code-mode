@@ -1,0 +1,408 @@
+// QuickJS-WASM sandbox execution engine.
+// Each execution creates a fresh QuickJSRuntime + QuickJSContext (never reused),
+// enforces memory/stack/timeout/AbortSignal limits, pumps microtasks via a single
+// deterministic scheduler, and disposes every handle in try/finally (zero leaks).
+import { ExecutionTimeoutError, safeJsonStringify } from '../executor.mjs';
+import { ToolCallError } from '../tools.mjs';
+import {
+  DEFAULT_SANDBOX_MAX_BRIDGE_BYTES,
+  DEFAULT_SANDBOX_MEMORY_MB,
+  DEFAULT_SANDBOX_STACK_KB,
+  loadQuickJSModule,
+  MAX_SANDBOX_MEMORY_MB,
+  MAX_SANDBOX_STACK_KB,
+  MIN_SANDBOX_MAX_BRIDGE_BYTES,
+  MIN_SANDBOX_MEMORY_MB,
+  MIN_SANDBOX_STACK_KB,
+} from './index.mjs';
+import { buildGuestBootstrapSource } from './quickjs-bootstrap.mjs';
+
+const MAX_SANDBOX_LOG_ENTRIES = 1000;
+const MAX_SANDBOX_LOG_CHARS = 16384;
+const MAX_SANDBOX_TOTAL_LOG_CHARS = 512 * 1024;
+
+function serializeHostError(err) {
+  if (err instanceof ToolCallError) {
+    return JSON.stringify({
+      __mcpErr: true,
+      name: 'ToolCallError',
+      toolName: err.toolName,
+      message: err.message,
+      ...(err.exitCode !== undefined ? { exitCode: err.exitCode } : {}),
+    });
+  }
+  if (err instanceof Error) {
+    return JSON.stringify({
+      __mcpErr: true,
+      name: err.name || 'Error',
+      message: err.message || String(err),
+      ...(err.code !== undefined ? { code: err.code } : {}),
+    });
+  }
+  return JSON.stringify({
+    __mcpErr: true,
+    name: 'Error',
+    message: String(err),
+  });
+}
+
+function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }) {
+  if (interrupted) {
+    if (signal?.aborted) {
+      return signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'aborted'));
+    }
+    if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+      return new ExecutionTimeoutError(timeoutMs, label);
+    }
+    return new Error(`${label} interrupted`);
+  }
+  if (dumped && typeof dumped === 'object') {
+    if (dumped.name === 'ToolCallError') {
+      const err = new ToolCallError(dumped.toolName || 'unknown', dumped.message || 'Tool call failed');
+      if (dumped.exitCode !== undefined) err.exitCode = dumped.exitCode;
+      return err;
+    }
+    const err = new Error(typeof dumped.message === 'string' ? dumped.message : String(dumped));
+    if (typeof dumped.name === 'string' && dumped.name) err.name = dumped.name;
+    if (typeof dumped.stack === 'string' && dumped.stack) err.stack = dumped.stack;
+    if (dumped.code !== undefined) err.code = dumped.code;
+    return err;
+  }
+  return new Error(String(dumped ?? 'QuickJS execution failed'));
+}
+
+function resolveMemoryLimitBytes(sandboxOptions) {
+  const minBytes = MIN_SANDBOX_MEMORY_MB * 1024 * 1024;
+  const maxBytes = MAX_SANDBOX_MEMORY_MB * 1024 * 1024;
+  if (Number.isInteger(sandboxOptions?.memoryLimitBytes) && sandboxOptions.memoryLimitBytes > 0) {
+    return Math.min(maxBytes, Math.max(minBytes, sandboxOptions.memoryLimitBytes));
+  }
+  const mb = Number.isInteger(sandboxOptions?.memoryMb) && sandboxOptions.memoryMb > 0
+    ? Math.min(MAX_SANDBOX_MEMORY_MB, Math.max(MIN_SANDBOX_MEMORY_MB, sandboxOptions.memoryMb))
+    : DEFAULT_SANDBOX_MEMORY_MB;
+  return mb * 1024 * 1024;
+}
+
+function resolveMaxStackBytes(sandboxOptions) {
+  const minBytes = MIN_SANDBOX_STACK_KB * 1024;
+  const maxBytes = MAX_SANDBOX_STACK_KB * 1024;
+  if (Number.isInteger(sandboxOptions?.maxStackSizeBytes) && sandboxOptions.maxStackSizeBytes > 0) {
+    return Math.min(maxBytes, Math.max(minBytes, sandboxOptions.maxStackSizeBytes));
+  }
+  const kb = Number.isInteger(sandboxOptions?.stackKb) && sandboxOptions.stackKb > 0
+    ? Math.min(MAX_SANDBOX_STACK_KB, Math.max(MIN_SANDBOX_STACK_KB, sandboxOptions.stackKb))
+    : DEFAULT_SANDBOX_STACK_KB;
+  return kb * 1024;
+}
+
+function resolveMaxBridgeBytes(sandboxOptions, maxChars) {
+  if (Number.isInteger(sandboxOptions?.maxBridgeBytes) && sandboxOptions.maxBridgeBytes > 0) {
+    return Math.min(DEFAULT_SANDBOX_MAX_BRIDGE_BYTES, Math.max(MIN_SANDBOX_MAX_BRIDGE_BYTES, sandboxOptions.maxBridgeBytes));
+  }
+  const derived = Number.isInteger(maxChars) && maxChars > 0 ? maxChars * 4 : DEFAULT_SANDBOX_MAX_BRIDGE_BYTES;
+  return Math.min(DEFAULT_SANDBOX_MAX_BRIDGE_BYTES, Math.max(MIN_SANDBOX_MAX_BRIDGE_BYTES, derived));
+}
+
+export async function executeInQuickJS({
+  source,
+  args = {},
+  callTool,
+  listTools,
+  spill,
+  logs,
+  timeoutMs,
+  signal,
+  label = 'inline',
+  maxChars,
+  sandboxOptions = {},
+}) {
+  const QuickJS = await loadQuickJSModule(
+    sandboxOptions?.provider !== undefined || sandboxOptions?.importer !== undefined
+      ? { provider: sandboxOptions.provider, importer: sandboxOptions.importer }
+      : undefined,
+  );
+
+  const memoryLimitBytes = resolveMemoryLimitBytes(sandboxOptions);
+  const maxStackSizeBytes = resolveMaxStackBytes(sandboxOptions);
+  const maxBridgeBytes = resolveMaxBridgeBytes(sandboxOptions, maxChars);
+
+  const runtime = QuickJS.newRuntime();
+  let vm = null;
+  let disposed = false;
+  let interrupted = false;
+  let pumping = false;
+  let totalLogChars = 0;
+
+  const handlesToDispose = [];
+  const activeDeferreds = new Set();
+  const hostController = new AbortController();
+
+  const trackHandle = (h) => {
+    if (h) handlesToDispose.push(h);
+    return h;
+  };
+
+  let onFatalGuestError = null;
+  const schedulePump = () => {
+    if (pumping || disposed) return;
+    pumping = true;
+    queueMicrotask(() => {
+      pumping = false;
+      if (disposed || !runtime || !vm) return;
+      try {
+        const res = runtime.executePendingJobs(-1);
+        if (res && res.error) {
+          const dumped = vm.dump(res.error);
+          res.error.dispose();
+          onFatalGuestError?.(reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }));
+        }
+      } catch (err) {
+        onFatalGuestError?.(err);
+      }
+    });
+  };
+
+  const deadline = Number.isInteger(timeoutMs) && timeoutMs > 0 ? Date.now() + timeoutMs : Infinity;
+  let timer = null;
+  let signalListener = null;
+
+  try {
+    runtime.setMaxStackSize(maxStackSizeBytes);
+    vm = runtime.newContext();
+
+    runtime.setInterruptHandler(() => {
+      if (disposed) return true;
+      if (signal?.aborted) {
+        interrupted = true;
+        return true;
+      }
+      if (Date.now() > deadline) {
+        interrupted = true;
+        return true;
+      }
+      return false;
+    });
+
+    // Inject the 4 host primitives + argsJson + userSource before running bootstrap.
+    const argsJsonHandle = trackHandle(vm.newString(safeJsonStringify(args ?? {})));
+    vm.setProp(vm.global, '__host_argsJson', argsJsonHandle);
+    const userSourceHandle = trackHandle(vm.newString(String(source ?? '')));
+    vm.setProp(vm.global, '__host_userSource', userSourceHandle);
+
+    const assertBridgeBytes = (str, fieldName) => {
+      if (Buffer.byteLength(str, 'utf8') > maxBridgeBytes) {
+        throw new RangeError(`Sandbox bridge payload (${fieldName}) exceeded maxBridgeBytes (${maxBridgeBytes})`);
+      }
+    };
+
+    const logFnHandle = trackHandle(vm.newFunction('__host_log', (levelHandle, msgHandle) => {
+      if (disposed) return;
+      if (logs.length >= MAX_SANDBOX_LOG_ENTRIES || totalLogChars >= MAX_SANDBOX_TOTAL_LOG_CHARS) return;
+      const level = vm.getString(levelHandle);
+      let msg = vm.getString(msgHandle);
+      if (msg.length > MAX_SANDBOX_LOG_CHARS) {
+        msg = `${msg.slice(0, MAX_SANDBOX_LOG_CHARS)}…`;
+      }
+      const line = level === 'log' || level === 'info' ? msg : `[${level}] ${msg}`;
+      totalLogChars += line.length;
+      logs.push(line);
+    }));
+    vm.setProp(vm.global, '__host_log', logFnHandle);
+
+    const settleDeferred = (deferred, ok, payloadStr) => {
+      if (disposed || !activeDeferreds.has(deferred)) return;
+      activeDeferreds.delete(deferred);
+      let strHandle = null;
+      try {
+        strHandle = vm.newString(payloadStr);
+        if (ok) {
+          deferred.resolve(strHandle);
+        } else {
+          deferred.reject(strHandle);
+        }
+      } catch (err) {
+        onFatalGuestError?.(err);
+        return;
+      } finally {
+        try { strHandle?.dispose(); } catch {}
+        try { deferred.dispose(); } catch {}
+      }
+      schedulePump();
+    };
+
+    const callToolFnHandle = trackHandle(vm.newFunction('__host_callTool', (nameHandle, paramsJsonHandle, optsJsonHandle) => {
+      const toolName = vm.getString(nameHandle);
+      const paramsJson = vm.getString(paramsJsonHandle);
+      const optsJson = optsJsonHandle ? vm.getString(optsJsonHandle) : '{}';
+
+      const deferred = vm.newPromise();
+      activeDeferreds.add(deferred);
+
+      Promise.resolve()
+        .then(async () => {
+          assertBridgeBytes(paramsJson, 'callTool.params');
+          assertBridgeBytes(optsJson, 'callTool.opts');
+          if (typeof callTool !== 'function') {
+            throw new ToolCallError(toolName, 'callTool is not available in this execution');
+          }
+          const params = paramsJson ? JSON.parse(paramsJson) : {};
+          const parsedOpts = optsJson ? JSON.parse(optsJson) : {};
+          const res = await callTool(toolName, params, {
+            ...(parsedOpts && typeof parsedOpts === 'object' ? parsedOpts : {}),
+            signal: hostController.signal,
+          });
+          return safeJsonStringify(res ?? null);
+        })
+        .then(
+          (serialized) => settleDeferred(deferred, true, serialized),
+          (err) => settleDeferred(deferred, false, serializeHostError(err)),
+        )
+        .catch((err) => onFatalGuestError?.(err));
+
+      return deferred.handle;
+    }));
+    vm.setProp(vm.global, '__host_callTool', callToolFnHandle);
+
+    const listToolsFnHandle = trackHandle(vm.newFunction('__host_listTools', (filterHandle) => {
+      const filterStr = filterHandle ? vm.getString(filterHandle) : '';
+      const filter = filterStr === '' ? undefined : filterStr;
+
+      const deferred = vm.newPromise();
+      activeDeferreds.add(deferred);
+
+      Promise.resolve()
+        .then(async () => {
+          if (typeof listTools !== 'function') return '[]';
+          const listed = await listTools(filter);
+          return safeJsonStringify(listed ?? []);
+        })
+        .then(
+          (serialized) => settleDeferred(deferred, true, serialized),
+          (err) => settleDeferred(deferred, false, serializeHostError(err)),
+        )
+        .catch((err) => onFatalGuestError?.(err));
+
+      return deferred.handle;
+    }));
+    vm.setProp(vm.global, '__host_listTools', listToolsFnHandle);
+
+    const spillFnHandle = trackHandle(vm.newFunction('__host_spill', (opHandle, argsJsonHandle) => {
+      const op = vm.getString(opHandle);
+      const argsJson = argsJsonHandle ? vm.getString(argsJsonHandle) : 'undefined';
+      try {
+        assertBridgeBytes(argsJson, `spill.${op}`);
+        const parsedArg = argsJson === 'undefined' ? undefined : JSON.parse(argsJson);
+        if (!spill || typeof spill[op] !== 'function' || (op !== 'read' && op !== 'grep' && op !== 'list')) {
+          throw new Error(`spill.${op} is not available`);
+        }
+        const res = spill[op](parsedArg);
+        return trackHandle(vm.newString(safeJsonStringify(res ?? null)));
+      } catch (err) {
+        throw new Error(serializeHostError(err));
+      }
+    }));
+    vm.setProp(vm.global, '__host_spill', spillFnHandle);
+
+    // Evaluate guest bootstrap (captures host fns, deletes them from globalThis, defines frozen API).
+    const bootstrapSource = buildGuestBootstrapSource({
+      maxBridgeBytes,
+      maxLogChars: MAX_SANDBOX_LOG_CHARS,
+    });
+    const bootRes = vm.evalCode(bootstrapSource, '<codemode-bootstrap>');
+    if (bootRes.error) {
+      const dumped = vm.dump(bootRes.error);
+      bootRes.error.dispose();
+      throw reviveGuestError(dumped, { interrupted, timeoutMs, signal, label });
+    }
+    bootRes.value.dispose();
+
+    // Enforce memory limit AFTER bootstrap so small limits (>= 8 MiB) never break context setup.
+    runtime.setMemoryLimit(memoryLimitBytes);
+
+    // Invoke the one-shot bootstrap entrypoint (compiles user source via AsyncFunction).
+    const evalRes = vm.evalCode('globalThis.__codemode_run()', label);
+    if (evalRes.error) {
+      const dumped = vm.dump(evalRes.error);
+      evalRes.error.dispose();
+      throw reviveGuestError(dumped, { interrupted, timeoutMs, signal, label });
+    }
+    const promiseHandle = trackHandle(evalRes.value);
+
+    const guestPromise = new Promise((resolveRun, rejectRun) => {
+      onFatalGuestError = rejectRun;
+      const resolvedPromise = vm.resolvePromise(promiseHandle);
+      schedulePump();
+      resolvedPromise.then((outcome) => {
+        if (disposed) return;
+        if (outcome.error) {
+          const dumped = vm.dump(outcome.error);
+          outcome.error.dispose();
+          rejectRun(reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }));
+          return;
+        }
+        try {
+          const jsonStr = vm.getString(outcome.value);
+          assertBridgeBytes(jsonStr, 'result');
+          resolveRun(jsonStr === '' || jsonStr === undefined ? null : JSON.parse(jsonStr));
+        } catch (err) {
+          rejectRun(err);
+        } finally {
+          outcome.value.dispose();
+        }
+      }, rejectRun);
+    });
+    guestPromise.catch(() => {});
+
+    const racers = [guestPromise];
+
+    if (signal) {
+      racers.push(new Promise((_resolve, reject) => {
+        if (signal.aborted) {
+          interrupted = true;
+          hostController.abort(signal.reason);
+          reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'aborted')));
+          return;
+        }
+        signalListener = () => {
+          interrupted = true;
+          hostController.abort(signal.reason);
+          reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'aborted')));
+        };
+        signal.addEventListener('abort', signalListener, { once: true });
+      }));
+    }
+
+    if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+      racers.push(new Promise((_resolve, reject) => {
+        timer = setTimeout(() => {
+          interrupted = true;
+          const timeoutErr = new ExecutionTimeoutError(timeoutMs, label);
+          hostController.abort(timeoutErr);
+          reject(timeoutErr);
+        }, timeoutMs);
+        timer.unref?.();
+      }));
+    }
+
+    return await Promise.race(racers);
+  } finally {
+    disposed = true;
+    if (timer) clearTimeout(timer);
+    if (signalListener && signal) {
+      signal.removeEventListener('abort', signalListener);
+    }
+    if (!hostController.signal.aborted) {
+      hostController.abort(new Error('sandbox disposed'));
+    }
+    for (const deferred of activeDeferreds) {
+      try { deferred.dispose(); } catch {}
+    }
+    activeDeferreds.clear();
+    for (let i = handlesToDispose.length - 1; i >= 0; i--) {
+      try { handlesToDispose[i].dispose(); } catch {}
+    }
+    handlesToDispose.length = 0;
+    try { vm?.dispose(); } catch {}
+    try { runtime?.dispose(); } catch {}
+  }
+}

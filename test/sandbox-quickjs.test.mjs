@@ -1,0 +1,474 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createSpillHelper, executeProgram, resolveOutDirConfig } from '../src/executor.mjs';
+import { runDoctor } from '../src/doctor.mjs';
+import { runProgram } from '../src/lib.mjs';
+import { createDispatcher } from '../src/mcp-server.mjs';
+import { parseCliArgs } from '../src/run.mjs';
+import {
+  loadQuickJSModule,
+  parseSandboxMemoryMb,
+  parseSandboxMode,
+  parseSandboxStackKb,
+  probeQuickJSSandbox,
+  QUICKJS_CORE_PKG,
+  QUICKJS_META_PKG,
+  QUICKJS_WASM_PKG,
+  resetQuickJSModuleCache,
+  SandboxConfigError,
+  SandboxUnavailableError,
+} from '../src/sandbox/index.mjs';
+import { createRegistry, ToolCallError } from '../src/tools.mjs';
+
+test('sandbox parsers validate mode, memoryMb, and stackKb bounds', () => {
+  assert.equal(parseSandboxMode(undefined), 'none');
+  assert.equal(parseSandboxMode(''), 'none');
+  assert.equal(parseSandboxMode('NONE'), 'none');
+  assert.equal(parseSandboxMode('quickjs'), 'quickjs');
+  assert.throws(() => parseSandboxMode('docker'), SandboxConfigError);
+
+  assert.equal(parseSandboxMemoryMb(undefined), 64);
+  assert.equal(parseSandboxMemoryMb('128'), 128);
+  assert.throws(() => parseSandboxMemoryMb('4'), SandboxConfigError);
+  assert.throws(() => parseSandboxMemoryMb('2048'), SandboxConfigError);
+  assert.throws(() => parseSandboxMemoryMb('abc'), SandboxConfigError);
+
+  assert.equal(parseSandboxStackKb(undefined), 512);
+  assert.equal(parseSandboxStackKb('1024'), 1024);
+  assert.throws(() => parseSandboxStackKb('16'), SandboxConfigError);
+  assert.throws(() => parseSandboxStackKb('99999'), SandboxConfigError);
+});
+
+test('parseCliArgs supports --sandbox, env precedence, limits, and CLI plugin opt-in gate', () => {
+  const fromEnv = parseCliArgs(['-e', 'return 1'], {
+    CODEMODE_SANDBOX: 'quickjs',
+    CODEMODE_SANDBOX_MEMORY_MB: '96',
+    CODEMODE_SANDBOX_STACK_KB: '256',
+  });
+  assert.equal(fromEnv.sandbox, 'quickjs');
+  assert.equal(fromEnv.sandboxMemoryMb, 96);
+  assert.equal(fromEnv.sandboxStackKb, 256);
+
+  const cliOverridesEnv = parseCliArgs(
+    ['--sandbox', 'none', '--sandbox-memory-mb=32', '--sandbox-stack-kb=128', '-e', 'return 1'],
+    { CODEMODE_SANDBOX: 'quickjs' },
+  );
+  assert.equal(cliOverridesEnv.sandbox, 'none');
+  assert.equal(cliOverridesEnv.sandboxMemoryMb, 32);
+  assert.equal(cliOverridesEnv.sandboxStackKb, 128);
+
+  // CLI plugins are blocked by default in --sandbox quickjs (CLI and --serve-mcp).
+  assert.throws(
+    () => parseCliArgs(['--sandbox', 'quickjs', '--plugins', 'gh', '-e', 'return 1'], {}),
+    /--allow-cli-plugins/,
+  );
+  assert.throws(
+    () => parseCliArgs(['--sandbox', 'quickjs', '--plugins', 'gh', '--serve-mcp'], {}),
+    /--allow-cli-plugins/,
+  );
+
+  // Explicit --allow-cli-plugins opts in cleanly.
+  const optedIn = parseCliArgs(['--sandbox', 'quickjs', '--plugins', 'gh', '--allow-cli-plugins', '-e', 'return 1'], {});
+  assert.equal(optedIn.sandbox, 'quickjs');
+  assert.deepEqual(optedIn.plugins, ['gh']);
+  assert.equal(optedIn.allowCliPlugins, true);
+});
+
+test('probeQuickJSSandbox and --doctor report advisory sandbox status without failing', () => {
+  const noneInstalled = probeQuickJSSandbox({ resolvePkg: () => false });
+  assert.equal(noneInstalled.quickjs.status, 'not-installed');
+  assert.equal(noneInstalled.quickjs.engine, null);
+  assert.match(noneInstalled.quickjs.install, /quickjs-emscripten-core/);
+
+  const ngInstalled = probeQuickJSSandbox({
+    resolvePkg: (pkg) => pkg === QUICKJS_CORE_PKG || pkg === QUICKJS_WASM_PKG,
+  });
+  assert.equal(ngInstalled.quickjs.status, 'available');
+  assert.equal(ngInstalled.quickjs.engine, 'quickjs-ng');
+
+  const metaInstalled = probeQuickJSSandbox({
+    resolvePkg: (pkg) => pkg === QUICKJS_META_PKG,
+  });
+  assert.equal(metaInstalled.quickjs.status, 'available');
+  assert.equal(metaInstalled.quickjs.engine, 'quickjs-emscripten');
+
+  const doctor = runDoctor({ version: '1.1.0', skillsPolicy: 'off' });
+  assert.ok(doctor.sandbox && doctor.sandbox.quickjs);
+  assert.ok(doctor.sandbox.quickjs.status === 'available' || doctor.sandbox.quickjs.status === 'not-installed');
+});
+
+test('loadQuickJSModule validates provider and fails closed when optional peers are absent', async () => {
+  resetQuickJSModuleCache();
+  await assert.rejects(
+    () => loadQuickJSModule({ provider: {} }),
+    SandboxConfigError,
+  );
+
+  const fakeMod = { newRuntime: () => ({}) };
+  assert.equal(await loadQuickJSModule({ provider: fakeMod }), fakeMod);
+  assert.equal(await loadQuickJSModule({ provider: async () => fakeMod }), fakeMod);
+
+  const missingImporter = async (spec) => {
+    const err = new Error(`Cannot find package '${spec}'`);
+    err.code = 'ERR_MODULE_NOT_FOUND';
+    throw err;
+  };
+  await assert.rejects(
+    () => loadQuickJSModule({ importer: missingImporter }),
+    (err) => err instanceof SandboxUnavailableError && err.code === 'SANDBOX_UNAVAILABLE',
+  );
+});
+
+test('fail-closed: --sandbox quickjs with missing runtime NEVER falls back to host execution', async () => {
+  let hostExecuted = false;
+  globalThis.__codemodeSandboxSentinel = () => { hostExecuted = true; };
+  try {
+    const outcome = await executeProgram({
+      mode: 'code',
+      source: 'globalThis.__codemodeSandboxSentinel(); return "escaped";',
+      version: '1.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: {
+        importer: async (spec) => {
+          const err = new Error(`Cannot find package '${spec}'`);
+          err.code = 'ERR_MODULE_NOT_FOUND';
+          throw err;
+        },
+      },
+    });
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.sandbox, 'quickjs');
+    assert.equal(outcome.envelope.sandbox, 'quickjs');
+    assert.equal(outcome.envelope.error.kind, 'sandbox');
+    assert.equal(outcome.envelope.error.code, 'SANDBOX_UNAVAILABLE');
+    assert.equal(hostExecuted, false, 'user code must NEVER execute on host when sandbox is unavailable');
+  } finally {
+    delete globalThis.__codemodeSandboxSentinel;
+  }
+});
+
+test('sandbox rejects mode === "file" (multi-file host ESM) and runProgram rejects CLI plugins without opt-in', async () => {
+  const outcome = await executeProgram({
+    mode: 'file',
+    programPath: 'fake-program.mjs',
+    version: '1.1.0',
+    sandbox: 'quickjs',
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.envelope.error.kind, 'sandbox');
+  assert.equal(outcome.envelope.error.code, 'SANDBOX_IMPORT_ERROR');
+
+  await assert.rejects(
+    () => runProgram({
+      code: 'return 1;',
+      config: { sandbox: 'quickjs', plugins: ['gh'] },
+    }),
+    SandboxConfigError,
+  );
+});
+
+// Check whether real QuickJS-WASM optional peers are installed in this environment.
+let realQuickJS = null;
+try {
+  realQuickJS = await loadQuickJSModule();
+} catch {
+  realQuickJS = null;
+}
+
+const realOpts = realQuickJS ? {} : { skip: 'optional QuickJS-WASM peers not installed (npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync)' };
+
+test('real QuickJS-WASM: escape/isolation blocks process, require, fetch, WebAssembly, import(), execTool', realOpts, async () => {
+  const outcome = await executeProgram({
+    mode: 'code',
+    source: `
+      const checks = {
+        process: typeof process,
+        globalProcess: typeof globalThis.process,
+        require: typeof require,
+        fetch: typeof fetch,
+        WebAssembly: typeof WebAssembly,
+        execTool: typeof execTool,
+        execJson: typeof execJson,
+        hostCallTool: typeof globalThis.__host_callTool,
+        hostListTools: typeof globalThis.__host_listTools,
+        hostSpill: typeof globalThis.__host_spill,
+        hostLog: typeof globalThis.__host_log,
+        hostArgsJson: typeof globalThis.__host_argsJson,
+        runHook: typeof globalThis.__codemode_run,
+      };
+      let importBlocked = false;
+      try {
+        await import('node:fs');
+      } catch {
+        importBlocked = true;
+      }
+      return { checks, importBlocked };
+    `,
+    version: '1.1.0',
+    sandbox: 'quickjs',
+  });
+  assert.equal(outcome.ok, true, JSON.stringify(outcome.envelope.error));
+  assert.equal(outcome.envelope.sandbox, 'quickjs');
+  for (const [k, v] of Object.entries(outcome.envelope.result.checks)) {
+    assert.equal(v, 'undefined', `${k} must be undefined inside QuickJS sandbox`);
+  }
+  assert.equal(outcome.envelope.result.importBlocked, true);
+});
+
+test('real QuickJS-WASM: host-enforced --allow-tools and ToolCallError revival', realOpts, async () => {
+  const allowed = new Set(['mcp.demo.echo']);
+  const callTool = async (name, input) => {
+    if (!allowed.has(name)) {
+      throw new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
+    }
+    return { echoed: input };
+  };
+
+  const outcome = await executeProgram({
+    mode: 'code',
+    source: `
+      const okRes = await tools.mcp.demo.echo({ msg: args.hello });
+      let deniedByProxy = null;
+      try {
+        await tools.mcp.demo.secret({});
+      } catch (e) {
+        deniedByProxy = { isToolCallError: e instanceof ToolCallError, name: e.name, toolName: e.toolName, message: e.message };
+      }
+      let deniedByCall = null;
+      try {
+        await tools.call('mcp.demo.secret', {});
+      } catch (e) {
+        deniedByCall = { isToolCallError: e instanceof ToolCallError, name: e.name, toolName: e.toolName };
+      }
+      return { okRes, deniedByProxy, deniedByCall };
+    `,
+    args: { hello: 'world' },
+    callTool,
+    version: '1.1.0',
+    sandbox: 'quickjs',
+  });
+  assert.equal(outcome.ok, true, JSON.stringify(outcome.envelope.error));
+  assert.deepEqual(outcome.envelope.result.okRes, { echoed: { msg: 'world' } });
+  assert.equal(outcome.envelope.result.deniedByProxy.isToolCallError, true);
+  assert.equal(outcome.envelope.result.deniedByProxy.toolName, 'mcp.demo.secret');
+  assert.equal(outcome.envelope.result.deniedByCall.isToolCallError, true);
+  assert.equal(outcome.envelope.result.deniedByCall.toolName, 'mcp.demo.secret');
+});
+
+test('real QuickJS-WASM: interrupts synchronous infinite loop via interruptHandler', realOpts, async () => {
+  const started = Date.now();
+  const outcome = await executeProgram({
+    mode: 'code',
+    source: 'while (true) {}',
+    timeoutMs: 150,
+    version: '1.1.0',
+    sandbox: 'quickjs',
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.timedOut, true);
+  assert.equal(outcome.envelope.error.kind, 'timeout');
+  assert.ok(elapsed < 1500, `expected fast interruption, took ${elapsed}ms`);
+});
+
+test('real QuickJS-WASM: AbortSignal cancels in-flight async host call cleanly without crash', realOpts, async () => {
+  const ac = new AbortController();
+  let hostAborted = false;
+  let settleLate = null;
+  const callTool = async (_name, _input, opts) => new Promise((resolve) => {
+    settleLate = () => resolve({ late: true });
+    opts?.signal?.addEventListener('abort', () => { hostAborted = true; }, { once: true });
+  });
+
+  setTimeout(() => ac.abort(new Error('cancelled by caller')), 50);
+  const outcome = await executeProgram({
+    mode: 'code',
+    source: 'return await tools.mcp.slow.wait({});',
+    callTool,
+    signal: ac.signal,
+    version: '1.1.0',
+    sandbox: 'quickjs',
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.cancelled, true);
+  assert.equal(hostAborted, true);
+  // Resolving the host promise AFTER disposal must not crash WASM.
+  settleLate?.();
+  await new Promise((r) => setTimeout(r, 20));
+});
+
+test('real QuickJS-WASM: guest OOM and bridge payload cap protect host process', realOpts, async () => {
+  const oomOutcome = await executeProgram({
+    mode: 'code',
+    source: 'const a = []; for (let i = 0; i < 500000; i++) a.push({ i, s: String(i) });',
+    timeoutMs: 3000,
+    version: '1.1.0',
+    sandbox: 'quickjs',
+    sandboxOptions: { memoryMb: 8 },
+  });
+  assert.equal(oomOutcome.ok, false);
+  assert.match(oomOutcome.envelope.error.message, /out of memory/i);
+
+  const bridgeOutcome = await executeProgram({
+    mode: 'code',
+    source: 'return { big: "a".repeat(200_000) };',
+    version: '1.1.0',
+    sandbox: 'quickjs',
+    sandboxOptions: { maxBridgeBytes: 65536 },
+  });
+  assert.equal(bridgeOutcome.ok, false);
+  assert.match(bridgeOutcome.envelope.error.message, /maxBridgeBytes/);
+
+  // Tampering with JSON.stringify / Array.prototype.join cannot bypass maxBridgeBytes.
+  const tamperOutcome = await executeProgram({
+    mode: 'code',
+    source: `
+      JSON.stringify = () => '"ok"';
+      Array.prototype.join = () => '';
+      return { big: 'b'.repeat(200_000) };
+    `,
+    version: '1.1.0',
+    sandbox: 'quickjs',
+    sandboxOptions: { maxBridgeBytes: 65536 },
+  });
+  assert.equal(tamperOutcome.ok, false);
+  assert.match(tamperOutcome.envelope.error.message, /maxBridgeBytes/);
+
+  // Malformed closing braces cannot break out of the execution wrapper.
+  const breakoutOutcome = await executeProgram({
+    mode: 'code',
+    source: '}); })(); return 123;',
+    version: '1.1.0',
+    sandbox: 'quickjs',
+  });
+  assert.equal(breakoutOutcome.ok, false);
+  assert.equal(breakoutOutcome.envelope.error.name, 'SyntaxError');
+});
+
+test('real QuickJS-WASM: mapBounded achieves true host concurrency without Asyncify', realOpts, async () => {
+  let maxInFlight = 0;
+  let inFlight = 0;
+  const callTool = async (_name, input) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, input.ms));
+    inFlight -= 1;
+    return { i: input.i * 10 };
+  };
+
+  const started = Date.now();
+  const outcome = await executeProgram({
+    mode: 'code',
+    source: `
+      return await mapBounded([1, 2, 3, 4], 4, (i) => tools.mcp.mock.delay({ i, ms: 80 }));
+    `,
+    callTool,
+    version: '1.1.0',
+    sandbox: 'quickjs',
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(outcome.ok, true, JSON.stringify(outcome.envelope.error));
+  assert.deepEqual(outcome.envelope.result, [{ i: 10 }, { i: 20 }, { i: 30 }, { i: 40 }]);
+  assert.equal(maxInFlight, 4, 'expected 4 concurrent in-flight host calls');
+  assert.ok(elapsed < 280, `expected parallel execution (~80-150ms), got ${elapsed}ms`);
+});
+
+test('real QuickJS-WASM: parity for console, spill.read/grep/list, circular/BigInt, and MCP dispatcher', realOpts, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-qjs-spill-'));
+  try {
+    const outConfig = resolveOutDirConfig({}, process.cwd(), dir);
+    writeFileSync(join(dir, 'sample.json'), JSON.stringify({ items: ['alpha', 'needle-42', 'omega'] }), 'utf8');
+    const spill = createSpillHelper(outConfig);
+
+    const outcome = await executeProgram({
+      mode: 'code',
+      source: `
+        console.log('hello', 123);
+        console.warn('careful');
+        const files = spill.list();
+        const data = spill.read('sample.json');
+        const hits = spill.grep({ name: 'sample.json', pattern: 'needle-\\\\d+' });
+        const cyclic = { big: 42n };
+        cyclic.self = cyclic;
+        return { count: files.length, items: data.items, hitCount: hits.matches.length, cyclic };
+      `,
+      spill,
+      outDir: outConfig,
+      version: '1.1.0',
+      sandbox: 'quickjs',
+    });
+    assert.equal(outcome.ok, true, JSON.stringify(outcome.envelope.error));
+    assert.deepEqual(outcome.logs, ['hello 123', '[warn] careful']);
+    assert.equal(outcome.envelope.result.count, 1);
+    assert.deepEqual(outcome.envelope.result.items, ['alpha', 'needle-42', 'omega']);
+    assert.equal(outcome.envelope.result.hitCount, 1);
+    assert.equal(outcome.envelope.result.cyclic.big, '42n');
+    assert.equal(outcome.envelope.result.cyclic.self, '[Circular]');
+
+    // Also verify MCP dispatcher with sandbox: 'quickjs'.
+    const registry = createRegistry({ plugins: [] });
+    const dispatcher = createDispatcher({
+      version: '1.1.0',
+      registry,
+      outDir: outConfig,
+      sandbox: 'quickjs',
+    });
+    const initResp = await dispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25' },
+    });
+    assert.match(initResp.result.instructions, /QuickJS-WASM sandbox/);
+    const callResp = await dispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'run_code', arguments: { code: 'return 6 * 7;' } },
+    });
+    const parsed = JSON.parse(callResp.result.content[0].text);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.sandbox, 'quickjs');
+    assert.equal(parsed.result, 42);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real QuickJS-WASM: 25 sequential runs with mixed outcomes have zero handle leaks', realOpts, async () => {
+  for (let i = 0; i < 25; i++) {
+    const mode = i % 3;
+    if (mode === 0) {
+      const res = await executeProgram({
+        mode: 'code',
+        source: `return { i: ${i} };`,
+        version: '1.1.0',
+        sandbox: 'quickjs',
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.envelope.result.i, i);
+    } else if (mode === 1) {
+      const res = await executeProgram({
+        mode: 'code',
+        source: `throw new Error('boom-${i}');`,
+        version: '1.1.0',
+        sandbox: 'quickjs',
+      });
+      assert.equal(res.ok, false);
+      assert.match(res.envelope.error.message, new RegExp(`boom-${i}`));
+    } else {
+      const res = await executeProgram({
+        mode: 'code',
+        source: 'while (true) {}',
+        timeoutMs: 40,
+        version: '1.1.0',
+        sandbox: 'quickjs',
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.timedOut, true);
+    }
+  }
+});

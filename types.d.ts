@@ -10,6 +10,23 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
 }
 
+export type SandboxMode = 'none' | 'quickjs';
+
+export interface SandboxOptions {
+  /** QuickJS heap memory limit in MiB (8..1024). Default 64. */
+  memoryMb?: number;
+  /** QuickJS heap memory limit in bytes (takes precedence over `memoryMb`). */
+  memoryLimitBytes?: number;
+  /** QuickJS max stack size in KiB (64..8192). Default 512. */
+  stackKb?: number;
+  /** QuickJS max stack size in bytes (takes precedence over `stackKb`). */
+  maxStackSizeBytes?: number;
+  /** Hard byte cap for guest->host JSON bridge payloads (64 KiB..10 MiB). */
+  maxBridgeBytes?: number;
+  /** Pre-loaded QuickJSWASMModule (or async factory returning one) to avoid dynamic import(). */
+  provider?: unknown;
+}
+
 export interface RunProgramConfig {
   /** Path to an mcp.json-style config; merged before `mcpServers`. */
   mcpConfigPath?: string;
@@ -43,6 +60,12 @@ export interface RunProgramConfig {
   cacheTtlMs?: number;
   /** Bypass the cache entirely (`--no-cache`). */
   noCache?: boolean;
+  /** Execution isolation mode (`--sandbox`). Default `'none'`. */
+  sandbox?: SandboxMode;
+  /** Optional configuration when `sandbox` is `'quickjs'`. */
+  sandboxOptions?: SandboxOptions;
+  /** Explicitly opt in to host CLI plugins when `sandbox` is `'quickjs'` (`--allow-cli-plugins`). */
+  allowCliPlugins?: boolean;
 }
 
 export interface CacheStats {
@@ -96,6 +119,8 @@ export interface CodeModeEnvelope {
   ok: boolean;
   version: string;
   program: string;
+  /** Present when executed inside an optional sandbox (e.g. `'quickjs'`). */
+  sandbox?: SandboxMode;
   startedAt: string;
   finishedAt: string;
   logs: string[];
