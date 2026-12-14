@@ -10,11 +10,17 @@
 
 ## Installation
 
-Install the two optional peer packages alongside `@sontoriyama/mcp-code-mode` (neither has `preinstall`/`postinstall` scripts; the `.wasm` binary is bundled inside the npm tarball):
+Install the two optional peer packages in the **same scope** as `@sontoriyama/mcp-code-mode` (neither has `preinstall`/`postinstall` scripts; the `.wasm` binary is bundled inside the npm tarball):
 
 ```bash
+# If @sontoriyama/mcp-code-mode is installed globally (`npm install -g`):
+npm install -g quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync
+
+# If @sontoriyama/mcp-code-mode is installed locally in a project:
 npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync
 ```
+
+> **Global vs. local resolution:** Node ESM resolves dynamic `import()` upward from `src/sandbox/index.mjs`. A global `mcp-code-mode` binary will not see peers installed only in a project's local `node_modules/` — install the peers globally too (or install all three locally).
 
 Verify availability with `--doctor` (advisory only — `--doctor` never fails when peers are not installed):
 
