@@ -472,3 +472,52 @@ test('real QuickJS-WASM: 25 sequential runs with mixed outcomes have zero handle
     }
   }
 });
+
+test('real QuickJS-WASM: listTools enforces maxBridgeBytes and dense spill loop releases handles per call', realOpts, async () => {
+  const oversizedFilter = await executeProgram({
+    mode: 'code',
+    source: 'return await listTools("x".repeat(100_000));',
+    listTools: async () => [],
+    version: '1.1.0',
+    sandbox: 'quickjs',
+    sandboxOptions: { maxBridgeBytes: 65536 },
+  });
+  assert.equal(oversizedFilter.ok, false);
+  assert.match(oversizedFilter.envelope.error.message, /listTools\.filter.*maxBridgeBytes/);
+
+  const oversizedResult = await executeProgram({
+    mode: 'code',
+    source: 'return await listTools();',
+    listTools: async () => [{ name: 'big', description: 'y'.repeat(100_000) }],
+    version: '1.1.0',
+    sandbox: 'quickjs',
+    sandboxOptions: { maxBridgeBytes: 65536 },
+  });
+  assert.equal(oversizedResult.ok, false);
+  assert.match(oversizedResult.envelope.error.message, /listTools\.result.*maxBridgeBytes/);
+
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-qjs-spill-loop-'));
+  try {
+    const outConfig = resolveOutDirConfig({}, process.cwd(), dir);
+    writeFileSync(join(dir, 'tiny.json'), JSON.stringify({ ok: 1 }), 'utf8');
+    const spill = createSpillHelper(outConfig);
+    const loopRes = await executeProgram({
+      mode: 'code',
+      source: `
+        let sum = 0;
+        for (let i = 0; i < 200; i++) {
+          sum += spill.read('tiny.json').ok;
+        }
+        return sum;
+      `,
+      spill,
+      outDir: outConfig,
+      version: '1.1.0',
+      sandbox: 'quickjs',
+    });
+    assert.equal(loopRes.ok, true, JSON.stringify(loopRes.envelope.error));
+    assert.equal(loopRes.envelope.result, 200);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

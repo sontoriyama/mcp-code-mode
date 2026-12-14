@@ -272,9 +272,12 @@ export async function executeInQuickJS({
 
       Promise.resolve()
         .then(async () => {
+          assertBridgeBytes(filterStr, 'listTools.filter');
           if (typeof listTools !== 'function') return '[]';
           const listed = await listTools(filter);
-          return safeJsonStringify(listed ?? []);
+          const serialized = safeJsonStringify(listed ?? []);
+          assertBridgeBytes(serialized, 'listTools.result');
+          return serialized;
         })
         .then(
           (serialized) => settleDeferred(deferred, true, serialized),
@@ -296,7 +299,8 @@ export async function executeInQuickJS({
           throw new Error(`spill.${op} is not available`);
         }
         const res = spill[op](parsedArg);
-        return trackHandle(vm.newString(safeJsonStringify(res ?? null)));
+        // quickjs-emscripten-core automatically disposes the returned handle via scope.manage().
+        return vm.newString(safeJsonStringify(res ?? null));
       } catch (err) {
         throw new Error(serializeHostError(err));
       }
