@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-14
+
+### Fixed
+
+- **QuickJS-WASM bridge payload bounds for `listTools`:** `__host_listTools` now enforces `maxBridgeBytes` on both the
+  incoming `filter` argument (`listTools.filter`) and the serialized tool list returned to the guest
+  (`listTools.result`), matching the bounds already applied to `callTool`.
+- **Per-call handle release in `__host_spill`:** stopped registering `__host_spill` return string handles in
+  `handlesToDispose`, avoiding redundant disposal and unbounded handle-array growth in dense `spill.*` loops
+  (`quickjs-emscripten-core` already disposes host-function return handles per call via `scope.manage()`).
+
+### Documentation
+
+- Clarified global vs. local resolution of optional QuickJS peer dependencies and updated the handle-disposal contract
+  in [`docs/sandbox.md`](./docs/sandbox.md).
+
 ## [1.2.0] - 2026-12-14
 
 ### Added

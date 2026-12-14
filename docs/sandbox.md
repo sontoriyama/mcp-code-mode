@@ -88,7 +88,7 @@ mcp-code-mode --doctor
    - *Synchronous infinite loops (`while (true) {}`)* are cut by `runtime.setInterruptHandler(...)` checking `Date.now() > deadline || signal?.aborted`.
    - *In-flight async host calls (`await tools.mcp.slow.op()`)* are cut by `Promise.race` against `timeoutMs` / `AbortSignal`, which aborts the derived `hostController` passed to `callTool`. A `disposed` guard ensures late host resolutions after disposal are ignored without touching freed WASM pointers.
 3. **Anti-OOM bridge protection:** `vm.dump()` is never used for user payloads. The guest serializes arguments and return values with a tamper-resistant `safeJsonStringify(value, maxBridgeBytes)` (supporting `BigInt` and `[Circular]` references) before crossing the boundary, and the host re-validates `Buffer.byteLength(str, 'utf8') <= maxBridgeBytes` before `JSON.parse()`.
-4. **Zero handle leaks:** Every host-created `QuickJSHandle` (including `__host_spill` return strings) is registered in `handlesToDispose`, and every pending promise is tracked in `activeDeferreds`. In `finally`, all handles and deferreds are disposed in reverse order before `vm.dispose()` and `runtime.dispose()`.
+4. **Zero handle leaks:** Every long-lived host-created `QuickJSHandle` is registered in `handlesToDispose`, and every pending promise is tracked in `activeDeferreds`. Return strings from `__host_spill` are intentionally excluded because `quickjs-emscripten-core` disposes host-function return handles per call via `scope.manage()`. In `finally`, all tracked handles and deferreds are disposed in reverse order before `vm.dispose()` and `runtime.dispose()`.
 
 ## Usage
 
