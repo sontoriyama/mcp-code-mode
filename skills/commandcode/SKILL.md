@@ -1,7 +1,7 @@
 ---
 name: mcp-code-mode
 skill_version: "5"
-description: Use proactively on the first call when a task lists, paginates, fans out, or reads verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external APIs/MCPs). Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout, --always-spill, sliding-window spill.grep(), and --serve-mcp --http + --cache. Not for local file reads/searches/edits (native parallel tools are faster) nor for writes and external side effects.
+description: "Use proactively on the first call when a task lists, paginates, fans out, or reads verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external APIs/MCPs). Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout, --always-spill, sliding-window spill.grep(), and --serve-mcp --http + --cache. Not for local file reads/searches/edits (native parallel tools are faster) nor for writes and external side effects."
 ---
 
 # mcp-code-mode (Command Code)

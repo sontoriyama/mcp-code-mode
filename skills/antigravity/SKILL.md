@@ -1,7 +1,7 @@
 ---
 name: mcp-code-mode
 skill_version: "4"
-description: Use in Antigravity on the first call when a task lists, paginates, fans out, or reads verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCP servers) without flooding context. Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout, --always-spill, and spill.grep()/spill.read(). Keep local file reads, searches, and edits on Antigravity's native parallel tools; keep writes and external side effects in explicit tool calls.
+description: "Use in Antigravity on the first call when a task lists, paginates, fans out, or reads verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCP servers) without flooding context. Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout, --always-spill, and spill.grep()/spill.read(). Keep local file reads, searches, and edits on Antigravity's native parallel tools; keep writes and external side effects in explicit tool calls."
 ---
 
 # mcp-code-mode (Antigravity)

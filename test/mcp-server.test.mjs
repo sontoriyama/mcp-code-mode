@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -656,6 +656,7 @@ test('read_spill works when CODEMODE_OUT_DIR is reached through a symlinked pref
   mkdirSync(realDir, { recursive: true });
   try {
     symlinkSync(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+    realpathSync(linkDir);
   } catch (err) {
     rmSync(dir, { recursive: true, force: true });
     t.skip(`directory symlinks unavailable: ${err.code || err.message}`);

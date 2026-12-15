@@ -7,11 +7,11 @@ you, in the file each agent already reads, without touching anything else.
 mcp-code-mode --setup --dry-run                    # what would change, on this machine, writing nothing
 mcp-code-mode --setup                              # every agent detected here
 mcp-code-mode --setup --agents claude,pi           # only these
-mcp-code-mode --setup --agents jan --direct-node   # write node.exe + absolute src/run.mjs (Windows hosts without a shell)
+mcp-code-mode --setup --agents claude --no-direct-node # opt out of Windows direct-node default (write mcp-code-mode shim)
 mcp-code-mode --setup --agents all                 # every supported agent, creating files when absent
 ```
 
-By default, the entry it writes is always the same:
+On macOS and Linux, the entry it writes is always the same (on Windows, `--setup` defaults to `direct-node`, writing `process.execPath` + absolute `src/run.mjs` when `src/run.mjs` is on disk; pass `--no-direct-node` to opt out):
 
 ```json
 { "command": "mcp-code-mode", "args": ["--serve-mcp"] }
@@ -185,29 +185,27 @@ Each element carries the app's own `id`, a `name`, an `enabled` switch and a nes
 server switched off in Chatbox stays off, because that is the user's decision, not a conflict. Every other
 server, `enabledBuiltinServers` and every unrelated key survive untouched, and the write keeps the file's
 own indentation and line endings. Chatbox's main process creates the transport with `spawn(command, args)`
-and **no shell**, so on Windows the npm `.cmd` shim cannot start: use `--setup --agents chatbox
---direct-node`, which writes `node.exe` plus the absolute path to `src/run.mjs`.
+and **no shell**, so on Windows the npm `.cmd` shim cannot start: `--setup` already defaults to `direct-node` on Windows (writing `node.exe` plus the absolute path to `src/run.mjs`), so Chatbox works out of the box without passing `--direct-node`.
 
 ### The command on Windows
 
-`--setup` writes the command it was given, and on Windows a name like `mcp-code-mode` usually resolves to
+On Windows, a name like `mcp-code-mode` usually resolves to
 `mcp-code-mode.cmd`: npm installs a batch file, next to a POSIX shell script with no extension. A batch file
 is not an executable image, so a host that spawns the command without a shell cannot start it. Jan 0.8.8 is
 one: it logs `Failed to run command codemode: program not found` for that entry and starts the same server
 when the entry names `node.exe` with the absolute path to the script; `mcp-code-mode.cmd` (bare or absolute)
-and `cmd /c mcp-code-mode` do not work either. `--setup` therefore reports a `commandWarning` that names the
-wrapper and leaves the default entry as asked, because which form each agent accepts is that agent's
-business.
+and `cmd /c mcp-code-mode` do not work either.
 
-Pass `--direct-node` to opt into an executable image explicitly:
+For that reason, `--setup` on Windows writes `process.execPath` (`node.exe`) as `command` and prepends the
+absolute path to this package's `src/run.mjs` in `args` **by default** when `src/run.mjs` is on disk. Pass
+`--no-direct-node` to opt out and write the `mcp-code-mode` wrapper instead (which emits a `commandWarning`),
+or pass `--direct-node` to force `direct-node` explicitly on macOS/Linux:
 
 ```bash
-mcp-code-mode --setup --agents jan --direct-node --force
+mcp-code-mode --setup --agents claude --no-direct-node --force
 ```
 
-With `--direct-node`, `--setup` writes `process.execPath` (`node.exe` on Windows) as `command` and prepends
-the absolute path to this package's `src/run.mjs` in `args`, without changing the default behaviour for any
-other target. `--direct-node` requires the npm package (`src/run.mjs` on disk); a standalone binary is
+`--direct-node` requires the npm package (`src/run.mjs` on disk); a standalone binary is
 already an executable image.
 
 `--doctor` checks the command each file's own entry names, so an entry written with `--direct-node` (or

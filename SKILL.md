@@ -1,7 +1,7 @@
 ---
 name: mcp-code-mode
 skill_version: "4"
-description: Proactive Code Mode for tasks that list, paginate, fan out, or read verbose MCP/CLI outputs (> 8-16 KB). Route the first call through mcp-code-mode instead of waiting for 3-4 direct calls; supports bounded stdout, disk spill, spill.grep(), and read_spill({ all: true, query }).
+description: "Proactive Code Mode for tasks that list, paginate, fan out, or read verbose MCP/CLI outputs (> 8-16 KB). Route the first call through mcp-code-mode instead of waiting for 3-4 direct calls; supports bounded stdout, disk spill, spill.grep(), and read_spill({ all: true, query })."
 ---
 
 # mcp-code-mode
