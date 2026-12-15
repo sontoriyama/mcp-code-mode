@@ -379,10 +379,11 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--help' || arg === '-h') {
       opts.mode = 'help';
     } else if (arg.startsWith('--')) {
-      if ((arg === '--filter' || arg.startsWith('--filter=')) && (opts.mode === 'list-tools' || argv.includes('--list-tools'))) {
-        throw new Error(`unknown flag: ${arg} (did you mean --list-tools <filter>?)`);
-      }
-      throw new Error(`unknown flag: ${arg}`);
+      const unknownErr = (arg === '--filter' || arg.startsWith('--filter=')) && (opts.mode === 'list-tools' || argv.includes('--list-tools'))
+        ? new Error(`unknown flag: ${arg} (did you mean --list-tools <filter>?)`)
+        : new Error(`unknown flag: ${arg}`);
+      unknownErr.code = 'ERR_UNKNOWN_FLAG';
+      throw unknownErr;
     } else {
       positional.push(arg);
     }
@@ -629,8 +630,14 @@ async function main() {
   try {
     opts = parseCliArgs(process.argv.slice(2));
   } catch (e) {
-    console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
-    printUsage();
+    const msg = e instanceof Error ? e.message : String(e);
+    if (e?.code === 'ERR_UNKNOWN_FLAG') {
+      printUsage();
+      console.error(`\n[codemode] ${msg}`);
+    } else {
+      console.error(`[codemode] ${msg}`);
+      console.error('[codemode] Run "mcp-code-mode --help" for usage.');
+    }
     process.exit(EXIT_CODES.USAGE_ERROR);
   }
 
@@ -683,9 +690,10 @@ async function main() {
     } catch (e) {
       // Only a caller mistake is a usage error; an unexpected failure must not print the usage
       // text as if the command line were wrong.
-      console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error(`[codemode] ${msg}`);
       if (e instanceof SetupUsageError) {
-        printUsage();
+        console.error('[codemode] Run "mcp-code-mode --help" for usage.');
         process.exit(EXIT_CODES.USAGE_ERROR);
       }
       process.exit(EXIT_CODES.PROGRAM_ERROR);

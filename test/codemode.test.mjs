@@ -672,10 +672,32 @@ test('unknown long flags are usage errors (exit 2) instead of being imported as 
       assert.equal(err.code, 2);
       assert.match(err.stderr, /unknown flag: --nope/);
       assert.match(err.stderr, /^usage:/m);
+      const lines = err.stderr.trim().split(/\r?\n/);
+      assert.equal(lines[lines.length - 1], '[codemode] unknown flag: --nope');
       assert.equal(err.stdout, '');
       return true;
     },
   );
+});
+
+test('value and combination usage errors (exit 2) print concise error without dumping full usage', async () => {
+  for (const args of [
+    ['--sandbox-memory-mb', '4'],
+    ['--sandbox', 'quickjs', '--plugins', 'gh'],
+    ['--setup', '--agents', 'nonexistent'],
+  ]) {
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, ...args]),
+      (err) => {
+        assert.equal(err.code, 2);
+        assert.match(err.stderr, /^\[codemode\] /m);
+        assert.match(err.stderr, /Run "mcp-code-mode --help" for usage\./);
+        assert.doesNotMatch(err.stderr, /^usage:/m);
+        assert.equal(err.stdout, '');
+        return true;
+      },
+    );
+  }
 });
 
 test('envelope keeps version always and adds spill.path only when stdout was truncated', async () => {
