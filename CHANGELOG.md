@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-15
+
+### Fixed
+
+- **`--validate --sandbox quickjs` parity and `SyntaxError` revival:** `validateProgram` now rejects `mode === 'file'` and ESM `import`/`export` syntax under `sandbox: 'quickjs'` with `SandboxImportError` (`kind: 'sandbox'`), matching runtime fail-closed behavior; `reviveGuestError` in `src/sandbox/quickjs-runner.mjs` instantiates a real `SyntaxError` when `dumped.name === 'SyntaxError'`.
+- **Cooperative `mapBounded` `signal` in QuickJS:** `mapBounded` in `src/sandbox/quickjs-bootstrap.mjs` now passes a frozen `batchSignal` (`aborted`, `reason`, `addEventListener`, `removeEventListener`) to workers, aborts immediately on first worker failure, and `callTool` rejects immediately when `opts.signal.aborted` is true.
+- **`spill.grep` validation order and error hint:** `grepSpill` in `src/executor.mjs` now validates `pattern`, `flags`, `limit`, and `context` before resolving the implicit spill target, and labels `op: 'grep'` in hints so regex `TypeError`s no longer attach `spill.read()` hints.
+- **`--doctor` `codex` TOML consistency & `--help` `--serve-mcp` cache flags:** `describeMcpEntry` in `src/setup.mjs` now emits `commandResolved` across all TOML branches (`missing`, `ok`, `differs`), and `usageText()` in `src/run.mjs` documents `[--cache <dir>] [--cache-ttl <s>] [--no-cache]` on `--serve-mcp`.
+- **Concise CLI exit `2` usage errors:** value/combination errors and `SetupUsageError` now print `[codemode] <msg>` and `Run "mcp-code-mode --help" for usage.` without dumping full `usage:`, while `ERR_UNKNOWN_FLAG` prints `usage:` followed by `[codemode] unknown flag: ...` on the last line.
+
 ## [1.3.0] - 2026-12-15
 
 ### Added
