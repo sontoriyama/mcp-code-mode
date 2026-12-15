@@ -14,6 +14,9 @@ import {
   MIN_SANDBOX_MAX_BRIDGE_BYTES,
   MIN_SANDBOX_MEMORY_MB,
   MIN_SANDBOX_STACK_KB,
+  SandboxConfigError,
+  SandboxImportError,
+  SandboxUnavailableError,
 } from './index.mjs';
 import { buildGuestBootstrapSource } from './quickjs-bootstrap.mjs';
 
@@ -105,7 +108,60 @@ function resolveMaxBridgeBytes(sandboxOptions, maxChars) {
   return Math.min(DEFAULT_SANDBOX_MAX_BRIDGE_BYTES, Math.max(MIN_SANDBOX_MAX_BRIDGE_BYTES, derived));
 }
 
-export async function executeInQuickJS({
+export function serializeWorkerError(err) {
+  if (!err || typeof err !== 'object') {
+    return { name: 'Error', message: String(err ?? 'Unknown error') };
+  }
+  return {
+    name: typeof err.name === 'string' && err.name ? err.name : 'Error',
+    message: typeof err.message === 'string' ? err.message : String(err),
+    ...(typeof err.stack === 'string' && err.stack ? { stack: err.stack } : {}),
+    ...(err.code !== undefined ? { code: err.code } : {}),
+    ...(err instanceof ExecutionTimeoutError ? { isTimeout: true, timeoutMs: err.timeoutMs } : {}),
+    ...(err instanceof ToolCallError ? { isToolCallError: true, toolName: err.toolName } : {}),
+    ...(err.exitCode !== undefined ? { exitCode: err.exitCode } : {}),
+  };
+}
+
+export function reviveWorkerError(payload, fallbackLabel = 'run_code') {
+  if (!payload || typeof payload !== 'object') {
+    return new Error(String(payload ?? 'QuickJS worker error'));
+  }
+  if (payload.isTimeout || payload.name === 'ExecutionTimeoutError') {
+    const err = new ExecutionTimeoutError(payload.timeoutMs ?? 0, fallbackLabel);
+    if (payload.stack) err.stack = payload.stack;
+    return err;
+  }
+  if (payload.isToolCallError || payload.name === 'ToolCallError') {
+    const err = new ToolCallError(payload.toolName || 'unknown', payload.message || 'Tool call failed');
+    if (payload.exitCode !== undefined) err.exitCode = payload.exitCode;
+    if (payload.stack) err.stack = payload.stack;
+    return err;
+  }
+  let err;
+  if (payload.name === 'SandboxConfigError') {
+    err = new SandboxConfigError(payload.message || 'Sandbox config error');
+  } else if (payload.name === 'SandboxImportError') {
+    err = new SandboxImportError(payload.message || 'Sandbox import error');
+  } else if (payload.name === 'SandboxUnavailableError') {
+    err = new SandboxUnavailableError(payload.message || 'Sandbox unavailable');
+  } else if (payload.name === 'SyntaxError') {
+    err = new SyntaxError(payload.message || 'Syntax error');
+  } else if (payload.name === 'RangeError') {
+    err = new RangeError(payload.message || 'Range error');
+  } else if (payload.name === 'TypeError') {
+    err = new TypeError(payload.message || 'Type error');
+  } else {
+    err = new Error(payload.message || 'QuickJS execution failed');
+    if (payload.name) err.name = payload.name;
+  }
+  if (payload.code !== undefined) err.code = payload.code;
+  if (payload.exitCode !== undefined) err.exitCode = payload.exitCode;
+  if (payload.stack) err.stack = payload.stack;
+  return err;
+}
+
+export async function executeInQuickJSInProcess({
   source,
   args = {},
   callTool,
@@ -117,6 +173,9 @@ export async function executeInQuickJS({
   label = 'inline',
   maxChars,
   sandboxOptions = {},
+  interruptFlag = null,
+  onLog,
+  onDisposeStatus,
 }) {
   const QuickJS = await loadQuickJSModule(
     sandboxOptions?.provider !== undefined || sandboxOptions?.importer !== undefined
@@ -174,6 +233,10 @@ export async function executeInQuickJS({
 
     runtime.setInterruptHandler(() => {
       if (disposed) return true;
+      if (interruptFlag && Atomics.load(interruptFlag, 0) !== 0) {
+        interrupted = true;
+        return true;
+      }
       if (signal?.aborted) {
         interrupted = true;
         return true;
@@ -208,6 +271,7 @@ export async function executeInQuickJS({
       const line = level === 'log' || level === 'info' ? msg : `[${level}] ${msg}`;
       totalLogChars += line.length;
       logs.push(line);
+      onLog?.(line);
     }));
     vm.setProp(vm.global, '__host_log', logFnHandle);
 
@@ -408,7 +472,24 @@ export async function executeInQuickJS({
       try { handlesToDispose[i].dispose(); } catch {}
     }
     handlesToDispose.length = 0;
-    try { vm?.dispose(); } catch {}
-    try { runtime?.dispose(); } catch {}
+    let disposeClean = true;
+    try { vm?.dispose(); } catch { disposeClean = false; }
+    try { runtime?.dispose(); } catch { disposeClean = false; }
+    onDisposeStatus?.(disposeClean);
   }
+}
+
+export async function executeInQuickJS(opts) {
+  const { sandboxOptions = {}, spill, spillConfig } = opts;
+  const mustRunInProcess = sandboxOptions?.inProcess === true
+    || sandboxOptions?.provider !== undefined
+    || sandboxOptions?.importer !== undefined
+    || (spill != null && !spillConfig);
+
+  if (mustRunInProcess) {
+    return executeInQuickJSInProcess(opts);
+  }
+
+  const { executeInQuickJSWorker } = await import('./quickjs-worker-host.mjs');
+  return executeInQuickJSWorker(opts);
 }

@@ -99,8 +99,21 @@ export async function startHttpServer({
     throw new Error(`--host ${host} is not a loopback address; pass --allow-remote to bind beyond 127.0.0.1 (there is no authentication: put a reverse proxy with auth in front)`);
   }
   const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false };
+  let ownedWorkerPool = null;
+  let effectiveSandboxOptions = sandboxOptions;
+  if (
+    sandbox === 'quickjs'
+    && !sandboxOptions?.workerPool
+    && !sandboxOptions?.inProcess
+    && sandboxOptions?.provider === undefined
+    && sandboxOptions?.importer === undefined
+  ) {
+    const { createQuickJSWorkerPool } = await import('./sandbox/quickjs-worker-host.mjs');
+    ownedWorkerPool = createQuickJSWorkerPool();
+    effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
+  }
   const dispatcherOptions = {
-    version, registry, mcpBridge, alwaysSpill, allowTools, timeoutMs, spillIndex, sandbox, sandboxOptions, ensureCacheableTools, getCacheStats, sessionStats, stderrWrite,
+    version, registry, mcpBridge, alwaysSpill, allowTools, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, sessionStats, stderrWrite,
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),
     ...(catalogLimit !== undefined ? { catalogLimit } : {}),
@@ -248,6 +261,7 @@ export async function startHttpServer({
     async close() {
       for (const s of sessions.values()) s.dispatcher.abortAll('server shutting down');
       sessions.clear();
+      try { await ownedWorkerPool?.close(); } catch {}
       await new Promise((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections?.();

@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.3] - 2026-12-15
+
+### Fixed
+
+- **QuickJS-WASM `worker_threads` two-layer watchdog:** Standard `--sandbox quickjs` executions now run inside a `worker_threads` Worker with a `SharedArrayBuffer` soft-cancel flag in `setInterruptHandler` plus a `worker.terminate()` hard-kill after a short grace period (~75 ms). Synchronous C/WASM loops and GC thrashing (e.g. `while (true) a.push('x'.repeat(1024 * 1024))` at `8` MiB) now terminate cleanly within `timeoutMs` instead of hanging or freezing `--serve-mcp`.
+- **Reusable Worker pool in `--serve-mcp` (stdio and `--http`):** Added `createQuickJSWorkerPool` (1 active run per Worker, automatic recycle after hard-kill or WASM errors, idle `error`/`exit` eviction, and read-only `spill` inside the Worker via `spillConfig`).
+
 ## [1.3.2] - 2026-12-15
 
 ### Fixed

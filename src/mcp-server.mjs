@@ -875,8 +875,21 @@ export async function runMcpServer({
 }) {
   const stderrWrite = process.stderr.write.bind(process.stderr);
   const restoreStdio = guardStdout();
+  let ownedWorkerPool = null;
+  let effectiveSandboxOptions = sandboxOptions;
+  if (
+    sandbox === 'quickjs'
+    && !sandboxOptions?.workerPool
+    && !sandboxOptions?.inProcess
+    && sandboxOptions?.provider === undefined
+    && sandboxOptions?.importer === undefined
+  ) {
+    const { createQuickJSWorkerPool } = await import('./sandbox/quickjs-worker-host.mjs');
+    ownedWorkerPool = createQuickJSWorkerPool();
+    effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
+  }
   const dispatcher = createDispatcher({
-    version, registry, mcpBridge, outDir, alwaysSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions, ensureCacheableTools, getCacheStats, stderrWrite,
+    version, registry, mcpBridge, outDir, alwaysSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, stderrWrite,
   });
   let shuttingDown = false;
   let writeChain = Promise.resolve();
@@ -931,6 +944,7 @@ export async function runMcpServer({
     if (flushTimeoutMs > 0) {
       try { await flushWritesBounded(flushTimeoutMs); } catch {}
     }
+    try { await ownedWorkerPool?.close(); } catch {}
     try { await mcpBridge?.closeAll(); } catch {}
     restoreStdio();
     process.exitCode = code;

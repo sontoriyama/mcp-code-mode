@@ -281,9 +281,9 @@ test('real QuickJS-WASM: AbortSignal cancels in-flight async host call cleanly w
   const callTool = async (_name, _input, opts) => new Promise((resolve) => {
     settleLate = () => resolve({ late: true });
     opts?.signal?.addEventListener('abort', () => { hostAborted = true; }, { once: true });
+    setTimeout(() => ac.abort(new Error('cancelled by caller')), 20);
   });
 
-  setTimeout(() => ac.abort(new Error('cancelled by caller')), 50);
   const outcome = await executeProgram({
     mode: 'code',
     source: 'return await tools.mcp.slow.wait({});',
@@ -672,4 +672,80 @@ test('QuickJS: mapBounded provides cooperative signal and callTool honors aborte
   assert.equal(abortOut.listenerFired, true);
   assert.equal(abortOut.seenAborted, true);
   assert.equal(upstreamCalls, 0);
+});
+
+test('worker watchdog hard-kills QuickJS GC thrash within timeoutMs', realOpts, async () => {
+  const startedAt = Date.now();
+  const outcome = await executeProgram({
+    mode: 'code',
+    source: "const a = []; while (true) { a.push('x'.repeat(1024 * 1024)); }",
+    sandbox: 'quickjs',
+    sandboxOptions: { memoryMb: 8, hardKillGraceMs: 50 },
+    timeoutMs: 300,
+    maxChars: 16000,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.envelope.timedOut, true);
+  assert.ok(elapsedMs < 2500, `expected bounded hard-kill (<2500ms), got ${elapsedMs}ms`);
+});
+
+test('worker pool serves --serve-mcp after GC-thrash hard-kill and recycles poisoned workers', realOpts, async (t) => {
+
+  const { createQuickJSWorkerPool } = await import('../src/sandbox/quickjs-worker-host.mjs');
+  const workerPool = createQuickJSWorkerPool({ maxWorkers: 1, maxRunsPerWorker: 10 });
+  t.after(() => workerPool.close());
+
+  const registry = createRegistry({ plugins: [] });
+  const dispatcher = createDispatcher({
+    version: '1.3.2',
+    registry,
+    sandbox: 'quickjs',
+    sandboxOptions: { memoryMb: 8, hardKillGraceMs: 50, workerPool },
+    timeoutMs: 300,
+  });
+
+  await dispatcher.handleLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 0,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } },
+  }));
+
+  // 1. Happy path creates 1 worker.
+  const ok1 = await dispatcher.handleLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'run_code', arguments: { code: 'return 21 * 2;' } },
+  }));
+  const env1 = JSON.parse(ok1.result.content[0].text);
+  assert.equal(env1.ok, true);
+  assert.equal(env1.result, 42);
+  assert.equal(workerPool.stats().totalCreated, 1);
+
+  // 2. GC thrash triggers hard-kill and recycles the poisoned worker.
+  const hangRes = await dispatcher.handleLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'run_code', arguments: { code: "const a=[]; while(true){a.push('x'.repeat(1024*1024))}" } },
+  }));
+  const envHang = JSON.parse(hangRes.result.content[0].text);
+  assert.equal(envHang.ok, false);
+  assert.equal(envHang.timedOut, true);
+  assert.equal(workerPool.stats().totalHardKills, 1);
+
+  // 3. Subsequent run_code spawns a fresh worker and succeeds immediately.
+  const ok2 = await dispatcher.handleLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'run_code', arguments: { code: 'return "alive";' } },
+  }));
+  const env2 = JSON.parse(ok2.result.content[0].text);
+  assert.equal(env2.ok, true);
+  assert.equal(env2.result, 'alive');
+  assert.equal(workerPool.stats().totalCreated, 2);
 });
