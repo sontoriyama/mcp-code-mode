@@ -209,3 +209,120 @@ test('M5: --cache-ttl without a cache location is a usage error', { timeout: 120
     s.cleanup();
   }
 });
+
+test('M5: --serve-mcp stdio honours --cache and reports per-run stats.cache', { timeout: 120000 }, async () => {
+  const s = scratch();
+  let child;
+  try {
+    child = spawn(
+      process.execPath,
+      [RUNNER, '--serve-mcp', '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`, '--cache', s.cacheDir],
+      { env: { ...process.env, CACHE_MOCK_COUNT_FILE: s.counter }, stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    const pending = new Map();
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const resolver = pending.get(msg.id);
+        if (resolver) {
+          pending.delete(msg.id);
+          resolver(msg);
+        }
+      }
+    });
+    const rpc = (id, method, params) => new Promise((res) => {
+      pending.set(id, res);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+    await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    const r1 = await rpc(2, 'tools/call', { name: 'run_code', arguments: { code: READ_PROGRAM } });
+    const e1 = JSON.parse(r1.result.content[0].text);
+    assert.equal(e1.ok, true);
+    assert.deepEqual(e1.stats.cache, { hits: 0, misses: 1 });
+    assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
+
+    const r2 = await rpc(3, 'tools/call', { name: 'run_code', arguments: { code: READ_PROGRAM } });
+    const e2 = JSON.parse(r2.result.content[0].text);
+    assert.equal(e2.ok, true);
+    assert.deepEqual(e2.result, e1.result);
+    assert.deepEqual(e2.stats.cache, { hits: 1, misses: 0 });
+    assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
+
+    const r3 = await rpc(4, 'tools/call', { name: 'run_code', arguments: { code: WRITE_PROGRAM } });
+    const e3 = JSON.parse(r3.result.content[0].text);
+    assert.equal(e3.ok, true);
+    assert.deepEqual(e3.stats.cache, { hits: 0, misses: 0 });
+    assert.deepEqual(counts(s.counter), { read: 1, write: 1 });
+  } finally {
+    if (child && !child.killed) child.kill();
+    s.cleanup();
+  }
+});
+
+test('M5: --serve-mcp --http honours --cache and reports per-run stats.cache', { timeout: 120000 }, async () => {
+  const s = scratch();
+  let child;
+  try {
+    child = spawn(
+      process.execPath,
+      [RUNNER, '--serve-mcp', '--http', '--port', '0', '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`, '--cache', s.cacheDir],
+      { env: { ...process.env, CACHE_MOCK_COUNT_FILE: s.counter }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    const url = await new Promise((resolveUrl, rejectUrl) => {
+      const timer = setTimeout(() => rejectUrl(new Error('HTTP server did not start in time')), 10000);
+      let errBuf = '';
+      child.stderr.on('data', (chunk) => {
+        errBuf += chunk.toString('utf8');
+        const m = errBuf.match(/http listening on (http:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolveUrl(m[1]);
+        }
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        rejectUrl(new Error(`HTTP server exited early (${code}): ${errBuf}`));
+      });
+    });
+
+    const postMcp = async (id, method, params, sessionId = null) => {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      });
+      assert.equal(res.status, 200);
+      return { body: await res.json(), sessionId: res.headers.get('mcp-session-id') };
+    };
+
+    const init = await postMcp(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    const sid = init.sessionId;
+    assert.ok(sid);
+
+    const r1 = await postMcp(2, 'tools/call', { name: 'run_code', arguments: { code: READ_PROGRAM } }, sid);
+    const e1 = JSON.parse(r1.body.result.content[0].text);
+    assert.equal(e1.ok, true);
+    assert.deepEqual(e1.stats.cache, { hits: 0, misses: 1 });
+    assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
+
+    const r2 = await postMcp(3, 'tools/call', { name: 'run_code', arguments: { code: READ_PROGRAM } }, sid);
+    const e2 = JSON.parse(r2.body.result.content[0].text);
+    assert.equal(e2.ok, true);
+    assert.deepEqual(e2.result, e1.result);
+    assert.deepEqual(e2.stats.cache, { hits: 1, misses: 0 });
+    assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
+  } finally {
+    if (child && !child.killed) child.kill();
+    s.cleanup();
+  }
+});

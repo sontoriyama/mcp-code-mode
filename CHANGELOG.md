@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-15
+
+### Fixed
+
+- **`--cache` in `--serve-mcp` (stdio and `--http`):** `loadCacheableTools()` is now hoisted and invoked before `executeProgram()` inside `handleRunCode`, and `mcp-server.mjs` / `http-server.mjs` forward per-run `stats.cache` deltas (`hits`, `misses`). Previously `--cache` was a silent no-op in `--serve-mcp` mode.
+- **Repeatable `--plugins` flag:** `--plugins gh --plugins engram` now accumulates and deduplicates instead of overwriting, avoiding PowerShell CSV-splitting friction (`--plugins none` or `--plugins=` still clears).
+
+### Improved
+
+- **Self-guiding CLI hints:** `--help` (`usageText()`) now includes a concise `runtime:` contract line and points to `--print-skill` / `--install-skill`; truncated CLI spill hints clarify that `spill.read()` returns the parsed envelope object and mention `spill.grep({ pattern, path })`.
+
 ## [1.3.1] - 2026-12-15
 
 ### Fixed

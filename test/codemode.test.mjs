@@ -422,6 +422,9 @@ test('parseCliArgs handles opt-in plugin defaults, env precedence, deduplication
   assert.deepEqual(parseCliArgs(['--plugins', '', '--list-tools'], envWithPlugins).plugins, []);
   assert.deepEqual(parseCliArgs(['--plugins=', '--list-tools'], envWithPlugins).plugins, []);
   assert.deepEqual(parseCliArgs(['--plugins', 'engram', '--list-tools'], envWithPlugins).plugins, ['engram']);
+  assert.deepEqual(parseCliArgs(['--plugins', 'gh', '--plugins', 'engram', '--list-tools'], envWithPlugins).plugins, ['gh', 'engram']);
+  assert.deepEqual(parseCliArgs(['--plugins', 'gh', '--plugins', 'engram,gh', '--list-tools'], {}).plugins, ['gh', 'engram']);
+  assert.deepEqual(parseCliArgs(['--plugins', 'gh', '--plugins', 'none', '--list-tools'], {}).plugins, []);
   assert.deepEqual(parseCliArgs(['--no-default-plugins', '--list-tools'], envWithPlugins).plugins, []);
 
   // Malformed --plugins without a value (end of argv or followed by another flag)

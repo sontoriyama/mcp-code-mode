@@ -66,7 +66,7 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
       const parts = key.split(/\s+/).filter(Boolean);
       const splitCsv = parts.length > 1 && parts.every((part) => Object.hasOwn(BUILTIN_PLUGINS, part));
       const hint = splitCsv
-        ? `looks like your shell split the CSV; quote it: --plugins "${parts.join(',')}"`
+        ? `looks like your shell split the CSV; quote it: --plugins "${parts.join(',')}" or repeat: ${parts.map((p) => `--plugins ${p}`).join(' ')}`
         : `available: ${Object.keys(BUILTIN_PLUGINS).join(', ')}`;
       throw new Error(`unknown plugin: ${key} (${hint})`);
     }

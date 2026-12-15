@@ -158,6 +158,19 @@ export function parseCliArgs(argv, env = process.env) {
     validate: false,
   };
   let hasCliCatalogLimit = false;
+  let hasCliPlugins = false;
+  const applyPluginsFlag = (raw) => {
+    const parsed = parsePluginList(raw);
+    if (parsed.length === 0 || (parsed.length === 1 && parsed[0] === 'none')) {
+      opts.plugins = [];
+      hasCliPlugins = true;
+    } else if (!hasCliPlugins) {
+      opts.plugins = parsed;
+      hasCliPlugins = true;
+    } else {
+      opts.plugins = [...new Set([...opts.plugins, ...parsed])];
+    }
+  };
 
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
@@ -203,12 +216,13 @@ export function parseCliArgs(argv, env = process.env) {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--plugins requires a comma-separated list');
       }
-      opts.plugins = parsePluginList(argv[++i]);
+      applyPluginsFlag(argv[++i]);
     } else if (arg.startsWith('--plugins=')) {
-      opts.plugins = parsePluginList(arg.slice('--plugins='.length));
+      applyPluginsFlag(arg.slice('--plugins='.length));
     } else if (arg === '--no-default-plugins') {
       // Deprecated no-op alias (default since 0.5.0); still overrides CODEMODE_PLUGINS.
       opts.plugins = [];
+      hasCliPlugins = true;
       opts.deprecatedNoDefaultPlugins = true;
     } else if (arg === '--always-spill') {
       opts.alwaysSpill = true;
@@ -571,6 +585,8 @@ function usageText() {
     'plugins: opt-in since 0.5.0 via --plugins gh,engram or CODEMODE_PLUGINS=gh,engram (--no-default-plugins is a deprecated alias for --plugins=).',
     'sandbox: optional QuickJS-WASM isolation via --sandbox quickjs (or CODEMODE_SANDBOX=quickjs), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Requires optional peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
     'cache: --cache <dir> reuses read-only tool results across runs (only tools whose upstream declares readOnlyHint: true); --cache-ttl <s> expires them; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
+    'runtime: inside programs use tools.<ns>.<tool>(input), args, mapBounded(items, n, fn), spill.read(name) (returns parsed envelope object), spill.grep({ pattern, path }), listTools(), callTool(name, input).',
+    'agent guide: run "mcp-code-mode --print-skill" for the compact LLM contract (or --install-skill <target>).',
   ].join('\n');
 }
 
@@ -808,6 +824,32 @@ async function main() {
     process.exit(EXIT_CODES.USAGE_ERROR);
   }
 
+  let cacheableLoadedPromise = null;
+  const loadCacheableTools = async (signal) => {
+    if (!cache || !mcpBridge || cacheableLoaded) return cacheableTools;
+    if (cacheableLoadedPromise) return cacheableLoadedPromise;
+    cacheableLoadedPromise = (async () => {
+      try {
+        const listed = await mcpBridge.listAllWithStatus(undefined, {
+          timeout: parseCatalogTimeoutMs(),
+          ...(signal ? { signal } : {}),
+        });
+        for (const entry of listed.tools) {
+          if (entry?.annotations?.readOnlyHint === true) cacheableTools.add(entry.name);
+        }
+        if (listed.unavailable.length === 0) {
+          cacheableLoaded = true;
+        }
+      } catch {
+        // An unreadable catalog means nothing is provably read-only: cache nothing.
+      } finally {
+        cacheableLoadedPromise = null;
+      }
+      return cacheableTools;
+    })();
+    return cacheableLoadedPromise;
+  };
+
   if (opts.mode === 'serve-mcp' && opts.http) {
     let handle;
     try {
@@ -830,6 +872,8 @@ async function main() {
           memoryMb: opts.sandboxMemoryMb ?? DEFAULT_SANDBOX_MEMORY_MB,
           stackKb: opts.sandboxStackKb ?? DEFAULT_SANDBOX_STACK_KB,
         },
+        ensureCacheableTools: cache ? loadCacheableTools : undefined,
+        getCacheStats: cache ? () => cache.stats() : undefined,
       });
     } catch (e) {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
@@ -867,6 +911,8 @@ async function main() {
         memoryMb: opts.sandboxMemoryMb ?? DEFAULT_SANDBOX_MEMORY_MB,
         stackKb: opts.sandboxStackKb ?? DEFAULT_SANDBOX_STACK_KB,
       },
+      ensureCacheableTools: cache ? loadCacheableTools : undefined,
+      getCacheStats: cache ? () => cache.stats() : undefined,
     });
     return;
   }
@@ -988,22 +1034,6 @@ async function main() {
     onToolResult: (_name, val) => { cliUpstreamChars += measurePayloadChars(val); },
   });
   const runUnavailable = new Set();
-  const loadCacheableTools = async () => {
-    if (!cache || !mcpBridge || cacheableLoaded) return cacheableTools;
-    cacheableLoaded = true;
-    try {
-      const listed = await mcpBridge.listAllWithStatus(undefined, {
-        timeout: parseCatalogTimeoutMs(),
-        signal: cliController.signal,
-      });
-      for (const entry of listed.tools) {
-        if (entry?.annotations?.readOnlyHint === true) cacheableTools.add(entry.name);
-      }
-    } catch {
-      // An unreadable catalog means nothing is provably read-only: cache nothing.
-    }
-    return cacheableTools;
-  };
   const cliListTools = async (filter) => {
     const staticTools = registry.describe(filter);
     const mcpResult = mcpBridge
@@ -1034,7 +1064,7 @@ async function main() {
   let outcome;
   let cliTimeoutTimer = null;
   try {
-    if (cache) await loadCacheableTools();
+    if (cache) await loadCacheableTools(cliController.signal);
     if (Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0) {
       cliTimeoutTimer = setTimeout(() => {
         cliController.abort(new ExecutionTimeoutError(opts.timeoutMs, programLabel));
@@ -1084,7 +1114,7 @@ async function main() {
     const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
     const { text: shown, truncated } = formatBoundedEnvelope(outcome, {
       hint: spillBasename
-        ? `Truncated; inspect with spill.read("${spillBasename}").`
+        ? `Truncated; inspect with spill.read("${spillBasename}") (returns parsed envelope object) or spill.grep({ pattern, path }).`
         : 'Truncated; output exceeded limit.',
     });
     const outPath = outcome.spillPath;

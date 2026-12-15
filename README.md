@@ -7,7 +7,7 @@
 ![Size: ~180 kB tarball](https://img.shields.io/badge/tarball-~180_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-**5 MCP servers inject ~5,600+ tool-schema tokens into every turn. `mcp-code-mode` collapses them into 3 static tools (~680 tokens with `--catalog-limit 0`, -88%; ~2,080 tokens at default budget, -63%) and batches multi-step MCP/CLI calls into 1 turn.**
+**5 MCP servers inject ~5,600+ tool-schema tokens into every turn. `mcp-code-mode` collapses them into 2–3 static tools (`run_code` and `read_spill`, plus `list_tools` when the catalog exceeds `--catalog-limit` or with `--catalog-limit 0`; ~680 tokens at `--catalog-limit 0`, -88%; ~2,080 tokens at default budget, -63%) and batches multi-step MCP/CLI calls into 1 turn.**
 
 The missing bridge for MCP hosts and CLI harnesses without full native Code Mode + deferred catalogs: run `mcp-code-mode --serve-mcp` to collapse upstream stdio/HTTP/SSE MCP servers into `run_code`, `read_spill`, and on-demand `list_tools`, or run a local JS snippet (`mcp-code-mode -e '...'`) to fan out N calls in one shell turn with bounded output and lossless disk spill. Zero dependencies, pure ESM for Node.js (`>= 20`) and Bun (median ~156 ms direct `node` cold start over 7 runs on the reference machine, 2026-12-12; on Windows the npm launcher is a `.cmd` shim, so `entrypoint.directCommand` from `--doctor` invokes `node <pkg>/src/run.mjs` with no shim and no `cmd.exe` hop), Windows + POSIX process-tree cleanup, no Docker, no daemon (local runner, NOT a security sandbox).
 
@@ -76,7 +76,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (pin @1.3.1 for deterministic CI)
+# 1. Install globally (pin @1.3.2 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
@@ -101,7 +101,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "1.3.1",
+  "version": "1.3.2",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -262,7 +262,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "1.3.1",
+  "version": "1.3.2",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
