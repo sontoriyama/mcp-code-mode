@@ -22,6 +22,7 @@ export class SetupUsageError extends Error {
 export const SERVER_NAME = 'codemode';
 export const DEFAULT_COMMAND = 'mcp-code-mode';
 export const DEFAULT_ARGS = Object.freeze(['--serve-mcp']);
+export const SANDBOX_QUICKJS_ARGS = Object.freeze(['--serve-mcp', '--sandbox', 'quickjs']);
 export const DEFAULT_RUN_SCRIPT = resolve(fileURLToPath(new URL('./run.mjs', import.meta.url)));
 
 export function resolveDirectNodeEntry({ args = DEFAULT_ARGS, execPath = process.execPath, scriptPath = DEFAULT_RUN_SCRIPT } = {}) {
@@ -1118,12 +1119,15 @@ export function setupMcpEntries({
   serverName = SERVER_NAME,
   command = DEFAULT_COMMAND,
   args = DEFAULT_ARGS,
+  sandbox = 'none',
   directNode = false,
   force = false,
   dryRun = false,
 } = {}) {
   const { targets, detected } = resolveSetupTargets({ agents, homeDir });
-  const resolved = directNode ? resolveDirectNodeEntry({ args }) : { command, args };
+  const sandboxApplied = sandbox === 'quickjs' && args === DEFAULT_ARGS;
+  const baseArgs = sandboxApplied ? SANDBOX_QUICKJS_ARGS : args;
+  const resolved = directNode ? resolveDirectNodeEntry({ args: baseArgs }) : { command, args: baseArgs };
   const effectiveCommand = resolved.command;
   const effectiveArgs = resolved.args;
   const entry = buildServerEntry({ command: effectiveCommand, args: effectiveArgs });
@@ -1134,6 +1138,7 @@ export function setupMcpEntries({
     entry,
     dryRun,
     detected,
+    ...(sandboxApplied ? { sandbox: 'quickjs' } : {}),
     ...(directNode ? { directNode: true } : {}),
     commandResolved,
     ...(commandWarning ? { commandWarning } : {}),
@@ -1234,7 +1239,7 @@ export function setupMcpEntries({
 
 // Read-only probe for Chatbox: finds our element in `settings.mcp.servers` by name and says whether its
 // transport matches, without writing anything.
-function describeChatboxEntry({ spec, filePath, text, serverName, command, args, directResolved }) {
+function describeChatboxEntry({ spec, filePath, text, serverName, command, args, directResolved, directSandboxResolved }) {
   const base = { id: spec.id, label: spec.label, path: filePath };
   const warn = (cmd) => {
     const warning = commandWarningFor(cmd);
@@ -1258,8 +1263,14 @@ function describeChatboxEntry({ spec, filePath, text, serverName, command, args,
   if (sameChatboxServer(existing, { name: serverName, command, args })) {
     return { ...base, ...present, status: 'ok', entry: existing, commandResolved: commandResolves(command) };
   }
+  if (args === DEFAULT_ARGS && sameChatboxServer(existing, { name: serverName, command, args: SANDBOX_QUICKJS_ARGS })) {
+    return { ...base, ...present, status: 'ok', sandbox: 'quickjs', entry: existing, commandResolved: commandResolves(command) };
+  }
   if (directResolved && sameChatboxServer(existing, { name: serverName, command: directResolved.command, args: directResolved.args })) {
     return { ...base, ...present, status: 'ok', mode: 'direct-node', entry: existing, commandResolved: commandResolves(directResolved.command) };
+  }
+  if (directSandboxResolved && sameChatboxServer(existing, { name: serverName, command: directSandboxResolved.command, args: directSandboxResolved.args })) {
+    return { ...base, ...present, status: 'ok', mode: 'direct-node', sandbox: 'quickjs', entry: existing, commandResolved: commandResolves(directSandboxResolved.command) };
   }
   return { ...base, ...present, status: 'differs', fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
 }
@@ -1275,10 +1286,15 @@ export function describeMcpEntry({
   const spec = TARGET_BY_ID.get(targetId);
   if (!spec) throw new Error(`unknown agent: ${targetId}`);
   const entry = entryFor(spec, { command, args });
+  const sandboxEntry = args === DEFAULT_ARGS ? entryFor(spec, { command, args: SANDBOX_QUICKJS_ARGS }) : null;
   const directResolved = command === DEFAULT_COMMAND && existsSync(DEFAULT_RUN_SCRIPT)
     ? resolveDirectNodeEntry({ args })
     : null;
+  const directSandboxResolved = args === DEFAULT_ARGS && command === DEFAULT_COMMAND && existsSync(DEFAULT_RUN_SCRIPT)
+    ? resolveDirectNodeEntry({ args: SANDBOX_QUICKJS_ARGS })
+    : null;
   const directEntry = directResolved ? entryFor(spec, directResolved) : null;
+  const directSandboxEntry = directSandboxResolved ? entryFor(spec, directSandboxResolved) : null;
   const container = containerOf(spec);
   const filePath = targetPath(spec, homeDir);
   const base = { id: spec.id, label: spec.label, path: filePath };
@@ -1289,7 +1305,7 @@ export function describeMcpEntry({
   };
   if (spec.unsupported) return { ...base, status: 'unsupported', message: spec.unsupported };
   if (spec.arrayContainer) {
-    return describeChatboxEntry({ spec, filePath, text: readText(filePath), serverName, command, args, directResolved });
+    return describeChatboxEntry({ spec, filePath, text: readText(filePath), serverName, command, args, directResolved, directSandboxResolved });
   }
   const text = readText(filePath);
   if (text === null) return { ...base, ...warn(command), status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
@@ -1309,23 +1325,44 @@ export function describeMcpEntry({
     const afterHeader = header.index + header[0].length;
     const end = findTableEnd(text, afterHeader);
     const current = text.slice(header.index, end);
+    const eol = text.includes('\r\n') ? '\r\n' : '\n';
     const expected = [
       `[mcp_servers.${serverName}]`,
       `command = ${tomlString(entry.command)}`,
       `args = [${entry.args.map(tomlString).join(', ')}]`,
-    ].join(text.includes('\r\n') ? '\r\n' : '\n');
+    ].join(eol);
     const recorded = warn(tomlEntryCommand(current, command));
     if (withoutHeaderComment(current).trim() === withoutHeaderComment(expected).trim()) {
       return { ...base, ...recorded, status: 'ok', entry };
+    }
+    if (sandboxEntry) {
+      const sandboxExpected = [
+        `[mcp_servers.${serverName}]`,
+        `command = ${tomlString(sandboxEntry.command)}`,
+        `args = [${sandboxEntry.args.map(tomlString).join(', ')}]`,
+      ].join(eol);
+      if (withoutHeaderComment(current).trim() === withoutHeaderComment(sandboxExpected).trim()) {
+        return { ...base, ...recorded, status: 'ok', sandbox: 'quickjs', entry: sandboxEntry };
+      }
     }
     if (directEntry) {
       const directExpected = [
         `[mcp_servers.${serverName}]`,
         `command = ${tomlString(directEntry.command)}`,
         `args = [${directEntry.args.map(tomlString).join(', ')}]`,
-      ].join(text.includes('\r\n') ? '\r\n' : '\n');
+      ].join(eol);
       if (withoutHeaderComment(current).trim() === withoutHeaderComment(directExpected).trim()) {
         return { ...base, ...recorded, status: 'ok', mode: 'direct-node', entry: directEntry };
+      }
+    }
+    if (directSandboxEntry) {
+      const directSandboxExpected = [
+        `[mcp_servers.${serverName}]`,
+        `command = ${tomlString(directSandboxEntry.command)}`,
+        `args = [${directSandboxEntry.args.map(tomlString).join(', ')}]`,
+      ].join(eol);
+      if (withoutHeaderComment(current).trim() === withoutHeaderComment(directSandboxExpected).trim()) {
+        return { ...base, ...recorded, status: 'ok', mode: 'direct-node', sandbox: 'quickjs', entry: directSandboxEntry };
       }
     }
     return { ...base, ...recorded, status: 'differs', entry, fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
@@ -1356,8 +1393,14 @@ export function describeMcpEntry({
   if (sameEntry(spec, servers[serverName], entry)) {
     return { ...base, ...present, status: 'ok', entry, commandResolved: commandResolves(command) };
   }
+  if (sandboxEntry && sameEntry(spec, servers[serverName], sandboxEntry)) {
+    return { ...base, ...present, status: 'ok', sandbox: 'quickjs', entry: sandboxEntry, commandResolved: commandResolves(command) };
+  }
   if (directEntry && sameEntry(spec, servers[serverName], directEntry)) {
     return { ...base, ...present, status: 'ok', mode: 'direct-node', entry: directEntry, commandResolved: commandResolves(directResolved.command) };
+  }
+  if (directSandboxEntry && sameEntry(spec, servers[serverName], directSandboxEntry)) {
+    return { ...base, ...present, status: 'ok', mode: 'direct-node', sandbox: 'quickjs', entry: directSandboxEntry, commandResolved: commandResolves(directSandboxResolved.command) };
   }
   return { ...base, ...present, status: 'differs', entry, commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
 }

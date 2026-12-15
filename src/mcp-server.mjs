@@ -306,11 +306,17 @@ export function createDispatcher({
   }
 
   async function wireTools() {
-    const base = [
-      'Run a JavaScript program in a local Node process (NOT a sandbox) and get one bounded envelope back.',
-      'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), execTool, execJson, spill.read(), await listTools(filter), await callTool(name, args, opts).',
-      'Return a value; console.log is captured; oversized output spills to disk (page it with read_spill).',
-    ].join('\n');
+    const base = sandbox === 'quickjs'
+      ? [
+        'Run a JavaScript program inside an isolated QuickJS-WASM sandbox (no fs/child_process/network) and get one bounded envelope back.',
+        'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), spill.read()/grep()/list(), await listTools(filter), await callTool(name, args, opts).',
+        'Return a value; console.log is captured; oversized output spills to disk (page it with read_spill).',
+      ].join('\n')
+      : [
+        'Run a JavaScript program in a local Node process (NOT a sandbox) and get one bounded envelope back.',
+        'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), execTool, execJson, spill.read(), await listTools(filter), await callTool(name, args, opts).',
+        'Return a value; console.log is captured; oversized output spills to disk (page it with read_spill).',
+      ].join('\n');
 
     const effectiveLimit = Number.isInteger(catalogLimit) && catalogLimit >= 0
       ? Math.min(catalogLimit, MAX_CATALOG_LIMIT_CHARS)
@@ -361,7 +367,9 @@ export function createDispatcher({
     const embedded = entries.length === 0 || catalog.length + header.length <= available;
     let tail;
     if (entries.length === 0) {
-      tail = '\nNo tools beyond run_code are exposed; use args/execTool or ask the host to add --mcp upstreams.';
+      tail = sandbox === 'quickjs'
+        ? '\nNo tools beyond run_code are exposed; use args or ask the host to add --mcp upstreams.'
+        : '\nNo tools beyond run_code are exposed; use args/execTool or ask the host to add --mcp upstreams.';
     } else if (embedded) {
       tail = header + catalog;
     } else {

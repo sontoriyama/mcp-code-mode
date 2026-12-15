@@ -1840,3 +1840,69 @@ test('describeMcpEntry: Chatbox reports missing-file, missing and differs withou
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('setupMcpEntries and describeMcpEntry support --sandbox quickjs on JSON, TOML, and direct-node', () => {
+  const home = makeHome();
+  try {
+    // 1. JSON + TOML + Chatbox with default command + sandbox: 'quickjs'
+    const res = setupMcpEntries({
+      agents: 'claude,codex,chatbox',
+      homeDir: home,
+      command,
+      sandbox: 'quickjs',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.sandbox, 'quickjs');
+    assert.deepEqual(res.entry.args, ['--serve-mcp', '--sandbox', 'quickjs']);
+
+    const claudeDesc = describeMcpEntry({ command, targetId: 'claude', homeDir: home });
+    assert.equal(claudeDesc.status, 'ok');
+    assert.equal(claudeDesc.sandbox, 'quickjs');
+
+    const codexDesc = describeMcpEntry({ command, targetId: 'codex', homeDir: home });
+    assert.equal(codexDesc.status, 'ok');
+    assert.equal(codexDesc.sandbox, 'quickjs');
+
+    const chatboxDesc = describeMcpEntry({ command, targetId: 'chatbox', homeDir: home });
+    assert.equal(chatboxDesc.status, 'ok');
+    assert.equal(chatboxDesc.sandbox, 'quickjs');
+
+    // 2. directNode: true + sandbox: 'quickjs' (JSON + Chatbox)
+    const dnRes = setupMcpEntries({
+      agents: 'claude,chatbox',
+      homeDir: home,
+      directNode: true,
+      sandbox: 'quickjs',
+      force: true,
+    });
+    assert.equal(dnRes.ok, true);
+    assert.equal(dnRes.sandbox, 'quickjs');
+    assert.equal(dnRes.directNode, true);
+    assert.deepEqual(dnRes.entry.args.slice(1), ['--serve-mcp', '--sandbox', 'quickjs']);
+
+    const dnDesc = describeMcpEntry({ targetId: 'claude', homeDir: home });
+    assert.equal(dnDesc.status, 'ok');
+    assert.equal(dnDesc.mode, 'direct-node');
+    assert.equal(dnDesc.sandbox, 'quickjs');
+
+    const dnChatboxDesc = describeMcpEntry({ targetId: 'chatbox', homeDir: home });
+    assert.equal(dnChatboxDesc.status, 'ok');
+    assert.equal(dnChatboxDesc.mode, 'direct-node');
+    assert.equal(dnChatboxDesc.sandbox, 'quickjs');
+
+    // 3. Custom args with sandbox: 'quickjs' does not inject --sandbox quickjs or report sandbox: 'quickjs'
+    const customRes = setupMcpEntries({
+      agents: 'claude',
+      homeDir: home,
+      command,
+      args: ['--serve-mcp', '--allow-tools', 'mcp.a.*'],
+      sandbox: 'quickjs',
+      force: true,
+    });
+    assert.equal(customRes.ok, true);
+    assert.equal(customRes.sandbox, undefined);
+    assert.deepEqual(customRes.entry.args, ['--serve-mcp', '--allow-tools', 'mcp.a.*']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

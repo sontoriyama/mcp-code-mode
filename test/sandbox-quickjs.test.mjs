@@ -521,3 +521,51 @@ test('real QuickJS-WASM: listTools enforces maxBridgeBytes and dense spill loop 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('MCP tools/list run_code description reflects sandbox mode', async () => {
+  const registry = createRegistry({ plugins: [] });
+  for (const catalogLimit of [6000, 0]) {
+    const qjsDispatcher = createDispatcher({
+      version: '1.2.2',
+      registry,
+      catalogLimit,
+      sandbox: 'quickjs',
+    });
+    await qjsDispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25' },
+    });
+    const qjsList = await qjsDispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+    });
+    const qjsRunCode = qjsList.result.tools.find((t) => t.name === 'run_code');
+    assert.match(qjsRunCode.description, /QuickJS-WASM sandbox/);
+    assert.doesNotMatch(qjsRunCode.description, /NOT a sandbox/);
+    assert.doesNotMatch(qjsRunCode.description, /execTool|execJson/);
+
+    const noneDispatcher = createDispatcher({
+      version: '1.2.2',
+      registry,
+      catalogLimit,
+      sandbox: 'none',
+    });
+    await noneDispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25' },
+    });
+    const noneList = await noneDispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+    });
+    const noneRunCode = noneList.result.tools.find((t) => t.name === 'run_code');
+    assert.match(noneRunCode.description, /NOT a sandbox/);
+    assert.match(noneRunCode.description, /execTool/);
+  }
+});

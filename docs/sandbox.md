@@ -108,6 +108,9 @@ mcp-code-mode --sandbox quickjs --sandbox-memory-mb 128 --sandbox-stack-kb 1024 
 
 ```bash
 mcp-code-mode --serve-mcp --sandbox quickjs --mcp-config upstreams.json --allow-tools "mcp.github.*"
+
+# Or register --sandbox quickjs into detected agent configs (add --direct-node on Windows if needed):
+mcp-code-mode --setup --sandbox quickjs --force
 ```
 
 ### Library (`@sontoriyama/mcp-code-mode/lib`)
@@ -135,3 +138,4 @@ const { envelope } = await runProgram({
 - **No host CLI plugins by default:** Built-in CLI plugins (`gh`, `engram`, etc.) spawn host processes (`child_process`), so combining `--sandbox quickjs` with `--plugins` fails closed unless `--allow-cli-plugins` (`config.allowCliPlugins: true`) is passed explicitly. Raw `execTool`/`execJson` are never exposed in sandbox mode.
 - **No multi-file host ESM imports:** `<program.mjs>` file mode is rejected with `SandboxImportError` in `--sandbox quickjs`. Use inline (`-e`), stdin (`-`), `--body-file`, or MCP `run_code`.
 - **Upstream tool privileges:** The sandbox prevents untrusted guest JavaScript from escaping to the host or bypassing `--allow-tools`. Upstream MCP servers still execute with the permissions they were configured with — pair `--sandbox quickjs` with least-privilege `--allow-tools` rules.
+- **Synchronous C-builtin / GC-pressure timeouts:** `timeoutMs` preempts JavaScript bytecode loops (`while (true) {}`) via `setInterruptHandler` and cuts in-flight async tool calls via `Promise.race`. However, a tight loop inside a synchronous C-level builtin or heavy GC thrashing under a small `--sandbox-memory-mb` cap (e.g. `while (true) a.push('x'.repeat(1024 * 1024))` at `8` MiB) runs synchronously inside WASM until bounded by `memoryLimit` (`InternalError: out of memory`), which may exceed `timeoutMs` before returning safely.
