@@ -1906,3 +1906,31 @@ test('setupMcpEntries and describeMcpEntry support --sandbox quickjs on JSON, TO
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('describeMcpEntry: codex (TOML) includes commandResolved across missing, ok, and differs', async () => {
+  const { describeMcpEntry, setupMcpEntries } = await import('../src/setup.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'cm-setup-toml-'));
+  try {
+    const codexDir = join(home, '.codex');
+    mkdirSync(codexDir, { recursive: true });
+    const tomlPath = join(codexDir, 'config.toml');
+    writeFileSync(tomlPath, '# empty\n', 'utf8');
+
+    const command = process.execPath;
+    const missing = describeMcpEntry({ targetId: 'codex', homeDir: home, command });
+    assert.equal(missing.status, 'missing');
+    assert.equal(missing.commandResolved, true);
+
+    setupMcpEntries({ agents: 'codex', homeDir: home, command });
+    const okEntry = describeMcpEntry({ targetId: 'codex', homeDir: home, command });
+    assert.equal(okEntry.status, 'ok');
+    assert.equal(okEntry.commandResolved, true);
+
+    writeFileSync(tomlPath, '[mcp_servers.codemode]\ncommand = "other-cmd"\nargs = []\n', 'utf8');
+    const differs = describeMcpEntry({ targetId: 'codex', homeDir: home, command });
+    assert.equal(differs.status, 'differs');
+    assert.equal(differs.commandResolved, true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

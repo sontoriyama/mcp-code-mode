@@ -823,10 +823,6 @@ export function grepSpill(outDirOrConfig, { name, path, all = false, pattern, fl
   if (all && (name !== undefined || path !== undefined)) {
     throw new TypeError('spill.grep: cannot combine all: true with name or path');
   }
-  if (!all && name === undefined && path === undefined && typeof onImplicitRead === 'function') {
-    const target = resolveSpillTarget(outDirOrConfig, undefined);
-    onImplicitRead({ path: target, name: basename(target) });
-  }
   if (typeof pattern !== 'string' || pattern.length === 0) {
     throw new TypeError('spill.grep expects a non-empty string pattern (a regex source)');
   }
@@ -840,6 +836,9 @@ export function grepSpill(outDirOrConfig, { name, path, all = false, pattern, fl
 
   if (!all) {
     const target = resolveSpillTarget(outDirOrConfig, name ?? path);
+    if (name === undefined && path === undefined && typeof onImplicitRead === 'function') {
+      onImplicitRead({ path: target, name: basename(target), op: 'grep' });
+    }
     return grepSingleSpillFile(target, re, {
       limit,
       context,
@@ -971,10 +970,16 @@ export function validateProgram({
   emptySourceMessage,
   sourceError,
   includeStack = false,
+  sandbox = null,
 } = {}) {
   let isModuleSyntax = mode === 'file';
   try {
     if (sourceError) throw sourceError;
+    if (sandbox === 'quickjs' && mode === 'file') {
+      throw new SandboxImportError(
+        '--sandbox quickjs does not support multi-file ESM imports (<program.mjs>); pass inline code (-e), stdin (-), --body-file, or MCP run_code',
+      );
+    }
     if (mode === 'file') {
       const resolvedPath = resolve(programPath);
       const fileSource = readFileSync(resolvedPath, 'utf8');
@@ -1000,6 +1005,11 @@ export function validateProgram({
       return { ok: true, valid: true, syntax: 'body' };
     } catch (err) {
       if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;
+      if (sandbox === 'quickjs') {
+        throw new SandboxImportError(
+          '--sandbox quickjs does not support ESM import/export syntax; pass an async function body without import/export',
+        );
+      }
       isModuleSyntax = true;
       checkModuleSyntaxWithRuntime(['--check', '--input-type=module'], source);
       return { ok: true, valid: true, syntax: 'module' };
@@ -1432,7 +1442,9 @@ export async function executeProgram({
         limit: 3,
       });
       const siblingNote = siblings.length > 0 ? ` (other recent spills: ${siblings.join(', ')})` : '';
-      const implicitHint = `spill.read() with no arguments resolved latest spill "${lastImplicitSpillRead.name}"${siblingNote}; in parallel runs pass the explicit filename or spill.path: spill.read("${lastImplicitSpillRead.name}")`;
+      const implicitHint = lastImplicitSpillRead.op === 'grep'
+        ? `spill.grep() without name/path resolved latest spill "${lastImplicitSpillRead.name}"${siblingNote}; in parallel runs pass name or path: spill.grep({ name: "${lastImplicitSpillRead.name}", pattern: ... })`
+        : `spill.read() with no arguments resolved latest spill "${lastImplicitSpillRead.name}"${siblingNote}; in parallel runs pass the explicit filename or spill.path: spill.read("${lastImplicitSpillRead.name}")`;
       errorPayload = {
         ...errorPayload,
         hint: errorPayload.hint ? `${errorPayload.hint} | ${implicitHint}` : implicitHint,

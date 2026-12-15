@@ -2235,3 +2235,50 @@ test('spill.grep streaming: trimming the window never leaves a lone surrogate in
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('spill.grep: invalid regex/empty pattern does not attach spill.read hint, and implicit grep hint names spill.grep', async () => {
+  const { createSpillHelper } = await import('../src/executor.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'cm-grep-hint-'));
+  try {
+    const spill = createSpillHelper(dir);
+    await executeProgram({
+      mode: 'code',
+      source: 'return "hello NEEDLE_ONE world";',
+      outDir: dir,
+      alwaysSpill: true,
+      spill,
+    });
+
+    const badRegex = await executeProgram({
+      mode: 'code',
+      source: 'return spill.grep({ pattern: "[unclosed" });',
+      outDir: dir,
+      spill,
+    });
+    assert.equal(badRegex.envelope.ok, false);
+    assert.equal(badRegex.envelope.error.name, 'TypeError');
+    assert.equal(badRegex.envelope.error.hint, undefined);
+
+    const emptyPat = await executeProgram({
+      mode: 'code',
+      source: 'return spill.grep({ pattern: "" });',
+      outDir: dir,
+      spill,
+    });
+    assert.equal(emptyPat.envelope.ok, false);
+    assert.equal(emptyPat.envelope.error.name, 'TypeError');
+    assert.equal(emptyPat.envelope.error.hint, undefined);
+
+    const afterImplicitGrep = await executeProgram({
+      mode: 'code',
+      source: 'spill.grep({ pattern: "NEEDLE_ONE" }); throw new Error("boom");',
+      outDir: dir,
+      spill,
+    });
+    assert.equal(afterImplicitGrep.envelope.ok, false);
+    assert.match(afterImplicitGrep.envelope.error.hint ?? '', /spill\.grep\(\)/);
+    assert.doesNotMatch(afterImplicitGrep.envelope.error.hint ?? '', /spill\.read\(\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -553,7 +553,7 @@ function usageText() {
     '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
     '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
-    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill] [--include-stack]',
+    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
@@ -757,6 +757,7 @@ async function main() {
           : undefined,
       sourceError,
       includeStack: opts.includeStack,
+      sandbox: opts.sandbox,
     });
     const envelope = {
       ok: check.ok,
@@ -764,6 +765,7 @@ async function main() {
       version: VERSION,
       program: programLabel,
       mode: opts.mode,
+      ...(opts.sandbox ? { sandbox: opts.sandbox } : {}),
       ...(check.syntax ? { syntax: check.syntax } : {}),
       ...(check.error ? { error: check.error } : {}),
     };

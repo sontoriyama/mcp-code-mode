@@ -40,6 +40,7 @@ export function buildGuestBootstrapSource({
   const _call = Function.prototype.call;
   const _arrPush = Array.prototype.push;
   const _arrPop = Array.prototype.pop;
+  const _arrSplice = Array.prototype.splice;
   const _arrJoin = Array.prototype.join;
   const _arrIncludes = Array.prototype.includes;
   const _strSlice = String.prototype.slice;
@@ -247,6 +248,9 @@ export function buildGuestBootstrapSource({
     const paramsJson = safeJsonStringify(input === undefined ? {} : input, MAX_BRIDGE_BYTES);
     const safeOpts = {};
     if (opts && typeof opts === 'object') {
+      if (opts.signal && opts.signal.aborted) {
+        throw opts.signal.reason || new _Error('aborted');
+      }
       if (typeof opts.timeout === 'number' && _numberIsFinite(opts.timeout) && opts.timeout > 0) {
         safeOpts.timeout = _mathFloor(opts.timeout);
       }
@@ -331,18 +335,60 @@ export function buildGuestBootstrapSource({
     if (list.length === 0) return [];
     const limit = _mathMax(1, _mathMin(32, _mathFloor(Number(concurrency) || 1)));
     const results = new Array(list.length);
-    const signal = opts && typeof opts === 'object' ? opts.signal : undefined;
+    const outerSignal = opts && typeof opts === 'object' ? opts.signal : undefined;
+    let localAborted = false;
+    let localReason = undefined;
+    const abortListeners = [];
+    const batchSignal = _objectFreeze({
+      get aborted() {
+        return localAborted || Boolean(outerSignal && outerSignal.aborted);
+      },
+      get reason() {
+        if (localAborted) return localReason;
+        return outerSignal ? outerSignal.reason : undefined;
+      },
+      addEventListener(type, listener) {
+        if (type === 'abort' && typeof listener === 'function' && !_call.call(_arrIncludes, abortListeners, listener)) {
+          _call.call(_arrPush, abortListeners, listener);
+        }
+      },
+      removeEventListener(type, listener) {
+        if (type !== 'abort') return;
+        for (let i = abortListeners.length - 1; i >= 0; i--) {
+          if (abortListeners[i] === listener) {
+            _call.call(_arrSplice, abortListeners, i, 1);
+          }
+        }
+      },
+    });
+
+    function abortBatch(err) {
+      if (localAborted) return;
+      localAborted = true;
+      localReason = err;
+      const snapshot = _arrayFrom(abortListeners);
+      for (let i = 0; i < snapshot.length; i++) {
+        try { snapshot[i](); } catch {}
+      }
+    }
+
     let cursor = 0;
     let failed = false;
 
     async function worker() {
       while (!failed) {
-        if (signal && signal.aborted) {
-          throw signal.reason || new _Error('aborted');
+        if (batchSignal.aborted) {
+          throw batchSignal.reason || new _Error('aborted');
         }
         const idx = cursor++;
         if (idx >= list.length) return;
-        results[idx] = await fn(list[idx], idx, signal);
+        try {
+          results[idx] = await fn(list[idx], idx, batchSignal);
+        } catch (err) {
+          failed = true;
+          abortBatch(err);
+          throw err;
+        }
       }
     }
 
@@ -355,6 +401,7 @@ export function buildGuestBootstrapSource({
       await _promiseAll(workers);
     } catch (err) {
       failed = true;
+      abortBatch(err);
       throw err;
     }
     return results;

@@ -1320,7 +1320,7 @@ export function describeMcpEntry({
           message: `"${serverName}" is defined with dotted keys in ${filePath}; --setup does not rewrite that form, edit it by hand`,
         };
       }
-      return { ...base, ...warn(command), status: 'missing', fix: `mcp-code-mode --setup --agents ${spec.id}` };
+      return { ...base, ...warn(command), status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
     }
     const afterHeader = header.index + header[0].length;
     const end = findTableEnd(text, afterHeader);
@@ -1333,7 +1333,7 @@ export function describeMcpEntry({
     ].join(eol);
     const recorded = warn(tomlEntryCommand(current, command));
     if (withoutHeaderComment(current).trim() === withoutHeaderComment(expected).trim()) {
-      return { ...base, ...recorded, status: 'ok', entry };
+      return { ...base, ...recorded, status: 'ok', entry, commandResolved: commandResolves(command) };
     }
     if (sandboxEntry) {
       const sandboxExpected = [
@@ -1342,7 +1342,7 @@ export function describeMcpEntry({
         `args = [${sandboxEntry.args.map(tomlString).join(', ')}]`,
       ].join(eol);
       if (withoutHeaderComment(current).trim() === withoutHeaderComment(sandboxExpected).trim()) {
-        return { ...base, ...recorded, status: 'ok', sandbox: 'quickjs', entry: sandboxEntry };
+        return { ...base, ...recorded, status: 'ok', sandbox: 'quickjs', entry: sandboxEntry, commandResolved: commandResolves(command) };
       }
     }
     if (directEntry) {
@@ -1352,7 +1352,7 @@ export function describeMcpEntry({
         `args = [${directEntry.args.map(tomlString).join(', ')}]`,
       ].join(eol);
       if (withoutHeaderComment(current).trim() === withoutHeaderComment(directExpected).trim()) {
-        return { ...base, ...recorded, status: 'ok', mode: 'direct-node', entry: directEntry };
+        return { ...base, ...recorded, status: 'ok', mode: 'direct-node', entry: directEntry, commandResolved: commandResolves(directResolved.command) };
       }
     }
     if (directSandboxEntry) {
@@ -1362,10 +1362,10 @@ export function describeMcpEntry({
         `args = [${directSandboxEntry.args.map(tomlString).join(', ')}]`,
       ].join(eol);
       if (withoutHeaderComment(current).trim() === withoutHeaderComment(directSandboxExpected).trim()) {
-        return { ...base, ...recorded, status: 'ok', mode: 'direct-node', sandbox: 'quickjs', entry: directSandboxEntry };
+        return { ...base, ...recorded, status: 'ok', mode: 'direct-node', sandbox: 'quickjs', entry: directSandboxEntry, commandResolved: commandResolves(directSandboxResolved.command) };
       }
     }
-    return { ...base, ...recorded, status: 'differs', entry, fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
+    return { ...base, ...recorded, status: 'differs', entry, commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
   }
   let root;
   try {

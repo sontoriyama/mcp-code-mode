@@ -569,3 +569,107 @@ test('MCP tools/list run_code description reflects sandbox mode', async () => {
     assert.match(noneRunCode.description, /execTool/);
   }
 });
+
+test('QuickJS: validateProgram rejects ESM import/export and file mode, revives SyntaxError', async (t) => {
+  const { validateProgram } = await import('../src/executor.mjs');
+  const esmRes = validateProgram({
+    mode: 'code',
+    source: 'import fs from "node:fs"; export default async function run() { return 1; }',
+    sandbox: 'quickjs',
+  });
+  assert.equal(esmRes.ok, false);
+  assert.equal(esmRes.valid, false);
+  assert.equal(esmRes.error?.kind, 'sandbox');
+
+  const fileRes = validateProgram({
+    mode: 'file',
+    programPath: 'dummy.mjs',
+    sandbox: 'quickjs',
+  });
+  assert.equal(fileRes.ok, false);
+  assert.equal(fileRes.valid, false);
+  assert.equal(fileRes.error?.kind, 'sandbox');
+
+  const bodyRes = validateProgram({
+    mode: 'code',
+    source: 'return 1 + 2;',
+    sandbox: 'quickjs',
+  });
+  assert.equal(bodyRes.ok, true);
+  assert.equal(bodyRes.valid, true);
+  assert.equal(bodyRes.syntax, 'body');
+
+  const syntaxRes = validateProgram({
+    mode: 'code',
+    source: 'const x = ;',
+    sandbox: 'quickjs',
+  });
+  assert.equal(syntaxRes.ok, false);
+  assert.equal(syntaxRes.error?.kind, 'syntax');
+
+  const { loadQuickJSModule } = await import('../src/sandbox/index.mjs');
+  const { executeInQuickJS } = await import('../src/sandbox/quickjs-runner.mjs');
+  const loaded = await loadQuickJSModule().catch(() => null);
+  if (!loaded) {
+    t.skip('quickjs-emscripten-core not installed');
+    return;
+  }
+  await assert.rejects(
+    () => executeInQuickJS({ source: 'const x = ;', args: {} }),
+    (err) => err instanceof SyntaxError,
+  );
+});
+
+test('QuickJS: mapBounded provides cooperative signal and callTool honors aborted signal', async (t) => {
+  const { loadQuickJSModule } = await import('../src/sandbox/index.mjs');
+  const { executeInQuickJS } = await import('../src/sandbox/quickjs-runner.mjs');
+  const loaded = await loadQuickJSModule().catch(() => null);
+  if (!loaded) {
+    t.skip('quickjs-emscripten-core not installed');
+    return;
+  }
+  const okOut = await executeInQuickJS({
+    source: `
+      return await mapBounded([10, 20], 2, async (x, idx, sig) => ({
+        x,
+        idx,
+        hasSig: Boolean(sig),
+        aborted: sig.aborted,
+      }));
+    `,
+    args: {},
+  });
+  assert.deepEqual(okOut, [
+    { x: 10, idx: 0, hasSig: true, aborted: false },
+    { x: 20, idx: 1, hasSig: true, aborted: false },
+  ]);
+
+  let upstreamCalls = 0;
+  const abortOut = await executeInQuickJS({
+    source: `
+      let listenerFired = false;
+      let seenAborted = false;
+      try {
+        await mapBounded([1, 2], 2, async (x, _idx, sig) => {
+          sig.addEventListener('abort', () => { listenerFired = true; });
+          if (x === 1) throw new Error('boom');
+          await new Promise((r) => Promise.resolve().then(r));
+          seenAborted = sig.aborted;
+          await callTool('mock.ping', {}, { signal: sig });
+          return x;
+        });
+      } catch (e) {
+        return { message: e.message, listenerFired, seenAborted };
+      }
+    `,
+    args: {},
+    callTool: async () => {
+      upstreamCalls += 1;
+      return { ok: true };
+    },
+  });
+  assert.equal(abortOut.message, 'boom');
+  assert.equal(abortOut.listenerFired, true);
+  assert.equal(abortOut.seenAborted, true);
+  assert.equal(upstreamCalls, 0);
+});

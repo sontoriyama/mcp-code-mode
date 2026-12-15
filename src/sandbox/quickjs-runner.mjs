@@ -62,7 +62,9 @@ function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }) {
       if (dumped.exitCode !== undefined) err.exitCode = dumped.exitCode;
       return err;
     }
-    const err = new Error(typeof dumped.message === 'string' ? dumped.message : String(dumped));
+    const err = dumped.name === 'SyntaxError'
+      ? new SyntaxError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
+      : new Error(typeof dumped.message === 'string' ? dumped.message : String(dumped));
     if (typeof dumped.name === 'string' && dumped.name) err.name = dumped.name;
     if (typeof dumped.stack === 'string' && dumped.stack) err.stack = dumped.stack;
     if (dumped.code !== undefined) err.code = dumped.code;
