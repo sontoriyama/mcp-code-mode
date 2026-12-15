@@ -1,5 +1,7 @@
 # mcp-code-mode
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sontoriyama-mcp-code-mode-bbec6e54/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sontoriyama-mcp-code-mode-bbec6e54)
+
 [![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Bun compatible](https://img.shields.io/badge/bun-compatible-fbf0df)
