@@ -58,12 +58,12 @@ mcp-code-mode --mcp-config .mcp.json -e '
 | :--- | :--- | :--- |
 | **Invariant prompt caching (`--serve-mcp --catalog-limit 0`)** | Collapses large catalogs into 3 static tools (~682 tok) that never mutate between turns and spawn 0 upstreams until first use | GitHub, Cloudflare, Linear/Jira, Postgres, Playwright |
 | **1-turn pagination & fan-out (`mapBounded`)** | Chains cursor-paginated or N-item queries and filters in Node before returning a compact summary | Notion, Stripe, Linear, `gh` issues/PRs/releases/runs |
-| **Lossless search on oversized outputs (`spill.grep()` / `read_spill({ all: true, query })`)** | Spills > 32 KB payloads (or any run with `--always-spill`) to a `0600` file, searches huge files with a sliding window (`windowed: true`), or searches across every project spill via `all: true` without re-running tools | `git log`, `kubectl get -o json`, `docker inspect`, Playwright DOM, Sentry |
+| **Lossless search on oversized outputs (`spill.grep()` / `read_spill({ all: true, query })`)** | Spills > 8 KB CLI payloads (proactive spill > 4 KB) or > 32 KB in `--serve-mcp` (or any run with `--always-spill`) to a `0600` file, searches huge files with a sliding window (`windowed: true`), or searches across every project spill via `all: true` without re-running tools | `git log`, `kubectl get -o json`, `docker inspect`, Playwright DOM, Sentry |
 | **Wrap any verbose CLI without an MCP server (`--manifest`)** | Turns existing CLIs into typed, shell-free (`execFile`) batched tools via a declarative JSON manifest | `kubectl`, `aws`, `docker`, `stripe`, `supabase` |
 | **Shared local HTTP gateway + cache (`--serve-mcp --http --cache`)** | Runs one shared HTTP/MCP gateway with `readOnlyHint` caching and a single collapsed catalog for all local agents on the machine | Repeated schema/docs/status lookups (Context7, Sentry, GitHub) |
 
 ```bash
-# Oversized CLI output (> 32 KB) spills to disk automatically; search it with regex without re-running git
+# Oversized CLI output (> 8 KB; proactive spill > 4 KB) spills to disk automatically; search it with regex without re-running git
 npx @sontoriyama/mcp-code-mode -e "const r = await execTool('git.log', 'git', ['log', '-n', '40', '--stat']); return { bytes: r.stdout.length, log: r.stdout };"
 npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-mcp', maxMatches: 5 });"
 ```
@@ -92,7 +92,7 @@ npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-m
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (pin @1.4.0 for deterministic CI)
+# 1. Install globally (pin @1.5.0 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
@@ -117,7 +117,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "1.4.0",
+  "version": "1.5.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -268,14 +268,14 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 '@ | mcp-code-mode -
 ```
 
-> **Clean repo by default:** Outputs only spill to disk when they exceed `CODEMODE_MAX_OUTPUT_CHARS` or when `--always-spill` is passed. When `CODEMODE_OUT_DIR` is unset, spills go to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` so your repository `git status` stays clean.
+> **Clean repo by default:** CLI outputs default to `8,000` chars / `8,192` UTF-8 bytes with proactive spill at `4,096` bytes (while `--serve-mcp` and `executeProgram()` stay at `32,000` chars). Pass `--no-spill` / `CODEMODE_NO_SPILL=1` to disable all disk spills, or `CODEMODE_MAX_OUTPUT_CHARS=32000` to restore 32 KB inline CLI output. When `CODEMODE_OUT_DIR` is unset, spills go to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` so your repository `git status` stays clean.
 
 **Output envelope:** every run writes a valid JSON envelope to `stdout`, including `stats: { toolCalls, turnsSaved, durationMs }` (plus cumulative `stats.session: { runs, toolCalls, turnsSaved, context: { avoidedChars }, tokens }` in `--serve-mcp` mode; `turnsSaved` is `max(0, toolCalls - 1)` — i.e., **sequential** round-trips saved, whereas in harnesses that already issue native tool calls in parallel the primary win is bounded context, in-process aggregation, and a deterministic envelope). When upstream payloads are read, `stats.context` reports **only what was measured**: `upstreamChars`, `returnedChars` (UTF-16 code units of the envelope actually written, so it describes the real output), `avoidedChars`, and `returnedCharsBound: 'max'` when stdout was capped, meaning `avoidedChars` is a lower bound. Tokens are never measured here, so they are never published as a count: `stats.tokens: { estimate, charsPerToken: 4, method: 'chars/4' }` states the rule and its result, with `bound: 'min'` when it derives from capped stdout. When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` or `--always-spill` is passed, the full JSON is spilled to disk (`0600`), named on `stderr`, and referenced in `spill.path`; truncated runs emit a compact valid-JSON envelope with `truncated: true`, `totalChars` (UTF-16 code units of the serialized JSON envelope, matching JS `string.length`, not just `result`), `spill.path`, and `hint` (so `jq` and CI/cron pipelines stay parseable). Failed runs include `error: { kind, name?, message, stack? }` (where `name` preserves the JS `Error` class such as `ReferenceError`, `TypeError`, or `SyntaxError`, and `stack` is opt-in via `--include-stack`, `CODEMODE_INCLUDE_STACK=1`, or `run_code({ includeStack: true })`). In follow-up scripts, `spill.read(nameOrPath?: string)` takes an optional filename/path string (default: latest spill) and returns the parsed JSON envelope — unlike MCP `read_spill({ name?, path?, offset?, maxChars? })`, which takes an object and returns a paginated text slice.
 
 ```json
 {
   "ok": true,
-  "version": "1.4.0",
+  "version": "1.5.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -356,6 +356,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
 - `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). Always quote CSV values in PowerShell (e.g. `--plugins "gh,engram"`), where an unquoted comma is parsed as an array. CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated alias for `--plugins=` (emits a deprecation warning to stderr).
 - `--always-spill`: force writing the JSON envelope to `CODEMODE_OUT_DIR` even when output is within `CODEMODE_MAX_OUTPUT_CHARS` (includes `spill.path` in the JSON envelope).
+- `--no-spill`: disable all disk spills (overrides `--always-spill` and proactive 4 KB CLI spills; equivalent to `CODEMODE_NO_SPILL=1`) across CLI, `--serve-mcp`, and `--http`.
 - `--validate` / `--dry-run`: parse and syntax-check `<program.mjs>`, `--body-file <file>`, `--code`/`-e`, or `-`/`--stdin` without executing the program or spawning MCP upstreams; prints `{ ok, valid, syntax, ... }` and exits `0` (valid) or `1` (syntax error). Useful for CI/linting.
 - `--list-tools [filter]`: print compact JSON catalog `{ tools, unavailable?, unavailableReasons?, hint? }` (including compacted MCP schemas) and exit (`0` when healthy or partial; `1` when every queried MCP upstream failed and no tools were found, still emitting valid JSON). When `[filter]` does not target a specific MCP alias (`<alias>` or `mcp.<alias>`), all configured MCP upstreams are queried so unreachable ones are still reported in `unavailable` / `unavailableReasons` even when healthy tools matched; pass `<alias>` or `mcp.<alias>` to scope discovery to one server. When zero tools are returned and no tool sources are configured, includes an additive `hint` field. Unfiltered runs returning more than 20 tools print a one-line narrowing hint to `stderr` (stdout JSON is unchanged; silenced by `CODEMODE_QUIET=1`).
 - `--doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]`: fast, read-only local diagnostic (< 50 ms work + Node startup; never spawns MCP upstreams). Prints structured JSON checking Node >= 20, package version, effective `CODEMODE_CATALOG_TIMEOUT_MS`, `outDir` writability, optional `--mcp-config` command resolution (and any `skipped` incomplete entries; URL servers report `found: true` for a valid config plus `reachable: "unchecked"`, since `--doctor` never probes the network — use `--list-tools <alias>` to test connectivity), SHA-256 skill drift against installed skills (`ok` / `drift` / `outdated` / `missing` / `unreadable`, with exact `fix` commands, `blocking` flags, and hints), and advisory `mcpEntries` per known agent (entries written with `--direct-node` report `status: "ok"` with `mode: "direct-node"`; repeated wrapper warnings are deduplicated into a top-level `mcpWarnings` map referenced via `commandWarningRef`). Policy behavior: `warn` (default without `--skill-path`) never blocks on skills; `error` blocks on `outdated`/`unreadable`/explicit `missing` while allowing same-version `drift`; `strict` blocks on `drift` too (use `--skills strict` for byte-for-byte CI enforcement); `off` skips skill checks. Passing `--skill-path <file>` automatically scopes blocking checks to that explicit path. Exits `0` when healthy, `1` on environment/config errors or blocking skill issues.
@@ -367,7 +368,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`: max total character budget for `run_code`'s MCP description in `--serve-mcp` mode (default `6000`, range `0..1000000`), including its ~465-character base instructions and catalog header (small non-zero values below that still query upstreams and omit the catalog). Set `0` for pure lazy discovery (`list_tools` always exposed, static ~680-token `tools/list` schema, zero upstream spawns on `tools/list`). CLI overrides env; invalid values exit with code `2`.
 - `--print-skill [default|pig|commandcode|antigravity]`: print the packaged `SKILL.md` (or the `pig`, `commandcode`, or `antigravity` variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
-- `CODEMODE_MAX_OUTPUT_CHARS` (`32000`, minimum `200`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (`50`, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (`604800000` / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (`15000` ms — first-call cold-start timeout for hanging upstreams; in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms), `CODEMODE_QUIET` (`1` to suppress the per-run `[codemode] v... N chars` stderr summary line), `CODEMODE_MCP_VERBOSE` (`1`).
+- `CODEMODE_MAX_OUTPUT_CHARS` (`8000` CLI / `32000` `--serve-mcp`, minimum `200`), `CODEMODE_NO_SPILL` (`1` to disable all disk spills), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (`50`, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (`604800000` / 7d, `0` = no expiry), `CODEMODE_SPILL_MIN_AGE_MS` (`900000` / 15m grace window for count-based pruning, bounded by `hardMaxFiles`), `CODEMODE_CATALOG_TIMEOUT_MS` (`15000` ms — first-call cold-start timeout for hanging upstreams; in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms), `CODEMODE_QUIET` (`1` to suppress the per-run `[codemode] v... N chars` stderr summary line), `CODEMODE_MCP_VERBOSE` (`1`).
 
 Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every CLI program run isolates `stdout` and `process.exit()`, guaranteeing a valid JSON envelope on `stdout` (with `version`, `unavailable` whenever `await listTools()` observed failed/backoff upstreams during that run, and `spill.path` when truncated) and a deterministic exit code:
 

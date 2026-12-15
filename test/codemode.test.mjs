@@ -1260,7 +1260,7 @@ test('pruneSpillDir enforces maxFiles and ttlMs while preserving keepPath and no
     assert.equal(readdirSync(dir).length, 5);
 
     // Keep at most 2 spill files and drop anything older than 7 days; always keep paths[3].
-    const res = pruneSpillDir(dir, { maxFiles: 2, ttlMs: 7 * 24 * 60 * 60 * 1000, now, keepPath: paths[3] });
+    const res = pruneSpillDir(dir, { maxFiles: 2, ttlMs: 7 * 24 * 60 * 60 * 1000, minAgeMs: 0, now, keepPath: paths[3] });
     assert.equal(res.removed, 2);
     assert.equal(existsSync(unrelated), true, 'unrelated json must never be pruned');
     assert.equal(existsSync(paths[0]), false, 'expired spill must be pruned');
@@ -1269,7 +1269,7 @@ test('pruneSpillDir enforces maxFiles and ttlMs while preserving keepPath and no
     assert.equal(existsSync(paths[3]), true);
 
     // Even when keepPath is older than newer spills, total retained count must not exceed maxFiles.
-    const resOlderKeep = pruneSpillDir(dir, { maxFiles: 1, ttlMs: 0, now, keepPath: paths[2] });
+    const resOlderKeep = pruneSpillDir(dir, { maxFiles: 1, ttlMs: 0, minAgeMs: 0, now, keepPath: paths[2] });
     assert.equal(resOlderKeep.removed, 1);
     assert.equal(existsSync(paths[2]), true, 'older keepPath must be preserved');
     assert.equal(existsSync(paths[3]), false, 'newer spill pruned so total stays within maxFiles');

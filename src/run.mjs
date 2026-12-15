@@ -27,7 +27,11 @@ import {
 import {
   boundOutput,
   createSpillHelper,
+  DEFAULT_CLI_MAX_BYTES,
+  DEFAULT_CLI_MAX_CHARS,
+  DEFAULT_CLI_SPILL_THRESHOLD_BYTES,
   DEFAULT_MAX_CHARS,
+  DEFAULT_MCP_MAX_CHARS,
   executeProgram,
   ExecutionTimeoutError,
   formatBoundedEnvelope,
@@ -35,6 +39,7 @@ import {
   MIN_MAX_CHARS,
   parseIncludeStackEnv,
   parseMaxChars,
+  parseNoSpillEnv,
   resolveOutDirConfig,
   safeJsonStringify,
   validateProgram,
@@ -43,11 +48,16 @@ import {
 export {
   boundOutput,
   createSpillHelper,
+  DEFAULT_CLI_MAX_BYTES,
+  DEFAULT_CLI_MAX_CHARS,
+  DEFAULT_CLI_SPILL_THRESHOLD_BYTES,
   DEFAULT_MAX_CHARS,
+  DEFAULT_MCP_MAX_CHARS,
   executeProgram,
   formatBoundedEnvelope,
   MIN_MAX_CHARS,
   parseMaxChars,
+  parseNoSpillEnv,
   safeJsonStringify,
   validateProgram,
 };
@@ -130,6 +140,7 @@ export function parseCliArgs(argv, env = process.env) {
     plugins: hasEnvPlugins ? parsePluginList(env.CODEMODE_PLUGINS) : [],
     deprecatedNoDefaultPlugins: false,
     alwaysSpill: false,
+    noSpill: parseNoSpillEnv(env.CODEMODE_NO_SPILL),
     spillDir: null,
     spillIndex: false,
     http: false,
@@ -227,6 +238,10 @@ export function parseCliArgs(argv, env = process.env) {
       opts.deprecatedNoDefaultPlugins = true;
     } else if (arg === '--always-spill') {
       opts.alwaysSpill = true;
+      opts.noSpill = false;
+    } else if (arg === '--no-spill') {
+      opts.noSpill = true;
+      opts.alwaysSpill = false;
     } else if (arg === '--spill-dir') {
       if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
         throw new Error('--spill-dir requires a directory path');
@@ -568,12 +583,12 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
-    '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
+    '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
-    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache]',
+    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
@@ -867,6 +882,7 @@ async function main() {
         mcpBridge,
         outDir: resolveOutDirConfig(process.env, process.cwd(), opts.spillDir),
         alwaysSpill: opts.alwaysSpill,
+        noSpill: opts.noSpill,
         includeStack: opts.includeStack,
         allowTools: opts.allowTools,
         timeoutMs: opts.timeoutMs,
@@ -906,6 +922,7 @@ async function main() {
       mcpBridge,
       outDir: resolveOutDirConfig(process.env, process.cwd(), opts.spillDir),
       alwaysSpill: opts.alwaysSpill,
+      noSpill: opts.noSpill,
       includeStack: opts.includeStack,
       allowTools: opts.allowTools,
       timeoutMs: opts.timeoutMs,
@@ -983,7 +1000,17 @@ async function main() {
     ? (basename(opts.programPath, extname(opts.programPath)) || programLabel)
     : programLabel;
   const outConfig = resolveOutDirConfig(process.env, process.cwd(), opts.spillDir);
-  const maxChars = parseMaxChars();
+  const rawMaxChars = process.env.CODEMODE_MAX_OUTPUT_CHARS;
+  const parsedExplicitMaxChars = Number(rawMaxChars);
+  const hasExplicitMaxChars = rawMaxChars !== undefined
+    && String(rawMaxChars).trim() !== ''
+    && Number.isFinite(parsedExplicitMaxChars)
+    && parsedExplicitMaxChars >= 1;
+  const maxChars = parseMaxChars(rawMaxChars, DEFAULT_CLI_MAX_CHARS);
+  const maxBytes = hasExplicitMaxChars ? null : DEFAULT_CLI_MAX_BYTES;
+  const spillThresholdBytes = (opts.noSpill || (hasExplicitMaxChars && maxChars > DEFAULT_CLI_MAX_CHARS))
+    ? null
+    : DEFAULT_CLI_SPILL_THRESHOLD_BYTES;
 
   let source;
   let sourceError;
@@ -1085,11 +1112,14 @@ async function main() {
         spill: createSpillHelper(outConfig),
         outDir: outConfig,
         alwaysSpill: opts.alwaysSpill,
+        noSpill: opts.noSpill,
         includeStack: opts.includeStack,
         label: programLabel,
         spillStem,
         version: VERSION,
         maxChars,
+        maxBytes,
+        spillThresholdBytes,
         timeoutMs: opts.timeoutMs,
         signal: cliController.signal,
         listTools: cliListTools,
@@ -1128,8 +1158,12 @@ async function main() {
       : outcome.spillError
         ? `; spill-failed: ${outcome.spillError}`
         : '';
+    const outBytes = Buffer.byteLength(outcome.text, 'utf8');
+    const overBytes = maxBytes !== null && outBytes > maxBytes;
     const diagLine = truncated || outcome.truncated
-      ? `[codemode] v${VERSION} output-limit: ${outcome.text.length} chars > ${maxChars}${spillNote}\n`
+      ? (overBytes && outcome.text.length <= maxChars
+        ? `[codemode] v${VERSION} output-limit: ${outBytes} bytes > ${maxBytes}${spillNote}\n`
+        : `[codemode] v${VERSION} output-limit: ${outcome.text.length} chars > ${maxChars}${spillNote}\n`)
       : `[codemode] v${VERSION} ${outcome.text.length} chars${spillNote}\n`;
 
     const exitCode = outcome.ok

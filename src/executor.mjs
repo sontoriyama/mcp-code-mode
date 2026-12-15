@@ -4,7 +4,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { rename as renameAsync } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
@@ -31,7 +32,11 @@ import { BUILTIN_PLUGIN_NAMES, execJson, execTool, mapBounded, ToolCallError } f
 
 export { ensureOutDir, listSpills, resolveOutDirConfig, SpillSecurityError };
 
-export const DEFAULT_MAX_CHARS = 32000;
+export const DEFAULT_MCP_MAX_CHARS = 32_000;
+export const DEFAULT_MAX_CHARS = DEFAULT_MCP_MAX_CHARS;
+export const DEFAULT_CLI_MAX_CHARS = 8_000;
+export const DEFAULT_CLI_MAX_BYTES = 8_192;
+export const DEFAULT_CLI_SPILL_THRESHOLD_BYTES = 4_096;
 export const MIN_MAX_CHARS = 200;
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -69,18 +74,52 @@ let savedConsole = null;
 let savedStdoutWrite = null;
 let savedProcessExit = null;
 
-function parseLimit(raw) {
+function parseLimit(raw, fallback = DEFAULT_MAX_CHARS) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
-    return DEFAULT_MAX_CHARS;
+    return fallback;
   }
   const n = Number(raw);
-  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_MAX_CHARS;
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
 }
 
 // Env/config budget: floored at MIN_MAX_CHARS so bounded envelopes stay valid JSON.
-export function parseMaxChars(raw = process.env.CODEMODE_MAX_OUTPUT_CHARS) {
-  const n = parseLimit(raw);
+export function parseMaxChars(raw = process.env.CODEMODE_MAX_OUTPUT_CHARS, fallback = DEFAULT_MAX_CHARS) {
+  const n = parseLimit(raw, fallback);
   return Math.max(MIN_MAX_CHARS, n);
+}
+
+export function parseNoSpillEnv(raw = process.env.CODEMODE_NO_SPILL) {
+  if (raw === undefined || raw === null) return false;
+  const norm = String(raw).trim().toLowerCase();
+  return norm === '1' || norm === 'true' || norm === 'yes';
+}
+
+export function exceedsOutputLimit(text, maxChars, maxBytes = null) {
+  if (text.length > maxChars) return true;
+  if (Number.isFinite(maxBytes) && maxBytes > 0) {
+    return Buffer.byteLength(text, 'utf8') > maxBytes;
+  }
+  return false;
+}
+
+const WINDOWS_RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+async function renameWithRetry(src, dest) {
+  if (process.platform !== 'win32') {
+    await renameAsync(src, dest);
+    return;
+  }
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    try {
+      await renameAsync(src, dest);
+      return;
+    } catch (err) {
+      if (!WINDOWS_RETRYABLE_RENAME_CODES.has(err?.code) || attempt === 4) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 15 * (2 ** (attempt - 1))));
+    }
+  }
 }
 
 export function safeJsonStringify(value, space = 0) {
@@ -99,19 +138,73 @@ export function safeJsonStringify(value, space = 0) {
   );
 }
 
-export function boundOutput(text, maxChars = parseMaxChars()) {
-  const limit = parseLimit(maxChars);
-  if (text.length <= limit) return { text, truncated: false };
-  const marker = '\n… code mode output truncated …\n';
-  if (limit <= marker.length) {
-    return { text: text.slice(0, limit), truncated: true };
+function sliceUtf8Head(buf, maxBytes) {
+  if (maxBytes <= 0) return '';
+  let end = Math.min(maxBytes, buf.length);
+  while (end > 0 && end < buf.length && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
   }
-  const head = Math.ceil((limit - marker.length) / 2);
-  const tail = limit - marker.length - head;
-  return {
-    text: text.slice(0, head) + marker + (tail > 0 ? text.slice(-tail) : ''),
-    truncated: true,
-  };
+  return buf.subarray(0, end).toString('utf8');
+}
+
+function sliceUtf8Tail(buf, maxBytes) {
+  if (maxBytes <= 0) return '';
+  let start = Math.max(0, buf.length - maxBytes);
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start).toString('utf8');
+}
+
+function sliceCharsHeadSafe(text, maxChars) {
+  if (maxChars <= 0) return '';
+  let end = Math.min(maxChars, text.length);
+  if (end > 0 && end < text.length) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function sliceCharsTailSafe(text, maxChars) {
+  if (maxChars <= 0) return '';
+  let start = Math.max(0, text.length - maxChars);
+  if (start > 0 && start < text.length) {
+    const code = text.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+  }
+  return text.slice(start);
+}
+
+export function boundOutput(text, maxChars = parseMaxChars(), maxBytes = null) {
+  const limit = parseLimit(maxChars);
+  const byteLimit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : null;
+  if (!exceedsOutputLimit(text, limit, byteLimit)) return { text, truncated: false };
+  const marker = '\n… code mode output truncated …\n';
+  const markerBytes = Buffer.byteLength(marker, 'utf8');
+  if (limit <= marker.length || (byteLimit !== null && byteLimit <= markerBytes)) {
+    let out = sliceCharsHeadSafe(text, limit);
+    if (byteLimit !== null && Buffer.byteLength(out, 'utf8') > byteLimit) {
+      out = sliceUtf8Head(Buffer.from(out, 'utf8'), byteLimit);
+    }
+    return { text: out, truncated: true };
+  }
+  const headChars = Math.ceil((limit - marker.length) / 2);
+  const tailChars = limit - marker.length - headChars;
+  let headStr = sliceCharsHeadSafe(text, headChars);
+  let tailStr = sliceCharsTailSafe(text, tailChars);
+  if (byteLimit !== null) {
+    const budgetBytes = byteLimit - markerBytes;
+    const headBytes = Math.ceil(budgetBytes / 2);
+    const tailBytes = budgetBytes - headBytes;
+    if (Buffer.byteLength(headStr, 'utf8') > headBytes) {
+      headStr = sliceUtf8Head(Buffer.from(headStr, 'utf8'), headBytes);
+    }
+    if (Buffer.byteLength(tailStr, 'utf8') > tailBytes) {
+      tailStr = sliceUtf8Tail(Buffer.from(tailStr, 'utf8'), tailBytes);
+    }
+  }
+  return { text: headStr + marker + tailStr, truncated: true };
 }
 
 const MAX_BOUNDED_ERROR_MESSAGE_CHARS = 400;
@@ -147,11 +240,11 @@ function summarizeErrorForBoundedEnvelope(error) {
 }
 
 export function formatBoundedEnvelope(outcome, { hint } = {}) {
-  if (outcome.text.length <= outcome.maxChars) {
+  if (!exceedsOutputLimit(outcome.text, outcome.maxChars, outcome.maxBytes)) {
     return { text: outcome.text, truncated: false };
   }
   if (!outcome.spillPath) {
-    return boundOutput(outcome.text, outcome.maxChars);
+    return boundOutput(outcome.text, outcome.maxChars, outcome.maxBytes);
   }
 
   const { envelope } = outcome;
@@ -161,6 +254,9 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
   const statsField = envelope.stats && typeof envelope.stats === 'object'
     ? { stats: envelope.stats }
     : {};
+  const byteFields = outcome.maxBytes !== null && outcome.maxBytes !== undefined
+    ? { totalBytes: Buffer.byteLength(outcome.text, 'utf8'), maxBytes: outcome.maxBytes }
+    : {};
   const errorSummary = outcome.ok ? undefined : summarizeErrorForBoundedEnvelope(envelope.error);
   const bareError = outcome.ok ? undefined : {
     kind: errorSummary?.kind ?? 'exception',
@@ -169,6 +265,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     message: 'Error truncated; see spill.path',
   };
   const bare = {
+    spill: { path: outcome.spillPath },
     ok: outcome.ok,
     ...(outcome.ok ? {} : { error: bareError }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
@@ -176,9 +273,9 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ...unavailableField,
     truncated: true,
     totalChars: outcome.text.length,
-    spill: { path: outcome.spillPath },
   };
   const core = {
+    spill: { path: outcome.spillPath },
     ok: outcome.ok,
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
@@ -186,11 +283,11 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ...unavailableField,
     truncated: true,
     totalChars: outcome.text.length,
-    spill: { path: outcome.spillPath },
   };
   // Success only: core plus the actionable hint (errors prioritize the real message).
   const coreWithHint = outcome.ok && hint ? { ...core, hint } : null;
   const compact = {
+    spill: { path: outcome.spillPath },
     ok: outcome.ok,
     version: envelope.version,
     program: envelope.program,
@@ -202,10 +299,11 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     truncated: true,
     totalChars: outcome.text.length,
     maxChars: outcome.maxChars,
-    spill: { path: outcome.spillPath },
+    ...byteFields,
     ...(hint ? { hint } : {}),
   };
   const full = {
+    spill: { path: outcome.spillPath },
     ok: outcome.ok,
     version: envelope.version,
     program: envelope.program,
@@ -220,19 +318,24 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     truncated: true,
     totalChars: outcome.text.length,
     maxChars: outcome.maxChars,
-    spill: { path: outcome.spillPath },
+    ...byteFields,
     ...(hint ? { hint } : {}),
   };
 
   for (const candidate of [full, compact, coreWithHint, core, bare]) {
     if (!candidate) continue;
     const text = safeJsonStringify(candidate);
-    if (text.length <= outcome.maxChars) {
+    if (!exceedsOutputLimit(text, outcome.maxChars, outcome.maxBytes)) {
       return { text, truncated: true };
     }
   }
-  // Last resort: never cut JSON mid-token; a minimal valid envelope may exceed an absurdly tight budget.
-  return { text: safeJsonStringify(bare), truncated: true };
+  // Last resort: never cut JSON mid-token; enforce byte cap if configured.
+  const bareText = safeJsonStringify(bare);
+  if (Number.isFinite(outcome.maxBytes) && outcome.maxBytes > 0
+    && Buffer.byteLength(bareText, 'utf8') > outcome.maxBytes) {
+    return boundOutput(bareText, outcome.maxChars, outcome.maxBytes);
+  }
+  return { text: bareText, truncated: true };
 }
 
 function formatLogPart(part) {
@@ -1235,6 +1338,9 @@ export async function executeProgram({
   spillStem = label,
   version,
   maxChars = parseMaxChars(),
+  maxBytes = null,
+  spillThresholdBytes = null,
+  noSpill = false,
   timeoutMs,
   signal,
   listTools,
@@ -1252,6 +1358,11 @@ export async function executeProgram({
   sourceError,
   log = (line) => console.error(line),
 } = {}) {
+  const normalizedMaxBytes = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : null;
+  const normalizedSpillThresholdBytes = Number.isFinite(spillThresholdBytes) && spillThresholdBytes > 0
+    ? Math.floor(spillThresholdBytes)
+    : null;
+  const isNoSpill = Boolean(noSpill);
   const sandboxMode = parseSandboxMode(sandbox, 'sandbox');
   const logs = [];
   const startedMs = Date.now();
@@ -1503,6 +1614,7 @@ export async function executeProgram({
 
   const serialize = (spillPath) => {
     const envelope = {
+      ...(spillPath ? { spill: { path: spillPath } } : {}),
       ok: !failed,
       version,
       program: label,
@@ -1515,7 +1627,6 @@ export async function executeProgram({
       ...(cancelled ? { cancelled: true } : {}),
       ...(unavailable.length > 0 ? { unavailable } : {}),
       stats,
-      ...(spillPath ? { spill: { path: spillPath } } : {}),
     };
     try {
       return { envelope, text: safeJsonStringify(envelope, 2) };
@@ -1523,6 +1634,7 @@ export async function executeProgram({
       failed = true;
       const fallbackStack = includeStack && e instanceof Error ? capStack(e.stack) : undefined;
       const fallback = {
+        ...(spillPath ? { spill: { path: spillPath } } : {}),
         ok: false,
         version,
         program: label,
@@ -1540,17 +1652,16 @@ export async function executeProgram({
         ...(cancelled ? { cancelled: true } : {}),
         ...(unavailable.length > 0 ? { unavailable } : {}),
         stats,
-        ...(spillPath ? { spill: { path: spillPath } } : {}),
       };
       return { envelope: fallback, text: safeJsonStringify(fallback, 2) };
     }
   };
 
-  const forceSpill = Boolean(alwaysSpill);
+  const forceSpill = !isNoSpill && Boolean(alwaysSpill);
   let serialized = forceSpill ? null : serialize(null);
   // Se define dentro del bloque que mide; el camino del volcado lo reutiliza después.
   let refineAgainst = null;
-  let truncated = serialized ? serialized.text.length > maxChars : false;
+  let truncated = serialized ? exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes) : false;
   if (upstreamChars > 0) {
     // Measured context reduction. `returnedChars` describes the envelope that is actually written,
     // and that envelope carries `returnedChars`: iterate to a fixed point instead of reporting a
@@ -1591,9 +1702,10 @@ export async function executeProgram({
     refineAgainst = (measure) => {
       for (let pass = 0; pass < 5; pass += 1) {
         applyContext();
-        const measured = measure();
-        const capped = measured > maxChars;
-        const nextReturned = capped ? maxChars : measured;
+        const measuredText = measure();
+        const measured = measuredText.length;
+        const capped = exceedsOutputLimit(measuredText, maxChars, normalizedMaxBytes);
+        const nextReturned = capped ? Math.min(measured, maxChars) : measured;
         const nextBound = capped ? 'max' : null;
         const settled = nextReturned === returnedChars && nextBound === returnedCharsBound;
         returnedChars = nextReturned;
@@ -1602,16 +1714,20 @@ export async function executeProgram({
       }
     };
     // First against the envelope with no spill path: that is what decides whether it gets truncated.
-    refineAgainst(() => serialize(null).text.length);
+    refineAgainst(() => serialize(null).text);
     // `stats.context` is always added here, so the measured envelope is never the text that gets
     // written unless this re-serialises. Guarding it on tokens/session left the delivered JSON
     // without the very fields it had just computed.
     if (!forceSpill) {
       serialized = serialize(null);
-      truncated = serialized.text.length > maxChars;
+      truncated = exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes);
     }
   }
-  const shouldSpill = forceSpill || truncated;
+  const exceedsSpillThreshold = !isNoSpill
+    && normalizedSpillThresholdBytes !== null
+    && serialized !== null
+    && Buffer.byteLength(serialized.text, 'utf8') > normalizedSpillThresholdBytes;
+  const shouldSpill = !isNoSpill && (forceSpill || truncated || exceedsSpillThreshold);
 
   let outPath = null;
   let spillError = null;
@@ -1624,13 +1740,13 @@ export async function executeProgram({
       // El sobre entregado lleva `spill.path`: medir sin él dejaba `returnedChars` corto por la
       // longitud del path y `avoidedChars` pasado. Segunda pasada, ahora contra lo que se entrega.
       if (refineAgainst) {
-        refineAgainst(() => serialize(outPath).text.length);
+        refineAgainst(() => serialize(outPath).text);
         serialized = serialize(outPath);
       }
-      truncated = serialized.text.length > maxChars;
+      truncated = exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes);
       tmpPath = resolve(realOutDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
       writeFileSync(tmpPath, serialized.text, { mode: 0o600, flag: 'wx' });
-      renameSync(tmpPath, outPath);
+      await renameWithRetry(tmpPath, outPath);
       tmpPath = null;
       try {
         pruneSpillDir(outConfig, { keepPath: outPath });
@@ -1646,7 +1762,7 @@ export async function executeProgram({
       log(`[codemode] spill-write-failed: ${e instanceof Error ? e.message : String(e)}`);
       outPath = null;
       serialized = serialize(null);
-      truncated = serialized.text.length > maxChars;
+      truncated = exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes);
     }
   }
 
@@ -1673,6 +1789,7 @@ export async function executeProgram({
     spillError,
     truncated,
     maxChars,
+    maxBytes: normalizedMaxBytes,
     startedAt,
     finishedAt,
   };

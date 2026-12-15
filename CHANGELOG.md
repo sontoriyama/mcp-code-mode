@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-16
+
+### Changed
+
+- **Transport-decoupled CLI output bounds (`src/run.mjs`, `src/executor.mjs`):** CLI runs now default to `8,000` chars / `8,192` UTF-8 bytes with proactive spill at `4,096` bytes so shell harnesses that mid-truncate `stdout` at ~8–16 KB still receive valid JSON and a recoverable spill file. `--serve-mcp` and programmatic `executeProgram()` remain unchanged at `32,000` chars. Setting `CODEMODE_MAX_OUTPUT_CHARS=32000` restores legacy 32 KB inline CLI output and disables proactive 4 KB spills.
+
+### Added
+
+- **Head-anchored `spill` pointer & byte telemetry (`src/executor.mjs`):** `spill` is now serialized as the first top-level JSON key (within the first ~250 bytes of `stdout`), and byte-capped truncated envelopes include `totalBytes` and `maxBytes`.
+- **`--no-spill` / `CODEMODE_NO_SPILL=1` across all modes (`src/run.mjs`, `src/mcp-server.mjs`, `src/http-server.mjs`):** Wired end-to-end across CLI, `--serve-mcp`, and `--http` (with `noSpill = parseNoSpillEnv()` as default in `createDispatcher` and `runMcpServer`).
+- **`pruneSpillDir()` grace window & hard cap (`src/spill.mjs`):** Added `DEFAULT_SPILL_MIN_AGE_MS` (`15` min, `CODEMODE_SPILL_MIN_AGE_MS`) to protect concurrent subagent spills from premature count-based eviction, bounded by `hardMaxFiles` (`Math.max(limit * 4, 200)`).
+
+### Fixed
+
+- **Single-pass UTF-16/UTF-8 safe `boundOutput()` (`src/executor.mjs`):** Enforces both `maxChars` and `maxBytes` in one pass without splitting UTF-16 surrogate pairs or multi-byte UTF-8 sequences, and applies `outcome.maxBytes` in `formatBoundedEnvelope()`'s post-loop fallback.
+- **Async Windows `renameWithRetry` (`src/executor.mjs`):** Uses `fs/promises.rename` with exponential backoff (`15 / 30 / 60 ms`) instead of blocking the event loop.
+
 ## [1.4.0] - 2026-12-15
 
 ### Changed

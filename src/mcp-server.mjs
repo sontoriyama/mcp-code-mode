@@ -6,7 +6,7 @@
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
-import { capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
+import { capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals, tokenEstimate } from './core.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 
@@ -122,6 +122,7 @@ export function createDispatcher({
   mcpBridge = null,
   outDir = resolveOutDirConfig(),
   alwaysSpill = false,
+  noSpill = parseNoSpillEnv(),
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
@@ -502,6 +503,7 @@ export function createDispatcher({
             spill,
             outDir,
             alwaysSpill,
+            noSpill,
             includeStack: runIncludeStack,
             label: 'run_code',
             spillStem: 'run_code',
@@ -865,6 +867,7 @@ export async function runMcpServer({
   mcpBridge = null,
   outDir = resolveOutDirConfig(),
   alwaysSpill = false,
+  noSpill = parseNoSpillEnv(),
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
@@ -891,7 +894,7 @@ export async function runMcpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcher = createDispatcher({
-    version, registry, mcpBridge, outDir, alwaysSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, stderrWrite,
+    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, stderrWrite,
   });
   let shuttingDown = false;
   let writeChain = Promise.resolve();

@@ -21,6 +21,7 @@ const realpath = realpathSync.native ?? realpathSync;
 
 export const DEFAULT_SPILL_MAX_FILES = 50;
 export const DEFAULT_SPILL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_SPILL_MIN_AGE_MS = 15 * 60 * 1000;
 const SPILL_FILENAME_RE = /-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d+-[0-9a-f]{8}\.json$/;
 const TMP_ORPHAN_RE = /^\.tmp\.\d+\.[0-9a-f]{12}$/;
 
@@ -38,6 +39,14 @@ export function parseSpillTtlMs(raw = process.env.CODEMODE_SPILL_TTL_MS) {
   }
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_SPILL_TTL_MS;
+}
+
+export function parseSpillMinAgeMs(raw = process.env.CODEMODE_SPILL_MIN_AGE_MS) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_SPILL_MIN_AGE_MS;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_SPILL_MIN_AGE_MS;
 }
 
 export class SpillSecurityError extends Error {
@@ -370,10 +379,15 @@ function samePath(a, b) {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, now = Date.now(), keepPath } = {}) {
+export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardMaxFiles, now = Date.now(), keepPath } = {}) {
   const limit = maxFiles === undefined ? parseSpillMaxFiles() : parseSpillMaxFiles(maxFiles);
   const ttl = ttlMs === undefined ? parseSpillTtlMs() : parseSpillTtlMs(ttlMs);
-  if (limit === 0 && ttl === 0) return { removed: 0 };
+  const minAge = minAgeMs === undefined ? parseSpillMinAgeMs() : parseSpillMinAgeMs(minAgeMs);
+  const parsedHard = hardMaxFiles !== undefined
+    ? parseSpillMaxFiles(hardMaxFiles)
+    : (limit > 0 ? Math.max(limit * 4, 200) : 0);
+  const hardLimit = limit > 0 && parsedHard > 0 ? Math.max(parsedHard, limit) : parsedHard;
+  if (limit === 0 && ttl === 0 && hardLimit === 0) return { removed: 0 };
 
   const config = normalizeOutConfig(outDirOrConfig);
   if (!existsSync(config.outDir)) return { removed: 0 };
@@ -444,7 +458,9 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, now = Date.now(
     }
     const expired = ttl > 0 && (now - file.mtime) > ttl;
     const overLimit = limit > 0 && kept >= limit;
-    if (expired || overLimit) {
+    const overHardLimit = hardLimit > 0 && kept >= hardLimit;
+    const eligibleForCountEviction = minAge === 0 || (now - file.mtime) >= minAge;
+    if (expired || overHardLimit || (overLimit && eligibleForCountEviction)) {
       try {
         unlinkSync(file.path);
         removed += 1;
