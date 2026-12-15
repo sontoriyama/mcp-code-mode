@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-15
+
+### Added
+
+- **`--setup --sandbox quickjs` and `--doctor` recognition:** `--setup` now accepts `--sandbox quickjs` (combinable
+  with `--direct-node`, including the `chatbox` target) to write `['--serve-mcp', '--sandbox', 'quickjs']` into agent
+  configs, and `--doctor` recognizes those entries as `status: 'ok'` with `sandbox: 'quickjs'`. `setupMcpEntries`
+  also guards `header.sandbox` with `sandboxApplied` when custom `args` are passed via the programmatic API.
+
+### Fixed
+
+- **`run_code` MCP tool description in `--sandbox quickjs` mode:** `wireTools()` in `src/mcp-server.mjs` now
+  describes the QuickJS-WASM sandbox and `spill.read()/grep()/list()` instead of host `execTool`/`execJson` and
+  `"NOT a sandbox"`.
+
+### Documentation
+
+- Documented QuickJS-WASM timeout behavior under heavy GC / C builtins pressure and the `--setup --sandbox quickjs`
+  workflow in [`docs/sandbox.md`](./docs/sandbox.md).
+
 ## [1.2.1] - 2026-12-14
 
 ### Fixed
