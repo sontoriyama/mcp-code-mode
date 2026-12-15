@@ -1,12 +1,12 @@
 ---
 name: mcp-code-mode
-skill_version: "3"
-description: Batch 4+ homogeneous read-only MCP (stdio or HTTP/SSE) or CLI queries into one tool call via inline/stdin/file JS execution with lazy MCP bridge, progressive tool discovery, bounded output, and disk spill.
+skill_version: "4"
+description: Proactive Code Mode for tasks that list, paginate, fan out, or read verbose MCP/CLI outputs (> 8-16 KB). Route the first call through mcp-code-mode instead of waiting for 3-4 direct calls; supports bounded stdout, disk spill, spill.grep(), and read_spill({ all: true, query }).
 ---
 
 # mcp-code-mode
 
-Use local Code Mode when a task needs **>= 4 read-only MCP or CLI calls** (or multi-step chaining/filtering/pagination) and you want a compact summary without flooding the context window.
+Use local Code Mode **proactively on the first call** whenever a task smells like a list, pagination, fan-out, multi-step filtering, or verbose output (> 8–16 KB: PRs, issues, commits, logs, MCP catalogs, multiple URLs/records) — do not wait until you have already burned 3–4 direct calls.
 
 ## Install
 
@@ -22,8 +22,8 @@ From a clone, replace `mcp-code-mode` with `node src/run.mjs`. On Windows, you c
 
 - **Use `mcp-code-mode`** for:
   - Multi-step MCP workflows (`--mcp-config .mcp.json` or `--mcp "alias=cmd args"` / `--mcp "alias=https://..."`) where you need to chain calls, filter/paginate in RAM, or fan out concurrently with `mapBounded`.
-  - >= 4 homogeneous CLI read queries (`--manifest` or built-in `gh`/`engram` plugins).
-  - Filtering a previous large spill (or `--always-spill` run) via `spill.read()` without re-running tools.
+  - Any list, pagination, fan-out, or verbose CLI read query (`--manifest`, `execTool`/`execJson`, or built-in `gh`/`engram` plugins).
+  - Filtering or regex-searching a previous large spill (or `--always-spill` run) via `spill.read()` / `spill.grep()` / `read_spill({ all: true, query })` without re-running tools.
 - **Do NOT use it** for:
   - Single 1-step queries (direct tool call has lower overhead).
   - Local file reads, searches, or edits when your harness already provides fast native parallel file tools.

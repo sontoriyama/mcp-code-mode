@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-15
+
+### Changed
+
+- **Windows `--direct-node` default in `--setup`:** On `win32` (npm package with `src/run.mjs` on disk), `mcp-code-mode --setup` now writes `node.exe` + absolute `src/run.mjs` by default so desktop/GUI hosts that spawn without a shell (Jan, Chatbox, etc.) start `codemode` cleanly with zero `.cmd` shim warnings. Pass `--no-direct-node` to opt out and write the `mcp-code-mode` command instead (existing `<= 1.3.3` entries with `command: "mcp-code-mode"` will report `conflict` until re-run with `--force` or `--no-direct-node`).
+
+### Improved
+
+- **Proactive `run_code` & `read_spill` descriptions:** `run_code` now instructs hosts to prefer one `run_code` batch over N sequential calls whenever a task lists, paginates, filters, or fans out; `read_spill` highlights regex search (`query`, and `all: true` across every spill in the project).
+- **Forward-looking skill triggers (`SKILL.md` v4, `antigravity` v4, `commandcode` v5):** Skills now trigger proactively on the first call when a task smells like a list, pagination, fan-out, or verbose output (> 8–16 KB) instead of waiting for 4 direct calls, and document `read_spill({ all: true, query })` and `--always-spill`.
+- **README High-Leverage Patterns:** Added concrete patterns for `read_spill({ all: true, query })`, sliding-window `spill.grep()`, `--always-spill`, and `--serve-mcp --http` + `--cache` as a shared local gateway.
+
 ## [1.3.3] - 2026-12-15
 
 ### Fixed

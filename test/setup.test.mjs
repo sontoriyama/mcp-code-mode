@@ -1605,11 +1605,29 @@ test('setup: --direct-node writes node executable + absolute run.mjs across targ
 });
 
 test('setup: CLI --direct-node requires --setup and resolveDirectNodeEntry rejects missing script', () => {
-  assert.throws(() => parseCliArgs(['--direct-node']), /--direct-node requires --setup/);
+  assert.throws(() => parseCliArgs(['--direct-node']), /--direct-node.*requires --setup/);
+  assert.throws(() => parseCliArgs(['--no-direct-node']), /--no-direct-node requires --setup/);
   const parsed = parseCliArgs(['--setup', '--direct-node', '--agents', 'jan']);
   assert.equal(parsed.mode, 'setup');
   assert.equal(parsed.directNode, true);
   assert.equal(parsed.setupAgents, 'jan');
+  const optedOut = parseCliArgs(['--setup', '--no-direct-node', '--agents', 'jan']);
+  assert.equal(optedOut.directNode, false);
+
+  if (process.platform === 'win32') {
+    const home = makeHome();
+    try {
+      const defOut = setupMcpEntries({ agents: ['jan'], homeDir: home });
+      assert.equal(defOut.ok, true);
+      assert.equal(defOut.directNode, true);
+      assert.equal(defOut.entry.command, process.execPath);
+      const optOut = setupMcpEntries({ agents: ['claude'], homeDir: home, directNode: false, force: true });
+      assert.equal(optOut.directNode, undefined);
+      assert.equal(optOut.entry.command, 'mcp-code-mode');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
 
   assert.throws(
     () => resolveDirectNodeEntry({ scriptPath: join(tmpdir(), 'definitely-missing-run-mjs-99999.mjs') }),

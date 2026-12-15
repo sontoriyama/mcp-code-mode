@@ -144,7 +144,8 @@ export function parseCliArgs(argv, env = process.env) {
     skillsPolicyExplicit: false,
     force: false,
     setupAgents: null,
-    directNode: false,
+    directNode: undefined,
+    directNodeExplicit: false,
     allowTools: null,
     sandbox: parseSandboxMode(env.CODEMODE_SANDBOX, 'CODEMODE_SANDBOX'),
     sandboxMemoryMb: parseSandboxMemoryMb(env.CODEMODE_SANDBOX_MEMORY_MB, 'CODEMODE_SANDBOX_MEMORY_MB'),
@@ -386,6 +387,10 @@ export function parseCliArgs(argv, env = process.env) {
       opts.setupAgents = value;
     } else if (arg === '--direct-node') {
       opts.directNode = true;
+      opts.directNodeExplicit = true;
+    } else if (arg === '--no-direct-node') {
+      opts.directNode = false;
+      opts.directNodeExplicit = true;
     } else if (arg === '--force') {
       opts.force = true;
     } else if (arg === '--version' || arg === '-v') {
@@ -462,8 +467,8 @@ export function parseCliArgs(argv, env = process.env) {
   if (opts.setupAgents !== null && opts.mode !== 'setup') {
     throw new Error('--agents requires --setup');
   }
-  if (opts.directNode && opts.mode !== 'setup') {
-    throw new Error('--direct-node requires --setup');
+  if (opts.directNodeExplicit && opts.mode !== 'setup') {
+    throw new Error('--direct-node / --no-direct-node requires --setup');
   }
 
   if (opts.mode !== 'serve-mcp' && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
@@ -572,9 +577,9 @@ function usageText() {
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
-    '  mcp-code-mode --setup [--agents <csv|all>] [--sandbox quickjs] [--direct-node] [--dry-run] [--force]',
+    '  mcp-code-mode --setup [--agents <csv|all>] [--sandbox quickjs] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp"] or ["--serve-mcp", "--sandbox", "quickjs"]) into the config of each known agent.',
-    '      Pass --direct-node to point command at node.exe + absolute path to src/run.mjs (for Windows hosts that cannot spawn .cmd shims).',
+    '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
     '      Without --agents it touches only agents detected on this machine; every write is atomic, backs up the previous file, and never removes an entry it did not write.',
     '  mcp-code-mode --serve-mcp --http [--host <addr>] [--port <n>] [--allow-remote] [same options as --serve-mcp]',
     '      Streamable HTTP at POST /mcp (default 127.0.0.1:8787). No authentication: put a reverse proxy with auth in front if you bind beyond loopback.',

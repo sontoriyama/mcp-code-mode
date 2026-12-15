@@ -52,6 +52,22 @@ mcp-code-mode --mcp-config .mcp.json -e '
 ' '{"ids":[1,2,3,4,5,6,7,8,9,10]}'
 ```
 
+## High-Leverage Patterns (MCP Servers & Verbose CLIs)
+
+| Capability | What It Solves | High-ROI Targets |
+| :--- | :--- | :--- |
+| **Invariant prompt caching (`--serve-mcp --catalog-limit 0`)** | Collapses large catalogs into 3 static tools (~682 tok) that never mutate between turns and spawn 0 upstreams until first use | GitHub, Cloudflare, Linear/Jira, Postgres, Playwright |
+| **1-turn pagination & fan-out (`mapBounded`)** | Chains cursor-paginated or N-item queries and filters in Node before returning a compact summary | Notion, Stripe, Linear, `gh` issues/PRs/releases/runs |
+| **Lossless search on oversized outputs (`spill.grep()` / `read_spill({ all: true, query })`)** | Spills > 32 KB payloads (or any run with `--always-spill`) to a `0600` file, searches huge files with a sliding window (`windowed: true`), or searches across every project spill via `all: true` without re-running tools | `git log`, `kubectl get -o json`, `docker inspect`, Playwright DOM, Sentry |
+| **Wrap any verbose CLI without an MCP server (`--manifest`)** | Turns existing CLIs into typed, shell-free (`execFile`) batched tools via a declarative JSON manifest | `kubectl`, `aws`, `docker`, `stripe`, `supabase` |
+| **Shared local HTTP gateway + cache (`--serve-mcp --http --cache`)** | Runs one shared HTTP/MCP gateway with `readOnlyHint` caching and a single collapsed catalog for all local agents on the machine | Repeated schema/docs/status lookups (Context7, Sentry, GitHub) |
+
+```bash
+# Oversized CLI output (> 32 KB) spills to disk automatically; search it with regex without re-running git
+npx @sontoriyama/mcp-code-mode -e "const r = await execTool('git.log', 'git', ['log', '-n', '40', '--stat']); return { bytes: r.stdout.length, log: r.stdout };"
+npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-mcp', maxMatches: 5 });"
+```
+
 ## Harness Fit
 
 > **Probed against one harness so far, and it came back negative.** `scripts/harness-probe.mjs` has
@@ -76,14 +92,14 @@ mcp-code-mode --mcp-config .mcp.json -e '
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (pin @1.3.3 for deterministic CI)
+# 1. Install globally (pin @1.4.0 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
 mcp-code-mode --setup --dry-run   # what it would change on this machine, writing nothing
 mcp-code-mode --setup             # every agent detected here: Claude Code, Claude Desktop, Codex, Cursor, Gemini, Pi, VS Code, GitHub Copilot (`~/.copilot/mcp-config.json`), Windsurf (Devin Desktop), Roo Code, Cline, Kilo Code, Zed, Kiro, Jan, LM Studio, AnythingLLM Desktop, Chatbox
 # mcp-code-mode --setup --agents claude,pi    # or only these
-# mcp-code-mode --setup --agents jan --direct-node  # Windows hosts that cannot spawn .cmd shims
+# mcp-code-mode --setup --agents jan --no-direct-node  # opt out of Windows direct-node default
 # It never overwrites a different codemode entry without --force, never removes entries it did not
 # write, and refuses a config it cannot parse. See docs/setup.md.
 
@@ -101,7 +117,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "1.3.3",
+  "version": "1.4.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -262,7 +278,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "1.3.3",
+  "version": "1.4.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -369,7 +385,7 @@ Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. E
 ## FAQ
 
 **Why not just run `node -e`?**  
-For plain CLI commands, `node -e` is fine. What `node -e` cannot do out of the box is talk JSON-RPC 2.0 to stdio MCP servers configured in `.mcp.json`, collapse 100+ upstream tools into `run_code` + `read_spill`, lazy-spawn and tear down process trees cleanly (including Windows `.cmd` shims), wire `AbortSignal` to `notifications/cancelled`, or cap stdout while spilling the full JSON for a follow-up `spill.read()` pass.
+For plain CLI commands, `node -e` is fine. What `node -e` cannot do out of the box is talk JSON-RPC 2.0 to stdio and Streamable HTTP/SSE MCP servers configured in `.mcp.json`, collapse 100+ upstream tools into `run_code` + `read_spill`, lazy-spawn and tear down process trees cleanly (including Windows `.cmd` shims), wire `AbortSignal` to `notifications/cancelled`, cache `readOnlyHint` calls (`--cache`), or cap stdout while spilling the full JSON for a follow-up `spill.read()` / `spill.grep()` pass.
 
 **Why not write a normal checked-in script?**  
 If you run the same workflow every week, a checked-in script is better. `mcp-code-mode` is for ad-hoc, one-shot batching during an agent session where you do not want to create throwaway `.mjs` files or re-implement MCP client boilerplate on every task.

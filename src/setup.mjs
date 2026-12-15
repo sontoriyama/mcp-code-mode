@@ -1120,14 +1120,17 @@ export function setupMcpEntries({
   command = DEFAULT_COMMAND,
   args = DEFAULT_ARGS,
   sandbox = 'none',
-  directNode = false,
+  directNode = undefined,
   force = false,
   dryRun = false,
 } = {}) {
   const { targets, detected } = resolveSetupTargets({ agents, homeDir });
   const sandboxApplied = sandbox === 'quickjs' && args === DEFAULT_ARGS;
   const baseArgs = sandboxApplied ? SANDBOX_QUICKJS_ARGS : args;
-  const resolved = directNode ? resolveDirectNodeEntry({ args: baseArgs }) : { command, args: baseArgs };
+  const effectiveDirectNode = directNode === undefined
+    ? (process.platform === 'win32' && command === DEFAULT_COMMAND && existsSync(DEFAULT_RUN_SCRIPT))
+    : Boolean(directNode);
+  const resolved = effectiveDirectNode ? resolveDirectNodeEntry({ args: baseArgs }) : { command, args: baseArgs };
   const effectiveCommand = resolved.command;
   const effectiveArgs = resolved.args;
   const entry = buildServerEntry({ command: effectiveCommand, args: effectiveArgs });
@@ -1139,7 +1142,7 @@ export function setupMcpEntries({
     dryRun,
     detected,
     ...(sandboxApplied ? { sandbox: 'quickjs' } : {}),
-    ...(directNode ? { directNode: true } : {}),
+    ...(effectiveDirectNode ? { directNode: true } : {}),
     commandResolved,
     ...(commandWarning ? { commandWarning } : {}),
   };
@@ -1213,7 +1216,7 @@ export function setupMcpEntries({
       };
     }
     if (spec.arrayContainer) {
-      return setupChatboxTarget({ spec, filePath, text, serverName, command: effectiveCommand, args: effectiveArgs, force, dryRun, directNode });
+      return setupChatboxTarget({ spec, filePath, text, serverName, command: effectiveCommand, args: effectiveArgs, force, dryRun, directNode: effectiveDirectNode });
     }
     const common = {
       spec,
@@ -1223,7 +1226,7 @@ export function setupMcpEntries({
       serverName,
       force,
       dryRun,
-      directNode,
+      directNode: effectiveDirectNode,
       container: containerOf(spec),
     };
     return spec.form === 'toml' ? setupTomlTarget(common) : setupJsonTarget(common);

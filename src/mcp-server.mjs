@@ -311,13 +311,15 @@ export function createDispatcher({
     const base = sandbox === 'quickjs'
       ? [
         'Run a JavaScript program inside an isolated QuickJS-WASM sandbox (no fs/child_process/network) and get one bounded envelope back.',
+        'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
         'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), spill.read()/grep()/list(), await listTools(filter), await callTool(name, args, opts).',
-        'Return a value; console.log is captured; oversized output spills to disk (page it with read_spill).',
+        'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n')
       : [
         'Run a JavaScript program in a local Node process (NOT a sandbox) and get one bounded envelope back.',
-        'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), execTool, execJson, spill.read(), await listTools(filter), await callTool(name, args, opts).',
-        'Return a value; console.log is captured; oversized output spills to disk (page it with read_spill).',
+        'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
+        'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), execTool, execJson, spill.read()/grep(), await listTools(filter), await callTool(name, args, opts).',
+        'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n');
 
     const effectiveLimit = Number.isInteger(catalogLimit) && catalogLimit >= 0
@@ -335,7 +337,7 @@ export function createDispatcher({
         {
           name: 'read_spill',
           title: 'Page spilled output',
-          description: 'Read a spilled envelope in chunks. Last resort: prefer returning summaries from run_code. Returns { text, totalChars, offset, truncated, nextOffset }; nextOffset is null at the end.',
+          description: 'Read or regex-search (query, optional all: true across every spill in the project) a spilled envelope without re-running tools. Prefer returning summaries from run_code.',
           inputSchema: schemaReadSpill(),
         },
         {

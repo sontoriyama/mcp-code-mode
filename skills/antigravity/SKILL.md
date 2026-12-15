@@ -1,14 +1,14 @@
 ---
 name: mcp-code-mode
-skill_version: "3"
-description: Use in Antigravity when a task needs 4+ homogeneous read-only external CLI or MCP (stdio or HTTP/SSE) queries (gh, engram, APIs, external MCP servers) or multi-step chaining/filtering/pagination without flooding context. Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout and disk spill. Keep local file reads, searches, and edits on Antigravity's native parallel tools; keep writes and external side effects in explicit tool calls.
+skill_version: "4"
+description: Use in Antigravity on the first call when a task lists, paginates, fans out, or reads verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCP servers) without flooding context. Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout, --always-spill, and spill.grep()/spill.read(). Keep local file reads, searches, and edits on Antigravity's native parallel tools; keep writes and external side effects in explicit tool calls.
 ---
 
 # mcp-code-mode (Antigravity)
 
 Antigravity already has fast native parallel tools for local files (`read_file`, search, edit). **Do not** route local file reads or edits through `mcp-code-mode`.
 
-Use `mcp-code-mode` when a task needs **>= 4 homogeneous read-only queries** against `gh`, `engram`, external CLIs, or stdio MCP servers — or multi-step filtering/pagination that would otherwise burn many turns and dump raw JSON into context.
+Use `mcp-code-mode` **proactively on the first call** when a task smells like a list, pagination, fan-out, or verbose output (> 8–16 KB) against `gh`, `engram`, external CLIs, or MCP servers — or multi-step filtering/pagination that would otherwise burn many turns and dump raw JSON into context. Use `--always-spill` + `spill.grep()` when you want to keep only a compact summary in context while preserving the full payload on disk.
 
 ## Install
 
