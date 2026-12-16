@@ -90,9 +90,9 @@ test('M5: stats.cache reports hits and misses for each run', { timeout: 120000 }
   try {
     const env = { CACHE_MOCK_COUNT_FILE: s.counter };
     const first = await runCli(mcpArgs(s.cacheDir), env);
-    assert.deepEqual(first.envelope.stats.cache, { hits: 0, misses: 1 });
+    assert.deepEqual(first.envelope.stats.cache, { hits: 0, misses: 1, cacheableTools: 1 });
     const second = await runCli(mcpArgs(s.cacheDir), env);
-    assert.deepEqual(second.envelope.stats.cache, { hits: 1, misses: 0 });
+    assert.deepEqual(second.envelope.stats.cache, { hits: 1, misses: 0, cacheableTools: 1 });
   } finally {
     s.cleanup();
   }
@@ -109,7 +109,7 @@ test('M5: an entry older than --cache-ttl stops hitting and the upstream is call
     assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
 
     const second = await runCli(args, env);
-    assert.deepEqual(second.envelope.stats.cache, { hits: 1, misses: 0 });
+    assert.deepEqual(second.envelope.stats.cache, { hits: 1, misses: 0, cacheableTools: 1 });
     assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
 
     // Age the stored entry past the TTL instead of sleeping: the rule is about age,
@@ -120,7 +120,7 @@ test('M5: an entry older than --cache-ttl stops hitting and the upstream is call
     utimesSync(join(s.cacheDir, files[0]), old, old);
 
     const third = await runCli(args, env);
-    assert.deepEqual(third.envelope.stats.cache, { hits: 0, misses: 1 });
+    assert.deepEqual(third.envelope.stats.cache, { hits: 0, misses: 1, cacheableTools: 1 });
     assert.deepEqual(counts(s.counter), { read: 2, write: 0 });
   } finally {
     s.cleanup();
@@ -168,7 +168,7 @@ test('M5: a mutating tool call is never served from cache', { timeout: 120000 },
     assert.equal(second.code, 0, second.stderr);
     assert.equal(second.envelope.result.seq, 2, 'a mutating tool must reach the upstream every time');
     assert.deepEqual(counts(s.counter), { read: 0, write: 2 });
-    assert.deepEqual(second.envelope.stats.cache, { hits: 0, misses: 0 }, 'a mutating tool is not a cache lookup');
+    assert.deepEqual(second.envelope.stats.cache, { hits: 0, misses: 0, cacheableTools: 1 }, 'a mutating tool is not a cache lookup');
     const stored = existsSync(s.cacheDir) ? readdirSync(s.cacheDir).filter((f) => f.endsWith('.json')) : [];
     assert.deepEqual(stored, [], 'a mutating tool must be stored nowhere');
   } finally {
@@ -184,7 +184,7 @@ test('M5: CODEMODE_CACHE_DIR enables the cache without the flag, and a corrupt e
     const first = await runCli(args, env);
     assert.equal(first.code, 0, first.stderr);
     const second = await runCli(args, env);
-    assert.deepEqual(second.envelope.stats.cache, { hits: 1, misses: 0 });
+    assert.deepEqual(second.envelope.stats.cache, { hits: 1, misses: 0, cacheableTools: 1 });
     assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
 
     const files = readdirSync(s.cacheDir).filter((f) => f.endsWith('.json'));
@@ -192,7 +192,7 @@ test('M5: CODEMODE_CACHE_DIR enables the cache without the flag, and a corrupt e
     // Corrupt the stored entry: a malformed file must be a miss, never a crash.
     writeFileSync(join(s.cacheDir, files[0]), '{corrupt');
     const third = await runCli(args, env);
-    assert.deepEqual(third.envelope.stats.cache, { hits: 0, misses: 1 });
+    assert.deepEqual(third.envelope.stats.cache, { hits: 0, misses: 1, cacheableTools: 1 });
     assert.deepEqual(counts(s.counter), { read: 2, write: 0 });
   } finally {
     s.cleanup();
@@ -244,20 +244,20 @@ test('M5: --serve-mcp stdio honours --cache and reports per-run stats.cache', { 
     const r1 = await rpc(2, 'tools/call', { name: 'run_code', arguments: { code: READ_PROGRAM } });
     const e1 = JSON.parse(r1.result.content[0].text);
     assert.equal(e1.ok, true);
-    assert.deepEqual(e1.stats.cache, { hits: 0, misses: 1 });
+    assert.deepEqual(e1.stats.cache, { hits: 0, misses: 1, cacheableTools: 1 });
     assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
 
     const r2 = await rpc(3, 'tools/call', { name: 'run_code', arguments: { code: READ_PROGRAM } });
     const e2 = JSON.parse(r2.result.content[0].text);
     assert.equal(e2.ok, true);
     assert.deepEqual(e2.result, e1.result);
-    assert.deepEqual(e2.stats.cache, { hits: 1, misses: 0 });
+    assert.deepEqual(e2.stats.cache, { hits: 1, misses: 0, cacheableTools: 1 });
     assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
 
     const r3 = await rpc(4, 'tools/call', { name: 'run_code', arguments: { code: WRITE_PROGRAM } });
     const e3 = JSON.parse(r3.result.content[0].text);
     assert.equal(e3.ok, true);
-    assert.deepEqual(e3.stats.cache, { hits: 0, misses: 0 });
+    assert.deepEqual(e3.stats.cache, { hits: 0, misses: 0, cacheableTools: 1 });
     assert.deepEqual(counts(s.counter), { read: 1, write: 1 });
   } finally {
     if (child && !child.killed) child.kill();
@@ -312,14 +312,14 @@ test('M5: --serve-mcp --http honours --cache and reports per-run stats.cache', {
     const r1 = await postMcp(2, 'tools/call', { name: 'run_code', arguments: { code: READ_PROGRAM } }, sid);
     const e1 = JSON.parse(r1.body.result.content[0].text);
     assert.equal(e1.ok, true);
-    assert.deepEqual(e1.stats.cache, { hits: 0, misses: 1 });
+    assert.deepEqual(e1.stats.cache, { hits: 0, misses: 1, cacheableTools: 1 });
     assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
 
     const r2 = await postMcp(3, 'tools/call', { name: 'run_code', arguments: { code: READ_PROGRAM } }, sid);
     const e2 = JSON.parse(r2.body.result.content[0].text);
     assert.equal(e2.ok, true);
     assert.deepEqual(e2.result, e1.result);
-    assert.deepEqual(e2.stats.cache, { hits: 1, misses: 0 });
+    assert.deepEqual(e2.stats.cache, { hits: 1, misses: 0, cacheableTools: 1 });
     assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
   } finally {
     if (child && !child.killed) child.kill();

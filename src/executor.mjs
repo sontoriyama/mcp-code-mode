@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
 import vm from 'node:vm';
-import { mergeSignals, tokenEstimate } from './core.mjs';
+import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import {
   ensureOutDir,
   listRecentSpillSiblings,
@@ -543,6 +543,22 @@ function summarizeErrorForBoundedEnvelope(error) {
   };
 }
 
+const DEFAULT_RESULT_HEAD_MAX_CHARS = 512;
+
+function buildResultHead(result, maxChars) {
+  if (result === undefined || result === null) return null;
+  const budget = Math.min(DEFAULT_RESULT_HEAD_MAX_CHARS, Math.floor(maxChars * 0.25));
+  if (!Number.isFinite(budget) || budget < 32) return null;
+  let raw;
+  try {
+    raw = typeof result === 'string' ? result : safeJsonStringify(result);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  return raw.length <= budget ? raw : `${sliceCharsHeadSafe(raw, budget - 1)}…`;
+}
+
 export function formatBoundedEnvelope(outcome, { hint } = {}) {
   if (!exceedsOutputLimit(outcome.text, outcome.maxChars, outcome.maxBytes)) {
     return { text: outcome.text, truncated: false };
@@ -626,7 +642,11 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ...(hint ? { hint } : {}),
   };
 
-  for (const candidate of [full, compact, coreWithHint, core, bare]) {
+  const resultHead = outcome.ok ? buildResultHead(envelope.result, outcome.maxChars) : null;
+  const fullWithHead = resultHead ? { ...full, resultHead } : null;
+  const compactWithHead = resultHead ? { ...compact, resultHead } : null;
+
+  for (const candidate of [fullWithHead, full, compactWithHead, compact, coreWithHint, core, bare]) {
     if (!candidate) continue;
     const text = safeJsonStringify(candidate);
     if (!exceedsOutputLimit(text, outcome.maxChars, outcome.maxBytes)) {
@@ -685,6 +705,25 @@ function extractMissingToolHint(message, registry) {
   const match = NOT_A_FUNCTION_RE.exec(message);
   if (!match) return null;
   const expr = match[1].trim();
+  const hitMcp = /^tools\s*\.\s*mcp\s*\.\s*([A-Za-z_$][\w$]*)\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*['"]([^'"]+)['"]\s*\])$/.exec(expr);
+  if (hitMcp) {
+    const alias = hitMcp[1];
+    const prop = hitMcp[2] ?? hitMcp[3];
+    if (!registry || !Object.hasOwn(registry, 'mcp')) return null;
+    const mcpNs = registry.mcp;
+    if (!mcpNs || typeof mcpNs !== 'object' || !Object.hasOwn(mcpNs, alias)) return null;
+    const api = mcpNs[alias];
+    if (!api || typeof api !== 'object') return null;
+    const keys = Object.keys(api).filter(
+      (k) => k !== 'call' && k !== 'list' && k !== 'close' && k !== 'describe' && typeof api[k] === 'function',
+    );
+    if (keys.length === 0 || keys.includes(prop)) return null;
+    const shown = keys.slice(0, 12).join(', ');
+    const more = keys.length > 12 ? ` (+${keys.length - 12} more; see --list-tools)` : '';
+    const closest = findClosestMatch(prop, keys);
+    const didYouMean = closest ? `; did you mean ${toolPath('mcp', alias, closest)}?` : '';
+    return `${toolPath('mcp', alias, prop)} does not exist; available: ${shown}${more}${didYouMean}`;
+  }
   const hit = /^tools\s*\.\s*([A-Za-z_$][\w$]*)\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*['"]([^'"]+)['"]\s*\])$/.exec(expr);
   if (!hit) return null;
   const ns = hit[1];
@@ -692,11 +731,13 @@ function extractMissingToolHint(message, registry) {
   if (!registry || !Object.hasOwn(registry, ns)) return null;
   const api = registry[ns];
   if (!api || typeof api !== 'object') return null;
-  const keys = Object.keys(api);
+  const keys = Object.keys(api).filter((k) => typeof api[k] === 'function');
   if (keys.length === 0 || keys.includes(prop)) return null;
   const shown = keys.slice(0, 12).join(', ');
   const more = keys.length > 12 ? ` (+${keys.length - 12} more; see --list-tools)` : '';
-  return `${toolPath(ns, prop)} does not exist; available: ${shown}${more}`;
+  const closest = findClosestMatch(prop, keys);
+  const didYouMean = closest ? `; did you mean ${toolPath(ns, closest)}?` : '';
+  return `${toolPath(ns, prop)} does not exist; available: ${shown}${more}${didYouMean}`;
 }
 
 function matchesDirectNamespaceRead(source, ns, escapedProp) {
@@ -871,12 +912,12 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       }
       return listSpills(config, opts);
     },
-    // spill.grep({ pattern, name?, path?, all?, flags?, maxMatches?, contextChars? })
+    // spill.grep({ pattern, name?, path?, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? })
     // Streams the spill file(s) and returns matches with absolute offsets, so a
     // huge payload can be searched without loading it or re-running the program.
     grep(opts = {}) {
       if (opts === null || typeof opts !== 'object' || Array.isArray(opts)) {
-        throw new TypeError('spill.grep(opts) expects an object: { pattern, name?, path?, all?, flags?, maxMatches?, contextChars? }');
+        throw new TypeError('spill.grep(opts) expects an object: { pattern, name?, path?, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }');
       }
       if (opts.name !== undefined || opts.path !== undefined) onExplicitRead?.();
       return grepSpill(config, { ...opts, onImplicitRead });
@@ -1019,9 +1060,9 @@ export function capGrepPayload(found) {
   const matches = Array.isArray(found.matches)
     ? found.matches.map((m) => ({
       ...m,
-      match: trimField(m.match),
-      before: trimField(m.before),
-      after: trimField(m.after),
+      ...(Object.hasOwn(m, 'match') ? { match: trimField(m.match) } : {}),
+      ...(Object.hasOwn(m, 'before') ? { before: trimField(m.before) } : {}),
+      ...(Object.hasOwn(m, 'after') ? { after: trimField(m.after) } : {}),
     }))
     : [];
   const capped = { ...found, matches, returned: matches.length };
@@ -1047,12 +1088,14 @@ export function capGrepPayload(found) {
 function grepSingleSpillFile(target, re, {
   limit,
   context,
+  offsetsOnly = false,
   inMemoryLimitBytes = GREP_INMEMORY_LIMIT_BYTES,
   windowKeepChars = GREP_WINDOW_KEEP_CHARS,
   stats,
   fileLabel = null,
   knownSize = null,
 } = {}) {
+  const effectiveContext = offsetsOnly ? 0 : context;
   const size = knownSize ?? statSync(target).size;
   // Stream whenever the file is too big to hold in memory. Anchored patterns do not change that
   // decision: they only make the result window-relative, which the hint below says out loud.
@@ -1063,9 +1106,11 @@ function grepSingleSpillFile(target, re, {
   let windowed = false;
 
   const pushMatch = (offset, match, before, after) => {
-    const entry = fileLabel
-      ? { file: fileLabel, offset, match, before, after }
-      : { offset, match, before, after };
+    const entry = offsetsOnly
+      ? (fileLabel ? { file: fileLabel, offset } : { offset })
+      : (fileLabel
+        ? { file: fileLabel, offset, match, before, after }
+        : { offset, match, before, after });
     matches.push(entry);
   };
 
@@ -1074,18 +1119,22 @@ function grepSingleSpillFile(target, re, {
     let m;
     while ((m = re.exec(haystack)) !== null) {
       const absStart = baseOffset + m.index;
-      let from = Math.max(0, absStart - context);
-      let to = absStart + m[0].length + context;
-      // Same rule as the streaming path: `contextChars` counts UTF-16 code units, so an odd count can
-      // land mid-pair. Pull the cut back to the start of the pair instead of emitting a lone surrogate.
-      if (from > 0 && isLowSurrogate(haystack.charCodeAt(from - baseOffset))) from -= 1;
-      if (to > 0 && isHighSurrogate(haystack.charCodeAt(to - baseOffset - 1))) to -= 1;
-      pushMatch(
-        absStart,
-        m[0],
-        haystack.slice(from - baseOffset, m.index),
-        haystack.slice(m.index + m[0].length, to - baseOffset),
-      );
+      if (offsetsOnly) {
+        pushMatch(absStart);
+      } else {
+        let from = Math.max(0, absStart - effectiveContext);
+        let to = absStart + m[0].length + effectiveContext;
+        // Same rule as the streaming path: `contextChars` counts UTF-16 code units, so an odd count can
+        // land mid-pair. Pull the cut back to the start of the pair instead of emitting a lone surrogate.
+        if (from > 0 && isLowSurrogate(haystack.charCodeAt(from - baseOffset))) from -= 1;
+        if (to > 0 && isHighSurrogate(haystack.charCodeAt(to - baseOffset - 1))) to -= 1;
+        pushMatch(
+          absStart,
+          m[0],
+          haystack.slice(from - baseOffset, m.index),
+          haystack.slice(m.index + m[0].length, to - baseOffset),
+        );
+      }
       if (matches.length >= limit) {
         hitLimit = true;
         return;
@@ -1121,7 +1170,7 @@ function grepSingleSpillFile(target, re, {
   let windowStart = 0;
   let scanned = 0;
   let readBytes = 0;
-  const margin = Math.max(context + 1, windowKeepChars);
+  const margin = Math.max(effectiveContext + 1, windowKeepChars);
   // Optional instrumentation: callers that pass an object get the chunk count and the largest the
   // carried window ever grew, which is what tells a bounded O(N) pass apart from the OOM/O(N^2) one.
   const notePeak = () => {
@@ -1153,25 +1202,29 @@ function grepSingleSpillFile(target, re, {
           if (!atEof && m.index >= scanLimit) break;
           // The match is known but its trailing context still depends on unread text. Defer it and
           // keep `scanned` at or before `m.index` so neither the match nor its `before` is lost.
-          if (!atEof && m[0].length < windowKeepChars && absStart + m[0].length + context > end) {
+          if (!atEof && m[0].length < windowKeepChars && absStart + m[0].length + effectiveContext > end) {
             // Everything before `absStart` was already scanned and had no match: release it now, or
             // `scanned` freezes here and every chunk rescans the whole window (O(N^2), unbounded peak).
             scanned = Math.max(scanned, absStart);
             stoppedOnContext = true;
             break;
           }
-          let from = Math.max(0, absStart - context);
-          let to = absStart + m[0].length + context;
-          // `contextChars` counts UTF-16 code units, so an odd count can land mid-pair. Never emit a
-          // lone surrogate: pull the cut back to the start of the pair instead of widening it.
-          if (from > 0 && isLowSurrogate(window.charCodeAt(from - windowStart))) from -= 1;
-          if (to > 0 && isHighSurrogate(window.charCodeAt(to - windowStart - 1))) to -= 1;
-          pushMatch(
-            absStart,
-            m[0],
-            window.slice(Math.max(0, from - windowStart), m.index),
-            window.slice(m.index + m[0].length, to - windowStart),
-          );
+          if (offsetsOnly) {
+            pushMatch(absStart);
+          } else {
+            let from = Math.max(0, absStart - effectiveContext);
+            let to = absStart + m[0].length + effectiveContext;
+            // `contextChars` counts UTF-16 code units, so an odd count can land mid-pair. Never emit a
+            // lone surrogate: pull the cut back to the start of the pair instead of widening it.
+            if (from > 0 && isLowSurrogate(window.charCodeAt(from - windowStart))) from -= 1;
+            if (to > 0 && isHighSurrogate(window.charCodeAt(to - windowStart - 1))) to -= 1;
+            pushMatch(
+              absStart,
+              m[0],
+              window.slice(Math.max(0, from - windowStart), m.index),
+              window.slice(m.index + m[0].length, to - windowStart),
+            );
+          }
           scanned = absStart + Math.max(m[0].length, 1);
           if (matches.length >= limit) {
             hitLimit = true;
@@ -1194,7 +1247,7 @@ function grepSingleSpillFile(target, re, {
         // Never drop text a later match needs: keep `context` characters before `scanned`, keep the
         // tail for straddling matches, and never split a surrogate pair.
         let dropTo = Math.min(
-          Math.max(windowStart, Math.max(0, scanned - context)),
+          Math.max(windowStart, Math.max(0, scanned - effectiveContext)),
           Math.max(windowStart, end - windowKeepChars),
         );
         if (dropTo > windowStart && isLowSurrogate(window.charCodeAt(dropTo - windowStart))) dropTo -= 1;
@@ -1223,9 +1276,12 @@ function grepSingleSpillFile(target, re, {
 // Search inside one or all spilled outputs without re-running the program and without
 // loading the whole file into the caller's context: return the matches with
 // their absolute offsets and let the caller page with spill.read.
-export function grepSpill(outDirOrConfig, { name, path, all = false, pattern, flags, maxMatches, contextChars, onImplicitRead, inMemoryLimitBytes = GREP_INMEMORY_LIMIT_BYTES, windowKeepChars = GREP_WINDOW_KEEP_CHARS, stats } = {}) {
+export function grepSpill(outDirOrConfig, { name, path, all = false, pattern, flags, maxMatches, limit: limitAlias, contextChars, offsetsOnly = false, onImplicitRead, inMemoryLimitBytes = GREP_INMEMORY_LIMIT_BYTES, windowKeepChars = GREP_WINDOW_KEEP_CHARS, stats } = {}) {
   if (all !== undefined && typeof all !== 'boolean') {
     throw new TypeError('spill.grep({ all }) expects a boolean');
+  }
+  if (offsetsOnly !== undefined && typeof offsetsOnly !== 'boolean') {
+    throw new TypeError('spill.grep({ offsetsOnly }) expects a boolean');
   }
   if (all && (name !== undefined || path !== undefined)) {
     throw new TypeError('spill.grep: cannot combine all: true with name or path');
@@ -1234,8 +1290,9 @@ export function grepSpill(outDirOrConfig, { name, path, all = false, pattern, fl
     throw new TypeError('spill.grep expects a non-empty string pattern (a regex source)');
   }
   const re = compileGrepRegExp(pattern, flags);
-  const limit = Number.isInteger(maxMatches) && maxMatches > 0
-    ? Math.min(Math.floor(maxMatches), MAX_GREP_MAX_MATCHES)
+  const rawLimit = maxMatches !== undefined ? maxMatches : limitAlias;
+  const limit = Number.isInteger(rawLimit) && rawLimit > 0
+    ? Math.min(Math.floor(rawLimit), MAX_GREP_MAX_MATCHES)
     : DEFAULT_GREP_MAX_MATCHES;
   const context = Number.isInteger(contextChars) && contextChars >= 0
     ? Math.min(Math.floor(contextChars), MAX_GREP_CONTEXT_CHARS)
@@ -1249,6 +1306,7 @@ export function grepSpill(outDirOrConfig, { name, path, all = false, pattern, fl
     return grepSingleSpillFile(target, re, {
       limit,
       context,
+      offsetsOnly,
       inMemoryLimitBytes,
       windowKeepChars,
       stats,
@@ -1271,6 +1329,7 @@ export function grepSpill(outDirOrConfig, { name, path, all = false, pattern, fl
       res = grepSingleSpillFile(file.path, re, {
         limit: remaining,
         context,
+        offsetsOnly,
         inMemoryLimitBytes,
         windowKeepChars,
         stats,

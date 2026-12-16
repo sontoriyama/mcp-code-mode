@@ -71,6 +71,8 @@ export interface RunProgramConfig {
 export interface CacheStats {
   hits: number;
   misses: number;
+  cacheableTools?: number;
+  note?: string;
 }
 
 export interface EnvelopeContextStats {
@@ -125,6 +127,8 @@ export interface CodeModeEnvelope {
   finishedAt: string;
   logs: string[];
   result?: unknown;
+  /** Bounded preview of `result` when the envelope was spilled and budget allows. */
+  resultHead?: string;
   error?: EnvelopeError;
   timedOut?: boolean;
   cancelled?: boolean;

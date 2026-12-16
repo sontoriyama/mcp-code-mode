@@ -8,6 +8,7 @@ import {
   clampConcurrency,
   execJson,
   execTool,
+  findClosestMatch,
   mapBounded,
   MAX_CONCURRENCY,
   mergeSignals,
@@ -142,6 +143,21 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
       );
     }
     const activeNamespaces = Object.keys(registry).filter((k) => k !== 'describe' && k !== 'call');
+    if (dot > 0 && prefix !== 'mcp' && Object.hasOwn(registry, prefix) && typeof registry[prefix] === 'object' && registry[prefix] !== null) {
+      const prop = rawName.slice(dot + 1);
+      const api = registry[prefix];
+      const keys = Object.keys(api).filter((k) => typeof api[k] === 'function');
+      if (keys.length > 0 && !keys.includes(prop)) {
+        const shown = keys.slice(0, 12).join(', ');
+        const more = keys.length > 12 ? ` (+${keys.length - 12} more)` : '';
+        const closest = findClosestMatch(prop, keys);
+        const didYouMean = closest ? `; did you mean ${prefix}.${closest}?` : '';
+        throw new ToolCallError(
+          rawName,
+          `unknown tool: ${rawName} (available namespaces: ${activeNamespaces.join(', ')}; available in ${prefix}: ${shown}${more}${didYouMean})`,
+        );
+      }
+    }
     if (activeNamespaces.length > 0) {
       throw new ToolCallError(
         rawName,

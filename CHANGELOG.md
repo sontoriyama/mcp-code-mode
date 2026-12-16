@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-16
+
+### Added
+
+- **Bounded `resultHead` preview in spilled envelopes (`src/executor.mjs`, `types.d.ts`):** `formatBoundedEnvelope` now reserves up to 512 chars (max 25% of `maxChars`, guarded by `Number.isFinite`) for `resultHead` when budget allows, giving callers immediate shape/summary visibility on spilled outputs without breaking tight-budget degradation.
+- **`spill.grep({ limit?, offsetsOnly? })` and MCP `read_spill({ offsetsOnly? })` (`src/executor.mjs`, `src/mcp-server.mjs`, `src/run.mjs`, `src/skills-source.mjs`):** Added `limit` as an alias for `maxMatches` and `offsetsOnly: true` (across both in-memory and streaming paths) to return `{ offset }` / `{ file, offset }` entries without `match`/`before`/`after` text.
+- **Cacheability visibility in `stats.cache` (`src/run.mjs`, `src/lib.mjs`, `src/mcp-server.mjs`, `types.d.ts`):** `stats.cache` now reports `cacheableTools` (and an explanatory `note` when `0`), making it explicit that `--cache` applies only to MCP tools declaring `annotations.readOnlyHint: true`.
+- **Closest-match "did you mean" hints on missing tools (`src/core.mjs`, `src/executor.mjs`, `src/tools.mjs`):** Added `findClosestMatch` (with triangle-inequality early exit and length cap) to suggest the closest callable tool in `tools.<ns>.<prop>`, `tools.mcp.<alias>.<prop>`, and `callTool()` errors.
+
 ## [1.6.0] - 2026-12-16
 
 ### Added

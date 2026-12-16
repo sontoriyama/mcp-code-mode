@@ -183,7 +183,15 @@ export async function runProgram(options = {}) {
       getUnavailable: () => [...runUnavailable],
       getToolCallCount: () => toolCalls,
       getUpstreamChars: () => upstreamChars,
-      getCacheStats: cache ? () => cache.stats() : undefined,
+      getCacheStats: cache
+        ? () => ({
+          ...cache.stats(),
+          cacheableTools: cacheableTools.size,
+          ...(cacheableTools.size === 0
+            ? { note: 'no cacheable tools (cache applies only to MCP tools declaring annotations.readOnlyHint: true)' }
+            : {}),
+        })
+        : undefined,
       // An embedding must not hijack the host's process.stdout/process.exit.
       isolateProcess: false,
       sandbox,

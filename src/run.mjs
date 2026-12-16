@@ -647,7 +647,7 @@ function usageText() {
     'plugins: opt-in since 0.5.0 via --plugins gh,engram or CODEMODE_PLUGINS=gh,engram (--no-default-plugins is a deprecated alias for --plugins=).',
     'sandbox: optional QuickJS-WASM isolation via --sandbox quickjs (or CODEMODE_SANDBOX=quickjs), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Requires optional peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
     'cache: --cache <dir> reuses read-only tool results across runs (only tools whose upstream declares readOnlyHint: true); --cache-ttl <s> expires them; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
-    'runtime: inside -e / - (stdin) / --body-file async bodies, helpers are globals: tools.<ns>.<tool>(input), args, mapBounded(items, n, fn), execTool(toolName, cmd, args: string[], opts?) (returns raw stdout string, NOT { stdout }), execJson(toolName, cmd, args: string[], opts?), signal (AbortSignal), spill.read(name?) (returns parsed envelope object), spill.grep({ pattern, path }), listTools(), callTool(name, input).',
+    'runtime: inside -e / - (stdin) / --body-file async bodies, helpers are globals: tools.<ns>.<tool>(input), args, mapBounded(items, n, fn), execTool(toolName, cmd, args: string[], opts?) (returns raw stdout string, NOT { stdout }), execJson(toolName, cmd, args: string[], opts?), signal (AbortSignal), spill.read(name?) (returns parsed envelope object), spill.grep({ pattern, path, limit?, offsetsOnly? }), listTools(), callTool(name, input).',
     '         in <program.mjs> ESM modules, helpers arrive as arguments: export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal }) { ... }.',
     '         under --sandbox quickjs, execTool, execJson, and global signal are omitted (use mapBounded\'s callback signal).',
     '         for multiline -e scripts (especially via Windows .cmd shims), prefer stdin (-), --body-file <file>, or direct node invocation (and --direct-node in --setup).',
@@ -917,6 +917,16 @@ async function main() {
     return cacheableLoadedPromise;
   };
 
+  const getCacheStats = cache
+    ? () => ({
+      ...cache.stats(),
+      cacheableTools: cacheableTools.size,
+      ...(cacheableTools.size === 0
+        ? { note: 'no cacheable tools (cache applies only to MCP tools declaring annotations.readOnlyHint: true)' }
+        : {}),
+    })
+    : undefined;
+
   if (opts.mode === 'serve-mcp' && opts.http) {
     let handle;
     try {
@@ -941,7 +951,7 @@ async function main() {
           stackKb: opts.sandboxStackKb ?? DEFAULT_SANDBOX_STACK_KB,
         },
         ensureCacheableTools: cache ? loadCacheableTools : undefined,
-        getCacheStats: cache ? () => cache.stats() : undefined,
+        getCacheStats,
       });
     } catch (e) {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
@@ -981,7 +991,7 @@ async function main() {
         stackKb: opts.sandboxStackKb ?? DEFAULT_SANDBOX_STACK_KB,
       },
       ensureCacheableTools: cache ? loadCacheableTools : undefined,
-      getCacheStats: cache ? () => cache.stats() : undefined,
+      getCacheStats,
     });
     return;
   }
@@ -1206,7 +1216,7 @@ async function main() {
         getUnavailable: () => [...runUnavailable],
         getToolCallCount: () => cliToolCalls,
         getUpstreamChars: () => cliUpstreamChars,
-        getCacheStats: cache ? () => cache.stats() : undefined,
+        getCacheStats,
         isolateProcess: true,
         sandbox: opts.sandbox,
         sandboxOptions: {

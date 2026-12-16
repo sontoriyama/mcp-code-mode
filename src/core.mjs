@@ -201,3 +201,62 @@ export async function mapBounded(items, concurrency, fn, opts) {
     if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
   }
 }
+
+function splitNameTokens(name) {
+  return String(name ?? '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function levenshtein(a, b) {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const prev = new Array(b.length + 1);
+  const curr = new Array(b.length + 1);
+  for (let j = 0; j <= b.length; j += 1) prev[j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= b.length; j += 1) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
+export function findClosestMatch(needle, candidates) {
+  const rawNeedle = String(needle ?? '').trim();
+  if (!rawNeedle || !Array.isArray(candidates) || candidates.length === 0) return null;
+  const normNeedle = rawNeedle.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!normNeedle || normNeedle.length > 128) return null;
+  const needleTokens = splitNameTokens(rawNeedle);
+  const firstNeedleToken = needleTokens[0] ?? '';
+
+  let best = null;
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || !candidate) continue;
+    const normCand = candidate.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!normCand) continue;
+    const maxDist = Math.max(2, Math.floor(Math.max(normNeedle.length, normCand.length) * 0.45));
+    const candTokens = splitNameTokens(candidate);
+    const sharedFirst = firstNeedleToken.length >= 2 && candTokens[0] === firstNeedleToken;
+    const allowed = sharedFirst ? maxDist + 2 : maxDist;
+    if (Math.abs(normNeedle.length - normCand.length) > allowed) continue;
+    const dist = levenshtein(normNeedle, normCand);
+    if (dist > allowed) continue;
+    const score = { dist, sharedFirst: sharedFirst ? 0 : 1, len: candidate.length, candidate };
+    if (
+      !best
+      || score.dist < best.dist
+      || (score.dist === best.dist && score.sharedFirst < best.sharedFirst)
+      || (score.dist === best.dist && score.sharedFirst === best.sharedFirst && score.len < best.len)
+    ) {
+      best = score;
+    }
+  }
+  return best ? best.candidate : null;
+}

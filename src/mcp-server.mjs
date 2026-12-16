@@ -89,6 +89,7 @@ function schemaReadSpill() {
       flags: { type: 'string', description: 'Regex flags for query, a subset of "imsu" (default none).' },
       maxMatches: { type: 'integer', minimum: 1, description: 'Maximum matches to return with query (default 50, max 500).' },
       contextChars: { type: 'integer', minimum: 0, description: 'Characters of context before/after each match (default 120, max 2000).' },
+      offsetsOnly: { type: 'boolean', description: 'Return only match offsets (and file when all: true), omitting match/before/after text.' },
     },
     additionalProperties: false,
   };
@@ -523,6 +524,8 @@ export function createDispatcher({
                 return {
                   hits: Math.max(0, cur.hits - cacheBefore.hits),
                   misses: Math.max(0, cur.misses - cacheBefore.misses),
+                  ...(Number.isInteger(cur.cacheableTools) ? { cacheableTools: cur.cacheableTools } : {}),
+                  ...(cur.note ? { note: cur.note } : {}),
                 };
               }
               : undefined,
@@ -612,6 +615,7 @@ export function createDispatcher({
           flags: typeof args?.flags === 'string' ? args.flags : undefined,
           maxMatches: args?.maxMatches,
           contextChars: args?.contextChars,
+          offsetsOnly: args?.offsetsOnly,
         });
         return toolText(id, JSON.stringify(all ? found : capGrepPayload(found)));
       }
