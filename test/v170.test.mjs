@@ -4,9 +4,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { formatBoundedEnvelope, grepSpill } from '../src/executor.mjs';
+import { buildResultShape, formatBoundedEnvelope, grepSpill } from '../src/executor.mjs';
 import { findClosestMatch } from '../src/core.mjs';
 import { runProgram } from '../src/lib.mjs';
+import { createManifestTools } from '../src/manifest.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
 import { createRegistry } from '../src/tools.mjs';
 
@@ -202,4 +203,156 @@ test('v1.7: extractMissingToolHint does not emit false does-not-exist on tools.m
   assert.equal(findClosestMatch('ab', ['xy']), null);
   assert.equal(findClosestMatch('a', ['b']), null);
   assert.equal(findClosestMatch('ab', ['ac']), 'ac');
+});
+
+test('v1.7: createManifestTools reports path-based errors with minimal example', () => {
+  assert.throws(
+    () => createManifestTools(null),
+    (err) => /manifest: expected object with a "tools" map, got null\. Example: /.test(err.message),
+  );
+  assert.throws(
+    () => createManifestTools([]),
+    (err) => /manifest: expected object with a "tools" map, got array\. Example: /.test(err.message),
+  );
+  assert.throws(
+    () => createManifestTools({ tools: [{ name: 'git.log', cmd: 'git' }] }),
+    (err) => /manifest\.tools: expected object mapping "ns\.tool" -> \{cmd,args,\.\.\.\}, got array\. Example: /.test(err.message),
+  );
+  assert.throws(
+    () => createManifestTools({ tools: { 'git.log': {} } }),
+    /manifest\.tools\["git\.log"\]\.cmd: expected non-empty string, got undefined/,
+  );
+  assert.throws(
+    () => createManifestTools({ tools: { 'git.log': { cmd: 'git', args: 'status' } } }),
+    /manifest\.tools\["git\.log"\]\.args: expected array of strings, got string/,
+  );
+  assert.throws(
+    () => createManifestTools({ tools: { 'git.log': { cmd: 'git', args: ['status', 42] } } }),
+    /manifest\.tools\["git\.log"\]\.args\[1\]: expected string, got number/,
+  );
+  assert.throws(
+    () => createManifestTools({ tools: { 'git.log': { cmd: 'git', parse: 'yaml' } } }),
+    /manifest\.tools\["git\.log"\]\.parse: expected "json" or "text", got "yaml"/,
+  );
+  assert.throws(
+    () => createManifestTools({ tools: { 'git.log': { cmd: 'git', timeout: -5 } } }),
+    /manifest\.tools\["git\.log"\]\.timeout: expected positive integer \(ms\), got number/,
+  );
+  assert.throws(
+    () => createManifestTools({ tools: { 'git.log': { cmd: 'git', params: [] } } }),
+    /manifest\.tools\["git\.log"\]\.params: expected object mapping paramName -> \{type\?,required\?,default\?\}, got array/,
+  );
+  assert.throws(
+    () => createManifestTools({ tools: { 'git.log': { cmd: 'git', params: { n: 'int' } } } }),
+    /manifest\.tools\["git\.log"\]\.params\["n"\]: expected object \{type\?,required\?,default\?,values\?\}, got string/,
+  );
+  assert.throws(
+    () => createManifestTools({ tools: { 'git.log': { cmd: 'git', params: { n: { type: 'float' } } } } }),
+    /manifest\.tools\["git\.log"\]\.params\["n"\]\.type: invalid type "float"/,
+  );
+});
+
+test('v1.7: buildResultShape and formatBoundedEnvelope emit deterministic shape and resultHeadIsPartial', () => {
+  assert.equal(buildResultShape(undefined), null);
+  assert.deepEqual(buildResultShape(null), { type: 'null' });
+  assert.deepEqual(buildResultShape(42), { type: 'number' });
+  assert.deepEqual(buildResultShape(true), { type: 'boolean' });
+  assert.deepEqual(buildResultShape('hello'), { type: 'string', length: 5 });
+
+  assert.deepEqual(
+    buildResultShape([{ id: 1, title: 'a' }, { id: 2, title: 'b' }]),
+    { type: 'array', length: 2, itemKeys: ['id', 'title'], truncatedItemKeys: false },
+  );
+
+  const wideObj = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`k${i}`, i]));
+  const wideShape = buildResultShape(wideObj);
+  assert.equal(wideShape.type, 'object');
+  assert.equal(wideShape.keys.length, 20);
+  assert.equal(wideShape.truncatedKeys, true);
+
+  const wideArrShape = buildResultShape([wideObj]);
+  assert.equal(wideArrShape.type, 'array');
+  assert.equal(wideArrShape.length, 1);
+  assert.equal(wideArrShape.itemKeys.length, 20);
+  assert.equal(wideArrShape.truncatedItemKeys, true);
+
+  const smallResultLargeLogs = { ok: true, count: 2 };
+  const largeLogsEnvelope = {
+    ok: true,
+    version: '1.7.2',
+    program: 'inline',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    finishedAt: '2026-01-01T00:00:01.000Z',
+    logs: Array.from({ length: 50 }, (_, i) => `log-line-${i}-${'y'.repeat(80)}`),
+    result: smallResultLargeLogs,
+    stats: { toolCalls: 0, turnsSaved: 0, durationMs: 5 },
+  };
+  const spilledSmallResult = formatBoundedEnvelope(
+    {
+      ok: true,
+      envelope: largeLogsEnvelope,
+      text: JSON.stringify(largeLogsEnvelope, null, 2),
+      maxChars: 2000,
+      spillPath: '/tmp/spilled-logs.json',
+    },
+    { hint: 'Truncated; inspect with spill.read("spilled-logs.json").' },
+  );
+  assert.equal(spilledSmallResult.truncated, true);
+  const parsedSmall = JSON.parse(spilledSmallResult.text);
+  assert.deepEqual(parsedSmall.resultShape, { type: 'object', keys: ['ok', 'count'], truncatedKeys: false });
+  assert.equal(parsedSmall.resultHead, '{"ok":true,"count":2}');
+  assert.equal(parsedSmall.resultHeadIsPartial, false);
+
+  const largeArrayEnvelope = {
+    ...largeLogsEnvelope,
+    logs: [],
+    result: Array.from({ length: 30 }, (_, i) => ({ id: i, body: 'z'.repeat(100) })),
+  };
+  const spilledArray = formatBoundedEnvelope(
+    {
+      ok: true,
+      envelope: largeArrayEnvelope,
+      text: JSON.stringify(largeArrayEnvelope, null, 2),
+      maxChars: 2000,
+      spillPath: '/tmp/spilled-arr.json',
+    },
+    { hint: 'Truncated; inspect with spill.read("spilled-arr.json").' },
+  );
+  const parsedArray = JSON.parse(spilledArray.text);
+  assert.deepEqual(parsedArray.resultShape, { type: 'array', length: 30, itemKeys: ['id', 'body'], truncatedItemKeys: false });
+  assert.equal(parsedArray.resultHeadIsPartial, true);
+
+  assert.deepEqual(buildResultShape(Buffer.alloc(1024)), { type: 'bytes', length: 1024 });
+  assert.deepEqual(buildResultShape(new Uint8Array(16)), { type: 'bytes', length: 16 });
+  assert.deepEqual(buildResultShape([Buffer.alloc(8)]), { type: 'array', length: 1 });
+
+  const hostileProxy = new Proxy({}, { ownKeys() { throw new Error('boom'); } });
+  assert.equal(buildResultShape(hostileProxy), null);
+  const proxyEnvelope = { ...largeLogsEnvelope, logs: [], result: hostileProxy };
+  const spilledProxy = formatBoundedEnvelope(
+    {
+      ok: true,
+      envelope: proxyEnvelope,
+      text: 'x'.repeat(2000),
+      maxChars: 500,
+      spillPath: '/tmp/spilled-proxy.json',
+    },
+    { hint: 'Truncated; inspect with spill.read("spilled-proxy.json").' },
+  );
+  assert.equal(spilledProxy.truncated, true);
+  assert.equal(JSON.parse(spilledProxy.text).resultShape, undefined);
+
+  const midBudget = formatBoundedEnvelope(
+    {
+      ok: true,
+      envelope: largeArrayEnvelope,
+      text: JSON.stringify(largeArrayEnvelope, null, 2),
+      maxChars: 600,
+      spillPath: '/tmp/spilled-mid.json',
+    },
+    { hint: 'Truncated; inspect with spill.read("spilled-mid.json").' },
+  );
+  const parsedMid = JSON.parse(midBudget.text);
+  assert.equal(parsedMid.resultHead, undefined);
+  assert.deepEqual(parsedMid.resultShape, { type: 'array', length: 30, itemKeys: ['id', 'body'], truncatedItemKeys: false });
 });

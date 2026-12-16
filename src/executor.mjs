@@ -544,6 +544,54 @@ function summarizeErrorForBoundedEnvelope(error) {
 }
 
 const DEFAULT_RESULT_HEAD_MAX_CHARS = 512;
+const MAX_SHAPE_KEYS = 20;
+const MAX_SHAPE_KEY_LEN = 64;
+
+function extractBoundedKeys(obj) {
+  const keys = [];
+  let truncatedKeys = false;
+  for (const k in obj) {
+    if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+    if (keys.length >= MAX_SHAPE_KEYS) {
+      truncatedKeys = true;
+      break;
+    }
+    keys.push(k.length <= MAX_SHAPE_KEY_LEN ? k : `${sliceCharsHeadSafe(k, MAX_SHAPE_KEY_LEN - 1)}…`);
+  }
+  return { keys, truncatedKeys };
+}
+
+export function buildResultShape(result) {
+  if (result === undefined) return null;
+  if (result === null) return { type: 'null' };
+  try {
+    if (ArrayBuffer.isView(result)) {
+      return { type: 'bytes', length: result.byteLength };
+    }
+    if (Array.isArray(result)) {
+      const shape = { type: 'array', length: result.length };
+      if (result.length > 0) {
+        const first = result[0];
+        if (first !== null && typeof first === 'object' && !Array.isArray(first) && !ArrayBuffer.isView(first)) {
+          const { keys, truncatedKeys } = extractBoundedKeys(first);
+          shape.itemKeys = keys;
+          shape.truncatedItemKeys = truncatedKeys;
+        }
+      }
+      return shape;
+    }
+    if (typeof result === 'object') {
+      const { keys, truncatedKeys } = extractBoundedKeys(result);
+      return { type: 'object', keys, truncatedKeys };
+    }
+    if (typeof result === 'string') {
+      return { type: 'string', length: result.length };
+    }
+    return { type: typeof result };
+  } catch {
+    return null;
+  }
+}
 
 function buildResultHead(result, maxChars) {
   if (result === undefined || result === null) return null;
@@ -556,7 +604,10 @@ function buildResultHead(result, maxChars) {
     return null;
   }
   if (!raw) return null;
-  return raw.length <= budget ? raw : `${sliceCharsHeadSafe(raw, budget - 1)}…`;
+  if (raw.length <= budget) {
+    return { head: raw, partial: false };
+  }
+  return { head: `${sliceCharsHeadSafe(raw, budget - 1)}…`, partial: true };
 }
 
 export function formatBoundedEnvelope(outcome, { hint } = {}) {
@@ -642,11 +693,18 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ...(hint ? { hint } : {}),
   };
 
-  const resultHead = outcome.ok ? buildResultHead(envelope.result, outcome.maxChars) : null;
-  const fullWithHead = resultHead ? { ...full, resultHead } : null;
-  const compactWithHead = resultHead ? { ...compact, resultHead } : null;
+  const resultShape = outcome.ok ? buildResultShape(envelope.result) : null;
+  const headInfo = outcome.ok ? buildResultHead(envelope.result, outcome.maxChars) : null;
+  const shapeField = resultShape ? { resultShape } : {};
+  const headFields = headInfo
+    ? { resultHead: headInfo.head, resultHeadIsPartial: headInfo.partial }
+    : {};
+  const fullWithPreview = (resultShape || headInfo) ? { ...full, ...shapeField, ...headFields } : null;
+  const fullWithShape = (resultShape && headInfo) ? { ...full, ...shapeField } : null;
+  const compactWithPreview = (resultShape || headInfo) ? { ...compact, ...shapeField, ...headFields } : null;
+  const compactWithShape = (resultShape && headInfo) ? { ...compact, ...shapeField } : null;
 
-  for (const candidate of [fullWithHead, full, compactWithHead, compact, coreWithHint, core, bare]) {
+  for (const candidate of [fullWithPreview, fullWithShape, full, compactWithPreview, compactWithShape, compact, coreWithHint, core, bare]) {
     if (!candidate) continue;
     const text = safeJsonStringify(candidate);
     if (!exceedsOutputLimit(text, outcome.maxChars, outcome.maxBytes)) {

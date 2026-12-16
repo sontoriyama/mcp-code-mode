@@ -117,6 +117,15 @@ export interface EnvelopeError {
   stack?: string;
 }
 
+export interface ResultShape {
+  type: string;
+  length?: number;
+  keys?: string[];
+  truncatedKeys?: boolean;
+  itemKeys?: string[];
+  truncatedItemKeys?: boolean;
+}
+
 export interface CodeModeEnvelope {
   ok: boolean;
   version: string;
@@ -129,6 +138,10 @@ export interface CodeModeEnvelope {
   result?: unknown;
   /** Bounded preview of `result` when the envelope was spilled and budget allows. */
   resultHead?: string;
+  /** True when `resultHead` was truncated to fit the budget. */
+  resultHeadIsPartial?: boolean;
+  /** Cheap deterministic shape of `result` when spilled and budget allows. */
+  resultShape?: ResultShape;
   error?: EnvelopeError;
   timedOut?: boolean;
   cancelled?: boolean;

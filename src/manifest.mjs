@@ -15,6 +15,7 @@ const TOOL_NAME_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$/;
 const PLACEHOLDER_RE = /\{\{([A-Za-z0-9_]+)\}\}/g;
 const RESERVED_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor', 'describe', 'call']);
 const VALID_PARAM_TYPES = new Set(['string', 'int', 'repo', 'safeToken', 'enum']);
+const MANIFEST_EXAMPLE = '{"tools":{"ns.tool":{"cmd":"git","args":["status"],"parse":"text"}}}';
 
 function describeType(value) {
   if (value === null) return 'null';
@@ -134,35 +135,86 @@ function resolveArgv(toolName, argTemplates, paramsSpec, input, allowedKeys) {
 }
 
 export function createManifestTools(manifest, sourceLabel = 'manifest') {
-  if (!manifest || typeof manifest !== 'object' || !manifest.tools || typeof manifest.tools !== 'object') {
-    throw new Error('manifest must be an object with a "tools" map');
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error(
+      `manifest: expected object with a "tools" map, got ${describeType(manifest)}. Example: ${MANIFEST_EXAMPLE}`,
+    );
+  }
+  if (!manifest.tools || typeof manifest.tools !== 'object' || Array.isArray(manifest.tools)) {
+    throw new Error(
+      `manifest.tools: expected object mapping "ns.tool" -> {cmd,args,...}, got ${describeType(manifest.tools)}. Example: ${MANIFEST_EXAMPLE}`,
+    );
   }
 
   const flat = new Map();
   const catalog = [];
 
   for (const [name, def] of Object.entries(manifest.tools)) {
+    const toolPath = `manifest.tools[${JSON.stringify(name)}]`;
     if (!TOOL_NAME_RE.test(name)) {
-      throw new Error(`invalid manifest tool name: ${name}`);
+      throw new Error(
+        `${toolPath}: invalid manifest tool name ${JSON.stringify(name)} (expected dot-separated identifiers like "ns.tool")`,
+      );
     }
     const segments = name.split('.');
     if (segments.some((s) => RESERVED_SEGMENTS.has(s))) {
-      throw new Error(`reserved segment in manifest tool name: ${name}`);
+      throw new Error(`${toolPath}: reserved segment in manifest tool name ${JSON.stringify(name)}`);
     }
-    if (!def || typeof def.cmd !== 'string' || def.cmd.trim().length === 0) {
-      throw new Error(`manifest tool "${name}" must specify a non-empty "cmd"`);
+    if (!def || typeof def !== 'object' || Array.isArray(def)) {
+      throw new Error(
+        `${toolPath}: expected object {cmd,args?,params?,parse?,timeout?}, got ${describeType(def)}`,
+      );
     }
-    const argTemplates = Array.isArray(def.args) ? def.args : [];
-    const parse = def.parse === 'json' ? 'json' : 'text';
-    const timeout = Number.isInteger(def.timeout) && def.timeout > 0 ? def.timeout : 180000;
-    const paramsSpec = def.params && typeof def.params === 'object' ? def.params : {};
-    for (const [paramName, spec] of Object.entries(paramsSpec)) {
-      if (spec && typeof spec === 'object' && spec.type !== undefined && !VALID_PARAM_TYPES.has(spec.type)) {
-        throw new Error(
-          `manifest tool "${name}" parameter "${paramName}" has invalid type "${spec.type}" (allowed: ${[...VALID_PARAM_TYPES].join(', ')})`,
-        );
+    if (typeof def.cmd !== 'string' || def.cmd.trim().length === 0) {
+      throw new Error(`${toolPath}.cmd: expected non-empty string, got ${describeType(def.cmd)}`);
+    }
+    if (def.args !== undefined) {
+      if (!Array.isArray(def.args)) {
+        throw new Error(`${toolPath}.args: expected array of strings, got ${describeType(def.args)}`);
+      }
+      for (let i = 0; i < def.args.length; i += 1) {
+        if (typeof def.args[i] !== 'string') {
+          throw new Error(
+            `${toolPath}.args[${i}]: expected string, got ${describeType(def.args[i])}`,
+          );
+        }
       }
     }
+    if (def.parse !== undefined && def.parse !== 'json' && def.parse !== 'text') {
+      throw new Error(
+        `${toolPath}.parse: expected "json" or "text", got ${typeof def.parse === 'string' ? JSON.stringify(def.parse) : describeType(def.parse)}`,
+      );
+    }
+    if (def.timeout !== undefined && (!Number.isInteger(def.timeout) || def.timeout <= 0)) {
+      throw new Error(
+        `${toolPath}.timeout: expected positive integer (ms), got ${describeType(def.timeout)}`,
+      );
+    }
+    if (def.params !== undefined) {
+      if (!def.params || typeof def.params !== 'object' || Array.isArray(def.params)) {
+        throw new Error(
+          `${toolPath}.params: expected object mapping paramName -> {type?,required?,default?}, got ${describeType(def.params)}`,
+        );
+      }
+      for (const [paramName, spec] of Object.entries(def.params)) {
+        const paramPath = `${toolPath}.params[${JSON.stringify(paramName)}]`;
+        if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+          throw new Error(
+            `${paramPath}: expected object {type?,required?,default?,values?}, got ${describeType(spec)}`,
+          );
+        }
+        if (spec.type !== undefined && !VALID_PARAM_TYPES.has(spec.type)) {
+          const gotType = typeof spec.type === 'string' ? JSON.stringify(spec.type) : describeType(spec.type);
+          throw new Error(
+            `${paramPath}.type: invalid type ${gotType} (allowed: ${[...VALID_PARAM_TYPES].join(', ')})`,
+          );
+        }
+      }
+    }
+    const argTemplates = def.args ?? [];
+    const parse = def.parse === 'json' ? 'json' : 'text';
+    const timeout = def.timeout ?? 180000;
+    const paramsSpec = def.params ?? {};
     const allowedKeys = collectAllowedKeys(argTemplates, paramsSpec);
 
     const fn = async (input, opts) => {
