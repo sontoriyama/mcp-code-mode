@@ -236,14 +236,11 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
 });
 
 test('skill_version frontmatter prevents false outdated drift and --doctor reports Windows direct entrypoint', () => {
-  // default moved to "3" and pig to "4" in round 2: both ship executable snippets that changed
-  // (spill.grep documented in default, error.message serialized in pig), so --doctor must flag
-  // installs still holding the previous text.
-  assert.equal(parseSkillVersion(renderSkill('default')), '4');
-  // commandcode moved to "5" and antigravity to "4" with proactive forward-looking triggers
-  assert.equal(parseSkillVersion(renderSkill('commandcode')), '5');
-  assert.equal(parseSkillVersion(renderSkill('antigravity')), '4');
-  assert.equal(parseSkillVersion(renderSkill('pig')), '4');
+  // All 4 packaged skills share unified skill_version "6" from src/skills-source.mjs.
+  assert.equal(parseSkillVersion(renderSkill('default')), '6');
+  assert.equal(parseSkillVersion(renderSkill('commandcode')), '6');
+  assert.equal(parseSkillVersion(renderSkill('antigravity')), '6');
+  assert.equal(parseSkillVersion(renderSkill('pig')), '6');
 
   const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-v010-skillver-'));
   try {
@@ -260,7 +257,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     assert.match(report.entrypoint.directCommand, /run\.mjs/);
     const ccEntry = report.skills.find((s) => s.target === 'commandcode');
     assert.equal(ccEntry.status, 'drift');
-    assert.equal(ccEntry.skillVersion, '5');
+    assert.equal(ccEntry.skillVersion, '6');
     assert.equal(ccEntry.contentDrift, true);
     assert.match(ccEntry.fix, /--install-skill commandcode --force/);
     assert.equal(ccEntry.blocking, false);
@@ -284,7 +281,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     const oldEntry = oldReport.skills.find((s) => s.target === 'commandcode');
     assert.equal(oldEntry.status, 'outdated');
     assert.equal(oldEntry.skillVersion, '1');
-    assert.equal(oldEntry.expectedSkillVersion, '5');
+    assert.equal(oldEntry.expectedSkillVersion, '6');
     assert.equal(oldEntry.blocking, true);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });

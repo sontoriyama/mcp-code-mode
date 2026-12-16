@@ -16,24 +16,48 @@ export const PR_FIELDS = [
   'statusCheckRollup', 'reviewRequests',
 ];
 
+const PR_HEAVY_FIELDS = new Set(['reviews', 'comments', 'statusCheckRollup']);
+export const PR_COMPACT_FIELDS = PR_FIELDS.filter((f) => !PR_HEAVY_FIELDS.has(f));
+
 export const ISSUE_FIELDS = ['number', 'state', 'labels', 'createdAt', 'updatedAt', 'comments'];
 
+export const ISSUE_COMPACT_FIELDS = ISSUE_FIELDS.filter((f) => f !== 'comments');
+
+function resolveStatusFields(toolName, { fields, compact } = {}, defaultFields, compactFields) {
+  if (compact !== undefined && typeof compact !== 'boolean') {
+    throw new ToolCallError(toolName, 'compact must be a boolean');
+  }
+  if (compact === true && fields !== undefined) {
+    throw new ToolCallError(toolName, 'cannot combine compact: true with explicit fields; pass one or the other');
+  }
+  const selectedFields = fields !== undefined ? fields : (compact ? compactFields : defaultFields);
+  return assertFields(toolName, selectedFields);
+}
+
+export function resolvePrFields(opts = {}) {
+  return resolveStatusFields('gh.prStatus', opts, PR_FIELDS, PR_COMPACT_FIELDS);
+}
+
+export function resolveIssueFields(opts = {}) {
+  return resolveStatusFields('gh.issueStatus', opts, ISSUE_FIELDS, ISSUE_COMPACT_FIELDS);
+}
+
 export const gh = {
-  async prStatus({ repo, number, fields = PR_FIELDS } = {}, opts) {
+  async prStatus({ repo, number, fields, compact } = {}, opts) {
     const signal = opts?.signal;
     const validRepo = assertRepo('gh.prStatus', repo);
     const validNumber = assertPositiveInt('gh.prStatus', 'number', number);
-    const validFields = assertFields('gh.prStatus', fields);
+    const validFields = resolvePrFields({ fields, compact });
     return execJson('gh.prStatus', 'gh', [
       'pr', 'view', String(validNumber), '-R', validRepo, '--json', validFields.join(','),
     ], { signal });
   },
 
-  async issueStatus({ repo, number, fields = ISSUE_FIELDS } = {}, opts) {
+  async issueStatus({ repo, number, fields, compact } = {}, opts) {
     const signal = opts?.signal;
     const validRepo = assertRepo('gh.issueStatus', repo);
     const validNumber = assertPositiveInt('gh.issueStatus', 'number', number);
-    const validFields = assertFields('gh.issueStatus', fields);
+    const validFields = resolveIssueFields({ fields, compact });
     return execJson('gh.issueStatus', 'gh', [
       'issue', 'view', String(validNumber), '-R', validRepo, '--json', validFields.join(','),
     ], { signal });
@@ -63,14 +87,14 @@ export const ghCatalog = [
     name: 'gh.prStatus',
     source: 'plugin:gh',
     description: 'Fetch GitHub PR status, reviews, comments, and CI rollup via gh CLI',
-    params: { repo: 'owner/name (required)', number: 'positive int (required)', fields: 'string[] (optional)' },
+    params: { repo: 'owner/name (required)', number: 'positive int (required)', fields: 'string[] (optional)', compact: 'boolean (optional; omits reviews, comments, statusCheckRollup)' },
     parse: 'json',
   },
   {
     name: 'gh.issueStatus',
     source: 'plugin:gh',
     description: 'Fetch GitHub issue status, labels, and comments via gh CLI',
-    params: { repo: 'owner/name (required)', number: 'positive int (required)', fields: 'string[] (optional)' },
+    params: { repo: 'owner/name (required)', number: 'positive int (required)', fields: 'string[] (optional)', compact: 'boolean (optional; omits comments)' },
     parse: 'json',
   },
   {

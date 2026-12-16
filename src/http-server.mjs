@@ -252,6 +252,9 @@ export async function startHttpServer({
   const boundPort = typeof address === 'object' && address ? address.port : port;
   const displayHost = host.includes(':') ? `[${host}]` : host;
   stderrWrite(`[codemode] http listening on http://${displayHost}:${boundPort}${MCP_PATH}\n`);
+  if (!isLoopbackHost(host) && allowRemote) {
+    stderrWrite('[codemode] warning: listening beyond loopback with --allow-remote and NO built-in authentication; put a reverse proxy with auth in front\n');
+  }
 
   return {
     server,

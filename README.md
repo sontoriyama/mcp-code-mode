@@ -7,7 +7,9 @@
 ![Size: ~180 kB tarball](https://img.shields.io/badge/tarball-~180_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-**5 MCP servers inject ~5,600+ tool-schema tokens into every turn. `mcp-code-mode` collapses them into 2–3 static tools (`run_code` and `read_spill`, plus `list_tools` when the catalog exceeds `--catalog-limit` or with `--catalog-limit 0`; ~680 tokens at `--catalog-limit 0`, -88%; ~2,080 tokens at default budget, -63%) and batches multi-step MCP/CLI calls into 1 turn.**
+**Zero-dependency context firewall for AI agents (Node.js >= 20 & Bun, 0 npm deps).** 5 MCP servers inject ~5,600+ tool-schema tokens into every turn. `mcp-code-mode` solves this with two focused wedges:
+1. **Zero-skill MCP proxy (`--serve-mcp --catalog-limit 0`):** Collapses upstream stdio/HTTP/SSE MCP catalogs into 3 static tools (`run_code`, `read_spill`, `list_tools`) at ~680 tokens (-88%), spawning 0 upstreams until first use — ideal for hosts without native Code Mode.
+2. **Structured CLI & lossless spill runner (`-e` / `--body-file` / `--manifest`):** Batches multi-step CLI/MCP fan-outs in 1 shell turn with bounded stdout and regex-searchable `0600` disk spills (`spill.grep()` / `spill.read()`) instead of blind truncation — ideal for hosts with bash/code mode.
 
 The missing bridge for MCP hosts and CLI harnesses without full native Code Mode + deferred catalogs: run `mcp-code-mode --serve-mcp` to collapse upstream stdio/HTTP/SSE MCP servers into `run_code`, `read_spill`, and on-demand `list_tools`, or run a local JS snippet (`mcp-code-mode -e '...'`) to fan out N calls in one shell turn with bounded output and lossless disk spill. Zero dependencies, pure ESM for Node.js (`>= 20`) and Bun (median ~156 ms direct `node` cold start over 7 runs on the reference machine, 2026-12-12; on Windows the npm launcher is a `.cmd` shim, so `entrypoint.directCommand` from `--doctor` invokes `node <pkg>/src/run.mjs` with no shim and no `cmd.exe` hop), Windows + POSIX process-tree cleanup, no Docker, no daemon (local runner, NOT a security sandbox).
 
@@ -38,7 +40,7 @@ Baseline below (`Node v24.22.1`, `win32/x64`, `2026-12-12`, reproduced output co
 | **2. 10x ~4 KB MCP payloads + filter** | 10 turns · 149 ms · ~10,321 tok | **1 turn · 418 ms · ~175 tok** | **`mcp-code-mode`** (**-98.3%** payload tok, **10x** fewer turns) |
 | **3. 6x concurrent slow MCP ops (40 ms)** | 6 turns · 396 ms · ~20 tok | **1 turn · 378 ms · ~120 tok** | **`mcp-code-mode`** (parallel + **6x** fewer turns) |
 | **4. 10x small MCP fetch + aggregate** | 10 turns · 117 ms · ~56 tok | **1 turn · 316 ms · ~125 tok** | **`mcp-code-mode`** (**10x** fewer turns; tiny payloads) |
-| **5. Single 1-step MCP call** | **1 turn · 100 ms · ~6 tok** | 1 turn · 288 ms · ~124 tok | **Direct call** (lower overhead) |
+| **5. Single 1-step MCP call (1-to-1 passthrough)** | **1 turn · 100 ms · ~6 tok** | 1 turn · 288 ms · ~124 tok (`0%` turn savings, `turnsSaved: 0`) | **Direct call** (lower overhead) |
 
 *Wall-clock times measure local Node + IPC only (including upstream server spawn; direct `node` CLI cold start without an upstream has a median of ~156 ms over 7 runs on the reference machine, 2026-12-12, command and raw runs committed at [`bench/results/benchmark-2026-12-12.md`](./bench/results/benchmark-2026-12-12.md) — use `entrypoint.directCommand` from `mcp-code-mode --doctor` to invoke `node <pkg>/src/run.mjs` directly, which skips the npm `.cmd` shim and its `cmd.exe` hop; Bun is supported too, though with slower cold start than Node on Windows). Default offline runs estimate tokens as `chars / 4` alongside exact wire KB; pass `--provider anthropic` or `--provider gemini` to measure exact provider tokens via `count_tokens`. Run `node bench/benchmark.mjs --markdown` to reproduce on your machine.*
 
@@ -92,7 +94,7 @@ npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-m
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (pin @1.5.1 for deterministic CI)
+# 1. Install globally (pin @1.6.0 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
@@ -103,9 +105,13 @@ mcp-code-mode --setup             # every agent detected here: Claude Code, Clau
 # It never overwrites a different codemode entry without --force, never removes entries it did not
 # write, and refuses a config it cannot parse. See docs/setup.md.
 
+# Custom or generic host MCP config (writes <dir>/mcp.json):
+# mcp-code-mode --setup --target generic --dir /path/to/host-config
+
 # 2b. Or, for harnesses that read skills instead of MCP config, install the skill:
 mcp-code-mode --install-skill commandcode   # or: antigravity | pig | all
-# Custom skill path (e.g. Claude Code):
+# Generic or custom skill path (e.g. Claude Code or custom host):
+# mcp-code-mode --install-skill generic --dir ~/.claude/skills/mcp-code-mode
 # mcp-code-mode --install-skill default --skill-path ~/.claude/skills/mcp-code-mode/SKILL.md
 
 # 3. Verify your install and get your exact direct `node` command (important on Windows)
@@ -117,7 +123,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "1.5.1",
+  "version": "1.6.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -275,7 +281,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "1.5.1",
+  "version": "1.6.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",

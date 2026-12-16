@@ -9,6 +9,7 @@ import { loadMcpConfig } from './mcp-client.mjs';
 import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { describeMcpEntry, KNOWN_MCP_TARGETS } from './setup.mjs';
 import { probeQuickJSSandbox } from './sandbox/index.mjs';
+import { normalizeSkillTarget } from './skills-source.mjs';
 import { resolveOutDirConfig } from './spill.mjs';
 
 export const VALID_SKILLS_POLICIES = Object.freeze(['strict', 'error', 'warn', 'off']);
@@ -84,11 +85,12 @@ export function skillsBundled() {
 }
 
 export function renderSkill(target = 'default') {
-  if (!Object.hasOwn(SKILL_FILES, target)) {
-    throw new Error(`unknown skill target: ${target} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
+  const resolved = normalizeSkillTarget(target);
+  if (!Object.hasOwn(SKILL_FILES, resolved)) {
+    throw new Error(`unknown skill target: ${target} (supported: ${Object.keys(SKILL_FILES).join(', ')}, generic)`);
   }
   if (!skillsBundled()) throw new Error(SKILLS_UNAVAILABLE_MESSAGE);
-  return readFileSync(SKILL_FILES[target], 'utf8');
+  return readFileSync(SKILL_FILES[resolved], 'utf8');
 }
 
 function safeLstat(targetPath) {
@@ -532,16 +534,23 @@ export function runDoctor({
   };
 }
 
-export function resolveInstallTargetPath({ target, skillPath = null, homeDir = homedir() }) {
-  if (!Object.hasOwn(SKILL_FILES, target)) {
-    throw new Error(`unknown --install-skill target: ${target} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
+export function resolveInstallTargetPath({ target, skillPath = null, dir = null, homeDir = homedir() }) {
+  const resolved = normalizeSkillTarget(target);
+  if (!Object.hasOwn(SKILL_FILES, resolved)) {
+    throw new Error(`unknown --install-skill target: ${target} (supported: ${Object.keys(SKILL_FILES).join(', ')}, generic)`);
+  }
+  if (skillPath && dir) {
+    throw new Error('cannot combine --skill-path and --dir');
   }
   if (skillPath) {
     return resolve(skillPath);
   }
-  const rel = KNOWN_LOCATION_BY_TARGET[target];
+  if (dir) {
+    return join(resolve(dir), 'SKILL.md');
+  }
+  const rel = KNOWN_LOCATION_BY_TARGET[resolved];
   if (!rel) {
-    throw new Error(`--install-skill ${target} requires --skill-path <path> (known default targets: ${Object.keys(KNOWN_LOCATION_BY_TARGET).join(', ')})`);
+    throw new Error(`--install-skill ${target} requires --dir <dir> or --skill-path <file> (known default targets: ${Object.keys(KNOWN_LOCATION_BY_TARGET).join(', ')})`);
   }
   return join(homeDir, rel);
 }
@@ -581,6 +590,7 @@ export function installAllSkills({
 export function installSkill({
   target,
   skillPath = null,
+  dir = null,
   force = false,
   homeDir = homedir(),
 }) {
@@ -588,9 +598,12 @@ export function installSkill({
     if (skillPath) {
       throw new Error('--install-skill all cannot be combined with --skill-path');
     }
+    if (dir) {
+      throw new Error('--install-skill all cannot be combined with --dir');
+    }
     return installAllSkills({ force, homeDir });
   }
-  const destPath = resolveInstallTargetPath({ target, skillPath, homeDir });
+  const destPath = resolveInstallTargetPath({ target, skillPath, dir, homeDir });
   const expectedContent = renderSkill(target);
   const expectedSha256 = sha256Skill(expectedContent);
 
@@ -649,7 +662,11 @@ export function installSkill({
       };
     }
     if (!force) {
-      const pathFlag = skillPath ? ` --skill-path ${quoteFixPath(destPath)}` : '';
+      const pathFlag = skillPath
+        ? ` --skill-path ${quoteFixPath(destPath)}`
+        : dir
+          ? ` --dir ${quoteFixPath(resolve(dir))}`
+          : '';
       return {
         ok: false,
         status: 'conflict',

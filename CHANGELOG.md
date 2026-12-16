@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-16
+
+### Added
+
+- **Single source of truth & CI drift check for skills (`src/skills-source.mjs`, `scripts/sync-skills.mjs`):** Unified `SKILL.md`, `skills/commandcode/SKILL.md`, `skills/antigravity/SKILL.md`, and `skills/pig/SKILL.md` to `skill_version: "6"` from `src/skills-source.mjs` (including `signal` in inline scope), with `npm run skills:sync` and `npm run skills:check` (`--check` verified in tests).
+- **`gh` plugin `compact: true` opt-in (`src/plugins/gh.mjs`):** Added `PR_COMPACT_FIELDS` (omits `reviews`, `comments`, `statusCheckRollup`), `ISSUE_COMPACT_FIELDS` (omits `comments`), `resolvePrFields`, and `resolveIssueFields`, keeping `PR_FIELDS` / `ISSUE_FIELDS` unchanged by default and rejecting `compact: true` combined with explicit `fields`.
+- **Generic host & zero-skill support (`src/setup.mjs`, `src/doctor.mjs`, `src/run.mjs`):** Added `--setup --target generic --dir <dir>` (writes `<dir>/mcp.json` using the atomic JSON setup pipeline) and `--install-skill generic --dir <dir>` (writes `<dir>/SKILL.md`), plus `--print-skill generic` and `--serve-mcp --catalog-limit 0` zero-skill documentation.
+- **Remote HTTP warning (`src/http-server.mjs`):** Emits an explicit `stderr` warning when `--allow-remote` binds beyond loopback with no built-in authentication.
+
+### Changed
+
+- **`README.md` positioning:** Opened with the zero-dependency context firewall positioning (zero-skill `--serve-mcp --catalog-limit 0` proxy + structured CLI/spill runner) and made the 1-to-1 passthrough row explicitly state `0%` turn savings (`turnsSaved: 0`).
+
 ## [1.5.1] - 2026-12-16
 
 ### Fixed

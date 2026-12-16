@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode-pig
-skill_version: "4"
+skill_version: "6"
 description: "Batch many read-only MCP/CLI queries into one turn on PiG. Trigger: 4+ homogeneous reads (PRs, issues, memory, files), fan-out with a concurrency cap, or filtering a huge payload before it reaches the model. Use PiG's native codemode tool when enabled; fall back to the Node runner when codemode is off or for the listed cases."
 ---
 
@@ -64,7 +64,7 @@ Reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) inside PiG when 
 
 **Structural (permanent):**
 1. the program needs Node APIs (`fs`, `net`, `crypto`, `timers`, `node_modules`);
-2. the same `.mjs` program must run unchanged across harnesses (Claude Code, Codex, Command Code, CI) — note that `.mjs` files are ESM modules and must export `export default async function run({ tools, args })` (top-level `return` is only valid in `-e` / `stdin` body mode).
+2. the same `.mjs` program must run unchanged across harnesses (Claude Code, Codex, Command Code, CI) — note that `.mjs` files are ESM modules and must export `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (top-level `return` is only valid in `-e` / `stdin` / `--body-file` mode).
 
 **Version-dependent (verified against PiG 1.7.0):**
 3. you need a declarative `--manifest` with typed validation instead of a shell command string;

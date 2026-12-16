@@ -1066,6 +1066,7 @@ function pointerPath(target, homeDir) {
 // Kilo documents two global filenames (`kilo.json` is the one its CLI recommends, `kilo.jsonc` is
 // what an existing install may already have). The file the user already has wins over the default.
 export function targetPath(target, homeDir = homedir(), platform = process.platform) {
+  if (target.explicitPath) return target.explicitPath;
   const aimed = pointerPath(target, homeDir);
   if (aimed) return aimed;
   const layout = target.paths?.[platform];
@@ -1097,24 +1098,47 @@ export function detectedTargets(homeDir = homedir(), platform = process.platform
   });
 }
 
-export function resolveSetupTargets({ agents = null, homeDir = homedir() } = {}) {
+export function resolveSetupTargets({ agents = null, dir = null, homeDir = homedir() } = {}) {
   if (agents === null || agents === undefined || agents.length === 0) {
+    if (dir) {
+      throw new SetupUsageError('--dir is only supported with --setup --target generic (or --agents generic)');
+    }
     return { targets: detectedTargets(homeDir), detected: true };
   }
   const list = Array.isArray(agents) ? agents : String(agents).split(',');
   const ids = list.map((a) => String(a).trim()).filter(Boolean);
+  if (ids.includes('generic')) {
+    if (ids.length > 1) {
+      throw new SetupUsageError('generic target cannot be combined with other --agents');
+    }
+    if (!dir || String(dir).trim() === '') {
+      throw new SetupUsageError('--setup --target generic requires --dir <dir>');
+    }
+    const genericSpec = Object.freeze({
+      id: 'generic',
+      label: 'Generic MCP Host',
+      form: 'json',
+      container: 'mcpServers',
+      explicitPath: join(resolve(String(dir)), 'mcp.json'),
+    });
+    return { targets: [genericSpec], detected: false };
+  }
+  if (dir) {
+    throw new SetupUsageError('--dir is only supported with --setup --target generic (or --agents generic)');
+  }
   if (ids.length === 1 && ids[0] === 'all') {
     return { targets: [...KNOWN_MCP_TARGETS], detected: false };
   }
   const unknown = ids.filter((id) => !TARGET_BY_ID.has(id));
   if (unknown.length > 0) {
-    throw new SetupUsageError(`unknown --agents value: ${unknown.join(', ')} (supported: all, ${KNOWN_MCP_TARGETS.map((t) => t.id).join(', ')})`);
+    throw new SetupUsageError(`unknown --agents value: ${unknown.join(', ')} (supported: all, generic, ${KNOWN_MCP_TARGETS.map((t) => t.id).join(', ')})`);
   }
   return { targets: ids.map((id) => TARGET_BY_ID.get(id)), detected: false };
 }
 
 export function setupMcpEntries({
   agents = null,
+  dir = null,
   homeDir = homedir(),
   serverName = SERVER_NAME,
   command = DEFAULT_COMMAND,
@@ -1124,7 +1148,7 @@ export function setupMcpEntries({
   force = false,
   dryRun = false,
 } = {}) {
-  const { targets, detected } = resolveSetupTargets({ agents, homeDir });
+  const { targets, detected } = resolveSetupTargets({ agents, dir, homeDir });
   const sandboxApplied = sandbox === 'quickjs' && args === DEFAULT_ARGS;
   const baseArgs = sandboxApplied ? SANDBOX_QUICKJS_ARGS : args;
   const effectiveDirectNode = directNode === undefined

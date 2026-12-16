@@ -1016,7 +1016,7 @@ test('--print-skill prints packaged SKILL.md targets verbatim and rejects unknow
   assert.equal(repeatedReset.stdout, expectedSkills.default);
 
   const help = await execFileAsync(process.execPath, [RUNNER, '--help']);
-  assert.match(help.stdout, /--print-skill \[default\|pig\|commandcode\|antigravity\]/);
+  assert.match(help.stdout, /--print-skill \[default\|pig\|commandcode\|antigravity\|generic\]/);
 
   for (const badArgs of [
     ['--print-skill', '../package.json'],

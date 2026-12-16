@@ -151,10 +151,12 @@ export function parseCliArgs(argv, env = process.env) {
     listFilter: null,
     skillTarget: 'default',
     skillPath: null,
+    dir: null,
     skillsPolicy: 'warn',
     skillsPolicyExplicit: false,
     force: false,
     setupAgents: null,
+    setupTarget: null,
     directNode: undefined,
     directNodeExplicit: false,
     allowTools: null,
@@ -370,6 +372,26 @@ export function parseCliArgs(argv, env = process.env) {
       if (opts.skillPath.trim() === '' || opts.skillPath.startsWith('-')) {
         throw new Error('--skill-path requires a non-empty file path');
       }
+    } else if (arg === '--dir') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--dir requires a non-empty directory path');
+      }
+      opts.dir = argv[++i];
+    } else if (arg.startsWith('--dir=')) {
+      opts.dir = arg.slice('--dir='.length);
+      if (opts.dir.trim() === '' || opts.dir.startsWith('-')) {
+        throw new Error('--dir requires a non-empty directory path');
+      }
+    } else if (arg === '--target') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--target requires a non-empty target id');
+      }
+      opts.setupTarget = argv[++i];
+    } else if (arg.startsWith('--target=')) {
+      opts.setupTarget = arg.slice('--target='.length);
+      if (opts.setupTarget.trim() === '' || opts.setupTarget.startsWith('-')) {
+        throw new Error('--target requires a non-empty target id');
+      }
     } else if (arg === '--skills') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error(`--skills requires a policy (${VALID_SKILLS_POLICIES.join(', ')})`);
@@ -427,12 +449,25 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
+  if (opts.setupAgents !== null && opts.mode !== 'setup') {
+    throw new Error('--agents requires --setup');
+  }
+  if (opts.setupTarget !== null && opts.mode !== 'setup') {
+    throw new Error('--target requires --setup');
+  }
+  if (opts.directNodeExplicit && opts.mode !== 'setup') {
+    throw new Error('--direct-node / --no-direct-node requires --setup');
+  }
+  if (opts.dir !== null && opts.mode !== 'setup' && opts.mode !== 'install-skill') {
+    throw new Error('--dir requires --setup or --install-skill');
+  }
+
   if (opts.mode === 'print-skill') {
     if (positional.length > 0) {
-      throw new Error(`--print-skill takes at most one target (${Object.keys(SKILL_FILES).join(', ')})`);
+      throw new Error(`--print-skill takes at most one target (${Object.keys(SKILL_FILES).join(', ')}, generic)`);
     }
-    if (!Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
-      throw new Error(`unknown --print-skill target: ${opts.skillTarget} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
+    if (opts.skillTarget !== 'generic' && !Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
+      throw new Error(`unknown --print-skill target: ${opts.skillTarget} (supported: ${Object.keys(SKILL_FILES).join(', ')}, generic)`);
     }
     return opts;
   }
@@ -452,16 +487,22 @@ export function parseCliArgs(argv, env = process.env) {
       throw new Error('--validate / --dry-run cannot be combined with --install-skill');
     }
     if (positional.length > 0) {
-      throw new Error(`--install-skill takes one target (all, ${Object.keys(SKILL_FILES).join(', ')})`);
+      throw new Error(`--install-skill takes one target (all, generic, ${Object.keys(SKILL_FILES).join(', ')})`);
     }
-    if (opts.skillTarget !== 'all' && !Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
-      throw new Error(`unknown --install-skill target: ${opts.skillTarget} (supported: all, ${Object.keys(SKILL_FILES).join(', ')})`);
+    if (opts.skillTarget !== 'all' && opts.skillTarget !== 'generic' && !Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
+      throw new Error(`unknown --install-skill target: ${opts.skillTarget} (supported: all, generic, ${Object.keys(SKILL_FILES).join(', ')})`);
+    }
+    if (opts.skillPath && opts.dir) {
+      throw new Error('--skill-path and --dir cannot be combined');
     }
     if (opts.skillTarget === 'all' && opts.skillPath) {
       throw new Error('--install-skill all cannot be combined with --skill-path');
     }
-    if (opts.skillTarget === 'default' && !opts.skillPath) {
-      throw new Error('--install-skill default requires --skill-path <file> (known default targets: commandcode, antigravity, pig)');
+    if (opts.skillTarget === 'all' && opts.dir) {
+      throw new Error('--install-skill all cannot be combined with --dir');
+    }
+    if ((opts.skillTarget === 'default' || opts.skillTarget === 'generic') && !opts.skillPath && !opts.dir) {
+      throw new Error(`--install-skill ${opts.skillTarget} requires --dir <dir> or --skill-path <file> (known default targets: commandcode, antigravity, pig)`);
     }
     return opts;
   }
@@ -473,17 +514,17 @@ export function parseCliArgs(argv, env = process.env) {
     if (opts.skillPath) {
       throw new Error('--skill-path cannot be combined with --setup (use --install-skill for skill files)');
     }
+    if (opts.setupTarget !== null && opts.setupAgents !== null) {
+      throw new Error('--target and --agents cannot be combined');
+    }
+    if (opts.setupTarget !== null) {
+      opts.setupAgents = opts.setupTarget;
+    }
     // These flags belong to --http / --serve-mcp; accepting them here would ignore them silently.
     if (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote) {
       throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http), not --setup');
     }
     return opts;
-  }
-  if (opts.setupAgents !== null && opts.mode !== 'setup') {
-    throw new Error('--agents requires --setup');
-  }
-  if (opts.directNodeExplicit && opts.mode !== 'setup') {
-    throw new Error('--direct-node / --no-direct-node requires --setup');
   }
 
   if (opts.mode !== 'serve-mcp' && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
@@ -589,10 +630,11 @@ function usageText() {
     '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache]',
-    `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
+    '      Pass --catalog-limit 0 for zero-skill mode (~680 static schema tokens, 0 upstream spawns until first use).',
+    `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
-    `  mcp-code-mode --install-skill <all|${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
-    '  mcp-code-mode --setup [--agents <csv|all>] [--sandbox quickjs] [--direct-node | --no-direct-node] [--dry-run] [--force]',
+    `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
+    '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp"] or ["--serve-mcp", "--sandbox", "quickjs"]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
     '      Without --agents it touches only agents detected on this machine; every write is atomic, backs up the previous file, and never removes an entry it did not write.',
@@ -721,6 +763,7 @@ async function main() {
     try {
       report = setupMcpEntries({
         agents: opts.setupAgents,
+        dir: opts.dir,
         sandbox: opts.sandbox,
         directNode: opts.directNode,
         force: opts.force,
@@ -746,6 +789,7 @@ async function main() {
     const outcome = installSkill({
       target: opts.skillTarget,
       skillPath: opts.skillPath,
+      dir: opts.dir,
       force: opts.force,
     });
     console.log(safeJsonStringify(outcome, 2));
