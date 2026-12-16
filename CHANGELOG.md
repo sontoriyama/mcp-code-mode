@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.2] - 2026-12-16
+
+### Changed
+
+- **`README.md` hero, sandbox visibility, and badges:** Refocused the hero on catalog collapse, 1-turn batching, lossless disk spill, and optional QuickJS-WASM isolation; added a top-level `--sandbox none` vs `--sandbox quickjs` comparison table; fixed obsolete "not a sandbox" wording on `--allow-tools` and `Threat model` to match `--sandbox quickjs`; added dynamic npm version/downloads badges and a `Security & Directories` section (Glama badge + links to Official MCP Registry, Glama, MCPRush, `SECURITY.md`, and `docs/sandbox.md`).
+
 ## [1.7.1] - 2026-12-16
 
 ### Fixed

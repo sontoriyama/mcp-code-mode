@@ -1,17 +1,26 @@
 # mcp-code-mode
 
 [![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
+[![npm version](https://img.shields.io/npm/v/@sontoriyama/mcp-code-mode)](https://www.npmjs.com/package/@sontoriyama/mcp-code-mode)
+[![npm downloads](https://img.shields.io/npm/dm/@sontoriyama/mcp-code-mode)](https://www.npmjs.com/package/@sontoriyama/mcp-code-mode)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Bun compatible](https://img.shields.io/badge/bun-compatible-fbf0df)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
 ![Size: ~180 kB tarball](https://img.shields.io/badge/tarball-~180_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-**Zero-dependency context firewall for AI agents (Node.js >= 20 & Bun, 0 npm deps).** 5 MCP servers inject ~5,600+ tool-schema tokens into every turn. `mcp-code-mode` solves this with two focused wedges:
-1. **Zero-skill MCP proxy (`--serve-mcp --catalog-limit 0`):** Collapses upstream stdio/HTTP/SSE MCP catalogs into 3 static tools (`run_code`, `read_spill`, `list_tools`) at ~680 tokens (-88%), spawning 0 upstreams until first use — ideal for hosts without native Code Mode.
-2. **Structured CLI & lossless spill runner (`-e` / `--body-file` / `--manifest`):** Batches multi-step CLI/MCP fan-outs in 1 shell turn with bounded stdout and regex-searchable `0600` disk spills (`spill.grep()` / `spill.read()`) instead of blind truncation — ideal for hosts with bash/code mode.
+**Many tools. One turn. One bounded answer. Nothing lost.**
 
-The missing bridge for MCP hosts and CLI harnesses without full native Code Mode + deferred catalogs: run `mcp-code-mode --serve-mcp` to collapse upstream stdio/HTTP/SSE MCP servers into `run_code`, `read_spill`, and on-demand `list_tools`, or run a local JS snippet (`mcp-code-mode -e '...'`) to fan out N calls in one shell turn with bounded output and lossless disk spill. Zero dependencies, pure ESM for Node.js (`>= 20`) and Bun (median ~156 ms direct `node` cold start over 7 runs on the reference machine, 2026-12-12; on Windows the npm launcher is a `.cmd` shim, so `entrypoint.directCommand` from `--doctor` invokes `node <pkg>/src/run.mjs` with no shim and no `cmd.exe` hop), Windows + POSIX process-tree cleanup, no Docker, no daemon (local runner, NOT a security sandbox).
+Portable MCP code mode (`Node.js >= 20` & `Bun`, `0` core npm deps, no Docker, no daemon) that collapses upstream MCP tool catalogs, batches and filters tool calls outside the context window, spills the full result to disk, and can run untrusted orchestration in an optional QuickJS-WASM sandbox.
+
+- **Collapse & batch before context:** Collapse upstream stdio/HTTP/SSE MCP catalogs into 3 static tools (`run_code`, `read_spill`, `list_tools`) at ~680 tokens (`--catalog-limit 0`, spawning 0 upstreams until first use), and fan out N MCP or CLI calls in 1 turn.
+- **Lossless spill you can page and grep:** Oversized outputs spill to `0600` disk files (`spill.read()` / `spill.grep()`) instead of blind truncation.
+- **Optional sandbox with `--allow-tools`:** Fast host execution by default (`--sandbox none`), or capability-isolated QuickJS-ng WebAssembly (`--sandbox quickjs`) with host-enforced allowlists.
+
+| Sandbox mode | Isolation | `--allow-tools` | Available API | When to use |
+| :--- | :--- | :--- | :--- | :--- |
+| `--sandbox none` *(default)* | Host Node.js / Bun (not a sandbox; same OS privileges as local `node`) | Tool-registry guardrail (does not block `node:fs` / `node:child_process`) | All helpers (`tools`, `callTool`, `listTools`, `spill`, `mapBounded`, `args`) + `execTool`, `execJson`, full Node APIs | Trusted local orchestration & heavy CLI/text processing |
+| `--sandbox quickjs` *(optional)* | QuickJS-ng WASM (`-s FILESYSTEM=0`), **fail-closed** if optional peers are missing | **Host-enforced** across a narrow JSON bridge | Only `tools`, `callTool`, `listTools`, `spill`, `mapBounded`, `args` — no `fs`, processes, `process.env`, `fetch`, or host imports | Untrusted / prompt-injected orchestration ([`docs/sandbox.md`](./docs/sandbox.md)) |
 
 > **Doesn't Claude Code or `pi` already do this?**
 > - **Use `mcp-code-mode` for:** **Cursor, Claude Desktop, Windsurf, Codex CLI** (MCP hosts without native Code Mode), **Claude Code** when you want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only harnesses (e.g. **Command Code**, which also has a native `codemode` for MCP-only batches — see the Harness Fit row), harnesses with lazy MCP loading (e.g. **Antigravity**) needing 1-turn batched `gh`/CLI/API/MCP fan-outs with `mapBounded` + `spill.read()`, and zero-dep CI/cron scripts.
@@ -94,7 +103,7 @@ npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-m
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (pin @1.7.1 for deterministic CI)
+# 1. Install globally (pin @1.7.2 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
@@ -123,7 +132,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "1.7.1",
+  "version": "1.7.2",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -281,7 +290,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "1.7.1",
+  "version": "1.7.2",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -347,9 +356,9 @@ Direct tool-by-tool calling breaks down on multi-step MCP workflows in three way
 
 Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `-32022` plus `{ requested, supported }`; unknown tools and methods return `-32602`/`-32601`, never a crash. `run_code` calls are serialized in a FIFO queue — the parallelism you want is `mapBounded` *inside* the program — so the one console/stdout/exit patch per execution never races.
 
-**`--allow-tools` is the tool-registry guardrail:** a CSV of exact names or `prefix*` patterns (e.g. `mcp.github.get_*`). It filters `tools/list`, `listTools()` and the embedded catalog **and** rejects denied calls made through `tools.*`, `callTool()` or `tools.call()` — preventing accidental LLM calls to unapproved tools, though it is **not** a sandbox against hostile code importing `node:fs` or `node:child_process`. Cancellation is per `run_code` (`notifications/cancelled` aborts only that call and emits `cancelled: true` alongside `ok: false` and `error.kind: "exception"`); shared upstream clients are never killed for cancelling one execution, and a client that keeps ignoring cancellation and timing out is recycled with an explicit error so no zombies remain. Hard timeout defaults to `120 s` (`--timeout-ms`, or per-call `timeoutMs`).
+**`--allow-tools` is the tool-registry guardrail:** a CSV of exact names or `prefix*` patterns (e.g. `mcp.github.get_*`). It filters `tools/list`, `listTools()` and the embedded catalog **and** rejects denied calls made through `tools.*`, `callTool()` or `tools.call()` — preventing accidental LLM calls to unapproved tools, though under `--sandbox none` it is **not** a sandbox against hostile code importing `node:fs` or `node:child_process` (use `--sandbox quickjs` for host-enforced isolation). Cancellation is per `run_code` (`notifications/cancelled` aborts only that call and emits `cancelled: true` alongside `ok: false` and `error.kind: "exception"`); shared upstream clients are never killed for cancelling one execution, and a client that keeps ignoring cancellation and timing out is recycled with an explicit error so no zombies remain. Hard timeout defaults to `120 s` (`--timeout-ms`, or per-call `timeoutMs`).
 
-> **Threat model:** this is not a sandbox. `--serve-mcp` *is* the opt-in. Anything the host can invoke runs with your user privileges, and untrusted content read by a program (a file, an issue body, a web page) is a prompt-injection path into `run_code`. Stdout/console/`process.exit` interception covers JavaScript writes only — not `fs.writeSync(1)` nor child processes with inherited stdio.
+> **Threat model:** under the default `--sandbox none`, this is not a sandbox — `--serve-mcp` *is* the opt-in, code runs with your OS user privileges, untrusted content read by a program (a file, an issue body, a web page) is a prompt-injection path into `run_code`, and stdout/console/`process.exit` interception covers JavaScript writes only (not `fs.writeSync(1)` nor child processes with inherited stdio). For capability-isolated orchestration with host-enforced `--allow-tools`, opt in to `--sandbox quickjs` ([`docs/sandbox.md`](./docs/sandbox.md), [`SECURITY.md`](./SECURITY.md)).
 
 ### CLI Modes, Flags & Environment Variables
 
@@ -414,6 +423,14 @@ mcp-code-mode --doctor --mcp-config /path/to/upstreams.json
 ```
 
 You can still print any skill verbatim with `mcp-code-mode --print-skill [default|commandcode|antigravity|pig]` (note on Windows PowerShell 5.1: avoid `>` / `Out-File -Encoding utf8`, which write UTF-16LE or BOM — prefer `--install-skill` instead).
+
+## Security & Directories
+
+[![Glama MCP Server](https://glama.ai/mcp/servers/sontoriyama/mcp-code-mode/badge)](https://glama.ai/mcp/servers/sontoriyama/mcp-code-mode)
+
+- **Official MCP Registry:** `io.github.sontoriyama/mcp-code-mode` on [registry.modelcontextprotocol.io](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.sontoriyama/mcp-code-mode)
+- **Directories:** [Glama](https://glama.ai/mcp/servers/sontoriyama/mcp-code-mode) · [MCPRush](https://mcprush.com/sontoriyama/mcp-code-mode)
+- **Security & Sandbox:** [`SECURITY.md`](./SECURITY.md) · [`docs/sandbox.md`](./docs/sandbox.md)
 
 ## Credits
 
