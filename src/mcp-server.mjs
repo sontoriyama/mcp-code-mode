@@ -6,6 +6,7 @@
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
+import { runWithCacheStatsScope } from './cache.mjs';
 import { capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals, tokenEstimate } from './core.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
@@ -495,8 +496,7 @@ export function createDispatcher({
           if (typeof ensureCacheableTools === 'function') {
             await ensureCacheableTools(controller.signal);
           }
-          const cacheBefore = typeof getCacheStats === 'function' ? getCacheStats() : null;
-          return await executeProgram({
+          return await runWithCacheStatsScope(() => executeProgram({
             mode: 'code',
             source: code,
             args: args?.args && typeof args.args === 'object' ? args.args : {},
@@ -518,17 +518,7 @@ export function createDispatcher({
             getUnavailable: () => [...runUnavailable],
             getToolCallCount: () => runToolCalls,
             getUpstreamChars: () => runUpstreamChars,
-            getCacheStats: cacheBefore
-              ? () => {
-                const cur = getCacheStats();
-                return {
-                  hits: Math.max(0, cur.hits - cacheBefore.hits),
-                  misses: Math.max(0, cur.misses - cacheBefore.misses),
-                  ...(Number.isInteger(cur.cacheableTools) ? { cacheableTools: cur.cacheableTools } : {}),
-                  ...(cur.note ? { note: cur.note } : {}),
-                };
-              }
-              : undefined,
+            getCacheStats: typeof getCacheStats === 'function' ? () => getCacheStats() : undefined,
             // Projected inside the run's fixed point (pure, repeatable) and committed once after
             // it: committing on every pass would double count, and a session block appended after
             // the loop would change the envelope its own numbers claim to describe.
@@ -581,7 +571,7 @@ export function createDispatcher({
               runUpstreamChars += measurePayloadChars(res);
               return res;
             },
-          });
+          }));
         } finally {
           clearTimeout(timeoutTimer);
         }

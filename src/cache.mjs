@@ -5,11 +5,19 @@
 // are never trusted blindly: an unreadable, malformed or foreign entry is a miss,
 // never an error. Age is the file mtime, so the TTL is a property of the file and
 // not of anything parsed out of it.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 export const CACHE_ENTRY_VERSION = 1;
+export const DEFAULT_PLUGIN_CACHE_TTL_MS = 60_000;
+
+const cacheStatsStorage = new AsyncLocalStorage();
+
+export function runWithCacheStatsScope(fn) {
+  return cacheStatsStorage.run(new WeakMap(), fn);
+}
 
 // Deterministic JSON: object keys sorted at every depth, cycles and unsupported
 // values collapsed to null. Two programs that pass the same arguments in a
@@ -50,38 +58,63 @@ export function createCallCache({ dir, ttlMs = 0, now = () => Date.now() } = {})
   const ttl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : 0;
   let hits = 0;
   let misses = 0;
+  let maxHitAgeMs = null;
+  const scopeToken = {};
 
   const fileFor = (key) => resolve(root, `${key}.json`);
 
-  const get = (key) => {
+  const getScope = () => {
+    const map = cacheStatsStorage.getStore();
+    if (!map) return null;
+    let s = map.get(scopeToken);
+    if (!s) {
+      s = { hits: 0, misses: 0, maxAgeMs: null };
+      map.set(scopeToken, s);
+    }
+    return s;
+  };
+
+  const recordMiss = () => {
+    misses += 1;
+    const scope = getScope();
+    if (scope) scope.misses += 1;
+  };
+
+  const get = (key, { defaultTtlMs = 0 } = {}) => {
     const path = fileFor(key);
     let stat;
     try {
       stat = statSync(path);
     } catch {
-      misses += 1;
+      recordMiss();
       return { hit: false };
     }
-    if (!stat.isFile() || (ttl > 0 && now() - stat.mtimeMs >= ttl)) {
-      if (stat.isFile()) {
-        try { rmSync(path, { force: true }); } catch {}
-      }
-      misses += 1;
+    const effectiveTtl = ttl > 0 ? ttl : (Number.isFinite(defaultTtlMs) && defaultTtlMs > 0 ? defaultTtlMs : 0);
+    const elapsedMs = now() - stat.mtimeMs;
+    if (!stat.isFile() || (effectiveTtl > 0 && elapsedMs >= effectiveTtl)) {
+      recordMiss();
       return { hit: false };
     }
     let entry;
     try {
       entry = JSON.parse(readFileSync(path, 'utf8'));
     } catch {
-      misses += 1;
+      recordMiss();
       return { hit: false };
     }
     if (!entry || entry.v !== CACHE_ENTRY_VERSION || !Object.hasOwn(entry, 'value')) {
-      misses += 1;
+      recordMiss();
       return { hit: false };
     }
+    const ageMs = Math.max(0, Math.floor(elapsedMs));
     hits += 1;
-    return { hit: true, value: entry.value };
+    maxHitAgeMs = maxHitAgeMs === null ? ageMs : Math.max(maxHitAgeMs, ageMs);
+    const scope = getScope();
+    if (scope) {
+      scope.hits += 1;
+      scope.maxAgeMs = scope.maxAgeMs === null ? ageMs : Math.max(scope.maxAgeMs, ageMs);
+    }
+    return { hit: true, value: entry.value, ageMs };
   };
 
   const set = (key, value) => {
@@ -99,7 +132,21 @@ export function createCallCache({ dir, ttlMs = 0, now = () => Date.now() } = {})
     }
   };
 
-  const stats = () => ({ hits, misses });
+  const stats = () => {
+    const scope = getScope();
+    if (scope) {
+      return {
+        hits: scope.hits,
+        misses: scope.misses,
+        ...(scope.hits > 0 && scope.maxAgeMs !== null ? { ageMs: scope.maxAgeMs } : {}),
+      };
+    }
+    return {
+      hits,
+      misses,
+      ...(hits > 0 && maxHitAgeMs !== null ? { ageMs: maxHitAgeMs } : {}),
+    };
+  };
 
   return { dir: root, ttlMs: ttl, fileFor, key: cacheKey, get, set, stats };
 }

@@ -28,5 +28,6 @@ export const engramCatalog = [
     description: 'Read-only search against optional Engram memory CLI',
     params: { query: 'string (required)', project: 'non-flag string (optional)', limit: 'positive int', all: 'boolean' },
     parse: 'text',
+    annotations: { readOnlyHint: true },
   },
 ];

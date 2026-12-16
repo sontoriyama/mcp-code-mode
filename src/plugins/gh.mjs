@@ -89,6 +89,7 @@ export const ghCatalog = [
     description: 'Fetch GitHub PR status, reviews, comments, and CI rollup via gh CLI',
     params: { repo: 'owner/name (required)', number: 'positive int (required)', fields: 'string[] (optional)', compact: 'boolean (optional; omits reviews, comments, statusCheckRollup)' },
     parse: 'json',
+    annotations: { readOnlyHint: true },
   },
   {
     name: 'gh.issueStatus',
@@ -96,6 +97,7 @@ export const ghCatalog = [
     description: 'Fetch GitHub issue status, labels, and comments via gh CLI',
     params: { repo: 'owner/name (required)', number: 'positive int (required)', fields: 'string[] (optional)', compact: 'boolean (optional; omits comments)' },
     parse: 'json',
+    annotations: { readOnlyHint: true },
   },
   {
     name: 'gh.searchPRs',
@@ -103,5 +105,6 @@ export const ghCatalog = [
     description: 'Search GitHub PRs by author and state via gh CLI',
     params: { author: '@me or username (required)', state: 'open|closed|merged|all', limit: 'positive int' },
     parse: 'json',
+    annotations: { readOnlyHint: true },
   },
 ];

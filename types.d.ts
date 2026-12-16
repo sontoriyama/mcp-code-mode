@@ -71,6 +71,7 @@ export interface RunProgramConfig {
 export interface CacheStats {
   hits: number;
   misses: number;
+  ageMs?: number;
   cacheableTools?: number;
   note?: string;
 }

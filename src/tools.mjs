@@ -16,6 +16,10 @@ import {
   SAFE_TOKEN_RE,
   ToolCallError,
 } from './core.mjs';
+import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { DEFAULT_PLUGIN_CACHE_TTL_MS } from './cache.mjs';
 import { createManifestTools, loadManifest } from './manifest.mjs';
 import { engram, engramCatalog } from './plugins/engram.mjs';
 import { gh, ghCatalog, ISSUE_FIELDS, PR_FIELDS } from './plugins/gh.mjs';
@@ -52,10 +56,71 @@ function deepFreeze(obj) {
   return Object.freeze(obj);
 }
 
-export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge } = {}) {
+function resolveCanonicalCwd(explicitCwd) {
+  const raw = explicitCwd ?? process.cwd();
+  let resolved;
+  try {
+    resolved = (realpathSync.native ?? realpathSync)(raw);
+  } catch {
+    resolved = resolve(raw);
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function pluginEnvFingerprint(namespace, env = process.env) {
+  let pairs;
+  if (namespace === 'gh') {
+    const keys = [
+      'GH_TOKEN',
+      'GITHUB_TOKEN',
+      'GH_ENTERPRISE_TOKEN',
+      'GITHUB_ENTERPRISE_TOKEN',
+      'GH_HOST',
+      'GH_CONFIG_DIR',
+      'HOME',
+      'USERPROFILE',
+      'APPDATA',
+      'XDG_CONFIG_HOME',
+    ];
+    pairs = keys.map((k) => [k, env?.[k] ?? null]);
+  } else if (namespace === 'engram') {
+    const engramEntries = Object.entries(env ?? {})
+      .filter(([k]) => k.toUpperCase().startsWith('ENGRAM_'))
+      .map(([k, v]) => [process.platform === 'win32' ? k.toUpperCase() : k, v ?? null])
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const baseKeys = ['HOME', 'USERPROFILE', 'XDG_DATA_HOME', 'LOCALAPPDATA'];
+    pairs = [...engramEntries, ...baseKeys.map((k) => [k, env?.[k] ?? null])];
+  } else {
+    pairs = ['HOME', 'USERPROFILE'].map((k) => [k, env?.[k] ?? null]);
+  }
+  return createHash('sha256').update(JSON.stringify(pairs)).digest('hex');
+}
+
+export function wrapPluginToolWithCache({ namespace, fullName, fn, callCache, cwd, env } = {}) {
+  return async (input, opts) => {
+    if (opts?.signal?.aborted) {
+      return fn(input, opts);
+    }
+    const cacheKey = callCache.key('builtin:plugin', fullName, {
+      args: input === undefined ? {} : input,
+      cwd: resolveCanonicalCwd(cwd),
+      env: pluginEnvFingerprint(namespace, env ?? process.env),
+    });
+    const cached = callCache.get(cacheKey, { defaultTtlMs: DEFAULT_PLUGIN_CACHE_TTL_MS });
+    if (cached.hit) return cached.value;
+    const result = opts == null ? await fn(input) : await fn(input, opts);
+    callCache.set(cacheKey, result);
+    return result;
+  };
+}
+
+export const CACHEABLE_TOOLS_SYM = Symbol.for('mcp-code-mode.cacheableTools');
+
+export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge, callCache, cwd } = {}) {
   const registry = Object.create(null);
   const flat = new Map();
   const catalog = [];
+  const wrappedCacheableTools = [];
 
   const seen = new Set();
   for (const name of plugins) {
@@ -71,10 +136,23 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
         : `available: ${Object.keys(BUILTIN_PLUGINS).join(', ')}`;
       throw new Error(`unknown plugin: ${key} (${hint})`);
     }
-    registry[plugin.namespace] = Object.assign(Object.create(null), plugin.api);
+    const readOnlyNames = new Set(
+      (plugin.catalog ?? [])
+        .filter((entry) => entry?.annotations?.readOnlyHint === true)
+        .map((entry) => entry.name),
+    );
+    const apiCopy = Object.create(null);
     for (const [fnName, fn] of Object.entries(plugin.api)) {
-      flat.set(`${plugin.namespace}.${fnName}`, fn);
+      const fullName = `${plugin.namespace}.${fnName}`;
+      const isWrapped = Boolean(callCache && readOnlyNames.has(fullName));
+      if (isWrapped) wrappedCacheableTools.push(fullName);
+      const wrapped = isWrapped
+        ? wrapPluginToolWithCache({ namespace: plugin.namespace, fullName, fn, callCache, cwd })
+        : fn;
+      apiCopy[fnName] = wrapped;
+      flat.set(fullName, wrapped);
     }
+    registry[plugin.namespace] = apiCopy;
     catalog.push(...plugin.catalog);
   }
 
@@ -170,6 +248,7 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
     );
   };
 
+  registry[CACHEABLE_TOOLS_SYM] = Object.freeze(wrappedCacheableTools);
   return deepFreeze(registry);
 }
 

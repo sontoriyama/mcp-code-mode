@@ -21,7 +21,7 @@ import {
 import { createMcpBridge, loadMcpConfig } from './mcp-client.mjs';
 import { parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
-import { createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
+import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import { VERSION } from './version.mjs';
 
 export const DEFAULT_LIBRARY_TIMEOUT_MS = 120000;
@@ -82,7 +82,7 @@ export async function runProgram(options = {}) {
   const callCacheHook = cache
     ? {
       key: (alias, tool, callArgs) => cache.key(alias, tool, callArgs),
-      get: (key) => cache.get(key),
+      get: (key, getOpts) => cache.get(key, getOpts),
       set: (key, value) => cache.set(key, value),
       isCacheable: (fullName) => cacheableTools.has(fullName),
     }
@@ -98,7 +98,11 @@ export async function runProgram(options = {}) {
     plugins,
     manifestPath: cfg.manifestPath || undefined,
     mcpBridge: mcpBridge || undefined,
+    callCache: callCacheHook || undefined,
   });
+  if (cache) {
+    for (const name of registry[CACHEABLE_TOOLS_SYM] ?? []) cacheableTools.add(name);
+  }
 
   const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
   const outConfig = resolveOutDirConfig(process.env, process.cwd(), cfg.spillDir ?? cfg.outDir);
@@ -188,7 +192,7 @@ export async function runProgram(options = {}) {
           ...cache.stats(),
           cacheableTools: cacheableTools.size,
           ...(cacheableTools.size === 0
-            ? { note: 'no cacheable tools (cache applies only to MCP tools declaring annotations.readOnlyHint: true)' }
+            ? { note: 'no cacheable tools (cache applies to built-in read-only plugins gh/engram and MCP tools declaring annotations.readOnlyHint: true)' }
             : {}),
         })
         : undefined,
