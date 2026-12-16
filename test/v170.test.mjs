@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve, win32 } from 'node:path';
+import { join, posix, resolve, win32 } from 'node:path';
 import test from 'node:test';
 import { buildResultShape, formatBoundedEnvelope, grepSpill, resolveOutDirConfig } from '../src/executor.mjs';
 import { findClosestMatch } from '../src/core.mjs';
@@ -424,11 +424,20 @@ test('v1.7: resolveOutDirConfig uses LOCALAPPDATA on win32 with tmpdir fallback 
       'win32',
     );
     assert.equal(overrideCfg.isManagedTemp, false);
-    assert.equal(overrideCfg.outDir, resolve('C:\\custom-spill'));
+    assert.equal(overrideCfg.outDir, win32.resolve('C:\\custom-spill'));
 
     const linuxCfg = resolveOutDirConfig({ LOCALAPPDATA: '/should/be/ignored' }, '/repo', null, 'linux');
     assert.equal(linuxCfg.isManagedTemp, true);
     assert.ok(!linuxCfg.rootDir.includes('/should/be/ignored'));
+
+    const linuxOverrideCfg = resolveOutDirConfig(
+      { CODEMODE_OUT_DIR: '/custom-spill' },
+      '/repo',
+      null,
+      'linux',
+    );
+    assert.equal(linuxOverrideCfg.isManagedTemp, false);
+    assert.equal(linuxOverrideCfg.outDir, posix.resolve('/custom-spill'));
   } finally {
     if (process.platform === 'win32') {
       rmSync(fakeLocalAppData, { recursive: true, force: true });

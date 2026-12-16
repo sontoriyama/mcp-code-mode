@@ -15,7 +15,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
+import { isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 
 const realpath = realpathSync.native ?? realpathSync;
 
@@ -73,8 +73,9 @@ export function resolveOutDirConfig(env = process.env, cwd = process.cwd(), expl
     || env?.CODEMODE_SPILL_DIR?.trim()
     || env?.CODEMODE_OUT_DIR?.trim();
   if (explicitRaw) {
+    const resolvePath = platform === 'win32' ? win32.resolve : posix.resolve;
     return {
-      outDir: resolve(cwd, explicitRaw),
+      outDir: resolvePath(cwd, explicitRaw),
       isManagedTemp: false,
       rootDir: null,
     };
