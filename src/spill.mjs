@@ -15,7 +15,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 
 const realpath = realpathSync.native ?? realpathSync;
 
@@ -66,7 +66,9 @@ function canonicalCwd(cwd = process.cwd()) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
-export function resolveOutDirConfig(env = process.env, cwd = process.cwd(), explicitDir = null) {
+const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
+
+export function resolveOutDirConfig(env = process.env, cwd = process.cwd(), explicitDir = null, platform = process.platform) {
   const explicitRaw = (typeof explicitDir === 'string' ? explicitDir.trim() : '')
     || env?.CODEMODE_SPILL_DIR?.trim()
     || env?.CODEMODE_OUT_DIR?.trim();
@@ -76,6 +78,35 @@ export function resolveOutDirConfig(env = process.env, cwd = process.cwd(), expl
       isManagedTemp: false,
       rootDir: null,
     };
+  }
+
+  const cwdHash = createHash('sha256')
+    .update(canonicalCwd(cwd))
+    .digest('hex')
+    .slice(0, 12);
+
+  if (platform === 'win32') {
+    const localAppData = env?.LOCALAPPDATA?.trim();
+    if (localAppData && WIN_DRIVE_ABS_RE.test(localAppData)) {
+      let baseLocal = null;
+      if (process.platform === 'win32') {
+        try {
+          baseLocal = realpath(localAppData);
+        } catch {
+          baseLocal = null;
+        }
+      } else {
+        baseLocal = win32.resolve(localAppData);
+      }
+      if (baseLocal) {
+        const rootDir = win32.join(baseLocal, 'mcp-code-mode', 'spills');
+        return {
+          outDir: win32.join(rootDir, cwdHash),
+          isManagedTemp: true,
+          rootDir,
+        };
+      }
+    }
   }
 
   let baseTmp;
@@ -88,11 +119,6 @@ export function resolveOutDirConfig(env = process.env, cwd = process.cwd(), expl
   const rootName = typeof process.getuid === 'function'
     ? `mcp-code-mode-${process.getuid()}`
     : 'mcp-code-mode';
-
-  const cwdHash = createHash('sha256')
-    .update(canonicalCwd(cwd))
-    .digest('hex')
-    .slice(0, 12);
 
   const rootDir = join(baseTmp, rootName);
   return {

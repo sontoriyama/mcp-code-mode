@@ -14,6 +14,7 @@ import { mergeSignals } from './core.mjs';
 import { cacheKey, createCallCache } from './cache.mjs';import { VERSION } from './version.mjs';
 import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-server.mjs';
 import { installSkill, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
+import { renderSlimSkill } from './skills-source.mjs';
 import { setupMcpEntries, SetupUsageError } from './setup.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
 import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
@@ -131,6 +132,7 @@ export function parseCliArgs(argv, env = process.env) {
   const hasEnvCatalogLimit = rawEnvCatalogLimit !== undefined && rawEnvCatalogLimit !== null && String(rawEnvCatalogLimit) !== '';
   const opts = {
     mode: null, // 'file' | 'body-file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp' | 'print-skill' | 'doctor' | 'install-skill' | 'version' | 'help'
+    slim: false,
     programPath: null,
     code: null,
     argsJson: undefined,
@@ -348,6 +350,8 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--print-skill=')) {
       opts.mode = 'print-skill';
       opts.skillTarget = arg.slice('--print-skill='.length);
+    } else if (arg === '--slim') {
+      opts.slim = true;
     } else if (arg === '--doctor') {
       opts.mode = 'doctor';
     } else if (arg === '--install-skill') {
@@ -462,6 +466,9 @@ export function parseCliArgs(argv, env = process.env) {
     throw new Error('--dir requires --setup or --install-skill');
   }
 
+  if (opts.slim && opts.mode !== 'print-skill') {
+    throw new Error('--slim requires --print-skill');
+  }
   if (opts.mode === 'print-skill') {
     if (positional.length > 0) {
       throw new Error(`--print-skill takes at most one target (${Object.keys(SKILL_FILES).join(', ')}, generic)`);
@@ -631,7 +638,7 @@ function usageText() {
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache]',
     '      Pass --catalog-limit 0 for zero-skill mode (~680 static schema tokens, 0 upstream spawns until first use).',
-    `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic]`,
+    `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--direct-node | --no-direct-node] [--dry-run] [--force]',
@@ -647,11 +654,12 @@ function usageText() {
     'plugins: opt-in since 0.5.0 via --plugins gh,engram or CODEMODE_PLUGINS=gh,engram (--no-default-plugins is a deprecated alias for --plugins=).',
     'sandbox: optional QuickJS-WASM isolation via --sandbox quickjs (or CODEMODE_SANDBOX=quickjs), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Requires optional peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
     'cache: --cache <dir> reuses read-only tool results across runs (built-in gh/engram plugins with 60s default TTL, and MCP tools declaring readOnlyHint: true); --cache-ttl <s> overrides TTL; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
+    'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
     'runtime: inside -e / - (stdin) / --body-file async bodies, helpers are globals: await tools.<ns>.<tool>(input), args, await mapBounded(items, n, fn), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON), signal (AbortSignal), spill.read(name?) (returns parsed envelope object), spill.grep({ pattern, path, limit?, offsetsOnly? }), await listTools(), await callTool(name, input).',
     '         in <program.mjs> ESM modules, helpers arrive as arguments: export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal }) { ... }.',
     '         under --sandbox quickjs, execTool, execJson, and global signal are omitted (use mapBounded\'s callback signal).',
     '         for multiline -e scripts (especially via Windows .cmd shims), prefer stdin (-), --body-file <file>, or direct node invocation (and --direct-node in --setup).',
-    'agent guide: run "mcp-code-mode --print-skill" for the compact LLM contract (or --install-skill <target>).',
+    'agent guide: run "mcp-code-mode --print-skill" (or "--print-skill --slim" for <400 tok) for the LLM contract.',
   ].join('\n');
 }
 
@@ -739,7 +747,7 @@ async function main() {
   }
 
   if (opts.mode === 'print-skill') {
-    process.stdout.write(renderSkill(opts.skillTarget));
+    process.stdout.write(opts.slim ? renderSlimSkill(opts.skillTarget) : renderSkill(opts.skillTarget));
     return;
   }
 

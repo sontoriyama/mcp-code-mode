@@ -290,3 +290,27 @@ export function buildSkillContent(target = 'default') {
     '',
   ].join('\n');
 }
+
+export function renderSlimSkill(_target = 'default') {
+  return [
+    '# mcp-code-mode (slim)',
+    '',
+    'Use `mcp-code-mode` to batch/filter verbose CLIs (`gh`, `git`, `kubectl`), fan out MCP calls in 1 turn, or collapse MCP catalogs (`--serve-mcp --catalog-limit 0`).',
+    '',
+    '## Run',
+    '- Inline: `mcp-code-mode --plugins gh,engram -e \'return await mapBounded(args.ids, 4, (id, _i, signal) => tools.gh.prStatus({ repo: args.repo, number: id }, { signal }));\' \'{"repo":"o/r","ids":[1,2]}\'`',
+    '- Multiline / file: pipe via stdin (`-`) or `--body-file <file.mjs>` (avoids Windows `.cmd` newline issues).',
+    '- Cache reads: add `--cache <dir>` (60s default TTL for `gh`/`engram`; `--cache-ttl <s>` overrides).',
+    '',
+    '## Helpers (inside program)',
+    '- `await tools.<ns>.<fn>(input, { signal })` / `await callTool(name, input, { signal })`',
+    '- `await mapBounded(items, concurrency, (item, i, signal) => ...)`',
+    '- `await execTool(toolName, cmd, args, { signal })` / `await execJson(...)`',
+    '- `spill.read(name?)` / `spill.read({ name, offset, limit })` / `spill.grep({ pattern, path?, limit?, contextChars?, offsetsOnly? })` (synchronous)',
+    '',
+    '## Spill contract',
+    '- Oversized output returns `truncated: true`, `resultShape`, `resultHead` (`resultHeadIsPartial`), and `spill.path` (`0600`). Recover with `spill.grep`/`spill.read` in the same turn without re-running upstream.',
+    '- Parallelize reads only; keep writes and external side effects in explicit visible tool calls.',
+    '',
+  ].join('\n');
+}

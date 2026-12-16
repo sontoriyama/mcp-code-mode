@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, win32 } from 'node:path';
 import test from 'node:test';
-import { buildResultShape, formatBoundedEnvelope, grepSpill } from '../src/executor.mjs';
+import { buildResultShape, formatBoundedEnvelope, grepSpill, resolveOutDirConfig } from '../src/executor.mjs';
 import { findClosestMatch } from '../src/core.mjs';
 import { runProgram } from '../src/lib.mjs';
 import { createManifestTools } from '../src/manifest.mjs';
@@ -355,4 +355,83 @@ test('v1.7: buildResultShape and formatBoundedEnvelope emit deterministic shape 
   const parsedMid = JSON.parse(midBudget.text);
   assert.equal(parsedMid.resultHead, undefined);
   assert.deepEqual(parsedMid.resultShape, { type: 'array', length: 30, itemKeys: ['id', 'body'], truncatedItemKeys: false });
+});
+
+test('v1.7: --print-skill --slim outputs concise skill and rejects --slim without --print-skill', async () => {
+  const fullRes = await runCli(['--print-skill']);
+  assert.equal(fullRes.code, 0, fullRes.stderr);
+
+  const slimRes = await runCli(['--print-skill', '--slim']);
+  assert.equal(slimRes.code, 0, slimRes.stderr);
+  assert.ok(slimRes.stdout.length < 1800, `expected slim skill < 1800 chars, got ${slimRes.stdout.length}`);
+  assert.ok(slimRes.stdout.length < fullRes.stdout.length * 0.35);
+  assert.match(slimRes.stdout, /mapBounded/);
+  assert.match(slimRes.stdout, /spill\.grep/);
+  assert.match(slimRes.stdout, /resultShape/);
+
+  const genericSlim = await runCli(['--print-skill', 'generic', '--slim']);
+  assert.equal(genericSlim.code, 0, genericSlim.stderr);
+  assert.equal(genericSlim.stdout, slimRes.stdout);
+
+  const badSlim = await runCli(['--slim', '-e', 'return 1;']);
+  assert.equal(badSlim.code, 2);
+  assert.match(badSlim.stderr, /--slim requires --print-skill/);
+
+  const doctorSlim = await runCli(['--doctor', '--slim']);
+  assert.equal(doctorSlim.code, 2);
+  assert.match(doctorSlim.stderr, /--slim requires --print-skill/);
+
+  const invalidTargetSlim = await runCli(['--print-skill', 'invalid-target', '--slim']);
+  assert.equal(invalidTargetSlim.code, 2);
+  assert.match(invalidTargetSlim.stderr, /unknown --print-skill target/);
+});
+
+test('v1.7: resolveOutDirConfig uses LOCALAPPDATA on win32 with tmpdir fallback and respects overrides', () => {
+  const fakeLocalAppData = process.platform === 'win32'
+    ? mkdtempSync(join(tmpdir(), 'codemode-localappdata-'))
+    : 'C:\\Users\\demo\\AppData\\Local';
+  try {
+    const winCfg = resolveOutDirConfig({ LOCALAPPDATA: fakeLocalAppData }, 'C:\\repo', null, 'win32');
+    assert.equal(winCfg.isManagedTemp, true);
+    assert.ok(winCfg.rootDir.endsWith(win32.join('mcp-code-mode', 'spills')));
+    assert.ok(winCfg.outDir.startsWith(winCfg.rootDir));
+
+    const uncCfg = resolveOutDirConfig({ LOCALAPPDATA: '\\\\server\\share' }, 'C:\\repo', null, 'win32');
+    assert.equal(uncCfg.isManagedTemp, true);
+    assert.ok(!uncCfg.rootDir.includes('server'));
+
+    const driveRelCfg = resolveOutDirConfig({ LOCALAPPDATA: '\\foo\\bar' }, 'C:\\repo', null, 'win32');
+    assert.equal(driveRelCfg.isManagedTemp, true);
+    assert.ok(!driveRelCfg.rootDir.includes('foo'));
+
+    if (process.platform === 'win32') {
+      const missingCfg = resolveOutDirConfig({ LOCALAPPDATA: join(fakeLocalAppData, 'missing-dir') }, 'C:\\repo', null, 'win32');
+      assert.equal(missingCfg.isManagedTemp, true);
+      assert.ok(!missingCfg.rootDir.includes('missing-dir'));
+    }
+
+    const relCfg = resolveOutDirConfig({ LOCALAPPDATA: 'relative\\path' }, 'C:\\repo', null, 'win32');
+    assert.equal(relCfg.isManagedTemp, true);
+    assert.ok(!relCfg.rootDir.includes('relative'));
+
+    const emptyCfg = resolveOutDirConfig({}, 'C:\\repo', null, 'win32');
+    assert.equal(emptyCfg.isManagedTemp, true);
+
+    const overrideCfg = resolveOutDirConfig(
+      { LOCALAPPDATA: fakeLocalAppData, CODEMODE_OUT_DIR: 'C:\\custom-spill' },
+      'C:\\repo',
+      null,
+      'win32',
+    );
+    assert.equal(overrideCfg.isManagedTemp, false);
+    assert.equal(overrideCfg.outDir, resolve('C:\\custom-spill'));
+
+    const linuxCfg = resolveOutDirConfig({ LOCALAPPDATA: '/should/be/ignored' }, '/repo', null, 'linux');
+    assert.equal(linuxCfg.isManagedTemp, true);
+    assert.ok(!linuxCfg.rootDir.includes('/should/be/ignored'));
+  } finally {
+    if (process.platform === 'win32') {
+      rmSync(fakeLocalAppData, { recursive: true, force: true });
+    }
+  }
 });

@@ -786,7 +786,7 @@ test('no-spill by default keeps CWD clean and does not create temp spill dir', a
 test('CODEMODE_OUT_DIR orthogonality and empty CODEMODE_OUT_DIR fallback', async () => {
   const workDir = mkdtempSync(join(tmpdir(), 'maxicodemode-ortho-'));
   const explicitOut = join(workDir, 'explicit-out');
-  const fallbackOut = resolveOutDirConfig({}, workDir).outDir;
+  const fallbackOut = resolveOutDirConfig({ LOCALAPPDATA: process.env.LOCALAPPDATA }, workDir).outDir;
   rmSync(fallbackOut, { recursive: true, force: true });
   try {
     // Explicit CODEMODE_OUT_DIR does not force spill on small output.
