@@ -73,9 +73,9 @@ test('v1.5.1: signal is injected as AbortSignal in -e, stdin (-), --body-file, a
 test('v1.5.1: --help documents execTool raw stdout, execJson, signal, and -e vs .mjs contract', async () => {
   const res = await runCli(['--help']);
   assert.equal(res.code, EXIT_CODES.OK);
-  assert.match(res.stdout, /execTool\(toolName, cmd, args: string\[\], opts\?\)/);
+  assert.match(res.stdout, /await execTool\(toolName, cmd, args: string\[\], opts\?\)/);
   assert.match(res.stdout, /raw stdout string, NOT \{ stdout \}/);
-  assert.match(res.stdout, /execJson\(toolName, cmd, args: string\[\], opts\?\)/);
+  assert.match(res.stdout, /await execJson\(toolName, cmd, args: string\[\], opts\?\)/);
   assert.match(res.stdout, /signal \(AbortSignal\)/);
   assert.match(res.stdout, /<program\.mjs> ESM modules, helpers arrive as arguments/);
   assert.match(res.stdout, /under --sandbox quickjs, execTool, execJson, and global signal are omitted/);
@@ -88,6 +88,9 @@ test('v1.5.1: --list-tools includes transversal helpers and respects --sandbox q
   const emptyJson = JSON.parse(emptyRes.stdout);
   assert.deepEqual(emptyJson.tools, []);
   assert.deepEqual(emptyJson.helpers.map((h) => h.name), ['execTool', 'execJson', 'callTool']);
+  assert.match(emptyJson.helpers[0].signature, /^await execTool\(/);
+  assert.match(emptyJson.helpers[1].signature, /^await execJson\(/);
+  assert.match(emptyJson.helpers[2].signature, /^await callTool\(/);
   assert.match(emptyJson.helpers[0].description, /raw stdout string \(NOT \{ stdout \}\)/);
   assert.match(emptyJson.hint, /no tool sources configured/);
 
@@ -102,6 +105,7 @@ test('v1.5.1: --list-tools includes transversal helpers and respects --sandbox q
   assert.equal(qjsRes.code, EXIT_CODES.OK);
   const qjsJson = JSON.parse(qjsRes.stdout);
   assert.deepEqual(qjsJson.helpers.map((h) => h.name), ['callTool']);
+  assert.match(qjsJson.helpers[0].signature, /^await callTool\(/);
 });
 
 test('v1.5.1: SANDBOX_IMPORT_ERROR includes actionable --body-file / -e / stdin workaround', async () => {

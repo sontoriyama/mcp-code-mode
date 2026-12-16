@@ -35,7 +35,7 @@ Same job, different runtime. The differences that bite when you port a script:
 | `--list-tools [filter]` | `searchTools(q)`, `describeTool(name)`, `describeNamespace(ns)`, `ALL_TOOLS` |
 | `--manifest tools.json` | no equivalent — see *Where the runner still wins* |
 | `CODEMODE_MAX_OUTPUT_CHARS` (32000) | `// @options: {"max_output_tokens": N}` (default 10000) |
-| `spill.read(nameOrPath?: string)` on `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` (or `CODEMODE_OUT_DIR`) — returns parsed JSON envelope (vs. MCP `read_spill({ name?, path?, offset?, maxChars? })` returning a text slice) | the tool result names a temp file; `tools.read({ path })` it |
+| `spill.read(nameOrPath?: string)` / `spill.grep({ pattern, ... })` on `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` (or `CODEMODE_OUT_DIR`) — returns parsed JSON envelope or regex excerpts with offsets without re-running tools (vs. MCP `read_spill({ name?, path?, offset?, maxChars?, query? })`) | the tool result names a temp file; `tools.read({ path })` it |
 | `jsonArgs` argument | `args` is not a thing; inline the data in the script or `load(key)` it |
 | (none) | `store(key, value)` / `load(key)` between calls |
 | (none) | `models.classify()` / `models.generateImages()` |
@@ -114,9 +114,9 @@ Be specific, keep it short. Inside PiG, reach for `mcp-code-mode` (or `npx @sont
 3. **You want declarative CLI manifests.** `--manifest` gives typed argument validation and
    `execFile` without a shell, which is what keeps flag injection and context blowups out. PiG's
    `codemode` has no manifest layer.
-4. **You want the spill at a stable repo-local path.** By default `mcp-code-mode` spills to
+4. **You want lossless cross-call `spill.read()` / `spill.grep()` on verbose CLI outputs and a stable repo-local path.** By default `mcp-code-mode` spills to
    `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/`, but setting `CODEMODE_OUT_DIR=.agent/out` gives you
-   a predictable, `.gitignore`-able directory you own instead of PiG's generated temp files.
+   a predictable, `.gitignore`-able directory you own instead of PiG's generated temp files, and `spill.grep()` lets you regex-search oversized CLI outputs (`git`, `gh`, `docker`, `kubectl`) without re-running them.
 5. **A stable tool catalog as an artifact.** `--list-tools` prints compacted JSON you can commit,
    diff, or use in CI. `codemode`'s discovery lives inside the session.
 

@@ -34,15 +34,15 @@ export function parseCatalogTimeoutMs(raw = process.env.CODEMODE_CATALOG_TIMEOUT
 const SERVER_NAME = 'mcp-code-mode';
 const SERVER_INSTRUCTIONS = [
   'Code-mode runner: call run_code with { code, args? } to execute JavaScript in a local Node process',
-  '(not a sandbox). Inside the program use tools.<ns>.<tool>(input, opts), args, mapBounded(items, n, fn),',
-  'execTool, execJson, await listTools(filter) and await callTool(name, args). Return a value and log with console.log;',
+  '(not a sandbox). Inside the program use await tools.<ns>.<tool>(input, opts), args, await mapBounded(items, n, fn),',
+  'await execTool, await execJson, await listTools(filter) and await callTool(name, args). Return a value and log with console.log;',
   'the envelope carries result, logs and, when too large, spill.path. Use read_spill only to page spilled text.',
 ].join(' ');
 
 const SERVER_INSTRUCTIONS_SANDBOX = [
   'Code-mode runner (QuickJS-WASM sandbox): call run_code with { code, args? } to execute JavaScript inside an isolated',
-  'QuickJS-WASM sandbox (no fs/child_process/network). Inside the program use tools.<ns>.<tool>(input, opts), args,',
-  'mapBounded(items, n, fn), spill, await listTools(filter) and await callTool(name, args). Return a value and log with',
+  'QuickJS-WASM sandbox (no fs/child_process/network). Inside the program use await tools.<ns>.<tool>(input, opts), args,',
+  'await mapBounded(items, n, fn), spill, await listTools(filter) and await callTool(name, args). Return a value and log with',
   'console.log; the envelope carries result, logs and, when too large, spill.path. Use read_spill only to page spilled text.',
 ].join(' ');
 
@@ -314,13 +314,13 @@ export function createDispatcher({
       ? [
         'Run a JavaScript program inside an isolated QuickJS-WASM sandbox (no fs/child_process/network) and get one bounded envelope back.',
         'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
-        'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), spill.read()/grep()/list(), await listTools(filter), await callTool(name, args, opts).',
+        'Inside: await tools.<ns>.<tool>(input, opts), args, await mapBounded(items, limit, fn), spill.read()/grep()/list(), await listTools(filter), await callTool(name, args, opts).',
         'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n')
       : [
         'Run a JavaScript program in a local Node process (NOT a sandbox) and get one bounded envelope back.',
         'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
-        'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), execTool, execJson, spill.read()/grep(), await listTools(filter), await callTool(name, args, opts).',
+        'Inside: await tools.<ns>.<tool>(input, opts), args, await mapBounded(items, limit, fn), await execTool, await execJson, spill.read()/grep(), await listTools(filter), await callTool(name, args, opts).',
         'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n');
 
