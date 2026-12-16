@@ -194,3 +194,186 @@ test('v1.6.0: startHttpServer emits no-auth warning when --allow-remote binds be
     await handle.close();
   }
 });
+
+test('P2: --sandbox quickjs supports single-file .mjs without imports and rejects import/named-export', async () => {
+  const { validateProgram, executeProgram } = await import('../src/executor.mjs');
+  const { loadQuickJSModule } = await import('../src/sandbox/index.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-p2-qjs-mjs-'));
+  try {
+    const validFile = join(dir, 'valid.mjs');
+    writeFileSync(validFile, 'export default async function run({ args }) { return { doubled: (args.n || 0) * 2 }; }\n', 'utf8');
+    const val = validateProgram({ mode: 'file', programPath: validFile, sandbox: 'quickjs' });
+    assert.equal(val.ok, true);
+    assert.equal(val.syntax, 'module');
+
+    let hasQuickJS = false;
+    try {
+      await loadQuickJSModule();
+      hasQuickJS = true;
+    } catch {
+      hasQuickJS = false;
+    }
+    if (hasQuickJS) {
+      const execRes = await executeProgram({
+        mode: 'file',
+        programPath: validFile,
+        args: { n: 21 },
+        version: '1.6.0',
+        sandbox: 'quickjs',
+      });
+      assert.equal(execRes.ok, true);
+      assert.deepEqual(execRes.envelope.result, { doubled: 42 });
+    }
+
+    const forbiddenCases = [
+      "import fs from 'node:fs';\nexport default async function run() { return 1; }\n",
+      "export default async function run() { return await import('node:fs'); }\n",
+      "export default async function run() { return import.meta.url; }\n",
+      "export { foo } from './other.mjs';\nexport default async function run() { return 1; }\n",
+      "export const helper = 1;\nexport default async function run() { return helper; }\n",
+      "/* c */ import fs from 'node:fs';\nexport default async function run() { return 1; }\n",
+      "export{foo};\nexport default async function run() { return 1; }\n",
+      "export{\nfoo\n}from'./x.mjs';\nexport default async function run() { return 1; }\n",
+      "if (true) { export default async function run() { return 1; } }\n",
+    ];
+    for (let i = 0; i < forbiddenCases.length; i += 1) {
+      const badFile = join(dir, `bad-${i}.mjs`);
+      writeFileSync(badFile, forbiddenCases[i], 'utf8');
+      const badVal = validateProgram({ mode: 'file', programPath: badFile, sandbox: 'quickjs' });
+      assert.equal(badVal.ok, false, `case ${i} must fail`);
+      assert.equal(badVal.error.code, 'SANDBOX_IMPORT_ERROR', `case ${i} must return SANDBOX_IMPORT_ERROR`);
+    }
+
+    const topReturnFile = join(dir, 'top-return.mjs');
+    writeFileSync(topReturnFile, 'return 1;\nexport default async function run() { return 2; }\n', 'utf8');
+    const topReturnVal = validateProgram({ mode: 'file', programPath: topReturnFile, sandbox: 'quickjs' });
+    assert.equal(topReturnVal.ok, false);
+    assert.equal(topReturnVal.error.kind, 'syntax');
+
+    const regressionCases = [
+      {
+        name: 'strings-and-templates',
+        code: "export default async function run({ args }) { const a = 'import('; const b = `import.meta\\nexport default 1`; return { n: args.n, ok: a.length > 0 && b.length > 0 }; }\n",
+        expected: { n: 21, ok: true },
+      },
+      {
+        name: 'comments-with-import-export',
+        code: "// import fs from 'node:fs'\n/*\nimport x from 'y'\nexport default 1\n*/\nexport default async function run({ args }) { return { n: args.n }; }\n",
+        expected: { n: 21 },
+      },
+      {
+        name: 'top-level-args-no-shadow',
+        code: 'const args = { limit: 10 };\nexport default async function run({ args: input }) { return { limit: args.limit, n: input.n }; }\n',
+        expected: { limit: 10, n: 21 },
+      },
+      {
+        name: 'no-space-after-default',
+        code: 'export default({ args }) => ({ n: args.n });\n',
+        expected: { n: 21 },
+      },
+      {
+        name: 'leading-block-comment',
+        code: '/* entry */ export default async function run({ args }) { return { n: args.n }; }\n',
+        expected: { n: 21 },
+      },
+      {
+        name: 'shebang',
+        code: '#!/usr/bin/env node\nexport default async function run({ args }) { return { n: args.n }; }\n',
+        expected: { n: 21 },
+      },
+      {
+        name: 'asi-and-named-binding',
+        code: "export default async function run({ args }) { return { tag: run.name + ':' + args.n }; }\n[1, 2].map((x) => x);\n",
+        expected: { tag: 'run:21' },
+      },
+      {
+        name: 'anonymous-function-asi',
+        code: 'export default async function({ args }) { return { n: args.n }; }\n[1].map((x) => x);\n',
+        expected: { n: 21 },
+      },
+    ];
+    for (const rc of regressionCases) {
+      const f = join(dir, `${rc.name}.mjs`);
+      writeFileSync(f, rc.code, 'utf8');
+      const v = validateProgram({ mode: 'file', programPath: f, sandbox: 'quickjs' });
+      assert.equal(v.ok, true, `${rc.name} must validate`);
+      if (hasQuickJS) {
+        const res = await executeProgram({
+          mode: 'file',
+          programPath: f,
+          args: { n: 21 },
+          version: '1.6.0',
+          sandbox: 'quickjs',
+        });
+        assert.equal(res.ok, true, `${rc.name} must execute`);
+        assert.deepEqual(res.envelope.result, rc.expected);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2: stats.context.compressionRatio reports orthogonal savings on 1-to-1 filtered calls while keeping turnsSaved: 0', async () => {
+  const { executeProgram } = await import('../src/executor.mjs');
+  let upstreamChars = 0;
+  let calls = 0;
+  const registry = {
+    mock: {
+      big: async () => {
+        calls += 1;
+        const payload = { items: Array.from({ length: 200 }, (_, i) => ({ id: i, text: 'x'.repeat(180) })) };
+        upstreamChars += JSON.stringify(payload).length;
+        return payload;
+      },
+      tiny: async () => {
+        calls += 1;
+        const payload = { ok: true };
+        upstreamChars += JSON.stringify(payload).length;
+        return payload;
+      },
+    },
+  };
+
+  const filtered = await executeProgram({
+    mode: 'code',
+    source: 'const d = await tools.mock.big(); return { count: d.items.length };',
+    registry,
+    getToolCallCount: () => calls,
+    getUpstreamChars: () => upstreamChars,
+    version: '1.6.0',
+    maxChars: 32000,
+  });
+  assert.equal(filtered.ok, true);
+  assert.equal(filtered.envelope.stats.turnsSaved, 0);
+  const ctx = filtered.envelope.stats.context;
+  assert.equal(ctx.compressionRatio, Number((ctx.avoidedChars / ctx.upstreamChars).toFixed(3)));
+  assert.ok(ctx.compressionRatio > 0.9);
+
+  upstreamChars = 0;
+  calls = 0;
+  const tiny = await executeProgram({
+    mode: 'code',
+    source: 'return await tools.mock.tiny();',
+    registry,
+    getToolCallCount: () => calls,
+    getUpstreamChars: () => upstreamChars,
+    version: '1.6.0',
+    maxChars: 32000,
+  });
+  assert.equal(tiny.ok, true);
+  assert.equal(tiny.envelope.stats.turnsSaved, 0);
+  assert.equal(tiny.envelope.stats.context.avoidedChars, 0);
+  assert.equal(tiny.envelope.stats.context.compressionRatio, 0);
+});
+
+test('P2: --help mentions multiline -e Windows .cmd workaround (stdin, --body-file, --direct-node)', async () => {
+  const stdout = await new Promise((resolve, reject) => {
+    execFile(process.execPath, [RUNNER, '--help'], (err, out) => (err ? reject(err) : resolve(out)));
+  });
+  assert.match(stdout, /multiline -e scripts/i);
+  assert.match(stdout, /Windows \.cmd/i);
+  assert.match(stdout, /stdin \(-\)/);
+  assert.match(stdout, /--body-file/);
+  assert.match(stdout, /--direct-node/);
+});

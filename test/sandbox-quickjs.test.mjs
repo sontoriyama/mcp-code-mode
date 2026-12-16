@@ -150,16 +150,23 @@ test('fail-closed: --sandbox quickjs with missing runtime NEVER falls back to ho
   }
 });
 
-test('sandbox rejects mode === "file" (multi-file host ESM) and runProgram rejects CLI plugins without opt-in', async () => {
-  const outcome = await executeProgram({
-    mode: 'file',
-    programPath: 'fake-program.mjs',
-    version: '1.1.0',
-    sandbox: 'quickjs',
-  });
-  assert.equal(outcome.ok, false);
-  assert.equal(outcome.envelope.error.kind, 'sandbox');
-  assert.equal(outcome.envelope.error.code, 'SANDBOX_IMPORT_ERROR');
+test('sandbox rejects mode === "file" with ESM imports and runProgram rejects CLI plugins without opt-in', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-qjs-import-'));
+  const file = join(dir, 'with-import.mjs');
+  writeFileSync(file, "import fs from 'node:fs';\nexport default async function run() { return 1; }\n", 'utf8');
+  try {
+    const outcome = await executeProgram({
+      mode: 'file',
+      programPath: file,
+      version: '1.1.0',
+      sandbox: 'quickjs',
+    });
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.envelope.error.kind, 'sandbox');
+    assert.equal(outcome.envelope.error.code, 'SANDBOX_IMPORT_ERROR');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 
   await assert.rejects(
     () => runProgram({
@@ -570,7 +577,7 @@ test('MCP tools/list run_code description reflects sandbox mode', async () => {
   }
 });
 
-test('QuickJS: validateProgram rejects ESM import/export and file mode, revives SyntaxError', async (t) => {
+test('QuickJS: validateProgram rejects ESM import/export and file mode with imports, revives SyntaxError', async (t) => {
   const { validateProgram } = await import('../src/executor.mjs');
   const esmRes = validateProgram({
     mode: 'code',
@@ -581,14 +588,21 @@ test('QuickJS: validateProgram rejects ESM import/export and file mode, revives 
   assert.equal(esmRes.valid, false);
   assert.equal(esmRes.error?.kind, 'sandbox');
 
-  const fileRes = validateProgram({
-    mode: 'file',
-    programPath: 'dummy.mjs',
-    sandbox: 'quickjs',
-  });
-  assert.equal(fileRes.ok, false);
-  assert.equal(fileRes.valid, false);
-  assert.equal(fileRes.error?.kind, 'sandbox');
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-qjs-val-'));
+  const file = join(dir, 'with-import.mjs');
+  writeFileSync(file, "import fs from 'node:fs';\nexport default async function run() { return 1; }\n", 'utf8');
+  try {
+    const fileRes = validateProgram({
+      mode: 'file',
+      programPath: file,
+      sandbox: 'quickjs',
+    });
+    assert.equal(fileRes.ok, false);
+    assert.equal(fileRes.valid, false);
+    assert.equal(fileRes.error?.kind, 'sandbox');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 
   const bodyRes = validateProgram({
     mode: 'code',

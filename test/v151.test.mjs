@@ -105,18 +105,25 @@ test('v1.5.1: --list-tools includes transversal helpers and respects --sandbox q
 });
 
 test('v1.5.1: SANDBOX_IMPORT_ERROR includes actionable --body-file / -e / stdin workaround', async () => {
-  const fileOutcome = await executeProgram({
-    mode: 'file',
-    programPath: 'fake-program.mjs',
-    version: '1.5.1',
-    sandbox: 'quickjs',
-  });
-  assert.equal(fileOutcome.ok, false);
-  assert.equal(fileOutcome.envelope.error.code, 'SANDBOX_IMPORT_ERROR');
-  assert.match(fileOutcome.envelope.error.message, /--body-file/);
-  assert.match(fileOutcome.envelope.error.message, /-e/);
-  assert.match(fileOutcome.envelope.error.message, /stdin \(-\)/);
-  assert.match(fileOutcome.envelope.error.message, /MCP run_code/);
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-v151-import-'));
+  const file = join(dir, 'with-import.mjs');
+  writeFileSync(file, "import fs from 'node:fs';\nexport default async function run() { return 1; }\n", 'utf8');
+  try {
+    const fileOutcome = await executeProgram({
+      mode: 'file',
+      programPath: file,
+      version: '1.5.1',
+      sandbox: 'quickjs',
+    });
+    assert.equal(fileOutcome.ok, false);
+    assert.equal(fileOutcome.envelope.error.code, 'SANDBOX_IMPORT_ERROR');
+    assert.match(fileOutcome.envelope.error.message, /--body-file/);
+    assert.match(fileOutcome.envelope.error.message, /-e/);
+    assert.match(fileOutcome.envelope.error.message, /stdin \(-\)/);
+    assert.match(fileOutcome.envelope.error.message, /MCP run_code/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 
   const esmOutcome = validateProgram({
     mode: 'code',

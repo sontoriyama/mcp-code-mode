@@ -30,8 +30,309 @@ import {
 } from './sandbox/index.mjs';
 import { BUILTIN_PLUGIN_NAMES, execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
 
-const SANDBOX_FILE_IMPORT_ERROR_MSG = '--sandbox quickjs does not support <program.mjs> files (multi-file ESM imports); workaround: pass an async body without import/export via --body-file <file>, -e "<js>", stdin (-), or MCP run_code';
+const SANDBOX_FILE_IMPORT_ERROR_MSG = '--sandbox quickjs only supports single-file <program.mjs> modules without import/re-export syntax (use export default async function run(...)); workaround: remove imports or pass an async body via --body-file <file>, -e "<js>", stdin (-), or MCP run_code';
 const SANDBOX_ESM_SYNTAX_ERROR_MSG = '--sandbox quickjs does not support ESM import/export syntax; workaround: remove import/export and pass an async body via --body-file <file>, -e "<js>", stdin (-), or MCP run_code';
+const REGEX_PRE_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do',
+]);
+
+function canStartRegex(prevToken) {
+  return prevToken === '' || '([{,;:!?=+-*%&|^~<>'.includes(prevToken) || REGEX_PRE_KEYWORDS.has(prevToken);
+}
+
+function maskJsSourceForModuleScan(src) {
+  const n = src.length;
+  const out = new Array(n);
+  const depths = new Uint16Array(n);
+  let depth = 0;
+  let i = 0;
+  let prevToken = '';
+  const tplBraceStack = [];
+
+  const pushCh = (idx, ch, d) => {
+    out[idx] = ch;
+    depths[idx] = d;
+  };
+  const spaceCh = (idx, ch, d) => {
+    out[idx] = (ch === '\n' || ch === '\r') ? ch : ' ';
+    depths[idx] = d;
+  };
+
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : '';
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      while (i < n && src[i] !== '\n' && src[i] !== '\r') {
+        spaceCh(i, src[i], depth);
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment
+    if (ch === '/' && next === '*') {
+      spaceCh(i, ch, depth);
+      spaceCh(i + 1, next, depth);
+      i += 2;
+      while (i < n) {
+        if (src[i] === '*' && src[i + 1] === '/') {
+          spaceCh(i, '*', depth);
+          spaceCh(i + 1, '/', depth);
+          i += 2;
+          break;
+        }
+        spaceCh(i, src[i], depth);
+        i += 1;
+      }
+      continue;
+    }
+
+    // Single or double quoted string
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      pushCh(i, ch, depth);
+      i += 1;
+      while (i < n) {
+        const c = src[i];
+        if (c === '\\') {
+          spaceCh(i, c, depth);
+          if (i + 1 < n) {
+            spaceCh(i + 1, src[i + 1], depth);
+            i += 2;
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+        if (c === quote) {
+          pushCh(i, c, depth);
+          i += 1;
+          break;
+        }
+        spaceCh(i, c, depth);
+        i += 1;
+      }
+      prevToken = 'lit';
+      continue;
+    }
+
+    // Template literal (including nested ${...})
+    if (ch === '`') {
+      pushCh(i, '`', depth);
+      i += 1;
+      while (i < n) {
+        const c = src[i];
+        if (c === '\\') {
+          spaceCh(i, c, depth);
+          if (i + 1 < n) {
+            spaceCh(i + 1, src[i + 1], depth);
+            i += 2;
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+        if (c === '$' && src[i + 1] === '{') {
+          pushCh(i, '$', depth);
+          pushCh(i + 1, '{', depth);
+          tplBraceStack.push(depth);
+          depth += 1;
+          i += 2;
+          prevToken = '{';
+          break;
+        }
+        if (c === '`') {
+          pushCh(i, '`', depth);
+          i += 1;
+          prevToken = 'lit';
+          break;
+        }
+        spaceCh(i, c, depth);
+        i += 1;
+      }
+      continue;
+    }
+
+    // Regex literal
+    if (ch === '/' && canStartRegex(prevToken)) {
+      pushCh(i, '/', depth);
+      i += 1;
+      let inClass = false;
+      while (i < n) {
+        const c = src[i];
+        if (c === '\\') {
+          spaceCh(i, c, depth);
+          if (i + 1 < n) {
+            spaceCh(i + 1, src[i + 1], depth);
+            i += 2;
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+        if (c === '[') inClass = true;
+        else if (c === ']' && inClass) inClass = false;
+        else if (c === '/' && !inClass) {
+          pushCh(i, '/', depth);
+          i += 1;
+          while (i < n && /[a-z]/i.test(src[i])) {
+            pushCh(i, src[i], depth);
+            i += 1;
+          }
+          break;
+        } else if (c === '\n' || c === '\r') {
+          break;
+        }
+        spaceCh(i, c, depth);
+        i += 1;
+      }
+      prevToken = 'lit';
+      continue;
+    }
+
+    if (ch === '{') {
+      pushCh(i, ch, depth);
+      depth += 1;
+      i += 1;
+      prevToken = '{';
+      continue;
+    }
+
+    if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      pushCh(i, ch, depth);
+      i += 1;
+      if (tplBraceStack.length > 0 && tplBraceStack[tplBraceStack.length - 1] === depth) {
+        tplBraceStack.pop();
+        // Resume template literal body
+        while (i < n) {
+          const c = src[i];
+          if (c === '\\') {
+            spaceCh(i, c, depth);
+            if (i + 1 < n) {
+              spaceCh(i + 1, src[i + 1], depth);
+              i += 2;
+            } else {
+              i += 1;
+            }
+            continue;
+          }
+          if (c === '$' && src[i + 1] === '{') {
+            pushCh(i, '$', depth);
+            pushCh(i + 1, '{', depth);
+            tplBraceStack.push(depth);
+            depth += 1;
+            i += 2;
+            prevToken = '{';
+            break;
+          }
+          if (c === '`') {
+            pushCh(i, '`', depth);
+            i += 1;
+            prevToken = 'lit';
+            break;
+          }
+          spaceCh(i, c, depth);
+          i += 1;
+        }
+      } else {
+        prevToken = '}';
+      }
+      continue;
+    }
+
+    pushCh(i, ch, depth);
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < n && /[\w$]/.test(src[end])) {
+        pushCh(end, src[end], depth);
+        end += 1;
+      }
+      prevToken = src.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (!/\s/.test(ch)) {
+      prevToken = ch;
+    }
+    i += 1;
+  }
+
+  return { masked: out.join(''), depths };
+}
+
+function prepareQuickJSSingleFileModule(fileSource) {
+  let cleaned = String(fileSource ?? '').replace(/^\uFEFF/, '');
+  if (cleaned.startsWith('#!')) {
+    cleaned = cleaned.replace(/^#![^\r\n]*/, (m) => ' '.repeat(m.length));
+  }
+  if (!cleaned.trim()) throw new Error('program file is empty');
+
+  const { masked, depths } = maskJsSourceForModuleScan(cleaned);
+
+  const importRe = /(?<![.$\w])import(?![$\w])(?!\s*:)/g;
+  if (importRe.test(masked)) {
+    throw new SandboxImportError(SANDBOX_FILE_IMPORT_ERROR_MSG);
+  }
+
+  const returnRe = /(?<![.$\w])return(?![$\w])(?!\s*:)/g;
+  for (const rm of masked.matchAll(returnRe)) {
+    if (depths[rm.index] === 0) {
+      throw new SyntaxError('Illegal return statement');
+    }
+  }
+
+  const defaultExports = [];
+  const exportRe = /(?<![.$\w])export(?![$\w])(?!\s*:)/g;
+  for (const em of masked.matchAll(exportRe)) {
+    if (depths[em.index] !== 0) {
+      throw new SandboxImportError(SANDBOX_FILE_IMPORT_ERROR_MSG);
+    }
+    const dm = masked.slice(em.index + 6).match(/^\s+default(?![$\w])/);
+    if (!dm) {
+      throw new SandboxImportError(SANDBOX_FILE_IMPORT_ERROR_MSG);
+    }
+    defaultExports.push({ start: em.index, defaultEnd: em.index + 6 + dm[0].length });
+  }
+
+  if (defaultExports.length !== 1) {
+    throw new SandboxImportError(SANDBOX_FILE_IMPORT_ERROR_MSG);
+  }
+
+  const { start, defaultEnd } = defaultExports[0];
+  const tailMasked = masked.slice(defaultEnd);
+  let rewritten;
+  let exportBinding;
+
+  const namedDecl = tailMasked.match(/^\s*(?:(?:async\s+)?function(?:\s*\*)?|class)\s+([A-Za-z_$][\w$]*)\b/);
+  const anonFnDecl = !namedDecl && tailMasked.match(/^(\s*(?:async\s+)?function(?:\s*\*)?)(\s*\()/);
+
+  if (namedDecl) {
+    rewritten = cleaned.slice(0, start) + cleaned.slice(defaultEnd);
+    exportBinding = namedDecl[1];
+  } else if (anonFnDecl) {
+    const fnHeadEnd = defaultEnd + anonFnDecl[1].length;
+    rewritten = `${cleaned.slice(0, start)}${cleaned.slice(defaultEnd, fnHeadEnd)} __codemode_default_export__${cleaned.slice(fnHeadEnd)}`;
+    exportBinding = '__codemode_default_export__';
+  } else {
+    rewritten = `${cleaned.slice(0, start)}const __codemode_default_export__ = ${cleaned.slice(defaultEnd)}`;
+    exportBinding = '__codemode_default_export__';
+  }
+
+  return [
+    'const __codemode_ctx__ = { tools, args, mapBounded, spill, listTools, callTool, console };',
+    'const __codemode_entry__ = await (async () => {',
+    rewritten,
+    `;return ${exportBinding};`,
+    '})();',
+    "if (typeof __codemode_entry__ !== 'function') {",
+    "  throw new TypeError('program must export a default function');",
+    '}',
+    'return await __codemode_entry__(__codemode_ctx__);',
+  ].join('\n');
+}
 
 export { ensureOutDir, listSpills, resolveOutDirConfig, SpillSecurityError };
 
@@ -1084,7 +1385,11 @@ export function validateProgram({
   try {
     if (sourceError) throw sourceError;
     if (sandbox === 'quickjs' && mode === 'file') {
-      throw new SandboxImportError(SANDBOX_FILE_IMPORT_ERROR_MSG);
+      const resolvedPath = resolve(programPath);
+      const fileSource = readFileSync(resolvedPath, 'utf8');
+      const quickjsSource = prepareQuickJSSingleFileModule(fileSource);
+      new AsyncFunction('tools', 'args', 'mapBounded', 'spill', 'listTools', 'callTool', 'console', `"use strict";\n${quickjsSource}`);
+      return { ok: true, valid: true, syntax: 'module' };
     }
     if (mode === 'file') {
       const resolvedPath = resolve(programPath);
@@ -1439,11 +1744,12 @@ export async function executeProgram({
   try {
     if (sandboxMode === 'quickjs') {
       if (sourceError) throw sourceError;
-      if (emptySourceMessage && String(source ?? '').trim().length === 0) {
-        throw new Error(emptySourceMessage);
-      }
+      let quickjsSource = source;
       if (mode === 'file') {
-        throw new SandboxImportError(SANDBOX_FILE_IMPORT_ERROR_MSG);
+        const fileSource = readFileSync(resolve(programPath), 'utf8');
+        quickjsSource = prepareQuickJSSingleFileModule(fileSource);
+      } else if (emptySourceMessage && String(source ?? '').trim().length === 0) {
+        throw new Error(emptySourceMessage);
       }
       if (signal) {
         if (signal.aborted) {
@@ -1455,7 +1761,7 @@ export async function executeProgram({
       }
       const { executeInQuickJS } = await import('./sandbox/quickjs-runner.mjs');
       result = await executeInQuickJS({
-        source,
+        source: quickjsSource,
         args,
         callTool,
         listTools,
@@ -1675,11 +1981,13 @@ export async function executeProgram({
     // `estimate: 0` states the truth when nothing was avoided.
     const applyContext = () => {
       const avoidedChars = Math.max(0, upstreamChars - returnedChars);
+      const compressionRatio = upstreamChars > 0 ? Number((avoidedChars / upstreamChars).toFixed(3)) : 0;
       stats.context = {
         upstreamChars,
         returnedChars,
         ...(returnedCharsBound ? { returnedCharsBound } : {}),
         avoidedChars,
+        compressionRatio,
       };
       // Tokens are never measured here, so they are never published as a bare count: the shared
       // rule carries its own method, and `bound: 'min'` marks savings computed from a capped stdout
