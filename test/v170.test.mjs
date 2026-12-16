@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { formatBoundedEnvelope, grepSpill } from '../src/executor.mjs';
+import { findClosestMatch } from '../src/core.mjs';
 import { runProgram } from '../src/lib.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
 import { createRegistry } from '../src/tools.mjs';
@@ -186,4 +187,19 @@ test('v1.7: missing tool errors suggest closest match with did you mean', async 
   const unrelatedRes = await runCli(['--plugins', 'gh', '-e', 'return await tools.gh.zzzzCompletelyUnknown({});']);
   assert.equal(unrelatedRes.code, 1);
   assert.doesNotMatch(unrelatedRes.envelope.error.message, /did you mean/);
+});
+
+test('v1.7: extractMissingToolHint does not emit false does-not-exist on tools.mcp.<alias>()', async () => {
+  const cacheMock = resolve('test/fixtures/cache-mock-mcp-server.mjs');
+  const mcpAliasCall = await runCli([
+    '--mcp', `cache=${process.execPath} "${cacheMock}"`,
+    '-e', 'return await tools.mcp.cache({});',
+  ]);
+  assert.equal(mcpAliasCall.code, 1);
+  assert.match(mcpAliasCall.envelope.error.message, /is not a function/);
+  assert.doesNotMatch(mcpAliasCall.envelope.error.message, /does not exist/);
+
+  assert.equal(findClosestMatch('ab', ['xy']), null);
+  assert.equal(findClosestMatch('a', ['b']), null);
+  assert.equal(findClosestMatch('ab', ['ac']), 'ac');
 });

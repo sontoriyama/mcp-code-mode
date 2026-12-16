@@ -8,12 +8,12 @@
     "url": "https://github.com/sontoriyama/mcp-code-mode",
     "source": "github"
   },
-  "version": "1.7.0",
+  "version": "1.7.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@sontoriyama/mcp-code-mode",
-      "version": "1.7.0",
+      "version": "1.7.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

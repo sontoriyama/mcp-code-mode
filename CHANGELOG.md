@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.1] - 2026-12-16
+
+### Fixed
+
+- **`extractMissingToolHint` (`src/executor.mjs`):** Check `Object.hasOwn(api, prop)` before filtering keys to functions in both `hitMcp` and `hit` (prevents false `does not exist` errors on `tools.mcp.<alias>()`), and support bracketed MCP aliases (`tools.mcp["my-server"].typo()`).
+- **`findClosestMatch` (`src/core.mjs`):** Tighten short-identifier threshold (`maxLen <= 1 ? 0 : maxLen === 2 ? 1 : ...`) so 1–2 char names do not match completely unrelated candidates.
+
 ## [1.7.0] - 2026-12-16
 
 ### Added

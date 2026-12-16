@@ -241,7 +241,8 @@ export function findClosestMatch(needle, candidates) {
     if (typeof candidate !== 'string' || !candidate) continue;
     const normCand = candidate.toLowerCase().replace(/[^a-z0-9]/g, '');
     if (!normCand) continue;
-    const maxDist = Math.max(2, Math.floor(Math.max(normNeedle.length, normCand.length) * 0.45));
+    const maxLen = Math.max(normNeedle.length, normCand.length);
+    const maxDist = maxLen <= 1 ? 0 : maxLen === 2 ? 1 : Math.max(2, Math.floor(maxLen * 0.45));
     const candTokens = splitNameTokens(candidate);
     const sharedFirst = firstNeedleToken.length >= 2 && candTokens[0] === firstNeedleToken;
     const allowed = sharedFirst ? maxDist + 2 : maxDist;

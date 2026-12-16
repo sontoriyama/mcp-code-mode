@@ -705,19 +705,19 @@ function extractMissingToolHint(message, registry) {
   const match = NOT_A_FUNCTION_RE.exec(message);
   if (!match) return null;
   const expr = match[1].trim();
-  const hitMcp = /^tools\s*\.\s*mcp\s*\.\s*([A-Za-z_$][\w$]*)\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*['"]([^'"]+)['"]\s*\])$/.exec(expr);
+  const hitMcp = /^tools\s*\.\s*mcp\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*['"]([^'"]+)['"]\s*\])\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*['"]([^'"]+)['"]\s*\])$/.exec(expr);
   if (hitMcp) {
-    const alias = hitMcp[1];
-    const prop = hitMcp[2] ?? hitMcp[3];
+    const alias = hitMcp[1] ?? hitMcp[2];
+    const prop = hitMcp[3] ?? hitMcp[4];
     if (!registry || !Object.hasOwn(registry, 'mcp')) return null;
     const mcpNs = registry.mcp;
     if (!mcpNs || typeof mcpNs !== 'object' || !Object.hasOwn(mcpNs, alias)) return null;
     const api = mcpNs[alias];
-    if (!api || typeof api !== 'object') return null;
+    if (!api || typeof api !== 'object' || Object.hasOwn(api, prop)) return null;
     const keys = Object.keys(api).filter(
       (k) => k !== 'call' && k !== 'list' && k !== 'close' && k !== 'describe' && typeof api[k] === 'function',
     );
-    if (keys.length === 0 || keys.includes(prop)) return null;
+    if (keys.length === 0) return null;
     const shown = keys.slice(0, 12).join(', ');
     const more = keys.length > 12 ? ` (+${keys.length - 12} more; see --list-tools)` : '';
     const closest = findClosestMatch(prop, keys);
@@ -730,9 +730,9 @@ function extractMissingToolHint(message, registry) {
   const prop = hit[2] ?? hit[3];
   if (!registry || !Object.hasOwn(registry, ns)) return null;
   const api = registry[ns];
-  if (!api || typeof api !== 'object') return null;
+  if (!api || typeof api !== 'object' || Object.hasOwn(api, prop)) return null;
   const keys = Object.keys(api).filter((k) => typeof api[k] === 'function');
-  if (keys.length === 0 || keys.includes(prop)) return null;
+  if (keys.length === 0) return null;
   const shown = keys.slice(0, 12).join(', ');
   const more = keys.length > 12 ? ` (+${keys.length - 12} more; see --list-tools)` : '';
   const closest = findClosestMatch(prop, keys);
