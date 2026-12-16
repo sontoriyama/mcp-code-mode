@@ -605,7 +605,10 @@ function usageText() {
     'plugins: opt-in since 0.5.0 via --plugins gh,engram or CODEMODE_PLUGINS=gh,engram (--no-default-plugins is a deprecated alias for --plugins=).',
     'sandbox: optional QuickJS-WASM isolation via --sandbox quickjs (or CODEMODE_SANDBOX=quickjs), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Requires optional peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
     'cache: --cache <dir> reuses read-only tool results across runs (only tools whose upstream declares readOnlyHint: true); --cache-ttl <s> expires them; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
-    'runtime: inside programs use tools.<ns>.<tool>(input), args, mapBounded(items, n, fn), spill.read(name) (returns parsed envelope object), spill.grep({ pattern, path }), listTools(), callTool(name, input).',
+    'runtime: inside -e / - (stdin) / --body-file async bodies, helpers are globals: tools.<ns>.<tool>(input), args, mapBounded(items, n, fn), execTool(toolName, cmd, args: string[], opts?) (returns raw stdout string, NOT { stdout }), execJson(toolName, cmd, args: string[], opts?), signal (AbortSignal), spill.read(name?) (returns parsed envelope object), spill.grep({ pattern, path }), listTools(), callTool(name, input).',
+    '         in <program.mjs> ESM modules, helpers arrive as arguments: export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal }) { ... }.',
+    '         under --sandbox quickjs, execTool, execJson, and global signal are omitted (use mapBounded\'s callback signal).',
+    '         for multiline scripts (especially Windows .cmd shims), prefer --body-file <file> or stdin (-).',
     'agent guide: run "mcp-code-mode --print-skill" for the compact LLM contract (or --install-skill <target>).',
   ].join('\n');
 }
@@ -952,8 +955,40 @@ async function main() {
         .filter((entry) => isAllowed(entry.name))
         .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
       const hasSources = opts.plugins.length > 0 || Boolean(opts.manifestPath) || Boolean(mcpBridge);
+      const helpers = opts.sandbox === 'quickjs'
+        ? [
+          {
+            name: 'callTool',
+            signature: 'callTool(name, input)',
+            description: 'Invoke any allowed catalog tool dynamically by name.',
+          },
+        ]
+        : [
+          {
+            name: 'execTool',
+            signature: 'execTool(toolName, cmd, args: string[], opts?)',
+            description: 'Execute an arbitrary CLI (execFile, no shell) and return the raw stdout string (NOT { stdout }). Accepts opts: { timeout?, signal? }.',
+          },
+          {
+            name: 'execJson',
+            signature: 'execJson(toolName, cmd, args: string[], opts?)',
+            description: 'Execute an arbitrary CLI via execTool and return JSON.parse(stdout). Accepts opts: { timeout?, signal? }.',
+          },
+          {
+            name: 'callTool',
+            signature: 'callTool(name, input)',
+            description: 'Invoke any allowed catalog tool dynamically by name.',
+          },
+        ];
+      const allowPluginsHint = opts.sandbox !== 'quickjs' || opts.allowCliPlugins;
+      const noSourcesHint = allowPluginsHint
+        ? (opts.sandbox === 'quickjs'
+          ? 'no tool sources configured; pass --plugins gh,engram, --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>'
+          : 'no tool sources configured; pass --plugins gh,engram, --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>; or use execTool/execJson directly for arbitrary CLIs')
+        : 'no tool sources configured; pass --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>';
       const payload = {
         tools: visible,
+        helpers,
         ...(mcpResult.unavailable.length > 0 ? {
           unavailable: mcpResult.unavailable,
           ...(mcpResult.unavailableReasons && Object.keys(mcpResult.unavailableReasons).length > 0
@@ -961,7 +996,7 @@ async function main() {
             : {}),
         } : {}),
         ...(visible.length === 0 && !hasSources && mcpResult.unavailable.length === 0
-          ? { hint: 'no tool sources configured; pass --plugins gh,engram, --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>' }
+          ? { hint: noSourcesHint }
           : {}),
       };
       console.log(safeJsonStringify(payload, 2));

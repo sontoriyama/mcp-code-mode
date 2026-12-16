@@ -30,6 +30,9 @@ import {
 } from './sandbox/index.mjs';
 import { BUILTIN_PLUGIN_NAMES, execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
 
+const SANDBOX_FILE_IMPORT_ERROR_MSG = '--sandbox quickjs does not support <program.mjs> files (multi-file ESM imports); workaround: pass an async body without import/export via --body-file <file>, -e "<js>", stdin (-), or MCP run_code';
+const SANDBOX_ESM_SYNTAX_ERROR_MSG = '--sandbox quickjs does not support ESM import/export syntax; workaround: remove import/export and pass an async body via --body-file <file>, -e "<js>", stdin (-), or MCP run_code';
+
 export { ensureOutDir, listSpills, resolveOutDirConfig, SpillSecurityError };
 
 export const DEFAULT_MCP_MAX_CHARS = 32_000;
@@ -1019,6 +1022,7 @@ async function executeSourceCode(code, scope, meta = null) {
       'spill',
       'listTools',
       'callTool',
+      'signal',
       'console',
       `"use strict"; ${code}`,
     );
@@ -1036,6 +1040,7 @@ async function executeSourceCode(code, scope, meta = null) {
     scope.spill,
     scope.listTools,
     scope.callTool,
+    scope.signal,
     scope.console ?? console,
   );
 }
@@ -1079,9 +1084,7 @@ export function validateProgram({
   try {
     if (sourceError) throw sourceError;
     if (sandbox === 'quickjs' && mode === 'file') {
-      throw new SandboxImportError(
-        '--sandbox quickjs does not support multi-file ESM imports (<program.mjs>); pass inline code (-e), stdin (-), --body-file, or MCP run_code',
-      );
+      throw new SandboxImportError(SANDBOX_FILE_IMPORT_ERROR_MSG);
     }
     if (mode === 'file') {
       const resolvedPath = resolve(programPath);
@@ -1102,6 +1105,7 @@ export function validateProgram({
         'spill',
         'listTools',
         'callTool',
+        'signal',
         'console',
         `"use strict"; ${source}`,
       );
@@ -1109,9 +1113,7 @@ export function validateProgram({
     } catch (err) {
       if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;
       if (sandbox === 'quickjs') {
-        throw new SandboxImportError(
-          '--sandbox quickjs does not support ESM import/export syntax; pass an async function body without import/export',
-        );
+        throw new SandboxImportError(SANDBOX_ESM_SYNTAX_ERROR_MSG);
       }
       isModuleSyntax = true;
       checkModuleSyntaxWithRuntime(['--check', '--input-type=module'], source);
@@ -1441,9 +1443,7 @@ export async function executeProgram({
         throw new Error(emptySourceMessage);
       }
       if (mode === 'file') {
-        throw new SandboxImportError(
-          '--sandbox quickjs does not support multi-file ESM imports (<program.mjs>); pass inline code (-e), stdin (-), --body-file, or MCP run_code',
-        );
+        throw new SandboxImportError(SANDBOX_FILE_IMPORT_ERROR_MSG);
       }
       if (signal) {
         if (signal.aborted) {

@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-16
+
+### Fixed
+
+- **`signal` injected in `-e` / `stdin` / `--body-file` (`src/executor.mjs`):** Added `'signal'` and `scope.signal` to `executeSourceCode` and `validateProgram` `AsyncFunction` signatures so inline/stdin/body-file programs passing `{ signal }` to `execTool` or `mapBounded` no longer throw `ReferenceError: signal is not defined`. Note: because `signal` is now a formal parameter of the async body, top-level `const signal = ...` or `let signal = ...` declarations in `-e` / `stdin` / `--body-file` will collide with it (`SyntaxError`).
+- **`README.md` `execTool` example:** Fixed `execTool` example to read `.length` on the returned raw stdout string rather than `.stdout.length`, and renamed the key from `bytes` to `chars`.
+
+### Added
+
+- **`--list-tools` transversal `helpers` (`src/run.mjs`):** Added a structured `helpers` array (`execTool`, `execJson`, `callTool`; `callTool` only under `--sandbox quickjs`) to `--list-tools` JSON output, preserving when `hint` is emitted (only when empty with no tool sources configured).
+
+### Changed
+
+- **`--help` runtime contract (`src/run.mjs`):** Documented `execTool(toolName, cmd, args: string[], opts?)` (explicitly noting it returns the raw stdout string, NOT `{ stdout }`), `execJson(toolName, cmd, args: string[], opts?)`, `signal`, the `-e` globals vs `<program.mjs>` `run({...})` argument contract, `--sandbox quickjs` omissions, and `--body-file` / `stdin` for multiline scripts.
+- **Actionable `SANDBOX_IMPORT_ERROR` (`src/executor.mjs`):** Centralized QuickJS import error messages and updated them to point directly to `--body-file <file>`, `-e "<js>"`, `stdin (-)`, or `MCP run_code`.
+- **Threat Model & `turnsSaved` docs (`README.md`):** Clarified host-privilege execution, external-payload prompt injection, QuickJS ~70x CPU-loop tradeoff (`spill.grep` stays in the sandbox; host Node / `execTool` run outside it), and that `turnsSaved: 0` on single-call runs is honest (`max(0, toolCalls - 1)`).
+
 ## [1.5.0] - 2026-12-16
 
 ### Changed
