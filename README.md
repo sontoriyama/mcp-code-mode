@@ -10,6 +10,7 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Many tools. One turn. One bounded answer. Nothing lost.**
+*The envelope is always parseable JSON. Truncation is never blind.*
 
 Portable MCP code mode (`Node.js >= 20` & `Bun`, `0` core npm deps, no Docker, no daemon) that collapses upstream MCP tool catalogs, batches and filters tool calls outside the context window, spills the full result to disk, and can run untrusted orchestration in an optional QuickJS-WASM sandbox.
 
@@ -63,6 +64,8 @@ mcp-code-mode --mcp-config .mcp.json -e '
 ' '{"ids":[1,2,3,4,5,6,7,8,9,10]}'
 ```
 
+> **Streams & Windows tip:** `stdout` is always valid JSON and `stderr` carries the `[codemode]` diagnostic line — do **not** mix `2>&1` when piping to `JSON.parse` / `jq` (or set `CODEMODE_QUIET=1`). On Windows, pass multiline scripts via `stdin` (`-`) or `--body-file <file>` to avoid `.cmd` shim truncation; `--setup` writes `--direct-node` (`node.exe` + `src/run.mjs`) automatically on Windows.
+
 ## High-Leverage Patterns (MCP Servers & Verbose CLIs)
 
 | Capability | What It Solves | High-ROI Targets |
@@ -76,7 +79,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 ```bash
 # Oversized CLI output (> 8 KB; proactive spill > 4 KB) spills to disk automatically; search it with regex without re-running git
 npx @sontoriyama/mcp-code-mode -e "const out = await execTool('git.log', 'git', ['log', '-n', '40', '--stat']); return { chars: out.length, log: out };"
-npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-mcp', maxMatches: 5 });"
+npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-mcp', maxMatches: 5, contextChars: 0 });"
 ```
 
 ## Harness Fit
@@ -103,7 +106,7 @@ npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-m
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (pin @1.8.1 for deterministic CI)
+# 1. Install globally (pin @1.8.2 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
@@ -132,7 +135,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "1.8.1",
+  "version": "1.8.2",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -290,7 +293,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "1.8.1",
+  "version": "1.8.2",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",

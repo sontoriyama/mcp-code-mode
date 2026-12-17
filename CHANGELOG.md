@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.2] - 2026-12-17
+
+### Fixed
+
+- **Strict spill option validation with `did-you-mean` (`src/executor.mjs`, `test/v182-dx.test.mjs`):** `spill.read`, `spill.grep`, and `spill.list` now reject unknown option keys with a `TypeError` and closest-match suggestion (including null-prototype `limit -> maxChars` alias on `spill.read`), preventing silent no-ops such as `spill.grep({ context: 0 })`.
+- **Single-line `-e` `SyntaxError` hint (`src/executor.mjs`):** Narrowed the `-e` truncation hint to single-line `SyntaxError` inputs (`!source.includes('\n')`) and pointed to `--body-file <file>` or `stdin (-)` for Windows `.cmd` shim truncation.
+- **CLI `--help`, slim skill, and `README.md` DX polish (`src/run.mjs`, `src/skills-source.mjs`, `README.md`):** Documented all `spill.grep` options (`contextChars`, `maxMatches`, `offsetsOnly`), fixed `spill.read` `maxChars` in `--print-skill --slim`, clarified `stdout` JSON vs `stderr` `[codemode]` (`2>&1` / `CODEMODE_QUIET=1`), and highlighted *"The envelope is always parseable JSON. Truncation is never blind."* in the hero.
+
 ## [1.8.1] - 2026-12-17
 
 ### Fixed

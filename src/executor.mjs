@@ -842,6 +842,12 @@ function enrichExecutionError(err, normalized, { mode, source, registry, isModul
       : 'ESM modules cannot use top-level return; export "export default async function run({ tools, args }) { ... }" (or remove import/export to use async body mode)';
     return appendHint(normalized, hint);
   }
+  if (err instanceof SyntaxError && mode === 'code' && !isModuleSyntax && typeof source === 'string' && !source.includes('\n') && /Unexpected end of input|Unterminated|Invalid or unexpected token/i.test(err.message)) {
+    return appendHint(
+      normalized,
+      'if passing multiline code to -e (especially via Windows .cmd shims, which truncate at the first newline), use --body-file <file> or pipe via stdin (-)',
+    );
+  }
   if (err instanceof ReferenceError && (mode === 'file' || isModuleSyntax)) {
     const notDef = NOT_DEFINED_RE.exec(err.message);
     const ident = notDef ? (notDef[1] || notDef[2]) : null;
@@ -915,6 +921,22 @@ export function normalizeError(err, { includeStack = false } = {}) {
 
 const SPILL_OUT_CONFIG = Symbol('codemode.spillOutConfig');
 
+const SPILL_READ_OPTION_KEYS = ['name', 'path', 'offset', 'maxChars'];
+const SPILL_LIST_OPTION_KEYS = ['limit', 'sinceMs'];
+const SPILL_GREP_OPTION_KEYS = ['pattern', 'name', 'path', 'all', 'flags', 'maxMatches', 'limit', 'contextChars', 'offsetsOnly'];
+const SPILL_READ_OPTION_ALIASES = Object.assign(Object.create(null), { limit: 'maxChars' });
+
+function assertKnownSpillOptions(fnName, opts, allowedKeys) {
+  for (const key of Object.keys(opts)) {
+    if (!allowedKeys.includes(key)) {
+      const alias = fnName === 'spill.read' ? SPILL_READ_OPTION_ALIASES[key] : null;
+      const closest = alias || findClosestMatch(key, allowedKeys);
+      const suggestion = closest ? ` (did you mean "${closest}"?)` : '';
+      throw new TypeError(`${fnName}: unknown option "${key}"${suggestion}; supported options: ${allowedKeys.join(', ')}`);
+    }
+  }
+}
+
 export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onImplicitRead, onExplicitRead } = {}) {
   const config = normalizeOutConfig(outDirOrConfig);
   const helper = {
@@ -926,6 +948,7 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
           && !Array.isArray(nameOrPathOrOpts)
           && (Object.getPrototypeOf(nameOrPathOrOpts) === Object.prototype || Object.getPrototypeOf(nameOrPathOrOpts) === null);
         if (isPlainObject) {
+          assertKnownSpillOptions('spill.read', nameOrPathOrOpts, SPILL_READ_OPTION_KEYS);
           const { name, path, offset, maxChars } = nameOrPathOrOpts;
           if (name !== undefined || path !== undefined) {
             onExplicitRead?.();
@@ -968,6 +991,7 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       if (opts !== undefined && (opts === null || typeof opts !== 'object' || Array.isArray(opts))) {
         throw new TypeError('spill.list(opts) expects an optional object: { limit?, sinceMs? }');
       }
+      if (opts !== undefined) assertKnownSpillOptions('spill.list', opts, SPILL_LIST_OPTION_KEYS);
       return listSpills(config, opts);
     },
     // spill.grep({ pattern, name?, path?, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? })
@@ -977,6 +1001,7 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       if (opts === null || typeof opts !== 'object' || Array.isArray(opts)) {
         throw new TypeError('spill.grep(opts) expects an object: { pattern, name?, path?, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }');
       }
+      assertKnownSpillOptions('spill.grep', opts, SPILL_GREP_OPTION_KEYS);
       if (opts.name !== undefined || opts.path !== undefined) onExplicitRead?.();
       return grepSpill(config, { ...opts, onImplicitRead });
     },

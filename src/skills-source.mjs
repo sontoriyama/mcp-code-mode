@@ -306,7 +306,7 @@ export function renderSlimSkill(_target = 'default') {
     '- `await tools.<ns>.<fn>(input, { signal })` / `await callTool(name, input, { signal })`',
     '- `await mapBounded(items, concurrency, (item, i, signal) => ...)`',
     '- `await execTool(toolName, cmd, args, { signal })` / `await execJson(...)`',
-    '- `spill.read(name?)` / `spill.read({ name, offset, limit })` / `spill.grep({ pattern, path?, limit?, contextChars?, offsetsOnly? })` (synchronous)',
+    '- `spill.read(name?)` / `spill.read({ name?, path?, offset?, maxChars? })` / `spill.grep({ pattern, path?, maxMatches?, contextChars?, offsetsOnly? })` (synchronous)',
     '',
     '## Spill contract',
     '- Oversized output returns `truncated: true`, `resultShape`, `resultHead` (`resultHeadIsPartial`), and `spill.path` (`0600`). Recover with `spill.grep`/`spill.read` in the same turn without re-running upstream.',
