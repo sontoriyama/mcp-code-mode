@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.3] - 2026-12-18
+
+### Fixed
+
+- **Bounded retry for lazy `UNKNOWN` mergeability in `gh.prStatus` (`src/plugins/gh.mjs`, `test/gh-plugin.test.mjs`):** `tools.gh.prStatus` now retries up to 2 times with linear backoff (`800ms`, `1600ms`, respecting `AbortSignal`) when an open PR returns `mergeable: "UNKNOWN"` or `mergeStateStatus: "UNKNOWN"` for requested mergeability fields, without retrying `CLOSED`/`MERGED` PRs.
+- **Skill guidance on `null`/`UNKNOWN` fields (`src/skills-source.mjs`, `SKILL.md`, `skills/*/SKILL.md`):** Clarified across all 4 packaged skills that `null` or `UNKNOWN` fields must be treated as unverified and never summarized as clean, false, or unblocked.
+
 ## [1.8.2] - 2026-12-17
 
 ### Fixed

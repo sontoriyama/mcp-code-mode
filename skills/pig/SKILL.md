@@ -39,7 +39,7 @@ description: "Batch many read-only MCP/CLI queries into one turn on PiG. Trigger
    batch, and keeping the raw `Error` would hand the model an empty `{}`.
 
 3. **Return a summary, never a payload.** Counts, statuses, short excerpts. The model sees the
-   script's output, not the tool results.
+   script's output, not the tool results. Never treat `null`/`UNKNOWN` fields as clean or false — report them as unverified.
 4. **Cap the output** when it can be large, on the first line of the script:
    `// @options: {"max_output_tokens": 2000, "timeout_ms": 60000}`. The full text goes to a temp
    file whose path the result names; re-filter it later with `tools.read({ path })`.
