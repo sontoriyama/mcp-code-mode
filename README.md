@@ -1,5 +1,7 @@
 # mcp-code-mode
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sontoriyama-mcp-code-mode-bbec6e54/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sontoriyama-mcp-code-mode-bbec6e54)
+
 [![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
 [![npm version](https://img.shields.io/npm/v/@sontoriyama/mcp-code-mode)](https://www.npmjs.com/package/@sontoriyama/mcp-code-mode)
 [![npm downloads](https://img.shields.io/npm/dm/@sontoriyama/mcp-code-mode)](https://www.npmjs.com/package/@sontoriyama/mcp-code-mode)
