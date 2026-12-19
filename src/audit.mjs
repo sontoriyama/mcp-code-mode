@@ -8,6 +8,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, openSync, writeSync } from 'node:fs';
+import { mergeSignals } from './core.mjs';
+import {
+  QUOTA_CODES,
+  QuotaError,
+  createQuotaDispatch,
+  createQuotaGate,
+  isQuotaErrorCode,
+  measureBytes,
+  normalizeQuotaLimits,
+} from './quota.mjs';
 
 export const AUDIT_SCHEMA_VERSION = 1;
 export const MIN_HMAC_KEY_BYTES = 32;
@@ -206,9 +216,16 @@ function appendLine(fd, line) {
 // ---------------------------------------------------------------------------
 
 function classifyError(err, signal) {
+  if (err instanceof QuotaError || (err && typeof err.code === 'string' && isQuotaErrorCode(err.code))) {
+    return err.code === QUOTA_CODES.SUBCALL_TIMEOUT
+      ? { status: 'timeout', errorCode: QUOTA_CODES.SUBCALL_TIMEOUT }
+      : { status: 'error', errorCode: err.code };
+  }
   if (signal?.aborted) {
     const name = signal.reason?.name;
-    return name === 'ExecutionTimeoutError' ? { status: 'timeout', errorCode: 'TIMEOUT' } : { status: 'aborted', errorCode: 'ABORTED' };
+    if (name === 'ExecutionTimeoutError') return { status: 'timeout', errorCode: 'TIMEOUT' };
+    if (name === 'SubcallTimeoutError') return { status: 'timeout', errorCode: QUOTA_CODES.SUBCALL_TIMEOUT };
+    return { status: 'aborted', errorCode: 'ABORTED' };
   }
   if (typeof err?.code === 'number') return { status: 'error', errorCode: String(err.code) };
   const name = typeof err?.name === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(err.name) ? err.name : 'Error';
@@ -225,15 +242,6 @@ function serverOf(toolName) {
   const parts = String(toolName).split('.');
   if (parts[0] === 'mcp') return parts[1] || null;
   return parts.length > 1 ? (parts[0] || null) : null;
-}
-
-function measureBytes(value) {
-  try {
-    const text = typeof value === 'string' ? value : JSON.stringify(value);
-    return text === undefined ? 0 : Buffer.byteLength(text, 'utf8');
-  } catch {
-    return 0;
-  }
 }
 
 export function createAuditor({
@@ -285,7 +293,7 @@ export function createAuditor({
   const hashArgs = (toolName, canonical) => `hmac-sha256:${createHmac('sha256', key)
     .update('mcp-code-mode:args:v1\0').update(String(toolName)).update('\0').update(canonical).digest('hex')}`;
 
-  function forRun({ runId = randomUUID(), metaCorrelationId = null, noCache = false } = {}) {
+  function forRun({ runId = randomUUID(), metaCorrelationId = null, noCache = false, quota = null } = {}) {
     let callId = 0;
     const base = (toolName) => ({
       schemaVersion: AUDIT_SCHEMA_VERSION,
@@ -299,6 +307,9 @@ export function createAuditor({
     });
     return {
       runId,
+      quotaStats() {
+        return quota ? quota.snapshot() : null;
+      },
       denied(rawName, input) {
         const toolName = safeToolName(rawName);
         const safeName = toolName;
@@ -321,7 +332,7 @@ export function createAuditor({
           if (settled) return;
           settled = true;
           emit({
-            ...head, decision: 'allowed', argsHash, keyId, cacheHit: scope.cacheHit, noCache,
+            ...head, decision: outcome.decision ?? 'allowed', argsHash, keyId, cacheHit: scope.cacheHit, noCache,
             status: outcome.status, errorCode: outcome.errorCode ?? null,
             durationMs: Date.now() - startedAt, responseBytes: outcome.responseBytes ?? 0,
           });
@@ -335,33 +346,80 @@ export function createAuditor({
           // Same shape as an upstream failure: a rejected promise, never a sync throw.
           return Promise.reject(e);
         }
-        let done = () => {};
-        const onAbort = () => { finish(classifyError(null, signal)); done(); };
         if (signal?.aborted) {
           // Host already aborted: never dispatch, so the receipt cannot disagree with what ran.
-          onAbort();
+          finish(classifyError(null, signal));
           return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
         }
-        const abortNow = () => { finish({ status: 'aborted', errorCode: 'ABORTED' }); done(); };
+        // Opt-in quota admission (v1.10.0): rejection happens before the in-flight
+        // registration and before any counter moves, so nothing reaches upstream.
+        let quotaCall = null;
+        if (quota) {
+          const rejected = quota.beforeCall(toolName);
+          if (rejected) {
+            finish({ decision: 'denied', status: 'error', errorCode: rejected.code, responseBytes: 0 });
+            return Promise.reject(rejected);
+          }
+          quotaCall = quota.beginCall(toolName);
+        }
+        const effectiveSignal = quotaCall?.signal ? mergeSignals(signal, quotaCall.signal) : signal;
+        let done = () => {};
+        const onAbort = () => { finish(classifyError(null, effectiveSignal)); done(); };
+        const abortNow = () => {
+          // A run that already timed out keeps its timeout classification even when close()
+          // settles the in-flight set first; an untouched run keeps the plain aborted code.
+          finish(effectiveSignal?.aborted ? classifyError(null, effectiveSignal) : { status: 'aborted', errorCode: 'ABORTED' });
+          done();
+        };
         inflight.add(abortNow);
-        signal?.addEventListener('abort', onAbort, { once: true });
-        done = () => { inflight.delete(abortNow); signal?.removeEventListener?.('abort', onAbort); };
+        effectiveSignal?.addEventListener('abort', onAbort, { once: true });
+        done = () => {
+          inflight.delete(abortNow);
+          effectiveSignal?.removeEventListener?.('abort', onAbort);
+          quotaCall?.cleanup();
+          if (quota) quota.release();
+        };
+        const extraSignal = quotaCall?.signal ?? undefined;
+        const budget = quota ? quota.byteBudget() : null;
+        const settleUpstream = (value) => {
+          const bytes = measureBytes(value);
+          return { bytes, over: quota ? quota.chargeUpstream(bytes) : null };
+        };
         let result;
         try {
-          result = callScope.run(scope, () => invoke(snapshot));
+          result = callScope.run(scope, () => invoke(snapshot, extraSignal, budget));
         } catch (e) {
           done();
-          finish(classifyError(e, signal));
+          finish(classifyError(e, effectiveSignal));
           throw e;
         }
         if (!result || typeof result.then !== 'function') {
+          const { bytes, over } = settled ? { bytes: 0, over: null } : settleUpstream(result);
           done();
-          finish({ status: 'ok', responseBytes: measureBytes(result) });
+          if (over) {
+            finish({ status: 'error', errorCode: over.code, responseBytes: bytes });
+            return Promise.reject(over);
+          }
+          finish({ status: 'ok', responseBytes: bytes });
           return result;
         }
         return result.then(
-          (value) => { done(); finish({ status: 'ok', responseBytes: measureBytes(value) }); return value; },
-          (e) => { done(); finish(classifyError(e, signal)); throw e; },
+          (value) => {
+            const { bytes, over } = settled ? { bytes: 0, over: null } : settleUpstream(value);
+            done();
+            if (over !== null && over !== undefined) {
+              finish({ status: 'error', errorCode: over.code, responseBytes: bytes });
+              throw over;
+            }
+            finish({ status: 'ok', responseBytes: bytes });
+            return value;
+          },
+          (e) => {
+            if (quota && e && e.code === QUOTA_CODES.UPSTREAM_BYTES) quota.noteStreamExceeded();
+            done();
+            finish(classifyError(e, effectiveSignal));
+            throw e;
+          },
         );
       },
     };
@@ -395,9 +453,18 @@ export function createAuditor({
 
 // Builds the per-run dispatch used by every front-end. Returns null when neither
 // auditing nor noCache is requested, so the default path is byte-for-byte unchanged.
-export function createRunDispatch({ auditor = null, runId, metaCorrelationId = null, noCache = false } = {}) {
-  if (!auditor && !noCache) return null;
-  if (auditor) return auditor.forRun({ runId, metaCorrelationId, noCache });
+export function createRunDispatch({ auditor = null, runId, metaCorrelationId = null, noCache = false, quotas = null } = {}) {
+  // Opt-in per-run quota limits (v1.10.0). Absent limits keep the v1.9.1 path untouched.
+  const limits = normalizeQuotaLimits(quotas);
+  if (!auditor && !noCache && !limits) return null;
+  if (auditor) {
+    return auditor.forRun({ runId, metaCorrelationId, noCache, quota: limits ? createQuotaGate(limits) : null });
+  }
+  if (limits) {
+    return createQuotaDispatch(limits, {
+      wrapInvoke: (fn) => callScope.run({ noCache, cacheHit: false }, fn),
+    });
+  }
   return {
     denied() {},
     call(_toolName, input, invoke) {
