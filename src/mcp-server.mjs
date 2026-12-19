@@ -12,6 +12,7 @@ import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { runWithCacheStatsScope } from './cache.mjs';
 import { capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals, tokenEstimate } from './core.mjs';
+import { compactJsonSchemaType } from './ts-types.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 
 export { createScopedTools, makeAllowMatcher };
@@ -309,12 +310,29 @@ export function createDispatcher({
     return Object.entries(params).map(([key, label]) => `${key}: ${label}`).join(', ');
   }
 
+  function entryReturnType(entry) {
+    if (entry.outputSchema && typeof entry.outputSchema === 'object') {
+      return { type: compactJsonSchemaType(entry.outputSchema), inferred: false };
+    }
+    const alias = entry.alias
+      ?? (typeof entry.source === 'string' && entry.source.startsWith('mcp:') ? entry.source.slice(4) : null);
+    if (alias && entry.rawName && typeof mcpBridge?.getInferredType === 'function') {
+      const inferred = mcpBridge.getInferredType(alias, entry.rawName);
+      if (inferred) return { type: inferred, inferred: true };
+    }
+    return { type: 'unknown', inferred: false };
+  }
+
+  function entrySignature(entry) {
+    const { type, inferred } = entryReturnType(entry);
+    return `${entry.name}(${formatParams(entry.params)}): ${type}${inferred ? ' [inferred]' : ''}`;
+  }
+
   function catalogText(entries) {
     return entries
       .map((entry) => {
-        const params = formatParams(entry.params);
         const description = entry.description ? ` — ${clip(entry.description, 110)}` : '';
-        return `- ${entry.name}(${params})${description}`;
+        return `- ${entrySignature(entry)}${description}`;
       })
       .join('\n');
   }
@@ -578,7 +596,12 @@ export function createDispatcher({
                 .filter((entry) => !needle
                   || entry.name.toLowerCase().includes(needle)
                   || String(entry.description ?? '').toLowerCase().includes(needle))
-                .map((entry) => ({ name: entry.name, description: entry.description, params: entry.params }));
+                .map((entry) => ({
+                  name: entry.name,
+                  description: entry.description,
+                  params: entry.params,
+                  signature: entrySignature(entry),
+                }));
             },
             callTool: async (name, input, opts) => {
               const toolName = String(name);
@@ -698,7 +721,10 @@ export function createDispatcher({
         if (failure?.reason) unavailableReasons[alias] = failure.reason;
       }
       return toolText(id, JSON.stringify({
-        tools: filtered,
+        tools: filtered.map((entry) => {
+          const { outputSchema: _outputSchema, ...rest } = entry;
+          return { ...rest, signature: entrySignature(entry) };
+        }),
         ...(unavailable.length > 0 ? {
           unavailable,
           ...(Object.keys(unavailableReasons).length > 0 ? { unavailableReasons } : {}),

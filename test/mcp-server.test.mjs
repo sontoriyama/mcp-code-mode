@@ -1223,3 +1223,82 @@ test('run_code: once a run is capped, the session saving reports itself as a low
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('list_tools and run_code listTools expose compact TS signatures from outputSchema and inferred structuredContent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-typed-'));
+  const typedSpec = `typed="${process.execPath}" "${resolve('test/fixtures/typed-mcp-server.mjs')}"`;
+  const srv = startServer(['--mcp', typedSpec], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    const runCode = listed.result.tools.find((t) => t.name === 'run_code');
+    assert.match(
+      runCode.description,
+      /mcp\.typed\.typed_echo\(id: integer \(required\), tag: a\|b\|c \(optional\)\): \{ echoed: number; tag: string \}/,
+    );
+
+    const before = await srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: {} }).promise;
+    const catalogBefore = JSON.parse(before.result.content[0].text);
+    const typed = catalogBefore.tools.find((t) => t.name === 'mcp.typed.typed_echo');
+    assert.equal(
+      typed.signature,
+      'mcp.typed.typed_echo(id: integer (required), tag: a|b|c (optional)): { echoed: number; tag: string }',
+    );
+    const untypedBefore = catalogBefore.tools.find((t) => t.name === 'mcp.typed.untyped_echo');
+    assert.equal(
+      untypedBefore.signature,
+      'mcp.typed.untyped_echo(query: string (required)): unknown',
+    );
+
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: {
+        code: [
+          'const direct = await callTool("mcp.typed.untyped_echo", { query: "x" });',
+          'const entries = await listTools("typed");',
+          'return { direct, entries: entries.map((t) => ({ name: t.name, signature: t.signature })) };',
+        ].join('\n'),
+      },
+    }).promise;
+    assert.notEqual(ran.result.isError, true);
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.equal(envelope.ok, true);
+    assert.deepEqual(envelope.result.direct, { ok: true, items: ['x'] });
+    const inferred = envelope.result.entries.find((t) => t.name === 'mcp.typed.untyped_echo');
+    assert.equal(
+      inferred.signature,
+      'mcp.typed.untyped_echo(query: string (required)): { ok: boolean; items: string[] } [inferred]',
+    );
+
+    const after = await srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: { filter: 'untyped' } }).promise;
+    const catalogAfter = JSON.parse(after.result.content[0].text);
+    assert.equal(
+      catalogAfter.tools[0].signature,
+      'mcp.typed.untyped_echo(query: string (required)): { ok: boolean; items: string[] } [inferred]',
+    );
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('inferred return-type cache is a bounded in-memory LRU capped at 200 entries', async () => {
+  const { createInferredTypeCache, MAX_INFERRED_TYPE_ENTRIES } = await import('../src/ts-types.mjs');
+  assert.equal(MAX_INFERRED_TYPE_ENTRIES, 200);
+  const cache = createInferredTypeCache();
+  assert.equal(cache.limit, 200);
+  for (let i = 0; i < 200; i++) cache.set('a', `tool_${i}`, `{ n: ${i} }`);
+  assert.equal(cache.size, 200);
+  assert.equal(cache.get('a', 'tool_0'), '{ n: 0 }');
+  cache.set('a', 'tool_200', '{ n: 200 }');
+  assert.equal(cache.size, 200);
+  assert.equal(cache.get('a', 'tool_0'), '{ n: 0 }', 'touched entry survives eviction');
+  assert.equal(cache.get('a', 'tool_1'), undefined, 'least recently used entry is evicted');
+  const tight = createInferredTypeCache(2);
+  tight.set('a', 'x', 'string');
+  tight.set('a', 'y', 'number');
+  tight.set('a', 'z', 'boolean');
+  assert.equal(tight.size, 2);
+  assert.equal(tight.get('a', 'x'), undefined);
+  assert.equal(createInferredTypeCache(1000).limit, 200, 'explicit cap never exceeds 200');
+});

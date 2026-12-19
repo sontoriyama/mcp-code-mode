@@ -9,6 +9,7 @@ import { delimiter, extname, join, resolve } from 'node:path';
 import { ToolCallError } from './core.mjs';
 import { stripInheritedAuditKey } from './audit.mjs';
 import { McpHttpClient, validateHttpUrl } from './mcp-http-client.mjs';
+import { createInferredTypeCache, recordInferredType } from './ts-types.mjs';
 
 export { McpHttpClient };
 
@@ -446,6 +447,7 @@ export class McpStdioClient {
     this.serverInfo = null;
     this.instructions = undefined;
     this.timeoutStreak = 0;
+    this.inferredTypes = opts?.inferredTypes ?? null;
   }
 
   _modernMeta(protocolVersion = this.protocolVersion ?? MODERN_PROTOCOL_VERSION) {
@@ -850,10 +852,16 @@ export class McpStdioClient {
           items.push({
             name: `mcp.${this.alias}.${t.name}`,
             rawName: t.name,
+            alias: this.alias,
             source: `mcp:${this.alias}`,
             description: typeof t.description === 'string' ? t.description.trim().slice(0, 140) : '',
             params: compactInputSchema(t.inputSchema),
             parse: 'mcp',
+            // Upstream-declared return contract; survives the flattening so
+            // list_tools / listTools() can render a compact TypeScript signature.
+            ...(t.outputSchema && typeof t.outputSchema === 'object'
+              ? { outputSchema: t.outputSchema }
+              : {}),
             // Kept so the call cache can tell a declared read-only tool from anything else.
             ...(t.annotations && typeof t.annotations === 'object'
               ? { annotations: { ...t.annotations } }
@@ -874,6 +882,7 @@ export class McpStdioClient {
       name: rawToolName,
       arguments: args && typeof args === 'object' ? args : {},
     }, opts);
+    recordInferredType(this.inferredTypes, this.alias, rawToolName, res);
     return unwrapMcpResult(fullName, res);
   }
 
@@ -945,6 +954,9 @@ export function createMcpBridge(servers = {}, opts) {
   // isCacheable(fullName) }. `isCacheable` is synchronous by contract: the caller resolves
   // the read-only catalog once, before the program runs.
   const callCache = opts?.callCache ?? null;
+  // Session-scoped return-type inference from real `structuredContent` payloads
+  // (never persisted). Shared by every upstream client of this bridge.
+  const inferredTypes = createInferredTypeCache();
 
   function getClient(alias) {
     if (!Object.prototype.hasOwnProperty.call(configs, alias)) {
@@ -957,9 +969,10 @@ export function createMcpBridge(servers = {}, opts) {
           ...opts,
           compactInputSchema,
           unwrapMcpResult,
+          inferredTypes,
         }));
       } else {
-        clients.set(alias, new McpStdioClient(alias, cfg, opts));
+        clients.set(alias, new McpStdioClient(alias, cfg, { ...opts, inferredTypes }));
       }
     }
     return clients.get(alias);
@@ -1070,5 +1083,6 @@ export function createMcpBridge(servers = {}, opts) {
     listAll,
     listAllWithStatus,
     closeAll,
+    getInferredType: (alias, tool) => inferredTypes.get(alias, tool),
   };
 }

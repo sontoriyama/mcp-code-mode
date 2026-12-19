@@ -343,3 +343,68 @@ test('http: concurrent run_code calls keep their logs separate and leave stdout 
     await srv.stop();
   }
 });
+
+test('http upstream: listTools keeps outputSchema so typed signatures survive the HTTP path', async () => {
+  const { createServer } = await import('node:http');
+  const outputSchema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const msg = JSON.parse(body || '{}');
+      const reply = (payload) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      };
+      if (msg.method === 'server/discover') {
+        reply({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found' } });
+        return;
+      }
+      if (msg.method === 'initialize') {
+        reply({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'http-typed', version: '0.0.1' } },
+        });
+        return;
+      }
+      if (msg.method === 'notifications/initialized') {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (msg.method === 'tools/list') {
+        reply({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            tools: [{
+              name: 'typed_http',
+              description: 'typed http tool',
+              inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+              outputSchema,
+            }],
+          },
+        });
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        reply({ jsonrpc: '2.0', id: msg.id, result: { structuredContent: { ok: true } } });
+        return;
+      }
+      reply({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found' } });
+    });
+  });
+  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+  const { port } = server.address();
+  const client = new McpHttpClient('httpup', { url: `http://127.0.0.1:${port}/mcp`, transport: 'http' });
+  try {
+    const entries = await client.listTools();
+    assert.equal(entries.length, 1);
+    assert.deepEqual(entries[0].outputSchema, outputSchema);
+    assert.deepEqual(await client.callTool('typed_http', { q: 'x' }), { structuredContent: { ok: true } });
+  } finally {
+    await client.close();
+    await new Promise((resolveClose) => server.close(resolveClose));
+  }
+});

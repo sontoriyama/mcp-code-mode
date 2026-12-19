@@ -5,6 +5,7 @@
 import { PKG_NAME, VERSION } from './version.mjs';
 import { mergeSignals, ToolCallError } from './core.mjs';
 import { QUOTA_BUDGET, QUOTA_CODES, QuotaError } from './quota.mjs';
+import { recordInferredType } from './ts-types.mjs';
 
 function byteBudgetOf(opts) {
   const budget = opts && typeof opts === 'object' ? opts[QUOTA_BUDGET] : undefined;
@@ -442,6 +443,7 @@ export class McpHttpClient {
     this.verbose = Boolean(opts?.verbose) || process.env.CODEMODE_MCP_VERBOSE === '1';
     this.compactInputSchema = opts?.compactInputSchema;
     this.unwrapMcpResult = opts?.unwrapMcpResult;
+    this.inferredTypes = opts?.inferredTypes ?? null;
 
     this.nextId = 1;
     this.era = null;
@@ -1158,10 +1160,16 @@ export class McpHttpClient {
           items.push({
             name: `mcp.${this.alias}.${t.name}`,
             rawName: t.name,
+            alias: this.alias,
             source: `mcp:${this.alias}`,
             description: typeof t.description === 'string' ? t.description.trim().slice(0, 140) : '',
             params: typeof this.compactInputSchema === 'function' ? this.compactInputSchema(t.inputSchema) : {},
             parse: 'mcp',
+            // Upstream-declared return contract; kept so list_tools can render a
+            // compact TypeScript signature instead of dropping it.
+            ...(t.outputSchema && typeof t.outputSchema === 'object'
+              ? { outputSchema: t.outputSchema }
+              : {}),
             // Kept so the call cache can tell a declared read-only tool from anything else.
             ...(t.annotations && typeof t.annotations === 'object'
               ? { annotations: { ...t.annotations } }
@@ -1201,6 +1209,7 @@ export class McpHttpClient {
         name: rawToolName,
         arguments: args && typeof args === 'object' ? args : {},
       }, opts, extraHeaders);
+      recordInferredType(this.inferredTypes, this.alias, rawToolName, res);
       return typeof this.unwrapMcpResult === 'function' ? this.unwrapMcpResult(fullName, res) : res;
     };
     try {
