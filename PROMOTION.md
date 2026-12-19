@@ -3,7 +3,7 @@
 > **Regla de oro:** Anunciar **el proyecto y el problema que resuelve**, NO el número de versión.
 > La prueba de fuego previa: pasar `cmdc` (Command Code) sobre `v1.10.1` publicada en npm y verificar que ya no tiene objeciones reales antes de publicar los posts.
 
-> **Estado al 2026-12-19 (verificado contra el repo y npm):** `v1.10.1` está publicada en npm (`npm view @sontoriyama/mcp-code-mode version` → `1.10.1`, `dist-tags.latest` = `1.10.1`): el workflow **Publish** del tag `v1.10.1` terminó en success, publicó con provenance y la GitHub Release `v1.10.1` está publicada; `package.json`, `server.json`, `README.md` y el tag están en `1.10.1`. El tag/GitHub Release `v1.10.0` quedó en `de2eb17` y nunca llegó a npm: su Publish falló en `Run test suite and verify tarball` con `SandboxUnavailableError` en los tests del pool QuickJS (`test/v110-cancellation.test.mjs`, que no salteaba cuando falten los peers opcionales); ese fix y la puesta al día de docs/skills viajan en `1.10.1`.
+> **Estado al 2026-12-19 (verificado contra el repo y npm):** `v1.10.1` está publicada en npm (`npm view @sontoriyama/mcp-code-mode version` → `1.10.1`, `dist-tags.latest` = `1.10.1`): el workflow **Publish** del tag `v1.10.1` terminó en success, publicó con provenance y la GitHub Release `v1.10.1` está publicada; `package.json`, `server.json`, `README.md` y el tag están en `1.10.1`. El tag/GitHub Release `v1.10.0` quedó en `de2eb17` y nunca llegó a npm: su Publish falló en `Run test suite and verify tarball` con `SandboxUnavailableError` en los tests del pool QuickJS (`test/v110-cancellation.test.mjs`, que no salteaba cuando faltan los peers opcionales); ese fix y la puesta al día de docs/skills viajan en `1.10.1`.
 
 ---
 
