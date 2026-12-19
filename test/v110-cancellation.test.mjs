@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { ToolCallError } from '../src/core.mjs';
 import { McpHttpClient } from '../src/mcp-http-client.mjs';
 import { QUOTA_BUDGET, QUOTA_CODES } from '../src/quota.mjs';
-import { loadQuickJSModule } from '../src/sandbox/index.mjs';
+import { SandboxUnavailableError, loadQuickJSModule } from '../src/sandbox/index.mjs';
 import { createQuickJSWorkerPool } from '../src/sandbox/quickjs-worker-host.mjs';
 
 function withDeadline(promise, ms, label) {
@@ -104,7 +104,12 @@ async function runChild(source, env = {}, timeoutMs = 15000) {
 let quickJsAvailable = null;
 try {
   quickJsAvailable = await loadQuickJSModule();
-} catch {
+} catch (err) {
+  // Skip only when the optional QuickJS-WASM peer packages are genuinely absent; any other
+  // import or initialization failure must surface instead of silently skipping the pool tests.
+  if (!(err instanceof SandboxUnavailableError) || !/optional peer packages are not installed/.test(err.message)) {
+    throw err;
+  }
   quickJsAvailable = null;
 }
 const poolTestOpts = (extra = {}) => (quickJsAvailable
