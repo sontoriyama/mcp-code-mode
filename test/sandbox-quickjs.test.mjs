@@ -380,7 +380,9 @@ test('real QuickJS-WASM: mapBounded achieves true host concurrency without Async
   assert.equal(outcome.ok, true, JSON.stringify(outcome.envelope.error));
   assert.deepEqual(outcome.envelope.result, [{ i: 10 }, { i: 20 }, { i: 30 }, { i: 40 }]);
   assert.equal(maxInFlight, 4, 'expected 4 concurrent in-flight host calls');
-  assert.ok(elapsed < 280, `expected parallel execution (~80-150ms), got ${elapsed}ms`);
+  // Concurrency is proved by maxInFlight === 4 above; keep only a generous ceiling so a slow
+  // Windows spawn or busy CI runner cannot fail the assertion on wall-clock noise.
+  assert.ok(elapsed < 2000, `expected parallel execution well under sequential (4x80ms), got ${elapsed}ms`);
 });
 
 test('real QuickJS-WASM: parity for console, spill.read/grep/list, circular/BigInt, and MCP dispatcher', realOpts, async () => {
@@ -732,7 +734,9 @@ test('worker pool serves --serve-mcp after GC-thrash hard-kill and recycles pois
     jsonrpc: '2.0',
     id: 1,
     method: 'tools/call',
-    params: { name: 'run_code', arguments: { code: 'return 21 * 2;' } },
+    // Per-call timeoutMs: the default 300ms is for the GC-thrash kill below, and a cold
+    // QuickJS-WASM worker boot can exceed it on a slow Windows/CI machine.
+    params: { name: 'run_code', arguments: { code: 'return 21 * 2;', timeoutMs: 2000 } },
   }));
   const env1 = JSON.parse(ok1.result.content[0].text);
   assert.equal(env1.ok, true);
@@ -756,7 +760,7 @@ test('worker pool serves --serve-mcp after GC-thrash hard-kill and recycles pois
     jsonrpc: '2.0',
     id: 3,
     method: 'tools/call',
-    params: { name: 'run_code', arguments: { code: 'return "alive";' } },
+    params: { name: 'run_code', arguments: { code: 'return "alive";', timeoutMs: 2000 } },
   }));
   const env2 = JSON.parse(ok2.result.content[0].text);
   assert.equal(env2.ok, true);

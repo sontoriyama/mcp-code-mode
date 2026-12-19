@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.1] - 2026-12-19
+
+### Changed
+
+- **Timing-tolerant tests:** `test/sandbox-quickjs.test.mjs` now relies on the observed concurrency (`maxInFlight === 4`) with a generous ceiling instead of a tight wall-clock assertion, gives the happy-path `run_code` calls in the worker-pool test a per-call `timeoutMs: 2000` so a cold QuickJS-WASM worker boot cannot race the 300 ms default, and the three `list_tools` hang-server tests in `test/v010.test.mjs` raise `CODEMODE_CATALOG_TIMEOUT_MS` from 250 ms to 1000 ms so Windows spawn latency cannot race the timeout.
+- **README clarifications:** the spilled file is documented as the serialized envelope of the program's return value (raw upstream payloads stay on disk only if returned or written by the program), and direct `execTool`/`execJson` helpers are documented as never cached.
+
 ## [1.9.0] - 2026-12-19
 
 ### Added

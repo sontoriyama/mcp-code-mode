@@ -963,7 +963,7 @@ test('--list-tools and --serve-mcp list_tools surface unavailableReasons alongsi
     // 1. CLI --list-tools
     const cli = await runCli(
       ['--mcp', `hung=${process.execPath} "${hangScript}"`, '--list-tools'],
-      { CODEMODE_CATALOG_TIMEOUT_MS: '250' },
+      { CODEMODE_CATALOG_TIMEOUT_MS: '1000' },
     );
     assert.equal(cli.code, EXIT_CODES.PROGRAM_ERROR);
     const cliPayload = JSON.parse(cli.stdout);
@@ -975,7 +975,7 @@ test('--list-tools and --serve-mcp list_tools surface unavailableReasons alongsi
     // 2. --serve-mcp list_tools
     const srv = startMcpServer(
       ['--catalog-limit', '0', '--mcp', `hung=${process.execPath} "${hangScript}"`],
-      { CODEMODE_CATALOG_TIMEOUT_MS: '250' },
+      { CODEMODE_CATALOG_TIMEOUT_MS: '1000' },
     );
     try {
       await srv.request('initialize', {
@@ -1171,7 +1171,7 @@ test('--serve-mcp list_tools scopes unavailable when filter targets a healthy al
         '--mcp', `good=${process.execPath} "${MOCK}"`,
         '--mcp', `hung=${process.execPath} "${hangScript}"`,
       ],
-      { CODEMODE_CATALOG_TIMEOUT_MS: '250' },
+      { CODEMODE_CATALOG_TIMEOUT_MS: '1000' },
     );
     try {
       await srv.request('initialize', {
