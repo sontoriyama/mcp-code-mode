@@ -60,6 +60,16 @@ export interface RunProgramConfig {
   cacheTtlMs?: number;
   /** Bypass the cache entirely (`--no-cache`). */
   noCache?: boolean;
+  /** Append one NDJSON receipt per tool sub-call (file mode 0600; host-side only, no payloads). */
+  auditLogPath?: string;
+  /** Called with each receipt; errors are swallowed. */
+  onAuditReceipt?: (receipt: Record<string, unknown>) => void | Promise<void>;
+  /** Host-injected actor label stored in receipts. */
+  auditActor?: string;
+  /** Receives sink/hook failure diagnostics (never raw data). */
+  onAuditError?: (message: string) => void;
+  /** HMAC key (>= 32 bytes) for args hashes; defaults to MCP_AUDIT_HMAC_KEY or an ephemeral key. */
+  auditHmacKey?: Uint8Array;
   /** Execution isolation mode (`--sandbox`). Default `'none'`. */
   sandbox?: SandboxMode;
   /** Optional configuration when `sandbox` is `'quickjs'`. */

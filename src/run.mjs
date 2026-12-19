@@ -11,7 +11,9 @@ import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
 import { mergeSignals } from './core.mjs';
-import { cacheKey, createCallCache } from './cache.mjs';import { VERSION } from './version.mjs';
+import { createAuditor, createRunDispatch, stripInheritedAuditKey } from './audit.mjs';
+import { cacheKey, createCallCache } from './cache.mjs';
+import { VERSION } from './version.mjs';
 import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-server.mjs';
 import { installSkill, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
 import { renderSlimSkill } from './skills-source.mjs';
@@ -169,6 +171,8 @@ export function parseCliArgs(argv, env = process.env) {
     cacheDir: (env.CODEMODE_CACHE_DIR ?? '').trim() || null,
     cacheTtlMs: 0,
     noCache: false,
+    auditLog: null,
+    auditActor: null,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
     catalogLimit: DEFAULT_CATALOG_LIMIT_CHARS,
     validate: false,
@@ -275,6 +279,18 @@ export function parseCliArgs(argv, env = process.env) {
       opts.cacheTtlMs = parseCacheTtlSeconds(argv[++i]);
     } else if (arg.startsWith('--cache-ttl=')) {
       opts.cacheTtlMs = parseCacheTtlSeconds(arg.slice('--cache-ttl='.length));
+    } else if (arg === '--audit-log') {
+      if (i + 1 >= argv.length) throw new Error('--audit-log requires a file path');
+      opts.auditLog = argv[++i];
+      if (opts.auditLog.trim() === '') throw new Error('--audit-log requires a non-empty file path');
+    } else if (arg.startsWith('--audit-log=')) {
+      opts.auditLog = arg.slice('--audit-log='.length);
+      if (opts.auditLog.trim() === '') throw new Error('--audit-log requires a non-empty file path');
+    } else if (arg === '--audit-actor') {
+      if (i + 1 >= argv.length) throw new Error('--audit-actor requires an id');
+      opts.auditActor = argv[++i];
+    } else if (arg.startsWith('--audit-actor=')) {
+      opts.auditActor = arg.slice('--audit-actor='.length);
     } else if (arg === '--no-cache') {
       opts.noCache = true;
     } else if (arg === '--include-stack') {
@@ -654,6 +670,7 @@ function usageText() {
     'plugins: opt-in since 0.5.0 via --plugins gh,engram or CODEMODE_PLUGINS=gh,engram (--no-default-plugins is a deprecated alias for --plugins=).',
     'sandbox: optional QuickJS-WASM isolation via --sandbox quickjs (or CODEMODE_SANDBOX=quickjs), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Requires optional peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
     'cache: --cache <dir> reuses read-only tool results across runs (built-in gh/engram plugins with 60s default TTL, and MCP tools declaring readOnlyHint: true); --cache-ttl <s> overrides TTL; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
+    'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. --no-cache also bypasses the cache per run.',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
     'runtime: inside -e / - (stdin) / --body-file async bodies, helpers are globals: await tools.<ns>.<tool>(input), args, await mapBounded(items, n, fn), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON), signal (AbortSignal), spill.read(name?) (returns parsed envelope object) / spill.read({ name?, path?, offset?, maxChars? }), spill.grep({ pattern, name?, path?, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input).',
@@ -940,6 +957,18 @@ async function main() {
     })
     : undefined;
 
+  let auditor = null;
+  if (opts.mode !== 'list-tools') {
+    try {
+      auditor = createAuditor({ logPath: opts.auditLog || undefined, actor: opts.auditActor });
+      // The key is consumed: do not hand it down to MCP/CLI child processes (any casing).
+      stripInheritedAuditKey(process.env);
+    } catch (e) {
+      console.error(`[codemode] audit: ${e instanceof Error ? e.message : String(e)}`);
+      try { await mcpBridge?.closeAll(); } catch {}
+      process.exit(EXIT_CODES.USAGE_ERROR);
+    }
+  }
   if (opts.mode === 'serve-mcp' && opts.http) {
     let handle;
     try {
@@ -965,10 +994,12 @@ async function main() {
         },
         ensureCacheableTools: cache ? loadCacheableTools : undefined,
         getCacheStats,
+        auditor,
       });
     } catch (e) {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
       try { await mcpBridge?.closeAll(); } catch {}
+      try { await auditor?.close(); } catch {}
       process.exit(EXIT_CODES.USAGE_ERROR);
     }
     let stopping = false;
@@ -977,6 +1008,7 @@ async function main() {
       stopping = true;
       try { await handle.close(); } catch {}
       try { await mcpBridge?.closeAll(); } catch {}
+      try { await auditor?.close(); } catch {}
       process.exit(0);
     };
     process.on('SIGINT', () => { void stop(); });
@@ -1005,6 +1037,7 @@ async function main() {
       },
       ensureCacheableTools: cache ? loadCacheableTools : undefined,
       getCacheStats,
+      auditor,
     });
     return;
   }
@@ -1161,9 +1194,11 @@ async function main() {
   const cliController = new AbortController();
   let cliToolCalls = 0;
   let cliUpstreamChars = 0;
+  const dispatch = createRunDispatch({ auditor, noCache: opts.noCache });
   const scopedRegistry = createScopedTools(registry, {
     signal: cliController.signal,
     isAllowed,
+    dispatch,
     onToolCall: () => { cliToolCalls += 1; },
     onToolResult: (_name, val) => { cliUpstreamChars += measurePayloadChars(val); },
   });
@@ -1184,13 +1219,13 @@ async function main() {
   const cliCallTool = async (name, input, callOpts) => {
     const toolName = String(name);
     if (!isAllowed(toolName)) {
+      dispatch?.denied(toolName, input);
       throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
     }
     cliToolCalls += 1;
-    const res = await registry.call(toolName, input ?? {}, {
-      ...(callOpts ?? {}),
-      signal: mergeSignals(cliController.signal, callOpts?.signal),
-    });
+    const callSignal = mergeSignals(cliController.signal, callOpts?.signal);
+    const invoke = (inp) => registry.call(toolName, inp, { ...(callOpts ?? {}), signal: callSignal });
+    const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, cliController.signal) : invoke(input ?? {}));
     cliUpstreamChars += measurePayloadChars(res);
     return res;
   };
@@ -1226,6 +1261,7 @@ async function main() {
         signal: cliController.signal,
         listTools: cliListTools,
         callTool: cliCallTool,
+        dispatch,
         getUnavailable: () => [...runUnavailable],
         getToolCallCount: () => cliToolCalls,
         getUpstreamChars: () => cliUpstreamChars,
@@ -1245,7 +1281,7 @@ async function main() {
       });
     } finally {
       if (cliTimeoutTimer) clearTimeout(cliTimeoutTimer);
-      await mcpBridge?.closeAll();
+      try { await mcpBridge?.closeAll(); } finally { await auditor?.close(); }
     }
 
     const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;

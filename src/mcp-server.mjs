@@ -3,9 +3,11 @@
 // does not fit) so a host can batch many tool calls in a single turn.
 // stdout is the JSON-RPC transport: it is captured raw at import time and every
 // diagnostic goes to stderr. This is a runner, not a sandbox.
+import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
+import { createRunDispatch, extractMetaCorrelationId } from './audit.mjs';
 import { runWithCacheStatsScope } from './cache.mjs';
 import { capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals, tokenEstimate } from './core.mjs';
@@ -71,6 +73,7 @@ function schemaRunCode() {
       args: { type: 'object', description: 'Value exposed as `args` inside the program.' },
       timeoutMs: { type: 'integer', minimum: 1, description: 'Hard timeout for this execution.' },
       includeStack: { type: 'boolean', description: 'Include error.stack in error envelopes (opt-in).' },
+      noCache: { type: 'boolean', description: 'Bypass the read-only call cache for every sub-call of this execution (fresh reads).' },
     },
     required: ['code'],
     additionalProperties: false,
@@ -134,6 +137,7 @@ export function createDispatcher({
   sandboxOptions = {},
   ensureCacheableTools = null,
   getCacheStats = null,
+  auditor = null,
   sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false },
   stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
@@ -433,7 +437,7 @@ export function createDispatcher({
     return Math.min(n, MAX_RUN_TIMEOUT_MS);
   }
 
-  async function handleRunCode(id, args) {
+  async function handleRunCode(id, args, meta) {
     const code = typeof args?.code === 'string' ? args.code : '';
     if (code.trim().length === 0) {
       return toolError(id, 'run_code requires a non-empty "code" string');
@@ -485,10 +489,19 @@ export function createDispatcher({
         try {
           let runToolCalls = 0;
           let runUpstreamChars = 0;
+          // Host-generated runId; _meta is only an untrusted correlation tag. All per-run state
+          // lives in this closure, never in module globals.
+          const dispatch = createRunDispatch({
+            auditor,
+            runId: randomUUID(),
+            metaCorrelationId: extractMetaCorrelationId(meta),
+            noCache: args?.noCache === true,
+          });
           const runIncludeStack = typeof args?.includeStack === 'boolean' ? args.includeStack : Boolean(includeStack);
           const scopeTools = createScopedTools(registry, {
             signal: controller.signal,
             isAllowed,
+            dispatch,
             onToolCall: () => { runToolCalls += 1; },
             onToolResult: (_name, val) => { runUpstreamChars += measurePayloadChars(val); },
           });
@@ -515,6 +528,7 @@ export function createDispatcher({
             isolateProcess: true,
             sandbox,
             sandboxOptions,
+            dispatch,
             getUnavailable: () => [...runUnavailable],
             getToolCallCount: () => runToolCalls,
             getUpstreamChars: () => runUpstreamChars,
@@ -560,14 +574,15 @@ export function createDispatcher({
                 .map((entry) => ({ name: entry.name, description: entry.description, params: entry.params }));
             },
             callTool: async (name, input, opts) => {
-              if (!isAllowed(String(name))) {
-                throw new ToolCallError(String(name), `tool not allowed by --allow-tools: ${name}`);
+              const toolName = String(name);
+              if (!isAllowed(toolName)) {
+                dispatch?.denied(toolName, input);
+                throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
               }
               runToolCalls += 1;
-              const res = await registry.call(String(name), input ?? {}, {
-                ...(opts ?? {}),
-                signal: mergeSignals(controller.signal, opts?.signal),
-              });
+              const callSignal = mergeSignals(controller.signal, opts?.signal);
+              const invoke = (inp) => registry.call(toolName, inp, { ...(opts ?? {}), signal: callSignal });
+              const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, controller.signal) : invoke(input ?? {}));
               runUpstreamChars += measurePayloadChars(res);
               return res;
             },
@@ -645,7 +660,7 @@ export function createDispatcher({
     if (typeof name !== 'string' || name.length === 0) {
       return fail(id, -32602, 'Invalid params: tools/call requires a tool name');
     }
-    if (name === 'run_code') return handleRunCode(id, args);
+    if (name === 'run_code') return handleRunCode(id, args, params?._meta);
     if (name === 'read_spill') return handleReadSpill(id, args);
     if (name === 'list_spills' && spillIndex) {
       try {
@@ -871,6 +886,7 @@ export async function runMcpServer({
   sandboxOptions = {},
   ensureCacheableTools = null,
   getCacheStats = null,
+  auditor = null,
 }) {
   const stderrWrite = process.stderr.write.bind(process.stderr);
   const restoreStdio = guardStdout();
@@ -888,7 +904,7 @@ export async function runMcpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcher = createDispatcher({
-    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, stderrWrite,
+    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, stderrWrite,
   });
   let shuttingDown = false;
   let writeChain = Promise.resolve();
@@ -945,6 +961,7 @@ export async function runMcpServer({
     }
     try { await ownedWorkerPool?.close(); } catch {}
     try { await mcpBridge?.closeAll(); } catch {}
+    try { await auditor?.close(); } catch {}
     restoreStdio();
     process.exitCode = code;
     rawExit(code);

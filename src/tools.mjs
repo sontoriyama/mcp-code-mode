@@ -267,7 +267,7 @@ export function makeAllowMatcher(allowTools) {
   return (name) => exact.has(name) || prefixes.some((prefix) => name.startsWith(prefix));
 }
 
-export function createScopedTools(registry, { signal, isAllowed = () => true, onToolCall, onToolResult } = {}) {
+export function createScopedTools(registry, { signal, isAllowed = () => true, onToolCall, onToolResult, dispatch = null } = {}) {
   const denied = (name) => new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
   const track = typeof onToolCall === 'function' ? onToolCall : null;
   const trackResult = typeof onToolResult === 'function' ? onToolResult : null;
@@ -288,10 +288,14 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
     return { ...(opts ?? {}), signal: mergedSignal };
   };
   const bind = (name, fn, { countable = true } = {}) => (input = {}, opts) => {
-    if (!isAllowed(name)) throw denied(name);
+    if (!isAllowed(name)) {
+      if (countable && dispatch) dispatch.denied(name, input);
+      throw denied(name);
+    }
     if (countable && track) track(name);
     const nextOpts = withSignal(opts);
-    const res = nextOpts === undefined ? fn(input) : fn(input, nextOpts);
+    const invoke = (inp) => (nextOpts === undefined ? fn(inp) : fn(inp, nextOpts));
+    const res = countable && dispatch ? dispatch.call(name, input, invoke, signal) : invoke(input);
     return countable ? withResult(name, res) : res;
   };
   // Wrap over a fresh, extensible target: the real registry is frozen, and a
@@ -312,10 +316,14 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
             return (toolName, input, opts) => {
               const raw = String(toolName);
               const full = prefix ? `${prefix}.${raw}` : raw;
-              if (!isAllowed(full)) throw denied(full);
+              if (!isAllowed(full)) {
+                if (dispatch) dispatch.denied(full, input);
+                throw denied(full);
+              }
               if (track) track(full);
               const nextOpts = withSignal(opts);
-              const res = nextOpts === undefined ? value(raw, input) : value(raw, input, nextOpts);
+              const invoke = (inp) => (nextOpts === undefined ? value(raw, inp) : value(raw, inp, nextOpts));
+              const res = dispatch ? dispatch.call(full, input, invoke, signal) : invoke(input);
               return withResult(full, res);
             };
           }

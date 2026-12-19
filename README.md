@@ -106,7 +106,7 @@ npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-m
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (pin @1.8.3 for deterministic CI)
+# 1. Install globally (pin @1.9.0 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
@@ -135,7 +135,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "1.8.3",
+  "version": "1.9.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -174,6 +174,8 @@ See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, 
 Embedding this in your own Node process instead of spawning the CLI: **[`docs/lib.md`](./docs/lib.md)** (`mcp-code-mode/lib`, the `runProgram` contract and its semver promise), or `node examples/embed.mjs` for a runnable case.
 
 Repeating read-only tool calls across runs: `--cache <dir> [--cache-ttl <s>] [--no-cache]` (or `CODEMODE_CACHE_DIR`) reuses results from tools whose upstream declares `readOnlyHint: true`, never from mutating tools, and reports `stats.cache: { hits, misses }` in the envelope.
+
+Host-side audit receipts: `--audit-log <file>` appends one NDJSON line per tool sub-call (cacheable, cached, denied, error, timeout or aborted), with host-generated `runId`/`callId`, an HMAC-SHA256 hash of the canonical arguments, duration, response bytes and sanitized error code, but never argument values, payloads, error messages or the key. The file is created `0600` and rejects symlinks. Tag receipts with `--audit-actor <id>`; the HMAC key comes from `MCP_AUDIT_HMAC_KEY` (strict hex or base64, >= 32 bytes, never inherited by child processes) or an ephemeral per-process key (its `keyId` prefix is in every receipt). `runProgram` accepts `auditLogPath`, `onAuditReceipt`, `auditActor`, `auditHmacKey` and `onAuditError` ([`docs/lib.md`](./docs/lib.md)). `run_code` accepts `noCache: true` (same as `--no-cache`) to bypass the call cache for that run, and a stateless-MCP `params._meta` correlation tag (`correlationId`, `requestId`, `traceparent`, `progressToken`) is sanitized into receipts as `metaCorrelationId` without being forwarded upstream.
 
 > **Tip (invariant prompt caching):** Pass `--catalog-limit 0` (or `CODEMODE_CATALOG_LIMIT=0`) in `--serve-mcp` when you want a static ~680-token (~660–700 tok) `tools/list` schema that never changes between turns and spawns zero upstreams until first use — ideal for prompt caching and catalogs of ~10+ tools.
 >
@@ -293,7 +295,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "1.8.3",
+  "version": "1.9.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -353,7 +355,7 @@ Direct tool-by-tool calling breaks down on multi-step MCP workflows in three way
 
 ## MCP Server Mode (`--serve-mcp`) Details
 
-- **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded`, `execTool`, `execJson`, `signal`, `spill.read()`, `spill.grep()`, `await listTools()`, and `await callTool()` in scope. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
+- **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded`, `execTool`, `execJson`, `signal`, `spill.read()`, `spill.grep()`, `await listTools()`, and `await callTool()` in scope. Optional args: `args`, `timeoutMs`, `includeStack`, and `noCache: true` to bypass the read-only call cache for that run. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
 - **`read_spill`** — paginated read of a spilled envelope (`{ path }` or `{ name }`, plus `offset`, `maxChars`) returning `{ text, totalChars, offset, truncated, nextOffset }` (`totalChars` and `offset` count UTF-16 code units of the spilled JSON envelope, not just `result`). Note: spilled envelopes carry `spill.path` (not `spill.name`), so pass `read_spill({ path: spill.path })` or the file basename as `{ name }`. Last resort: prefer returning summaries from `run_code`.
 - **`list_tools`** — exposed automatically when the upstream catalog exceeds `--catalog-limit` (default `6000` chars), or always exposed when `--catalog-limit 0` (pure lazy discovery: `tools/list` stays ~680 tokens, invariant for prompt caching, with zero upstream spawns until first use). Returns `{ tools, unavailable?, unavailableReasons? }` when any upstream failed or timed out during discovery (`CODEMODE_CATALOG_TIMEOUT_MS`, default `15000` ms; in `--serve-mcp`, failed upstreams enter a `10 s` backoff so repeat queries resolve in ~1 ms and keep reporting `unavailable`). Hung cold-start child processes are terminated immediately on catalog timeout.
 
@@ -375,6 +377,8 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). Always quote CSV values in PowerShell (e.g. `--plugins "gh,engram"`), where an unquoted comma is parsed as an array. CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated alias for `--plugins=` (emits a deprecation warning to stderr).
 - `--always-spill`: force writing the JSON envelope to `CODEMODE_OUT_DIR` even when output is within `CODEMODE_MAX_OUTPUT_CHARS` (includes `spill.path` in the JSON envelope).
 - `--no-spill`: disable all disk spills (overrides `--always-spill` and proactive 4 KB CLI spills; equivalent to `CODEMODE_NO_SPILL=1`) across CLI, `--serve-mcp`, and `--http`.
+- `--audit-log <file>`: append one host-side NDJSON audit receipt per tool sub-call to `<file>` (`0600`, rejects symlinks; empty path is a usage error). Works in CLI, `--serve-mcp` (stdio and `--http`) and with `--sandbox quickjs`; the key is read from `MCP_AUDIT_HMAC_KEY` (strict hex/base64, >= 32 bytes) or generated ephemerally.
+- `--audit-actor <id>`: host-injected actor label stored in every receipt (max 128 chars, control characters stripped; never settable by the program).
 - `--validate` / `--dry-run`: parse and syntax-check `<program.mjs>`, `--body-file <file>`, `--code`/`-e`, or `-`/`--stdin` without executing the program or spawning MCP upstreams; prints `{ ok, valid, syntax, ... }` and exits `0` (valid) or `1` (syntax error). Useful for CI/linting.
 - `--list-tools [filter]`: print compact JSON catalog `{ tools, helpers, unavailable?, unavailableReasons?, hint? }` (including compacted MCP schemas and transversal runtime `helpers`: `execTool`, `execJson`, `callTool`, or `callTool` only under `--sandbox quickjs`) and exit (`0` when healthy or partial; `1` when every queried MCP upstream failed and no tools were found, still emitting valid JSON). When `[filter]` does not target a specific MCP alias (`<alias>` or `mcp.<alias>`), all configured MCP upstreams are queried so unreachable ones are still reported in `unavailable` / `unavailableReasons` even when healthy tools matched; pass `<alias>` or `mcp.<alias>` to scope discovery to one server. When zero tools are returned and no tool sources are configured, includes an additive `hint` field. Unfiltered runs returning more than 20 tools print a one-line narrowing hint to `stderr` (stdout JSON is unchanged; silenced by `CODEMODE_QUIET=1`).
 - `--doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]`: fast, read-only local diagnostic (< 50 ms work + Node startup; never spawns MCP upstreams). Prints structured JSON checking Node >= 20, package version, effective `CODEMODE_CATALOG_TIMEOUT_MS`, `outDir` writability, optional `--mcp-config` command resolution (and any `skipped` incomplete entries; URL servers report `found: true` for a valid config plus `reachable: "unchecked"`, since `--doctor` never probes the network — use `--list-tools <alias>` to test connectivity), SHA-256 skill drift against installed skills (`ok` / `drift` / `outdated` / `missing` / `unreadable`, with exact `fix` commands, `blocking` flags, and hints), and advisory `mcpEntries` per known agent (entries written with `--direct-node` report `status: "ok"` with `mode: "direct-node"`; repeated wrapper warnings are deduplicated into a top-level `mcpWarnings` map referenced via `commandWarningRef`). Policy behavior: `warn` (default without `--skill-path`) never blocks on skills; `error` blocks on `outdated`/`unreadable`/explicit `missing` while allowing same-version `drift`; `strict` blocks on `drift` too (use `--skills strict` for byte-for-byte CI enforcement); `off` skips skill checks. Passing `--skill-path <file>` automatically scopes blocking checks to that explicit path. Exits `0` when healthy, `1` on environment/config errors or blocking skill issues.

@@ -7,6 +7,7 @@
 import { readFileSync } from 'node:fs';
 import { basename, extname, resolve } from 'node:path';
 
+import { createAuditor, createRunDispatch } from './audit.mjs';
 import { createCallCache } from './cache.mjs';
 import { mergeSignals } from './core.mjs';
 import {
@@ -106,6 +107,21 @@ export async function runProgram(options = {}) {
 
   const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
   const outConfig = resolveOutDirConfig(process.env, process.cwd(), cfg.spillDir ?? cfg.outDir);
+  let auditor;
+  try {
+    auditor = createAuditor({
+      logPath: cfg.auditLogPath,
+      onReceipt: cfg.onAuditReceipt,
+      actor: cfg.auditActor,
+      hmacKey: cfg.auditHmacKey,
+      // An embedding must not write to the host's stderr; sink/hook failures go to onAuditError.
+      stderrWrite: (text) => { try { cfg.onAuditError?.(String(text).trim()); } catch { /* ignore */ } },
+    });
+  } catch (e) {
+    await mcpBridge?.closeAll();
+    throw e;
+  }
+  const dispatch = createRunDispatch({ auditor, noCache: Boolean(cfg.noCache) });
   const runUnavailable = new Set();
   let toolCalls = 0;
   let upstreamChars = 0;
@@ -113,6 +129,7 @@ export async function runProgram(options = {}) {
   const scopedRegistry = createScopedTools(registry, {
     signal,
     isAllowed,
+    dispatch,
     onToolCall: () => { toolCalls += 1; },
     onToolResult: (_name, value) => { upstreamChars += measurePayloadChars(value); },
   });
@@ -135,13 +152,13 @@ export async function runProgram(options = {}) {
   const callTool = async (name, input, callOpts) => {
     const toolName = String(name);
     if (!isAllowed(toolName)) {
+      dispatch?.denied(toolName, input);
       throw new ToolCallError(toolName, `tool not allowed by allowTools: ${toolName}`);
     }
     toolCalls += 1;
-    const res = await registry.call(toolName, input ?? {}, {
-      ...(callOpts ?? {}),
-      signal: mergeSignals(signal, callOpts?.signal),
-    });
+    const callSignal = mergeSignals(signal, callOpts?.signal);
+    const invoke = (inp) => registry.call(toolName, inp, { ...(callOpts ?? {}), signal: callSignal });
+    const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, signal) : invoke(input ?? {}));
     upstreamChars += measurePayloadChars(res);
     return res;
   };
@@ -184,6 +201,7 @@ export async function runProgram(options = {}) {
       signal,
       listTools,
       callTool,
+      dispatch,
       getUnavailable: () => [...runUnavailable],
       getToolCallCount: () => toolCalls,
       getUpstreamChars: () => upstreamChars,
@@ -213,6 +231,6 @@ export async function runProgram(options = {}) {
     return { envelope: JSON.parse(text) };
   } finally {
     if (timer) clearTimeout(timer);
-    await mcpBridge?.closeAll();
+    try { await mcpBridge?.closeAll(); } finally { await auditor?.close(); }
   }
 }

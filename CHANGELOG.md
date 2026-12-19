@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-19
+
+### Added
+
+- Host-side audit receipts: `--audit-log <file>` (NDJSON, 0600), `--audit-actor`, `auditLogPath` / `onAuditReceipt` / `auditActor` / `auditHmacKey` in `runProgram`, and `serve-mcp` support. One receipt per sub-call (allowed, cached, denied, error, timeout, aborted) with HMAC-SHA256 args hash; no args, payloads, messages or keys are recorded. Key: `MCP_AUDIT_HMAC_KEY` (hex/base64, >=32 bytes) or ephemeral.
+- `run_code` accepts `noCache` to bypass the call cache per run; `params._meta` correlation tags (`correlationId`, `requestId`, `traceparent`, `progressToken`) are sanitized into receipts as `metaCorrelationId` (never forwarded upstream).
+
 ## [1.8.3] - 2026-12-18
 
 ### Fixed

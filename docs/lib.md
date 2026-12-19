@@ -20,7 +20,9 @@ const { envelope } = await runProgram({
 - `config` uses the same names and defaults as the CLI flags: `mcpConfigPath`,
   `mcpServers`, `plugins`, `manifestPath`, `allowTools`, `timeoutMs`, `maxChars`,
   `outDir`/`spillDir`, `alwaysSpill`, `includeStack`, `label`, `signal`, plus
-  `cacheDir`/`cacheTtlMs`/`noCache` for the call cache.
+  `cacheDir`/`cacheTtlMs`/`noCache` for the call cache, and
+  `auditLogPath`/`onAuditReceipt`/`auditActor`/`auditHmacKey`/`onAuditError` for
+  host-side audit receipts (opt-in; receipts never include payloads or the key).
 - The returned envelope is the bounded one: on a large result it carries `truncated`,
   `hint` and `spill.path`, exactly as the CLI does. Nothing is printed for you.
 

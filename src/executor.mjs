@@ -1794,6 +1794,7 @@ export async function executeProgram({
   signal,
   listTools,
   callTool,
+  dispatch = null,
   getUnavailable,
   getToolCallCount,
   getUpstreamChars,
@@ -1846,28 +1847,19 @@ export async function executeProgram({
     fn,
     withRunSignal(opts),
   );
-  const scopedExecTool = async (toolName, cmd, cmdArgs, opts) => {
+  const scopedDirectExec = async (run, toolName, cmd, cmdArgs, opts) => {
     directExecCalls += 1;
-    const out = await execTool(
-      toolName,
-      cmd,
-      cmdArgs,
-      withRunSignal(opts),
-    );
+    const name = typeof toolName === 'string' && toolName.trim() ? toolName : 'execTool';
+    // Direct CLI helpers are dispatched through the same host boundary as registry tools,
+    // so an audited run cannot execute a subprocess without a receipt.
+    const invoke = (snapshot) => run(name, snapshot.cmd, snapshot.args, withRunSignal(opts));
+    const input = { cmd, args: cmdArgs };
+    const out = await (dispatch ? dispatch.call(name, input, invoke, runSignal) : invoke(input));
     directExecChars += measurePayloadChars(out);
     return out;
   };
-  const scopedExecJson = async (toolName, cmd, cmdArgs, opts) => {
-    directExecCalls += 1;
-    const out = await execJson(
-      toolName,
-      cmd,
-      cmdArgs,
-      withRunSignal(opts),
-    );
-    directExecChars += measurePayloadChars(out);
-    return out;
-  };
+  const scopedExecTool = async (toolName, cmd, cmdArgs, opts) => scopedDirectExec(execTool, toolName, cmd, cmdArgs, opts);
+  const scopedExecJson = async (toolName, cmd, cmdArgs, opts) => scopedDirectExec(execJson, toolName, cmd, cmdArgs, opts);
 
   let timer = null;
   let lastImplicitSpillRead = null;

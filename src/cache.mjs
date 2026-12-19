@@ -9,6 +9,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { currentCallScope, noteCacheHit } from './audit.mjs';
 
 export const CACHE_ENTRY_VERSION = 1;
 export const DEFAULT_PLUGIN_CACHE_TTL_MS = 60_000;
@@ -81,6 +82,8 @@ export function createCallCache({ dir, ttlMs = 0, now = () => Date.now() } = {})
   };
 
   const get = (key, { defaultTtlMs = 0 } = {}) => {
+    // Per-run noCache: bypass reads without touching the hit/miss counters.
+    if (currentCallScope()?.noCache) return { hit: false };
     const path = fileFor(key);
     let stat;
     try {
@@ -114,10 +117,12 @@ export function createCallCache({ dir, ttlMs = 0, now = () => Date.now() } = {})
       scope.hits += 1;
       scope.maxAgeMs = scope.maxAgeMs === null ? ageMs : Math.max(scope.maxAgeMs, ageMs);
     }
+    noteCacheHit();
     return { hit: true, value: entry.value, ageMs };
   };
 
   const set = (key, value) => {
+    if (currentCallScope()?.noCache) return false;
     try {
       mkdirSync(root, { recursive: true });
       const tmp = resolve(root, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);

@@ -1,6 +1,7 @@
 // Core runtime primitives for local code-mode programs.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { stripInheritedAuditKey } from './audit.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -123,12 +124,15 @@ export async function execTool(toolName, cmd, args, opts) {
     );
   }
   const { timeout = 180000, signal } = opts ?? {};
+  // The audit HMAC key is host-only: never hand it to a spawned CLI (any casing).
+  const env = stripInheritedAuditKey({ ...process.env });
   try {
     const { stdout } = await execFileAsync(cmd, args, {
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
       timeout,
       signal,
+      env,
       windowsHide: true,
     });
     return stdout;

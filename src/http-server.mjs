@@ -94,6 +94,7 @@ export async function startHttpServer({
   sandboxOptions = {},
   ensureCacheableTools = null,
   getCacheStats = null,
+  auditor = null,
   stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
   if (!isLoopbackHost(host) && !allowRemote) {
@@ -114,7 +115,7 @@ export async function startHttpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcherOptions = {
-    version, registry, mcpBridge, alwaysSpill, noSpill, allowTools, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, sessionStats, stderrWrite,
+    version, registry, mcpBridge, alwaysSpill, noSpill, allowTools, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, sessionStats, stderrWrite,
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),
     ...(catalogLimit !== undefined ? { catalogLimit } : {}),

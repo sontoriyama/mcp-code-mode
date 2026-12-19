@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { PKG_NAME, VERSION } from './version.mjs';
 import { delimiter, extname, join, resolve } from 'node:path';
 import { ToolCallError } from './core.mjs';
+import { stripInheritedAuditKey } from './audit.mjs';
 import { McpHttpClient, validateHttpUrl } from './mcp-http-client.mjs';
 
 export { McpHttpClient };
@@ -466,6 +467,8 @@ export class McpStdioClient {
       throw new ToolCallError(`mcp.${this.alias}`, 'MCP client is closed');
     }
     const baseEnv = this.config.inheritEnv === false ? {} : { ...process.env };
+    // The host audit HMAC key must never leak into an upstream MCP server process (any casing).
+    stripInheritedAuditKey(baseEnv);
     const env = this.config.env ? { ...baseEnv, ...this.config.env } : baseEnv;
     const spec = buildSpawnSpec(this.config.command, this.config.args ?? [], env, this.config.cwd);
 
