@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { ToolCallError } from '../src/core.mjs';
 import { McpHttpClient } from '../src/mcp-http-client.mjs';
 import { QUOTA_BUDGET, QUOTA_CODES } from '../src/quota.mjs';
+import { loadQuickJSModule } from '../src/sandbox/index.mjs';
 import { createQuickJSWorkerPool } from '../src/sandbox/quickjs-worker-host.mjs';
 
 function withDeadline(promise, ms, label) {
@@ -98,7 +99,19 @@ async function runChild(source, env = {}, timeoutMs = 15000) {
   }
 }
 
-test('S8 pool close: concurrent close shares one shutdown promise, in-flight runs settle, close after close is a no-op', { timeout: 40000 }, async () => {
+// Optional QuickJS-WASM peers may be absent (0 dependencies, CI without peers): skip pool tests
+// the same way test/sandbox-quickjs.test.mjs does instead of failing on SandboxUnavailableError.
+let quickJsAvailable = null;
+try {
+  quickJsAvailable = await loadQuickJSModule();
+} catch {
+  quickJsAvailable = null;
+}
+const poolTestOpts = (extra = {}) => (quickJsAvailable
+  ? { timeout: 40000, ...extra }
+  : { skip: 'optional QuickJS-WASM peers not installed (npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync)' });
+
+test('S8 pool close: concurrent close shares one shutdown promise, in-flight runs settle, close after close is a no-op', poolTestOpts(), async () => {
   const pool = createQuickJSWorkerPool({ maxWorkers: 1 });
   let startedResolve;
   const started = new Promise((r) => { startedResolve = r; });
@@ -147,7 +160,7 @@ test('S8 pool close: concurrent close shares one shutdown promise, in-flight run
   assert.equal(stats.queued, 0);
 });
 
-test('S8 pool close leaves no handles or timers keeping the event loop alive', { timeout: 45000 }, async () => {
+test('S8 pool close leaves no handles or timers keeping the event loop alive', poolTestOpts({ timeout: 45000 }), async () => {
   const poolUrl = pathToFileURL(resolve('src/sandbox/quickjs-worker-host.mjs')).href;
   const script = `
     const { createQuickJSWorkerPool } = await import(process.env.POOL_MODULE_URL);
@@ -370,7 +383,7 @@ test('S9 inbound notification frames in a streamable HTTP JSON array are ignored
   }
 });
 
-test('pool run releases its listener on the caller signal when the run finishes', async () => {
+test('pool run releases its listener on the caller signal when the run finishes', poolTestOpts(), async () => {
   const { getEventListeners } = await import('node:events');
   const pool = createQuickJSWorkerPool({ maxWorkers: 1 });
   const controller = new AbortController();
