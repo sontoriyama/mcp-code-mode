@@ -1,4 +1,4 @@
-// Hand-written types for mcp-code-mode/lib — no build step, no code generation.
+// Hand-written types for @sontoriyama/mcp-code-mode/lib — no build step, no code generation.
 // See docs/lib.md for what is stable.
 
 /** Transport config for one MCP upstream, exactly as `--mcp-config` takes it. */
@@ -48,7 +48,7 @@ export interface RunProgramConfig {
   maxInflight?: number;
   /** Opt-in per-sub-call timeout in ms (positive integer >= 1); aborts only that sub-call (`SUBCALL_TIMEOUT`). */
   subcallTimeoutMs?: number;
-  /** Envelope size budget in characters before spilling (`CODEMODE_MAX_CHARS`). */
+  /** Envelope size budget in characters before spilling (`CODEMODE_MAX_OUTPUT_CHARS`). */
   maxChars?: number;
   /** Spill directory; defaults to the same resolution the CLI uses. */
   outDir?: string;
@@ -103,6 +103,8 @@ export interface EnvelopeContextStats {
   returnedCharsBound?: 'max';
   /** `max(0, upstreamChars - returnedChars)` (measured). */
   avoidedChars: number;
+  /** `avoidedChars / upstreamChars` in `0..1`, rounded to 3 decimals (`0` when `upstreamChars` is 0); always present when `context` is. */
+  compressionRatio: number;
 }
 
 export interface EnvelopeTokenStats {

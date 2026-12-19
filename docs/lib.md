@@ -1,11 +1,11 @@
-# `mcp-code-mode/lib` — embedding the runner
+# `@sontoriyama/mcp-code-mode/lib` — embedding the runner
 
 `runProgram` runs one code-mode program inside your own Node process and hands back
 the envelope the CLI would have printed. It is the path for tools that already have a
 process and do not want to spawn one per call.
 
 ```js
-import { runProgram } from 'mcp-code-mode/lib';
+import { runProgram } from '@sontoriyama/mcp-code-mode/lib';
 
 const { envelope } = await runProgram({
   code: 'const r = await tools.mcp.gh.repo({ slug: "owner/name" }); return r;',

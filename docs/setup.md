@@ -313,8 +313,11 @@ Statuses: `created`, `added`, `updated`, `up-to-date`, `conflict`, `unparseable`
 
 ## Targets this does not write
 
-The table above is the whole list: `--setup --agents <name>` rejects any id that is not in it. Two families
-are missing from it on purpose, and nothing here guesses on their behalf.
+The table above is the whole list for `--agents`: `--setup --agents <name>` rejects any id that is not in it.
+The one extra target outside the table is `generic`, which is not a detected agent: `--setup --target generic --dir <dir>`
+writes `<dir>/mcp.json` with the same `mcpServers.codemode` entry for a host you configure by hand (it cannot be
+combined with other targets and requires `--dir`). Two families are missing from the table on purpose, and nothing
+here guesses on their behalf.
 
 **Family E — servers and self-hosted UIs: Open WebUI, LibreChat, OpenHands (and Docker/server AnythingLLM).**
 Their MCP configuration lives in their own database, container volume, or admin UI, not in a standard local

@@ -10,7 +10,7 @@ these numbers; this file is what "reproduce on your machine" produces here.
 | Date | 2026-12-12 |
 | OS | win32 10.0.19045 (x64) |
 | Node | v24.22.1 |
-| Package | `@sontoriyama/mcp-code-mode` 0.12.2 |
+| Package | `@sontoriyama/mcp-code-mode` 0.12.2 (the cold-start raw block below ran on 0.12.3) |
 | Token method | estimated `chars / 4` (no `--provider`), exact on-the-wire KB |
 
 ## How to reproduce
@@ -37,7 +37,7 @@ mcp-code-mode benchmark | Node v24.22.1 | win32/x64 | tokens: est. chars/4 | 202
 
 ## What changed since the README numbers were written
 
-The table in the README was written against an earlier build. Running it on 2026-12-12 gives:
+The table in the README was subsequently updated to the reproduced numbers below; this section records the historical explanation of why the earlier figures differed. Running it on 2026-12-12 gave:
 
 | | README said | reproduces today |
 | --- | --- | --- |

@@ -2,7 +2,11 @@
 // Reproducible, honest benchmark comparing direct tool-by-tool calls vs mcp-code-mode
 // against local pure-Node mock MCP servers (zero network flakiness, zero external deps).
 // Scenarios (in output order):
-//   1. 120-tool upstream catalog via --serve-mcp (wire-level tools/list prompt-bloat savings)
+//   1a. Real GitHub+FS MCP catalog (42 tools) with --catalog-limit 0
+//   1b. Real GitHub+FS MCP catalog (42 tools) with the default 6000 budget
+//   1c. Synthetic 120-tool catalog with --catalog-limit 0
+//   1d. Synthetic 120-tool catalog with the default 6000 budget
+//   1e. Synthetic 20-tool catalog with --catalog-limit 0
 //   2. 10x ~4 KB synthetic MCP payloads + filter (payload token savings + turn savings)
 //   3. 6x concurrent slow MCP ops (parallel fan-out latency + turn savings)
 //   4. 10x small MCP fetch + aggregate (turn savings, tiny payloads)
@@ -233,7 +237,8 @@ async function main() {
   );
 
   try {
-    // Scenario 1a: Real-world GitHub (28) + Filesystem (14) = 42 authentic MCP tool schemas
+    // Scenarios 1a/1b: Real-world GitHub (28) + Filesystem (14) = 42 authentic MCP tool schemas
+    // (1a: --catalog-limit 0; 1b: default 6000 budget)
     const directRealCatalog = await measureToolsListWire(process.execPath, [REAL_CATALOG_SERVER]);
     const lazyRealCatalog = await measureToolsListWire(
       process.execPath,
@@ -255,7 +260,7 @@ async function main() {
     const realWrappedReductionPct =
       directRealCatalog.tokens > 0 ? Math.round((1 - wrappedRealCatalog.tokens / directRealCatalog.tokens) * 100) : 0;
 
-    // Scenario 1b/1c: Synthetic 120-tool stress test (--serve-mcp default 6000 vs --catalog-limit 0)
+    // Scenarios 1c/1d: Synthetic 120-tool stress test (1c: --catalog-limit 0; 1d: --serve-mcp default 6000)
     const directCatalog = await measureToolsListWire(process.execPath, [BIG_CATALOG_SERVER, '120']);
     const wrappedCatalog = await measureToolsListWire(
       process.execPath,
@@ -277,7 +282,7 @@ async function main() {
     const lazyBigReductionPct =
       directCatalog.tokens > 0 ? Math.round((1 - lazyBigCatalog.tokens / directCatalog.tokens) * 100) : 0;
 
-    // Scenario 1d: 20-tool catalog (1-2 typical MCP servers) with --catalog-limit 0
+    // Scenario 1e: 20-tool catalog (1-2 typical MCP servers) with --catalog-limit 0
     const directMidCatalog = await measureToolsListWire(process.execPath, [BIG_CATALOG_SERVER, '20']);
     const lazyMidCatalog = await measureToolsListWire(
       process.execPath,

@@ -5,9 +5,9 @@
 //
 //   node scripts/harness-probe.mjs --list
 //   node scripts/harness-probe.mjs --print-cmd pi
-//   node scripts/harness-probe.mjs --run pi --bank C:/provesharneses
+//   node scripts/harness-probe.mjs --run pi --bank <dir>
 //   node scripts/harness-probe.mjs --run all --timeout 240
-//   node scripts/harness-probe.mjs --install-skill --bank C:/provesharneses
+//   node scripts/harness-probe.mjs --install-skill --bank <dir>
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';

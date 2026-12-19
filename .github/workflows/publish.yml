@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing git tag to publish (e.g. v0.9.2)'
+        description: 'Existing git tag to publish (e.g. v1.9.1)'
         required: true
         type: string
 

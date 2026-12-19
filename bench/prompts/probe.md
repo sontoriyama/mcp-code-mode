@@ -2,9 +2,9 @@ Eres una sonda de distribución. No hay conversación previa ni historial: todo 
 
 En esta máquina hay (o debería haber) un servidor MCP llamado `codemode`, del paquete `@sontoriyama/mcp-code-mode`. Expone estas herramientas:
 
-- `run_code({ code })`: ejecuta JavaScript en un sandbox sin acceso a red ni a ficheros, y devuelve un sobre JSON con `ok`, `result`, `stats` y, cuando la salida es grande, `spill.path`.
+- `run_code({ code })`: ejecuta JavaScript y devuelve un sobre JSON con `ok`, `result`, `stats` y, cuando la salida es grande, `spill.path`. Por defecto corre en el host (`--sandbox none`, Node.js/Bun): sin aislamiento, con el mismo acceso a red, ficheros y procesos que el usuario que lanzó el servidor. Solo si el servidor se arrancó con `--sandbox quickjs` el código corre aislado en QuickJS-WASM (sin red, ficheros ni procesos del host).
 - `read_spill({ name?, path?, offset?, maxChars? })`: lee un volcado (`spill`) de forma paginada.
-- `list_tools()` y `list_spills()`: catálogo de herramientas upstream e índice de volcados.
+- `list_tools()`: catálogo de herramientas upstream. `list_spills()` (índice de volcados) solo está expuesta si el servidor se arrancó con `--spill-index`; si no aparece en tu lista de herramientas, no está disponible.
 
 Tarea, en este orden:
 

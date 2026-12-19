@@ -1,6 +1,6 @@
 // M9 · reproducible comparison of "what reaches the agent's context".
 //
-// Contract: odd/tasks/sprint-3-final.md, S1.
+// Contract: bench/results/README.md — "The fixed task (identical for every tool)".
 //
 // One fixed task, executed by every tool under test with the same method:
 //
