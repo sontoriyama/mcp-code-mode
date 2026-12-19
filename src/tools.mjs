@@ -25,6 +25,7 @@ import { engram, engramCatalog } from './plugins/engram.mjs';
 import { gh, ghCatalog, ISSUE_FIELDS, PR_FIELDS } from './plugins/gh.mjs';
 import { moli, moliCatalog } from './plugins/moli.mjs';
 import { obscura, obscuraCatalog } from './plugins/obscura.mjs';
+import { QUOTA_BUDGET } from './quota.mjs';
 
 const BUILTIN_PLUGINS = {
   gh: { namespace: 'gh', api: gh, catalog: ghCatalog },
@@ -287,6 +288,14 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
     if (!mergedSignal) return opts;
     return { ...(opts ?? {}), signal: mergedSignal };
   };
+  // Dispatch forwards the per-call timeout signal and the remaining upstream byte
+  // budget (v1.10.0) as extra invoke arguments; with both absent this is identity.
+  const withDispatchArgs = (opts, extraSignal, budget) => {
+    let next = opts;
+    if (extraSignal) next = { ...(next ?? {}), signal: mergeSignals(next?.signal, extraSignal) };
+    if (budget !== null && budget !== undefined) next = { ...(next ?? {}), [QUOTA_BUDGET]: budget };
+    return next;
+  };
   const bind = (name, fn, { countable = true } = {}) => (input = {}, opts) => {
     if (!isAllowed(name)) {
       if (countable && dispatch) dispatch.denied(name, input);
@@ -294,7 +303,10 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
     }
     if (countable && track) track(name);
     const nextOpts = withSignal(opts);
-    const invoke = (inp) => (nextOpts === undefined ? fn(inp) : fn(inp, nextOpts));
+    const invoke = (inp, extraSignal, budget) => {
+      const merged = withDispatchArgs(nextOpts, extraSignal, budget);
+      return merged === undefined ? fn(inp) : fn(inp, merged);
+    };
     const res = countable && dispatch ? dispatch.call(name, input, invoke, signal) : invoke(input);
     return countable ? withResult(name, res) : res;
   };
@@ -322,7 +334,10 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
               }
               if (track) track(full);
               const nextOpts = withSignal(opts);
-              const invoke = (inp) => (nextOpts === undefined ? value(raw, inp) : value(raw, inp, nextOpts));
+              const invoke = (inp, extraSignal, budget) => {
+                const merged = withDispatchArgs(nextOpts, extraSignal, budget);
+                return merged === undefined ? value(raw, inp) : value(raw, inp, merged);
+              };
               const res = dispatch ? dispatch.call(full, input, invoke, signal) : invoke(input);
               return withResult(full, res);
             };

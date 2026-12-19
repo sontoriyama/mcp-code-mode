@@ -12,6 +12,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
 import vm from 'node:vm';
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
+import { QUOTA_BUDGET, isQuotaErrorCode } from './quota.mjs';
 import {
   ensureOutDir,
   listRecentSpillSiblings,
@@ -625,6 +626,9 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
   const statsField = envelope.stats && typeof envelope.stats === 'object'
     ? { stats: envelope.stats }
     : {};
+  const quotaField = envelope.quota && typeof envelope.quota === 'object'
+    ? { quota: envelope.quota }
+    : {};
   const byteFields = outcome.maxBytes !== null && outcome.maxBytes !== undefined
     ? { totalBytes: Buffer.byteLength(outcome.text, 'utf8'), maxBytes: outcome.maxBytes }
     : {};
@@ -667,6 +671,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ...(envelope.cancelled ? { cancelled: true } : {}),
     ...unavailableField,
     ...statsField,
+    ...quotaField,
     truncated: true,
     totalChars: outcome.text.length,
     maxChars: outcome.maxChars,
@@ -686,6 +691,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ...(envelope.cancelled ? { cancelled: true } : {}),
     ...unavailableField,
     ...statsField,
+    ...quotaField,
     truncated: true,
     totalChars: outcome.text.length,
     maxChars: outcome.maxChars,
@@ -914,7 +920,10 @@ export function normalizeError(err, { includeStack = false } = {}) {
     return { kind: 'sandbox', name: safeErrorName(err, 'SandboxError'), code: err.code, message: err.message, ...stackField };
   }
   if (err instanceof Error) {
-    return { kind: 'exception', name: safeErrorName(err, 'Error'), message: err.message, ...stackField };
+    // Stable quota codes (v1.10.0) travel in the envelope so a host reading the
+    // error sees which limit fired, never the payload that tripped it.
+    const codeField = typeof err.code === 'string' && isQuotaErrorCode(err.code) ? { code: err.code } : {};
+    return { kind: 'exception', name: safeErrorName(err, 'Error'), ...codeField, message: err.message, ...stackField };
   }
   return { kind: 'exception', message: formatLogPart(err) };
 }
@@ -1801,6 +1810,7 @@ export async function executeProgram({
   projectSessionStats,
   commitSessionStats,
   getCacheStats,
+  getQuotaStats,
   isolateProcess = false,
   sandbox = 'none',
   sandboxOptions = {},
@@ -1852,7 +1862,19 @@ export async function executeProgram({
     const name = typeof toolName === 'string' && toolName.trim() ? toolName : 'execTool';
     // Direct CLI helpers are dispatched through the same host boundary as registry tools,
     // so an audited run cannot execute a subprocess without a receipt.
-    const invoke = (snapshot) => run(name, snapshot.cmd, snapshot.args, withRunSignal(opts));
+    const invoke = (snapshot, extraSignal, budget) => {
+      let callOpts = withRunSignal(opts);
+      if (extraSignal) {
+        const isObject = callOpts !== undefined && callOpts !== null && typeof callOpts === 'object' && !Array.isArray(callOpts);
+        const baseSignal = isObject ? callOpts.signal : runSignal;
+        callOpts = { ...(isObject ? callOpts : {}), signal: mergeSignals(baseSignal, extraSignal) };
+      }
+      if (budget !== null && budget !== undefined) {
+        const isObject = callOpts !== undefined && callOpts !== null && typeof callOpts === 'object' && !Array.isArray(callOpts);
+        callOpts = { ...(isObject ? callOpts : {}), [QUOTA_BUDGET]: budget };
+      }
+      return run(name, snapshot.cmd, snapshot.args, callOpts);
+    };
     const input = { cmd, args: cmdArgs };
     const out = await (dispatch ? dispatch.call(name, input, invoke, runSignal) : invoke(input));
     directExecChars += measurePayloadChars(out);
@@ -2035,6 +2057,8 @@ export async function executeProgram({
   // cumulative figure) drifted one ahead per run that moved no upstream bytes.
   // Present only when a call cache is configured for this run (M5).
   const cacheStats = typeof getCacheStats === 'function' ? getCacheStats() : null;
+  // Opt-in quota usage (v1.10.0); omitted entirely when no limits are configured.
+  const quotaStats = typeof getQuotaStats === 'function' ? getQuotaStats() : null;
   const stats = {
     toolCalls,
     turnsSaved,
@@ -2066,6 +2090,7 @@ export async function executeProgram({
       ...(timedOut ? { timedOut: true } : {}),
       ...(cancelled ? { cancelled: true } : {}),
       ...(unavailable.length > 0 ? { unavailable } : {}),
+      ...(quotaStats ? { quota: quotaStats } : {}),
       stats,
     };
     try {

@@ -21,6 +21,7 @@ import {
 } from './executor.mjs';
 import { createMcpBridge, loadMcpConfig } from './mcp-client.mjs';
 import { parseCatalogTimeoutMs } from './mcp-server.mjs';
+import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
 import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import { VERSION } from './version.mjs';
@@ -65,6 +66,13 @@ export async function runProgram(options = {}) {
   const timeoutMs = Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs > 0
     ? cfg.timeoutMs
     : DEFAULT_LIBRARY_TIMEOUT_MS;
+  // Opt-in host-side quotas (v1.10.0); invalid limits fail before any resource is opened.
+  const quotaLimits = normalizeQuotaLimits({
+    maxToolCalls: cfg.maxToolCalls,
+    maxUpstreamBytes: cfg.maxUpstreamBytes,
+    maxInflight: cfg.maxInflight,
+    subcallTimeoutMs: cfg.subcallTimeoutMs,
+  });
   const programPath = hasFile ? resolve(file) : undefined;
   const source = hasCode
     ? code
@@ -121,7 +129,7 @@ export async function runProgram(options = {}) {
     await mcpBridge?.closeAll();
     throw e;
   }
-  const dispatch = createRunDispatch({ auditor, noCache: Boolean(cfg.noCache) });
+  const dispatch = createRunDispatch({ auditor, noCache: Boolean(cfg.noCache), quotas: quotaLimits });
   const runUnavailable = new Set();
   let toolCalls = 0;
   let upstreamChars = 0;
@@ -157,7 +165,11 @@ export async function runProgram(options = {}) {
     }
     toolCalls += 1;
     const callSignal = mergeSignals(signal, callOpts?.signal);
-    const invoke = (inp) => registry.call(toolName, inp, { ...(callOpts ?? {}), signal: callSignal });
+    const invoke = (inp, extraSignal, budget) => {
+      const opts = { ...(callOpts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
+      if (budget !== null && budget !== undefined) opts[QUOTA_BUDGET] = budget;
+      return registry.call(toolName, inp, opts);
+    };
     const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, signal) : invoke(input ?? {}));
     upstreamChars += measurePayloadChars(res);
     return res;
@@ -205,6 +217,7 @@ export async function runProgram(options = {}) {
       getUnavailable: () => [...runUnavailable],
       getToolCallCount: () => toolCalls,
       getUpstreamChars: () => upstreamChars,
+      getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
       getCacheStats: cache
         ? () => ({
           ...cache.stats(),

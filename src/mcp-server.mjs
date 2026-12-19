@@ -8,6 +8,7 @@ import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
 import { createRunDispatch, extractMetaCorrelationId } from './audit.mjs';
+import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { runWithCacheStatsScope } from './cache.mjs';
 import { capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals, tokenEstimate } from './core.mjs';
@@ -138,9 +139,11 @@ export function createDispatcher({
   ensureCacheableTools = null,
   getCacheStats = null,
   auditor = null,
+  quotas = null,
   sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false },
   stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
+  const quotaLimits = normalizeQuotaLimits(quotas);
   const serverInstructions = sandbox === 'quickjs' ? SERVER_INSTRUCTIONS_SANDBOX : SERVER_INSTRUCTIONS;
   const isAllowed = makeAllowMatcher(allowTools);
   const spill = createSpillHelper(outDir);
@@ -496,6 +499,7 @@ export function createDispatcher({
             runId: randomUUID(),
             metaCorrelationId: extractMetaCorrelationId(meta),
             noCache: args?.noCache === true,
+            quotas: quotaLimits,
           });
           const runIncludeStack = typeof args?.includeStack === 'boolean' ? args.includeStack : Boolean(includeStack);
           const scopeTools = createScopedTools(registry, {
@@ -532,6 +536,7 @@ export function createDispatcher({
             getUnavailable: () => [...runUnavailable],
             getToolCallCount: () => runToolCalls,
             getUpstreamChars: () => runUpstreamChars,
+            getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
             getCacheStats: typeof getCacheStats === 'function' ? () => getCacheStats() : undefined,
             // Projected inside the run's fixed point (pure, repeatable) and committed once after
             // it: committing on every pass would double count, and a session block appended after
@@ -581,7 +586,11 @@ export function createDispatcher({
               }
               runToolCalls += 1;
               const callSignal = mergeSignals(controller.signal, opts?.signal);
-              const invoke = (inp) => registry.call(toolName, inp, { ...(opts ?? {}), signal: callSignal });
+              const invoke = (inp, extraSignal, budget) => {
+                const merged = { ...(opts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
+                if (budget !== null && budget !== undefined) merged[QUOTA_BUDGET] = budget;
+                return registry.call(toolName, inp, merged);
+              };
               const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, controller.signal) : invoke(input ?? {}));
               runUpstreamChars += measurePayloadChars(res);
               return res;
@@ -887,9 +896,13 @@ export async function runMcpServer({
   ensureCacheableTools = null,
   getCacheStats = null,
   auditor = null,
+  quotas = null,
 }) {
   const stderrWrite = process.stderr.write.bind(process.stderr);
   const restoreStdio = guardStdout();
+  // Normalized before the owned worker pool exists: invalid limits from a direct
+  // caller fail without leaking the pool created below.
+  const quotaLimits = normalizeQuotaLimits(quotas);
   let ownedWorkerPool = null;
   let effectiveSandboxOptions = sandboxOptions;
   if (
@@ -904,7 +917,7 @@ export async function runMcpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcher = createDispatcher({
-    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, stderrWrite,
+    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, stderrWrite,
   });
   let shuttingDown = false;
   let writeChain = Promise.resolve();

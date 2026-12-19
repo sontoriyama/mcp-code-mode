@@ -1,0 +1,262 @@
+// v1.10.0 — opt-in host-side per-run quotas.
+// Contract: odd/tasks/v110-quotas-and-cancellation.md, S1-S6, S12-S16.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+
+import { AUDIT_SCHEMA_VERSION, createAuditor, createRunDispatch } from '../src/audit.mjs';
+import { runProgram } from '../src/lib.mjs';
+import { createMcpBridge } from '../src/mcp-client.mjs';
+import { createDispatcher } from '../src/mcp-server.mjs';
+import { QUOTA_CODES, QuotaError, normalizeQuotaLimits } from '../src/quota.mjs';
+import { parseCliArgs } from '../src/run.mjs';
+import { createRegistry } from '../src/tools.mjs';
+
+const RUNNER = resolve('src/run.mjs');
+const CACHE_MOCK = resolve('test/fixtures/cache-mock-mcp-server.mjs');
+const SERVERS = { cm: { command: process.execPath, args: [CACHE_MOCK] } };
+const KEY = Buffer.alloc(32, 5);
+
+async function withCountFile(fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'cm-quota-'));
+  const countFile = join(dir, 'count.txt');
+  writeFileSync(countFile, '');
+  const prev = process.env.CACHE_MOCK_COUNT_FILE;
+  process.env.CACHE_MOCK_COUNT_FILE = countFile;
+  const calls = () => readFileSync(countFile, 'utf8').split(/\r?\n/).filter(Boolean);
+  try {
+    return await fn(dir, calls, countFile);
+  } finally {
+    if (prev === undefined) delete process.env.CACHE_MOCK_COUNT_FILE; else process.env.CACHE_MOCK_COUNT_FILE = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('quotas default off: no dispatch wrapper, no quota field, invalid limits rejected', () => {
+  assert.equal(createRunDispatch({}), null);
+  assert.equal(createRunDispatch({ quotas: {} }), null);
+  assert.equal(createRunDispatch({ quotas: { maxToolCalls: undefined } }), null);
+  assert.equal(normalizeQuotaLimits(undefined), null);
+  assert.throws(() => normalizeQuotaLimits({ maxToolCalls: 0 }), /positive integer/);
+  assert.throws(() => normalizeQuotaLimits({ maxUpstreamBytes: -1 }), /positive integer/);
+  assert.throws(() => normalizeQuotaLimits({ maxInflight: 1.5 }), /positive integer/);
+  assert.throws(() => normalizeQuotaLimits({ subcallTimeoutMs: '5' }), /positive integer/);
+  assert.throws(() => normalizeQuotaLimits([]), /must be an object/);
+  assert.equal(AUDIT_SCHEMA_VERSION, 1);
+});
+
+test('maxToolCalls: rejects before dispatch, leaves counters intact, emits denied/error receipt', async () => {
+  const receipts = [];
+  const auditor = createAuditor({ onReceipt: (r) => receipts.push(r), hmacKey: KEY });
+  const dispatch = createRunDispatch({ auditor, quotas: { maxToolCalls: 2 } });
+  let upstream = 0;
+  const invoke = async () => { upstream += 1; return { ok: true }; };
+
+  assert.deepEqual(await dispatch.call('t.one', { a: 1 }, invoke), { ok: true });
+  assert.deepEqual(await dispatch.call('t.one', { a: 2 }, invoke), { ok: true });
+  await assert.rejects(
+    dispatch.call('t.one', { secret: 'pii-payload' }, invoke),
+    (e) => e instanceof QuotaError && e.code === QUOTA_CODES.TOOL_CALLS && e.limit === 2,
+  );
+
+  assert.equal(upstream, 2, 'over-quota call never reached upstream');
+  const snap = dispatch.quotaStats();
+  assert.deepEqual(snap.limits, { maxToolCalls: 2 });
+  assert.equal(snap.used.toolCalls, 2);
+  assert.equal(snap.rejected.toolCalls, 1);
+
+  assert.equal(receipts.length, 3);
+  assert.equal(receipts[0].status, 'ok');
+  assert.equal(receipts[1].status, 'ok');
+  assert.equal(receipts[2].decision, 'denied');
+  assert.equal(receipts[2].status, 'error');
+  assert.equal(receipts[2].errorCode, 'QUOTA_TOOL_CALLS');
+  assert.equal(receipts[2].responseBytes, 0);
+  assert.equal(receipts[2].schemaVersion, 1);
+  assert.ok(!JSON.stringify(receipts).includes('pii-payload'), 'no payload in receipts');
+  await auditor.close();
+});
+
+test('maxUpstreamBytes: over-budget response is rejected and the next call is refused before dispatch', async () => {
+  const receipts = [];
+  const auditor = createAuditor({ onReceipt: (r) => receipts.push(r), hmacKey: KEY });
+  const dispatch = createRunDispatch({ auditor, quotas: { maxUpstreamBytes: 100 } });
+  let upstream = 0;
+  const small = async () => { upstream += 1; return 'x'.repeat(20); };
+  const big = async () => { upstream += 1; return 'y'.repeat(500); };
+
+  assert.equal(await dispatch.call('t.a', {}, small), 'x'.repeat(20));
+  await assert.rejects(
+    dispatch.call('t.a', {}, big),
+    (e) => e instanceof QuotaError && e.code === QUOTA_CODES.UPSTREAM_BYTES,
+  );
+  assert.equal(upstream, 2);
+  assert.equal(receipts[1].decision, 'allowed');
+  assert.equal(receipts[1].status, 'error');
+  assert.equal(receipts[1].errorCode, 'QUOTA_UPSTREAM_BYTES');
+
+  await assert.rejects(
+    dispatch.call('t.a', {}, small),
+    (e) => e instanceof QuotaError && e.code === QUOTA_CODES.UPSTREAM_BYTES,
+  );
+  assert.equal(upstream, 2, 'budget already spent: no further upstream dispatch');
+  assert.equal(receipts[2].decision, 'denied');
+  assert.equal(receipts[2].status, 'error');
+  assert.equal(receipts[2].errorCode, 'QUOTA_UPSTREAM_BYTES');
+  assert.equal(dispatch.quotaStats().rejected.upstreamBytes, 2);
+  await auditor.close();
+});
+
+test('maxInflight: rejects a concurrent call immediately instead of queueing, admits it after settle', async () => {
+  const dispatch = createRunDispatch({ quotas: { maxInflight: 1 } });
+  let upstream = 0;
+  let release;
+  const hold = new Promise((r) => { release = r; });
+  const slow = async () => { upstream += 1; await hold; return 'done'; };
+
+  const first = dispatch.call('t.slow', {}, slow);
+  await assert.rejects(
+    dispatch.call('t.slow', {}, slow),
+    (e) => e instanceof QuotaError && e.code === QUOTA_CODES.INFLIGHT && e.limit === 1,
+  );
+  assert.equal(upstream, 1, 'concurrent call was not dispatched');
+  assert.equal(dispatch.quotaStats().rejected.inflight, 1);
+  release();
+  assert.equal(await first, 'done');
+  assert.equal(await dispatch.call('t.slow', {}, async () => { upstream += 1; return 'again'; }), 'again');
+  assert.equal(upstream, 2);
+  assert.equal(dispatch.quotaStats().inflightPeak, 1);
+});
+
+test('subcallTimeoutMs: aborts only that sub-call, one terminal timeout receipt, nothing left hanging', async () => {
+  const receipts = [];
+  const auditor = createAuditor({ onReceipt: (r) => receipts.push(r), hmacKey: KEY });
+  const runController = new AbortController();
+  const dispatch = createRunDispatch({ auditor, quotas: { subcallTimeoutMs: 40 } });
+  let seenSignal = null;
+  let abortReason = null;
+  const hanging = (_input, extraSignal) => {
+    seenSignal = extraSignal;
+    return new Promise((_resolve, reject) => {
+      extraSignal.addEventListener('abort', () => {
+        abortReason = extraSignal.reason;
+        reject(new Error('transport aborted'));
+      }, { once: true });
+    });
+  };
+
+  const started = Date.now();
+  await assert.rejects(dispatch.call('t.hang', {}, hanging, runController.signal), /transport aborted/);
+  assert.ok(Date.now() - started < 5000, 'call settled promptly');
+  assert.ok(seenSignal?.aborted, 'the per-call signal was aborted');
+  assert.equal(abortReason?.name, 'SubcallTimeoutError');
+  assert.equal(runController.signal.aborted, false, 'the run signal is untouched');
+
+  assert.equal(receipts.length, 1, 'exactly one terminal receipt');
+  assert.equal(receipts[0].decision, 'allowed');
+  assert.equal(receipts[0].status, 'timeout');
+  assert.equal(receipts[0].errorCode, 'SUBCALL_TIMEOUT');
+  assert.equal(receipts[0].schemaVersion, 1);
+  assert.equal(dispatch.quotaStats().rejected.timeouts, 1);
+
+  // The slot was released on timeout: a later call still runs within the same run.
+  assert.equal(await dispatch.call('t.ok', {}, async () => 'fine', runController.signal), 'fine');
+  await auditor.close();
+});
+
+test('lib config: enforced end-to-end, additive envelope quota field, absent when off', async () => {
+  await withCountFile(async (_dir, calls) => {
+    const program = 'await tools.mcp.cm.write_item({ id: 1 }); await tools.mcp.cm.write_item({ id: 2 }); await tools.mcp.cm.write_item({ id: 3 }); return "done";';
+    const { envelope } = await runProgram({
+      code: program,
+      config: { mcpServers: SERVERS, maxToolCalls: 2 },
+    });
+    assert.equal(calls().length, 2, 'third call never reached upstream');
+    assert.equal(envelope.ok, false);
+    assert.equal(envelope.error.code, 'QUOTA_TOOL_CALLS');
+    assert.equal(envelope.quota.limits.maxToolCalls, 2);
+    assert.equal(envelope.quota.used.toolCalls, 2);
+    assert.equal(envelope.quota.rejected.toolCalls, 1);
+
+    writeFileSync(process.env.CACHE_MOCK_COUNT_FILE, '');
+    const { envelope: plain } = await runProgram({
+      code: program,
+      config: { mcpServers: SERVERS },
+    });
+    assert.equal(plain.ok, true);
+    assert.equal(calls().length, 3);
+    assert.equal(Object.hasOwn(plain, 'quota'), false, 'no quota field when quotas are off');
+  });
+});
+
+test('serve-mcp: run_code arguments cannot configure quotas; host-configured limits apply', async () => {
+  await withCountFile(async (dir) => {
+    const bridge = createMcpBridge(SERVERS);
+    const registry = createRegistry({ mcpBridge: bridge });
+    const program = 'await tools.mcp.cm.write_item({ id: 1 }); await tools.mcp.cm.write_item({ id: 2 }); return "ok";';
+    const runCode = (dispatcher, id, args) => dispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: {
+        name: 'run_code',
+        arguments: args,
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} },
+      },
+    });
+    try {
+      const off = createDispatcher({ version: '1.10.0-test', registry, mcpBridge: bridge, outDir: dir, stderrWrite: () => {} });
+      const resOff = await runCode(off, 1, { code: program, maxToolCalls: 1 });
+      const envOff = JSON.parse(resOff.result.content[0].text);
+      assert.equal(envOff.ok, true, 'run_code arg maxToolCalls is ignored');
+      assert.equal(Object.hasOwn(envOff, 'quota'), false);
+
+      const on = createDispatcher({
+        version: '1.10.0-test', registry, mcpBridge: bridge, outDir: dir, quotas: { maxToolCalls: 1 }, stderrWrite: () => {},
+      });
+      const resOn = await runCode(on, 2, { code: program, maxToolCalls: 5 });
+      const envOn = JSON.parse(resOn.result.content[0].text);
+      assert.equal(envOn.ok, false);
+      assert.equal(envOn.error.code, 'QUOTA_TOOL_CALLS');
+      assert.equal(envOn.quota.limits.maxToolCalls, 1);
+    } finally {
+      await bridge.closeAll();
+    }
+  });
+});
+
+test('CLI: quota flags parse, appear in --help, and surface the additive envelope field with pure stdout', () => {
+  const parsed = parseCliArgs([
+    '-e', 'return 1',
+    '--max-tool-calls', '3',
+    '--max-upstream-bytes=1000',
+    '--max-inflight', '2',
+    '--subcall-timeout-ms=250',
+  ], {});
+  assert.equal(parsed.maxToolCalls, 3);
+  assert.equal(parsed.maxUpstreamBytes, 1000);
+  assert.equal(parsed.maxInflight, 2);
+  assert.equal(parsed.subcallTimeoutMs, 250);
+  assert.throws(() => parseCliArgs(['-e', 'return 1', '--max-tool-calls', '0'], {}), /positive integer/);
+  assert.throws(() => parseCliArgs(['-e', 'return 1', '--subcall-timeout-ms=abc'], {}), /positive integer/);
+
+  const help = spawnSync(process.execPath, [RUNNER, '--help'], { encoding: 'utf8', timeout: 15000 });
+  const helpText = `${help.stdout}${help.stderr}`;
+  for (const flag of ['--max-tool-calls', '--max-upstream-bytes', '--max-inflight', '--subcall-timeout-ms']) {
+    assert.ok(helpText.includes(flag), `help mentions ${flag}`);
+  }
+
+  const run = spawnSync(process.execPath, [RUNNER, '-e', 'return 1', '--max-tool-calls', '5'], {
+    encoding: 'utf8',
+    timeout: 20000,
+    env: { ...process.env, CODEMODE_QUIET: '1' },
+  });
+  assert.equal(run.status, 0);
+  const envelope = JSON.parse(run.stdout);
+  assert.equal(envelope.ok, true);
+  assert.equal(envelope.quota.limits.maxToolCalls, 5);
+  assert.deepEqual(envelope.quota.used, { toolCalls: 0, upstreamBytes: 0 });
+});

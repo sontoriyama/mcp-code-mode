@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
 import { mergeSignals } from './core.mjs';
 import { createAuditor, createRunDispatch, stripInheritedAuditKey } from './audit.mjs';
+import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { cacheKey, createCallCache } from './cache.mjs';
 import { VERSION } from './version.mjs';
 import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-server.mjs';
@@ -173,6 +174,10 @@ export function parseCliArgs(argv, env = process.env) {
     noCache: false,
     auditLog: null,
     auditActor: null,
+    maxToolCalls: undefined,
+    maxUpstreamBytes: undefined,
+    maxInflight: undefined,
+    subcallTimeoutMs: undefined,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
     catalogLimit: DEFAULT_CATALOG_LIMIT_CHARS,
     validate: false,
@@ -291,6 +296,26 @@ export function parseCliArgs(argv, env = process.env) {
       opts.auditActor = argv[++i];
     } else if (arg.startsWith('--audit-actor=')) {
       opts.auditActor = arg.slice('--audit-actor='.length);
+    } else if (arg === '--max-tool-calls') {
+      if (i + 1 >= argv.length) throw new Error('--max-tool-calls requires a positive integer');
+      opts.maxToolCalls = parsePositiveIntFlag('--max-tool-calls', argv[++i]);
+    } else if (arg.startsWith('--max-tool-calls=')) {
+      opts.maxToolCalls = parsePositiveIntFlag('--max-tool-calls', arg.slice('--max-tool-calls='.length));
+    } else if (arg === '--max-upstream-bytes') {
+      if (i + 1 >= argv.length) throw new Error('--max-upstream-bytes requires a positive integer');
+      opts.maxUpstreamBytes = parsePositiveIntFlag('--max-upstream-bytes', argv[++i]);
+    } else if (arg.startsWith('--max-upstream-bytes=')) {
+      opts.maxUpstreamBytes = parsePositiveIntFlag('--max-upstream-bytes', arg.slice('--max-upstream-bytes='.length));
+    } else if (arg === '--max-inflight') {
+      if (i + 1 >= argv.length) throw new Error('--max-inflight requires a positive integer');
+      opts.maxInflight = parsePositiveIntFlag('--max-inflight', argv[++i]);
+    } else if (arg.startsWith('--max-inflight=')) {
+      opts.maxInflight = parsePositiveIntFlag('--max-inflight', arg.slice('--max-inflight='.length));
+    } else if (arg === '--subcall-timeout-ms') {
+      if (i + 1 >= argv.length) throw new Error('--subcall-timeout-ms requires a positive integer');
+      opts.subcallTimeoutMs = parsePositiveIntFlag('--subcall-timeout-ms', argv[++i]);
+    } else if (arg.startsWith('--subcall-timeout-ms=')) {
+      opts.subcallTimeoutMs = parsePositiveIntFlag('--subcall-timeout-ms', arg.slice('--subcall-timeout-ms='.length));
     } else if (arg === '--no-cache') {
       opts.noCache = true;
     } else if (arg === '--include-stack') {
@@ -671,6 +696,7 @@ function usageText() {
     'sandbox: optional QuickJS-WASM isolation via --sandbox quickjs (or CODEMODE_SANDBOX=quickjs), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Requires optional peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
     'cache: --cache <dir> reuses read-only tool results across runs (built-in gh/engram plugins with 60s default TTL, and MCP tools declaring readOnlyHint: true); --cache-ttl <s> overrides TTL; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. --no-cache also bypasses the cache per run.',
+    'quota: opt-in per-run host limits (default off, nothing changes without them): --max-tool-calls <n>, --max-upstream-bytes <n>, --max-inflight <n>, --subcall-timeout-ms <n>. An exceeded limit rejects that sub-call before dispatch with a stable code (QUOTA_TOOL_CALLS, QUOTA_UPSTREAM_BYTES, QUOTA_INFLIGHT) or aborts just that sub-call (SUBCALL_TIMEOUT); run_code arguments cannot set these limits.',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
     'runtime: inside -e / - (stdin) / --body-file async bodies, helpers are globals: await tools.<ns>.<tool>(input), args, await mapBounded(items, n, fn), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON), signal (AbortSignal), spill.read(name?) (returns parsed envelope object) / spill.read({ name?, path?, offset?, maxChars? }), spill.grep({ pattern, name?, path?, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input).',
@@ -892,6 +918,21 @@ async function main() {
     return;
   }
 
+  // Opt-in quota limits are validated before any resource is opened (mcpBridge,
+  // worker pools, auditor), so an invalid limit fails fast with nothing to clean up.
+  let quotaLimits = null;
+  try {
+    quotaLimits = normalizeQuotaLimits({
+      maxToolCalls: opts.maxToolCalls,
+      maxUpstreamBytes: opts.maxUpstreamBytes,
+      maxInflight: opts.maxInflight,
+      subcallTimeoutMs: opts.subcallTimeoutMs,
+    });
+  } catch (e) {
+    console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(EXIT_CODES.USAGE_ERROR);
+  }
+
   let mcpBridge = null;
   // M5: only tools whose upstream declares readOnlyHint are cacheable. The set is filled
   // once per run from the upstream catalog, before the program starts.
@@ -995,6 +1036,7 @@ async function main() {
         ensureCacheableTools: cache ? loadCacheableTools : undefined,
         getCacheStats,
         auditor,
+        quotas: quotaLimits,
       });
     } catch (e) {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
@@ -1038,6 +1080,7 @@ async function main() {
       ensureCacheableTools: cache ? loadCacheableTools : undefined,
       getCacheStats,
       auditor,
+      quotas: quotaLimits,
     });
     return;
   }
@@ -1194,7 +1237,7 @@ async function main() {
   const cliController = new AbortController();
   let cliToolCalls = 0;
   let cliUpstreamChars = 0;
-  const dispatch = createRunDispatch({ auditor, noCache: opts.noCache });
+  const dispatch = createRunDispatch({ auditor, noCache: opts.noCache, quotas: quotaLimits });
   const scopedRegistry = createScopedTools(registry, {
     signal: cliController.signal,
     isAllowed,
@@ -1224,7 +1267,11 @@ async function main() {
     }
     cliToolCalls += 1;
     const callSignal = mergeSignals(cliController.signal, callOpts?.signal);
-    const invoke = (inp) => registry.call(toolName, inp, { ...(callOpts ?? {}), signal: callSignal });
+    const invoke = (inp, extraSignal, budget) => {
+      const merged = { ...(callOpts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
+      if (budget !== null && budget !== undefined) merged[QUOTA_BUDGET] = budget;
+      return registry.call(toolName, inp, merged);
+    };
     const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, cliController.signal) : invoke(input ?? {}));
     cliUpstreamChars += measurePayloadChars(res);
     return res;
@@ -1265,6 +1312,7 @@ async function main() {
         getUnavailable: () => [...runUnavailable],
         getToolCallCount: () => cliToolCalls,
         getUpstreamChars: () => cliUpstreamChars,
+        getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
         getCacheStats,
         isolateProcess: true,
         sandbox: opts.sandbox,
