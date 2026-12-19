@@ -9,7 +9,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **Optional QuickJS peers in cancellation tests (`test/v110-cancellation.test.mjs`):** the three QuickJS worker-pool tests now detect the optional peer packages via `loadQuickJSModule()` and skip when they are absent (matching `test/sandbox-quickjs.test.mjs`), so CI and Publish pass without installing `quickjs-emscripten-core` / `@jitl/quickjs-ng-wasmfile-release-sync`.
+- **Optional QuickJS peers in cancellation tests (`test/v110-cancellation.test.mjs`):** the three QuickJS worker-pool tests now skip only when `loadQuickJSModule()` throws `SandboxUnavailableError` with the missing-peer message; any other import or initialization error surfaces instead of being swallowed, so CI and Publish pass without installing `quickjs-emscripten-core` / `@jitl/quickjs-ng-wasmfile-release-sync`.
+- **Per-sub-call timeout timer (`src/quota.mjs`):** `subcallTimeoutMs` no longer `unref()`s its timer, so the abort fires even when the awaited sub-call leaves no other handle keeping the event loop alive (previously a plain process could exit before the timeout; Node 20/22 CI cancelled six quota tests). Covered by a new child-process test in `test/v110-quota.test.mjs`.
+- **Single-line `-e` `SyntaxError` hint (`src/executor.mjs`):** also matches Bun's `Unexpected EOF` message, so the `--body-file` / `stdin (-)` hint is emitted under Bun.
 
 ### Changed
 
