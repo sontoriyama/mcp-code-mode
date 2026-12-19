@@ -39,15 +39,17 @@ const SERVER_NAME = 'mcp-code-mode';
 const SERVER_INSTRUCTIONS = [
   'Code-mode runner: call run_code with { code, args? } to execute JavaScript in a local Node process',
   '(not a sandbox). Inside the program use await tools.<ns>.<tool>(input, opts), args, await mapBounded(items, n, fn),',
-  'await execTool, await execJson, await listTools(filter) and await callTool(name, args). Return a value and log with console.log;',
-  'the envelope carries result, logs and, when too large, spill.path. Use read_spill only to page spilled text.',
+  'await execTool, await execJson, await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep() on a spill.path.',
+  'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
+  'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
 ].join(' ');
 
 const SERVER_INSTRUCTIONS_SANDBOX = [
   'Code-mode runner (QuickJS-WASM sandbox): call run_code with { code, args? } to execute JavaScript inside an isolated',
   'QuickJS-WASM sandbox (no fs/child_process/network). Inside the program use await tools.<ns>.<tool>(input, opts), args,',
-  'await mapBounded(items, n, fn), spill, await listTools(filter) and await callTool(name, args). Return a value and log with',
-  'console.log; the envelope carries result, logs and, when too large, spill.path. Use read_spill only to page spilled text.',
+  'await mapBounded(items, n, fn), spill.read()/spill.grep(), await listTools(filter) and await callTool(name, args).',
+  'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
+  'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
 ].join(' ');
 
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
