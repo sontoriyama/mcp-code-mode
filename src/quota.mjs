@@ -131,7 +131,6 @@ export function createQuotaGate(limits) {
         rejected.timeouts += 1;
         controller.abort(new SubcallTimeoutError(ms, name));
       }, ms);
-      timer.unref?.();
       return {
         signal: controller.signal,
         cleanup() { clearTimeout(timer); },

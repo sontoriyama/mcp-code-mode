@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { AUDIT_SCHEMA_VERSION, createAuditor, createRunDispatch } from '../src/audit.mjs';
 import { runProgram } from '../src/lib.mjs';
@@ -304,4 +305,24 @@ test('CLI: quota flags parse, appear in --help, and surface the additive envelop
   assert.equal(envelope.ok, true);
   assert.equal(envelope.quota.limits.maxToolCalls, 5);
   assert.deepEqual(envelope.quota.used, { toolCalls: 0, upstreamBytes: 0 });
+});
+
+test('subcallTimeoutMs fires in a plain process when the awaited sub-call has no other refs', () => {
+  const auditUrl = pathToFileURL(resolve('src/audit.mjs')).href;
+  const script = `
+    import { createRunDispatch } from ${JSON.stringify(auditUrl)};
+    const dispatch = createRunDispatch({ quotas: { subcallTimeoutMs: 60 } });
+    const hang = (_input, signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('aborted ' + signal.reason?.name)), { once: true });
+    });
+    try {
+      await dispatch.call('t.hang', {}, hang);
+      console.log('RESOLVED');
+    } catch (e) {
+      console.log('REJECTED ' + e.message);
+    }
+  `;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 15000 });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /REJECTED aborted SubcallTimeoutError/);
 });
