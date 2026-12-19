@@ -28,7 +28,7 @@ const { envelope } = await runProgram({
   host-side per-run quotas (opt-in; see below).
 - **Opt-in host-side quotas (default off):** each of `maxToolCalls`,
   `maxUpstreamBytes`, `maxInflight` and `subcallTimeoutMs` must be a positive
-  integer (`>= 1`); with none configured the run behaves exactly as in 1.9.1. They
+  integer (`>= 1`); with none configured the run behaves exactly as before quotas existed. They
   are host-only — `run_code` arguments cannot set them. Enforcement happens at the
   single host dispatch, shared by every front-end: exceeding a limit rejects that
   sub-call before dispatch (nothing reaches upstream) with a stable error code

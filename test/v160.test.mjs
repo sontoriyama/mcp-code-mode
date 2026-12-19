@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT_CODES, parseCliArgs } from '../src/run.mjs';
-import { buildSkillContent, CANONICAL_SKILL_VERSION, SKILL_TARGETS } from '../src/skills-source.mjs';
+import { buildSkillContent, CANONICAL_SKILL_VERSION, renderSlimSkill, SKILL_TARGETS } from '../src/skills-source.mjs';
 import { installSkill, parseSkillVersion, renderSkill, SKILL_FILES } from '../src/doctor.mjs';
 import { setupMcpEntries, SetupUsageError } from '../src/setup.mjs';
 import {
@@ -45,10 +45,12 @@ test('v1.6.0: skills single source of truth matches all 4 SKILL.md files and syn
     const expected = buildSkillContent(target).replace(/\r\n/g, '\n');
     assert.equal(onDisk, expected, `skill drift detected for target: ${target}`);
     assert.equal(parseSkillVersion(onDisk), CANONICAL_SKILL_VERSION);
+    assert.match(onDisk, /QUOTA_TOOL_CALLS/, `${target} skill should document quota codes`);
     if (target !== 'pig') {
       assert.match(onDisk, /`signal` \(`AbortSignal`\)/, `${target} skill should document signal in inline scope`);
     }
   }
+  assert.match(renderSlimSkill(), /QUOTA_TOOL_CALLS/, 'slim skill should document quota codes');
   assert.equal(renderSkill('generic').replace(/\r\n/g, '\n'), renderSkill('default').replace(/\r\n/g, '\n'));
 
   const checkRes = await runNode(SYNC_SCRIPT, ['--check']);

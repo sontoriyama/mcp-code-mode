@@ -294,6 +294,16 @@ test('CLI: quota flags parse, appear in --help, and surface the additive envelop
   for (const flag of ['--max-tool-calls', '--max-upstream-bytes', '--max-inflight', '--subcall-timeout-ms']) {
     assert.ok(helpText.includes(flag), `help mentions ${flag}`);
   }
+  const hostFlags = ['--audit-log', '--audit-actor', '--max-tool-calls', '--max-upstream-bytes', '--max-inflight', '--subcall-timeout-ms'];
+  const synopsisLines = helpText
+    .split('\n')
+    .filter((line) => /^ {2}mcp-code-mode (?:<program\.mjs>|--serve-mcp) \[/.test(line));
+  assert.equal(synopsisLines.length, 2, 'expected program and serve-mcp synopsis lines');
+  for (const line of synopsisLines) {
+    for (const flag of hostFlags) {
+      assert.ok(line.includes(flag), `synopsis line mentions ${flag}`);
+    }
+  }
 
   const run = spawnSync(process.execPath, [RUNNER, '-e', 'return 1', '--max-tool-calls', '5'], {
     encoding: 'utf8',

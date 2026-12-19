@@ -17,6 +17,7 @@ Portable MCP code mode (`Node.js >= 20` & `Bun`, `0` core npm deps, no Docker, n
 - **Collapse & batch before context:** Collapse upstream stdio/HTTP/SSE MCP catalogs into 3 static tools (`run_code`, `read_spill`, `list_tools`) at ~680 tokens (`--catalog-limit 0`, spawning 0 upstreams until first use), and fan out N MCP or CLI calls in 1 turn.
 - **Lossless spill you can page and grep:** Oversized outputs spill to `0600` disk files (`spill.read()` / `spill.grep()`) instead of blind truncation.
 - **Optional sandbox with `--allow-tools`:** Fast host execution by default (`--sandbox none`), or capability-isolated QuickJS-ng WebAssembly (`--sandbox quickjs`) with host-enforced allowlists.
+- **Host-side guardrails (opt-in):** black-box NDJSON audit receipts per sub-call (`--audit-log`, HMAC-hashed args, no payloads) and per-run quotas (`--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`) that reject before dispatch with stable `QUOTA_*` codes — invisible to the program.
 
 | Sandbox mode | Isolation | `--allow-tools` | Available API | When to use |
 | :--- | :--- | :--- | :--- | :--- |
@@ -135,7 +136,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "1.10.1",
+  "version": "1.10.2",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -293,7 +294,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "1.10.1",
+  "version": "1.10.2",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",

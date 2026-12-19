@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.2] - 2026-12-19
+
+### Changed
+
+- **Hero visibility of host guardrails (`README.md`):** added a bullet to the intro covering the opt-in host-side audit receipts (`--audit-log`) and per-run quotas (`--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`), so readers see them before the flags section.
+- **`--help` synopsis (`src/run.mjs`):** the program-mode and `--serve-mcp` usage lines now list `--audit-log`, `--audit-actor` and the four quota flags; the detailed `audit:` and `quota:` sections are unchanged.
+- **Packaged skills (`skill_version` 7):** `SKILL.md`, `skills/*` and the slim skill now document the stable quota codes (`QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, `QUOTA_INFLIGHT`, `SUBCALL_TIMEOUT`) and tell agents to report the code and lower fan-out instead of retrying in a loop; `CANONICAL_SKILL_VERSION` bumped to `7`.
+- **`docs/lib.md`:** the quota-defaults note now reads "behaves exactly as before quotas existed" instead of pinning 1.9.1.
+- Release version bumped to `1.10.2` in `package.json`, `server.json` and `README.md`. Tests cover the `--help` synopsis flags and the quota codes in every packaged skill and the slim skill.
+
 ## [1.10.1] - 2026-12-19
 
 ### Fixed
