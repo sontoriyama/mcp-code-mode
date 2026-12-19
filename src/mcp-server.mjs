@@ -11,8 +11,9 @@ import { createRunDispatch, extractMetaCorrelationId } from './audit.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { runWithCacheStatsScope } from './cache.mjs';
 import { capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
-import { mergeSignals, tokenEstimate } from './core.mjs';
+import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { compactJsonSchemaType } from './ts-types.mjs';
+import { DEFAULT_SEARCH_LIMIT, searchTools } from './tool-search.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 
 export { createScopedTools, makeAllowMatcher };
@@ -118,6 +119,27 @@ function schemaListTools() {
   return {
     type: 'object',
     properties: { filter: { type: 'string', description: 'Case-insensitive substring filter.' } },
+    additionalProperties: false,
+  };
+}
+
+function schemaSearchTools() {
+  return {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: 'Keywords ranked against names, descriptions and parameters.' },
+      limit: { type: 'integer', minimum: 1, description: `Max matches to return (default ${DEFAULT_SEARCH_LIMIT}).` },
+    },
+    required: ['query'],
+    additionalProperties: false,
+  };
+}
+
+function schemaDescribeTool() {
+  return {
+    type: 'object',
+    properties: { name: { type: 'string', description: 'Exact tool name, as returned by search_tools or list_tools.' } },
+    required: ['name'],
     additionalProperties: false,
   };
 }
@@ -337,6 +359,25 @@ export function createDispatcher({
       .join('\n');
   }
 
+  // Static discovery tools: exposed wherever list_tools is (--catalog-limit 0 or an
+  // over-budget catalog), so embedded small catalogs keep the two-tool surface.
+  function discoveryTools() {
+    return [
+      {
+        name: 'search_tools',
+        title: 'Search callable tools',
+        description: 'Rank callable tools by lexical relevance (name, description, parameters) and return the top matches with compact TypeScript signatures. Discovery: search_tools -> describe_tool -> run_code; a small catalog returns every tool.',
+        inputSchema: schemaSearchTools(),
+      },
+      {
+        name: 'describe_tool',
+        title: 'Describe one tool',
+        description: 'Return only the compact TypeScript declaration (parameters and return type) of one callable tool, by exact name.',
+        inputSchema: schemaDescribeTool(),
+      },
+    ];
+  }
+
   async function wireTools() {
     const base = sandbox === 'quickjs'
       ? [
@@ -361,7 +402,7 @@ export function createDispatcher({
         {
           name: 'run_code',
           title: 'Run a code-mode program',
-          description: `${base}\nUpstream tools are not embedded (--catalog-limit 0); call list_tools or await listTools() inside run_code to discover callable tools.`,
+          description: `${base}\nUpstream tools are not embedded (--catalog-limit 0); call search_tools -> describe_tool (or list_tools / await listTools()) to discover callable tools.`,
           inputSchema: schemaRunCode(),
         },
         {
@@ -376,6 +417,7 @@ export function createDispatcher({
           description: 'List callable tools with compact parameter hints. Use this (or listTools() inside run_code) to discover upstream tools on demand.',
           inputSchema: schemaListTools(),
         },
+        ...discoveryTools(),
       ];
       if (spillIndex) {
         zeroTools.push({
@@ -435,6 +477,7 @@ export function createDispatcher({
         description: 'List callable tools with compact parameter hints. The catalog was too large to embed in run_code, so use this once.',
         inputSchema: schemaListTools(),
       });
+      tools.push(...discoveryTools());
     }
     if (spillIndex) {
       tools.push({
@@ -672,6 +715,51 @@ export function createDispatcher({
     }
   }
 
+  async function handleSearchTools(id, args) {
+    try {
+      const query = args?.query;
+      if (typeof query !== 'string' || query.trim().length === 0) {
+        throw new Error('search_tools: query must be a non-empty string');
+      }
+      const limit = args?.limit;
+      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+        throw new Error('search_tools: limit must be a positive integer');
+      }
+      const entries = await ensureCatalog();
+      const found = searchTools(entries, query, limit);
+      return toolText(id, JSON.stringify({
+        query,
+        total: found.total,
+        ...(found.smallCatalog ? { smallCatalog: true } : {}),
+        tools: found.hits.map((entry) => ({
+          name: entry.name,
+          signature: entrySignature(entry),
+          description: clip(entry.description, 110),
+        })),
+      }));
+    } catch (e) {
+      return toolError(id, e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleDescribeTool(id, args) {
+    try {
+      const name = args?.name;
+      if (typeof name !== 'string' || name.trim().length === 0) {
+        throw new Error('describe_tool: name must be a non-empty string');
+      }
+      const entries = await ensureCatalog();
+      const entry = entries.find((candidate) => candidate.name === name);
+      if (!entry) {
+        const suggestion = findClosestMatch(name, entries.map((candidate) => candidate.name));
+        throw new Error(`describe_tool: unknown tool "${name}"${suggestion ? ` (did you mean "${suggestion}"?)` : ''}. Use search_tools or list_tools to discover exact names.`);
+      }
+      return toolText(id, JSON.stringify({ name: entry.name, signature: entrySignature(entry) }));
+    } catch (e) {
+      return toolError(id, e instanceof Error ? e.message : String(e));
+    }
+  }
+
   function getRelevantUnavailableAliases(needle) {
     const allAliases = mcpBridge ? mcpBridge.aliases : [];
     const matchingAliasPrefix = needle
@@ -696,6 +784,8 @@ export function createDispatcher({
     }
     if (name === 'run_code') return handleRunCode(id, args, params?._meta);
     if (name === 'read_spill') return handleReadSpill(id, args);
+    if (name === 'search_tools') return handleSearchTools(id, args);
+    if (name === 'describe_tool') return handleDescribeTool(id, args);
     if (name === 'list_spills' && spillIndex) {
       try {
         const spills = listSpills(outDir, {

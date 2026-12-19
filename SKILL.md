@@ -58,7 +58,7 @@ Program modes & scope:
 
 ## Hosts with MCP support (zero-skill mode)
 
-Instead of installing a skill or using the CLI, register the runner as one stdio MCP server; with `--catalog-limit 0` it exposes 3 static tools (`run_code`, `read_spill`, `list_tools`) at ~680 schema tokens and spawns 0 upstreams until first use:
+Instead of installing a skill or using the CLI, register the runner as one stdio MCP server; with `--catalog-limit 0` it exposes 5 static tools (`run_code`, `read_spill`, `list_tools`, `search_tools`, `describe_tool`) at ~1.0k schema tokens and spawns 0 upstreams until first use:
 
 ```json
 {

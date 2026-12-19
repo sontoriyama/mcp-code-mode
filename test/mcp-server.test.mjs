@@ -14,6 +14,12 @@ const RUNNER = resolve('src/run.mjs');
 const MOCK = resolve('test/fixtures/mock-mcp-server.mjs');
 const MODERN_MOCK = resolve('test/fixtures/modern-only-mcp-server.mjs');
 const BIG_CATALOG = resolve('test/fixtures/big-catalog-mcp-server.mjs');
+const SEARCH_CATALOG = resolve('test/fixtures/search-catalog-mcp-server.mjs');
+const TYPED_MOCK = resolve('test/fixtures/typed-mcp-server.mjs');
+
+function searchSpec(count) {
+  return `search="${process.execPath}" "${SEARCH_CATALOG}"${count === undefined ? '' : ` "${count}"`}`;
+}
 
 function meta(version = '2026-07-28') {
   return {
@@ -791,7 +797,7 @@ test('end-to-end against a real MCP upstream', { skip: process.env.CODEMODE_MCP_
   }
 });
 
-test('--catalog-limit 0 exposes static trio without spawning upstreams and supports concurrent cold-start calls', async () => {
+test('--catalog-limit 0 exposes the static set without spawning upstreams and supports concurrent cold-start calls', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-lazy-'));
   const pidFile = join(dir, 'upstream.pid');
   const srv = startServer(
@@ -805,7 +811,7 @@ test('--catalog-limit 0 exposes static trio without spawning upstreams and suppo
 
     const listedModern = await srv.call('tools/list', { _meta: meta() }).promise;
     const modernNames = listedModern.result.tools.map((t) => t.name);
-    assert.deepEqual(modernNames, ['run_code', 'read_spill', 'list_tools']);
+    assert.deepEqual(modernNames, ['run_code', 'read_spill', 'list_tools', 'search_tools', 'describe_tool']);
     const runCodeDesc = listedModern.result.tools[0].description;
     assert.match(runCodeDesc, /--catalog-limit 0/);
     assert.doesNotMatch(runCodeDesc, /echo_item/);
@@ -839,7 +845,7 @@ test('--catalog-limit 0 exposes static trio without spawning upstreams and suppo
   }
 });
 
-test('--catalog-limit 0 with zero upstreams still exposes the invariant trio, and tiny non-zero limit omits catalog cleanly', async () => {
+test('--catalog-limit 0 with zero upstreams still exposes the invariant static set, and tiny non-zero limit omits catalog cleanly', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-limit-edge-'));
   const srvEmpty = startServer(['--catalog-limit', '0'], { CODEMODE_OUT_DIR: join(dir, 'out-empty') });
   const srvTiny = startServer(
@@ -848,10 +854,10 @@ test('--catalog-limit 0 with zero upstreams still exposes the invariant trio, an
   );
   try {
     const emptyListed = await srvEmpty.call('tools/list', { _meta: meta() }).promise;
-    assert.deepEqual(emptyListed.result.tools.map((t) => t.name), ['run_code', 'read_spill', 'list_tools']);
+    assert.deepEqual(emptyListed.result.tools.map((t) => t.name), ['run_code', 'read_spill', 'list_tools', 'search_tools', 'describe_tool']);
 
     const tinyListed = await srvTiny.call('tools/list', { _meta: meta() }).promise;
-    assert.deepEqual(tinyListed.result.tools.map((t) => t.name), ['run_code', 'read_spill', 'list_tools']);
+    assert.deepEqual(tinyListed.result.tools.map((t) => t.name), ['run_code', 'read_spill', 'list_tools', 'search_tools', 'describe_tool']);
     const tinyDesc = tinyListed.result.tools[0].description;
     assert.match(tinyDesc, /Catalog omitted/);
     assert.doesNotMatch(tinyDesc, /echo_item/);
@@ -871,7 +877,7 @@ test('--catalog-limit 0 supports sole cold-start run_code without any prior list
   );
   try {
     const listed = await srv.call('tools/list', { _meta: meta() }).promise;
-    assert.deepEqual(listed.result.tools.map((t) => t.name), ['run_code', 'read_spill', 'list_tools']);
+    assert.deepEqual(listed.result.tools.map((t) => t.name), ['run_code', 'read_spill', 'list_tools', 'search_tools', 'describe_tool']);
     assert.equal(existsSync(pidFile), false, 'upstream must not spawn on tools/list');
 
     // First and only tools/call is run_code (no prior or concurrent list_tools)
@@ -1302,3 +1308,127 @@ test('inferred return-type cache is a bounded in-memory LRU capped at 200 entrie
   assert.equal(tight.get('a', 'x'), undefined);
   assert.equal(createInferredTypeCache(1000).limit, 200, 'explicit cap never exceeds 200');
 });
+
+test('search_tools ranks a 200-tool catalog and describe_tool returns one TS declaration', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-search-'));
+  const srv = startServer(
+    ['--catalog-limit', '0', '--mcp', searchSpec()],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  const call = async (name, args) => {
+    const res = await srv.call('tools/call', { _meta: meta(), name, arguments: args }).promise;
+    return res.result;
+  };
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    assert.deepEqual(listed.result.tools.map((t) => t.name), ['run_code', 'read_spill', 'list_tools', 'search_tools', 'describe_tool']);
+
+    const res = await call('search_tools', { query: 'github pull request' });
+    assert.notEqual(res.isError, true);
+    const payload = JSON.parse(res.content[0].text);
+    assert.equal(payload.query, 'github pull request');
+    assert.equal(payload.total, 200);
+    assert.equal(payload.tools.length, 5);
+    const names = payload.tools.map((t) => t.name);
+    assert.deepEqual(names.slice().sort(), [
+      'mcp.search.create_pull_request',
+      'mcp.search.get_pull_request',
+      'mcp.search.list_pull_requests',
+      'mcp.search.merge_pull_request',
+      'mcp.search.review_pull_request',
+    ]);
+    assert.equal(names.includes('mcp.search.list_issues'), false, 'a GitHub-only weak match must not enter the top 5');
+    for (const hit of payload.tools) {
+      assert.match(hit.signature, /^mcp\.search\.\w+\(repo: string \(required\)/);
+      assert.ok(hit.description.includes('pull request'), `unexpected description for ${hit.name}`);
+    }
+    const again = JSON.parse((await call('search_tools', { query: 'github pull request' })).content[0].text);
+    assert.deepEqual(again.tools.map((t) => t.name), names, 'ranking must be deterministic');
+
+    const limited = JSON.parse((await call('search_tools', { query: 'github pull request', limit: 3 })).content[0].text);
+    assert.deepEqual(limited.tools.map((t) => t.name), names.slice(0, 3), 'limit caps the ranked hits');
+
+    const empty = JSON.parse((await call('search_tools', { query: 'kubernetes cluster' })).content[0].text);
+    assert.equal(empty.total, 200);
+    assert.deepEqual(empty.tools, [], 'no lexical match yields no hits');
+
+    const desc = JSON.parse((await call('describe_tool', { name: 'mcp.search.get_pull_request' })).content[0].text);
+    assert.deepEqual(Object.keys(desc).sort(), ['name', 'signature']);
+    const listedTool = JSON.parse((await call('list_tools', { filter: 'get_pull_request' })).content[0].text).tools[0];
+    assert.equal(desc.signature, listedTool.signature, 'describe_tool reuses the list_tools signature renderer');
+    assert.equal(desc.signature, 'mcp.search.get_pull_request(repo: string (required), number: integer (required)): unknown');
+
+    const unknown = await call('describe_tool', { name: 'mcp.search.nope' });
+    assert.equal(unknown.isError, true);
+    assert.match(unknown.content[0].text, /describe_tool: unknown tool "mcp\.search\.nope"/);
+    assert.match(unknown.content[0].text, /search_tools or list_tools/);
+
+    const badQuery = await call('search_tools', { query: '   ' });
+    assert.equal(badQuery.isError, true);
+    assert.match(badQuery.content[0].text, /search_tools: query must be a non-empty string/);
+    const badLimit = await call('search_tools', { query: 'github', limit: 0 });
+    assert.equal(badLimit.isError, true);
+    assert.match(badLimit.content[0].text, /search_tools: limit must be a positive integer/);
+
+    // list_tools stays intact as the compatibility escape hatch
+    const compat = JSON.parse((await call('list_tools', {})).content[0].text);
+    assert.equal(compat.tools.length, 200);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('describe_tool renders the outputSchema return type from B1 without a second renderer', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-describe-'));
+  const typedSpec = `typed="${process.execPath}" "${TYPED_MOCK}"`;
+  const srv = startServer(['--catalog-limit', '0', '--mcp', typedSpec], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const res = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'describe_tool',
+      arguments: { name: 'mcp.typed.typed_echo' },
+    }).promise;
+    assert.notEqual(res.result.isError, true);
+    const desc = JSON.parse(res.result.content[0].text);
+    assert.equal(desc.name, 'mcp.typed.typed_echo');
+    assert.equal(desc.signature, 'mcp.typed.typed_echo(id: integer (required), tag: a|b|c (optional)): { echoed: number; tag: string }');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('search_tools returns the whole catalog when it is smaller than the ranking threshold', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-search-small-'));
+  const srv = startServer(
+    ['--catalog-limit', '0', '--mcp', searchSpec(3)],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  try {
+    const res = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'search_tools',
+      arguments: { query: 'kubernetes cluster' },
+    }).promise;
+    assert.notEqual(res.result.isError, true);
+    const payload = JSON.parse(res.result.content[0].text);
+    assert.equal(payload.smallCatalog, true);
+    assert.equal(payload.total, 3);
+    assert.deepEqual(payload.tools.map((t) => t.name), [
+      'mcp.search.create_pull_request',
+      'mcp.search.get_pull_request',
+      'mcp.search.list_pull_requests',
+    ], 'a small catalog skips the ranking detour and returns everything');
+    const capped = JSON.parse((await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'search_tools',
+      arguments: { query: 'kubernetes cluster', limit: 2 },
+    }).promise).result.content[0].text);
+    assert.equal(capped.smallCatalog, true);
+    assert.equal(capped.tools.length, 2, 'an explicit limit still caps a small catalog');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }});
+
