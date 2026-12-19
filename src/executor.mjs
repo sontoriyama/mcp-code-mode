@@ -13,6 +13,7 @@ import { inspect } from 'node:util';
 import vm from 'node:vm';
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { QUOTA_BUDGET, isQuotaErrorCode } from './quota.mjs';
+import { redactDeep } from './redact.mjs';
 import {
   ensureOutDir,
   listRecentSpillSiblings,
@@ -425,6 +426,20 @@ async function renameWithRetry(src, dest) {
       await new Promise((r) => setTimeout(r, 15 * (2 ** (attempt - 1))));
     }
   }
+}
+
+export function applyEnvelopeRedaction(envelope, redact = true) {
+  if (!redact) return envelope;
+  let count = 0;
+  const value = { ...envelope };
+  for (const key of ['logs', 'result', 'error']) {
+    if (value[key] === undefined) continue;
+    const res = redactDeep(value[key]);
+    count += res.count;
+    if (res.count > 0) value[key] = res.value;
+  }
+  if (count === 0) return envelope;
+  return { ...value, stats: { ...value.stats, redaction: { count } } };
 }
 
 export function safeJsonStringify(value, space = 0) {
@@ -1799,6 +1814,7 @@ export async function executeProgram({
   maxBytes = null,
   spillThresholdBytes = null,
   noSpill = false,
+  redact = true,
   timeoutMs,
   signal,
   listTools,
@@ -2076,6 +2092,8 @@ export async function executeProgram({
     ? [...new Set(rawUnavailable.map((x) => String(x)).filter(Boolean))].sort(compareBinary)
     : [];
 
+  const finalizeEnvelope = (envelope) => applyEnvelopeRedaction(envelope, redact);
+
   const serialize = (spillPath) => {
     const envelope = {
       ...(spillPath ? { spill: { path: spillPath } } : {}),
@@ -2094,7 +2112,8 @@ export async function executeProgram({
       stats,
     };
     try {
-      return { envelope, text: safeJsonStringify(envelope, 2) };
+      const finalEnvelope = finalizeEnvelope(envelope);
+      return { envelope: finalEnvelope, text: safeJsonStringify(finalEnvelope, 2) };
     } catch (e) {
       failed = true;
       const fallbackStack = includeStack && e instanceof Error ? capStack(e.stack) : undefined;
@@ -2118,7 +2137,8 @@ export async function executeProgram({
         ...(unavailable.length > 0 ? { unavailable } : {}),
         stats,
       };
-      return { envelope: fallback, text: safeJsonStringify(fallback, 2) };
+      const finalFallback = finalizeEnvelope(fallback);
+      return { envelope: finalFallback, text: safeJsonStringify(finalFallback, 2) };
     }
   };
 

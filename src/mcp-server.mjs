@@ -10,7 +10,7 @@ import { inspect } from 'node:util';
 import { createRunDispatch, extractMetaCorrelationId } from './audit.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { runWithCacheStatsScope } from './cache.mjs';
-import { capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
+import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { compactJsonSchemaType } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools } from './tool-search.mjs';
@@ -44,6 +44,7 @@ const SERVER_INSTRUCTIONS = [
   'await execTool, await execJson, await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep() on a spill.path.',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
+  'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
 ].join(' ');
 
 const SERVER_INSTRUCTIONS_SANDBOX = [
@@ -52,6 +53,7 @@ const SERVER_INSTRUCTIONS_SANDBOX = [
   'await mapBounded(items, n, fn), spill.read()/spill.grep(), await listTools(filter) and await callTool(name, args).',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
+  'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
 ].join(' ');
 
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
@@ -154,6 +156,7 @@ export function createDispatcher({
   outDir = resolveOutDirConfig(),
   alwaysSpill = false,
   noSpill = parseNoSpillEnv(),
+  redact = true,
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
@@ -517,7 +520,7 @@ export function createDispatcher({
       const outcome = await enqueueRun(async () => {
         if (controller.signal.aborted) {
           const now = new Date().toISOString();
-          const envelope = {
+          const envelope = applyEnvelopeRedaction({
             ok: false,
             version,
             program: 'run_code',
@@ -531,7 +534,7 @@ export function createDispatcher({
             },
             cancelled: true,
             stats: { toolCalls: 0, turnsSaved: 0, durationMs: 0 },
-          };
+          }, redact);
           return {
             ok: false,
             timedOut: false,
@@ -585,6 +588,7 @@ export function createDispatcher({
             outDir,
             alwaysSpill,
             noSpill,
+            redact,
             includeStack: runIncludeStack,
             label: 'run_code',
             spillStem: 'run_code',
@@ -1004,6 +1008,7 @@ export async function runMcpServer({
   outDir = resolveOutDirConfig(),
   alwaysSpill = false,
   noSpill = parseNoSpillEnv(),
+  redact = true,
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
@@ -1035,7 +1040,7 @@ export async function runMcpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcher = createDispatcher({
-    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, stderrWrite,
+    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, redact, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, stderrWrite,
   });
   let shuttingDown = false;
   let writeChain = Promise.resolve();

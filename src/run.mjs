@@ -146,6 +146,7 @@ export function parseCliArgs(argv, env = process.env) {
     deprecatedNoDefaultPlugins: false,
     alwaysSpill: false,
     noSpill: parseNoSpillEnv(env.CODEMODE_NO_SPILL),
+    redact: true,
     spillDir: null,
     spillIndex: false,
     http: false,
@@ -255,6 +256,13 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--no-spill') {
       opts.noSpill = true;
       opts.alwaysSpill = false;
+    } else if (arg === '--redact') {
+      opts.redact = true;
+    } else if (arg.startsWith('--redact=')) {
+      const value = arg.slice('--redact='.length).trim().toLowerCase();
+      if (value === 'on' || value === '1' || value === 'true') opts.redact = true;
+      else if (value === 'off' || value === '0' || value === 'false') opts.redact = false;
+      else throw new Error('--redact requires on or off');
     } else if (arg === '--spill-dir') {
       if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
         throw new Error('--spill-dir requires a directory path');
@@ -698,6 +706,7 @@ function usageText() {
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. --no-cache also bypasses the cache per run.',
     'quota: opt-in per-run host limits (default off, nothing changes without them): --max-tool-calls <n>, --max-upstream-bytes <n>, --max-inflight <n>, --subcall-timeout-ms <n>. An exceeded limit rejects that sub-call before dispatch with a stable code (QUOTA_TOOL_CALLS, QUOTA_UPSTREAM_BYTES, QUOTA_INFLIGHT) or aborts just that sub-call (SUBCALL_TIMEOUT); run_code arguments cannot set these limits.',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
+    'redaction: on by default for spills and bounded envelope previews; scrubs known prefixes (sk-, ghp_, AKIA), PEM private keys, URL user:pass@ and high-entropy long tokens to [redacted], counted in stats.redaction.count. Pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
     'runtime: inside -e / - (stdin) / --body-file async bodies, helpers are globals: await tools.<ns>.<tool>(input), args, await mapBounded(items, n, fn), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON), signal (AbortSignal), spill.read(name?) (returns parsed envelope object) / spill.read({ name?, path?, offset?, maxChars? }), spill.grep({ pattern, name?, path?, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input).',
     '         in <program.mjs> ESM modules, helpers arrive as arguments: export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal }) { ... }.',
@@ -1023,6 +1032,7 @@ async function main() {
         outDir: resolveOutDirConfig(process.env, process.cwd(), opts.spillDir),
         alwaysSpill: opts.alwaysSpill,
         noSpill: opts.noSpill,
+        redact: opts.redact,
         includeStack: opts.includeStack,
         allowTools: opts.allowTools,
         timeoutMs: opts.timeoutMs,
@@ -1067,6 +1077,7 @@ async function main() {
       outDir: resolveOutDirConfig(process.env, process.cwd(), opts.spillDir),
       alwaysSpill: opts.alwaysSpill,
       noSpill: opts.noSpill,
+      redact: opts.redact,
       includeStack: opts.includeStack,
       allowTools: opts.allowTools,
       timeoutMs: opts.timeoutMs,
@@ -1297,6 +1308,7 @@ async function main() {
         outDir: outConfig,
         alwaysSpill: opts.alwaysSpill,
         noSpill: opts.noSpill,
+        redact: opts.redact,
         includeStack: opts.includeStack,
         label: programLabel,
         spillStem,

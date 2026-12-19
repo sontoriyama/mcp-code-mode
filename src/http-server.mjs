@@ -86,6 +86,7 @@ export async function startHttpServer({
   outDir,
   alwaysSpill = false,
   noSpill = false,
+  redact = true,
   includeStack,
   allowTools = null,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
@@ -120,7 +121,7 @@ export async function startHttpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcherOptions = {
-    version, registry, mcpBridge, alwaysSpill, noSpill, allowTools, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
+    version, registry, mcpBridge, alwaysSpill, noSpill, redact, allowTools, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),
     ...(catalogLimit !== undefined ? { catalogLimit } : {}),

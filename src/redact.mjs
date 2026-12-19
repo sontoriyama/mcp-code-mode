@@ -1,0 +1,91 @@
+// Secret-redaction boundary: scrubs known credential prefixes, PEM private keys,
+// URL userinfo and high-entropy long tokens from envelope content that leaves
+// the process (spill files and bounded previews). Zero dependencies.
+
+export const REDACTED = '[redacted]';
+export const ENTROPY_THRESHOLD = 4.2;
+
+// Order matters: composed secrets are redacted before their parts so a single
+// credential is counted once (PEM block before its base64 body, URL userinfo
+// before generic long tokens, known prefixes before generic entropy scan).
+const PEM_BLOCK_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
+const PEM_HEADER_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
+const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/]+):([^\s@/]+)@/gi;
+const KNOWN_PREFIX_RES = [
+  /\bsk-[A-Za-z0-9_-]{8,}/g,
+  /\bghp_[A-Za-z0-9]{20,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+];
+const LONG_TOKEN_RE = /[A-Za-z0-9+/=_-]{32,}/g;
+
+export function shannonEntropy(token) {
+  if (!token) return 0;
+  const counts = new Map();
+  for (const ch of token) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / token.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+export function redactText(input) {
+  if (typeof input !== 'string' || input.length === 0) return { text: input, count: 0 };
+  let text = input;
+  let count = 0;
+
+  const replaceAll = (re, replacer) => {
+    text = text.replace(re, (...args) => {
+      count += 1;
+      return replacer(...args);
+    });
+  };
+
+  replaceAll(PEM_BLOCK_RE, () => REDACTED);
+  replaceAll(PEM_HEADER_RE, () => REDACTED);
+  replaceAll(URL_USERINFO_RE, (_match, scheme) => `${scheme}${REDACTED}@`);
+  for (const re of KNOWN_PREFIX_RES) replaceAll(re, () => REDACTED);
+  text = text.replace(LONG_TOKEN_RE, (match) => {
+    if (shannonEntropy(match) < ENTROPY_THRESHOLD) return match;
+    count += 1;
+    return REDACTED;
+  });
+
+  return { text, count };
+}
+
+export function redactDeep(value) {
+  if (typeof value === 'string') {
+    const { text, count } = redactText(value);
+    return { value: text, count };
+  }
+  if (Array.isArray(value)) {
+    let count = 0;
+    let changed = false;
+    const out = value.map((item) => {
+      const res = redactDeep(item);
+      if (res.count > 0) {
+        count += res.count;
+        changed = true;
+      }
+      return res.value;
+    });
+    return { value: changed ? out : value, count };
+  }
+  if (value && typeof value === 'object') {
+    let count = 0;
+    let changed = false;
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      const res = redactDeep(item);
+      if (res.count > 0) {
+        count += res.count;
+        changed = true;
+      }
+      out[key] = res.value;
+    }
+    return { value: changed ? out : value, count };
+  }
+  return { value, count: 0 };
+}

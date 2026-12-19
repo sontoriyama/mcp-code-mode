@@ -204,6 +204,7 @@ export async function runProgram(options = {}) {
       spill: createSpillHelper(outConfig),
       outDir: outConfig,
       alwaysSpill: Boolean(cfg.alwaysSpill),
+      redact: cfg.redact !== false,
       includeStack: Boolean(cfg.includeStack),
       label,
       spillStem,

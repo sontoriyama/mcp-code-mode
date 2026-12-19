@@ -56,6 +56,8 @@ export interface RunProgramConfig {
   spillDir?: string;
   /** Always write the full output to a spill file (`--always-spill`). */
   alwaysSpill?: boolean;
+  /** Scrub secrets from spills and bounded previews (`--redact=off` disables; default on). */
+  redact?: boolean;
   /** Include stack traces in the envelope error (`--include-stack`). */
   includeStack?: boolean;
   /** Program label in the envelope; defaults to `inline` or the file's basename. */
