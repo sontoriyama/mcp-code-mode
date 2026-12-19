@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-19
+
+### Added
+
+- **Opt-in host-side per-run quotas (default off):** `maxToolCalls`, `maxUpstreamBytes`, `maxInflight`, `subcallTimeoutMs` in the lib config and `--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms` on the CLI (each a positive integer `>= 1`). They are host-only and cannot be set from `run_code` arguments (`schemaVersion` stays `1`). With none configured, behavior is unchanged from 1.9.1.
+- **Single enforcement point with stable error codes:** enforcement happens at the host dispatch shared by every front-end, with per-run counters in a closure (no mutable globals). Exceeding a limit rejects before dispatch with `QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, or `QUOTA_INFLIGHT` (`maxInflight` rejects immediately instead of queueing); `subcallTimeoutMs` aborts only that sub-call via its own `AbortController` merged with the run signal (`SUBCALL_TIMEOUT`) and leaves the run alive. Audit receipts keep their schema: pre-dispatch rejection is `decision: "denied"`, `status: "error"`; upstream bytes exceeded after a response is `decision: "allowed"`, `status: "error"`; sub-call timeout is `decision: "allowed"`, `status: "timeout"` — no payloads or PII.
+- **Additive `quota` envelope field:** present only when at least one quota is configured, carrying `limits`, `used` (`toolCalls`, `upstreamBytes`), `inflightPeak`, and `rejected` (`toolCalls`, `upstreamBytes`, `inflight`, `timeouts`).
+- **Cancellation hardening:** the QuickJS worker pool `close()` is memoized (one shared shutdown promise, idempotent) and settles in-flight runs on close; the MCP HTTP client now handles inbound `notifications/cancelled` best-effort (matching pending calls settle, unknown ids are ignored, and the read loop is never blocked).
+
+### Changed
+
+- `maxUpstreamBytes` is measured on the host-received payload: the MCP HTTP transport aborts mid-stream as soon as the remaining budget is crossed, while stdio/CLI transports compare per complete response. Existing buffer guards (16 MiB stdio/HTTP, 10 MiB sandbox) are unchanged.
+- Documented the quota config keys and enforcement semantics in `docs/lib.md`, the config and envelope fields in `types.d.ts`, and the CLI flags in `README.md`; release version bumped to `1.10.0` in `package.json`, `server.json`, and `README.md`.
+- Invariants kept: stdout stays pure in `--serve-mcp` (no quota/cancellation logs to stdout), audit sink failures never break dispatch, canonicalization limits (depth 64, 100k nodes, 4M chars) are untouched, and nothing depends on POSIX signals.
+
 ## [1.9.1] - 2026-12-19
 
 ### Changed

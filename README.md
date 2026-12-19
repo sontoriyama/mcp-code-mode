@@ -106,7 +106,7 @@ npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-m
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (pin @1.9.1 for deterministic CI)
+# 1. Install globally (pin @1.10.0 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
@@ -135,7 +135,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "1.9.1",
+  "version": "1.10.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -295,7 +295,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "1.9.1",
+  "version": "1.10.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -387,6 +387,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--serve-mcp`: run as a dual-era stdio MCP server (see [1-Minute Setup](#1-minute-setup-for-mcp-hosts---serve-mcp) and [MCP Server Mode Details](#mcp-server-mode---serve-mcp-details)); never reads a program from stdin.
 - `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) across CLI execution, `--list-tools`, and `--serve-mcp` (`tools/list`, `await listTools()`, `tools.*`, `tools.call()`, `tools.mcp.<alias>.call()`, `await callTool()`, and `tools.describe()`). Always quote CSV values in PowerShell (e.g. `--allow-tools "mcp.github.get_*,gh.searchPRs"`), where an unquoted comma splits the argument into an array. Passing `--allow-tools ""` denies every tool.
 - `--timeout-ms <n>`: hard timeout per execution in both CLI and `--serve-mcp` modes (default `120000`). In CLI mode, expiration emits `{ ok: false, timedOut: true, error: { kind: "timeout", ... } }` and exits `124`.
+- `--max-tool-calls <n>` / `--max-upstream-bytes <n>` / `--max-inflight <n>` / `--subcall-timeout-ms <n>`: opt-in host-side per-run quotas in CLI and `--serve-mcp` modes (default off — nothing changes without them; lib config equivalents `maxToolCalls`, `maxUpstreamBytes`, `maxInflight`, `subcallTimeoutMs`, each a positive integer; not settable from `run_code` arguments). Exceeding a limit rejects that sub-call before dispatch (nothing reaches upstream) with a stable code (`QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, `QUOTA_INFLIGHT`; `maxInflight` rejects immediately instead of queueing), while `--subcall-timeout-ms` aborts only that sub-call (`SUBCALL_TIMEOUT`) and the run stays alive. `maxUpstreamBytes` is measured on the host-received payload (MCP HTTP aborts mid-stream; stdio/CLI compare per complete response). Audit receipts keep `schemaVersion: 1` (pre-dispatch rejection: `denied`/`error`; bytes after a response: `allowed`/`error`; timeout: `allowed`/`timeout`), and a run with any quota configured adds an additive `quota` field to the envelope.
 - `--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`: max total character budget for `run_code`'s MCP description in `--serve-mcp` mode (default `6000`, range `0..1000000`), including its ~465-character base instructions and catalog header (small non-zero values below that still query upstreams and omit the catalog). Set `0` for pure lazy discovery (`list_tools` always exposed, static ~680-token `tools/list` schema, zero upstream spawns on `tools/list`). CLI overrides env; invalid values exit with code `2`.
 - `--print-skill [default|pig|commandcode|antigravity]`: print the packaged `SKILL.md` (or the `pig`, `commandcode`, or `antigravity` variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.

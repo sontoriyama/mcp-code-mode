@@ -1,6 +1,6 @@
 {
   "name": "@sontoriyama/mcp-code-mode",
-  "version": "1.9.1",
+  "version": "1.10.0",
   "mcpName": "io.github.sontoriyama/mcp-code-mode",
   "description": "Zero-dependency MCP Code Mode bridge (stdio + Streamable HTTP/SSE, Node.js >=20 & Bun) to cut tool bloat and context tokens: batch N MCP or CLI calls in 1 turn, or collapse upstream MCP servers into run_code + read_spill via --serve-mcp.",
   "type": "module",
@@ -66,7 +66,7 @@
     }
   },
   "scripts": {
-    "test": "node --test --test-concurrency=2 test/codemode.test.mjs test/mcp-client.test.mjs test/mcp-server.test.mjs test/v092.test.mjs test/v093.test.mjs test/v010.test.mjs test/sprint1.test.mjs test/http-server.test.mjs test/cache.test.mjs test/lib.test.mjs test/setup.test.mjs test/harness-probe.test.mjs test/sandbox-quickjs.test.mjs test/transport-bounds.test.mjs test/v151.test.mjs test/v160.test.mjs test/v170.test.mjs test/v182-dx.test.mjs test/gh-plugin.test.mjs test/v190-audit.test.mjs",
+    "test": "node --test --test-concurrency=2 test/codemode.test.mjs test/mcp-client.test.mjs test/mcp-server.test.mjs test/v092.test.mjs test/v093.test.mjs test/v010.test.mjs test/sprint1.test.mjs test/http-server.test.mjs test/cache.test.mjs test/lib.test.mjs test/setup.test.mjs test/harness-probe.test.mjs test/sandbox-quickjs.test.mjs test/transport-bounds.test.mjs test/v151.test.mjs test/v160.test.mjs test/v170.test.mjs test/v182-dx.test.mjs test/gh-plugin.test.mjs test/v190-audit.test.mjs test/v110-quota.test.mjs test/v110-cancellation.test.mjs",
     "test:binary": "node --test test/binary.test.mjs",
     "skills:sync": "node scripts/sync-skills.mjs",
     "skills:check": "node scripts/sync-skills.mjs --check",
