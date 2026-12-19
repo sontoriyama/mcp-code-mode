@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { createDispatcher, DEFAULT_RUN_TIMEOUT_MS } from './mcp-server.mjs';
+import { normalizeQuotaLimits } from './quota.mjs';
 
 // Streamable HTTP transport (server side) for the same dispatcher used by stdio.
 // POST /mcp carries one JSON-RPC message. JSON-RPC errors travel in-band with HTTP 200;
@@ -95,12 +96,16 @@ export async function startHttpServer({
   ensureCacheableTools = null,
   getCacheStats = null,
   auditor = null,
+  quotas = null,
   stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
   if (!isLoopbackHost(host) && !allowRemote) {
     throw new Error(`--host ${host} is not a loopback address; pass --allow-remote to bind beyond 127.0.0.1 (there is no authentication: put a reverse proxy with auth in front)`);
   }
   const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false };
+  // Normalized before any resource exists (the owned worker pool): an invalid quota
+  // limit from a direct API caller fails here instead of leaking a spawned pool.
+  const quotaLimits = normalizeQuotaLimits(quotas);
   let ownedWorkerPool = null;
   let effectiveSandboxOptions = sandboxOptions;
   if (
@@ -115,7 +120,7 @@ export async function startHttpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcherOptions = {
-    version, registry, mcpBridge, alwaysSpill, noSpill, allowTools, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, sessionStats, stderrWrite,
+    version, registry, mcpBridge, alwaysSpill, noSpill, allowTools, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),
     ...(catalogLimit !== undefined ? { catalogLimit } : {}),

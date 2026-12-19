@@ -40,6 +40,14 @@ export interface RunProgramConfig {
   allowTools?: string[] | null;
   /** Wall-clock budget for the whole program. Default 120000. */
   timeoutMs?: number;
+  /** Opt-in quota: max tool sub-calls per run (positive integer >= 1). Off when omitted. */
+  maxToolCalls?: number;
+  /** Opt-in quota: max upstream payload bytes received per run (positive integer >= 1). Off when omitted. */
+  maxUpstreamBytes?: number;
+  /** Opt-in quota: max concurrent sub-calls; excess attempts reject before dispatch with `QUOTA_INFLIGHT`. */
+  maxInflight?: number;
+  /** Opt-in per-sub-call timeout in ms (positive integer >= 1); aborts only that sub-call (`SUBCALL_TIMEOUT`). */
+  subcallTimeoutMs?: number;
   /** Envelope size budget in characters before spilling (`CODEMODE_MAX_CHARS`). */
   maxChars?: number;
   /** Spill directory; defaults to the same resolution the CLI uses. */
@@ -159,6 +167,18 @@ export interface CodeModeEnvelope {
   /** Upstream aliases that could not be reached during this run. */
   unavailable?: string[];
   stats: EnvelopeStats;
+  /** Present only when at least one host-side quota was configured. */
+  quota?: {
+    limits: {
+      maxToolCalls?: number;
+      maxUpstreamBytes?: number;
+      maxInflight?: number;
+      subcallTimeoutMs?: number;
+    };
+    used: { toolCalls: number; upstreamBytes: number };
+    inflightPeak: number;
+    rejected: { toolCalls: number; upstreamBytes: number; inflight: number; timeouts: number };
+  };
   /** Present when the full output was written to disk. */
   spill?: { path: string };
   /** Present when the envelope was bounded to `maxChars`. */

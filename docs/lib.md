@@ -20,9 +20,33 @@ const { envelope } = await runProgram({
 - `config` uses the same names and defaults as the CLI flags: `mcpConfigPath`,
   `mcpServers`, `plugins`, `manifestPath`, `allowTools`, `timeoutMs`, `maxChars`,
   `outDir`/`spillDir`, `alwaysSpill`, `includeStack`, `label`, `signal`, plus
-  `cacheDir`/`cacheTtlMs`/`noCache` for the call cache, and
+  `cacheDir`/`cacheTtlMs`/`noCache` for the call cache,
   `auditLogPath`/`onAuditReceipt`/`auditActor`/`auditHmacKey`/`onAuditError` for
-  host-side audit receipts (opt-in; receipts never include payloads or the key).
+  host-side audit receipts (opt-in; receipts never include payloads or the key),
+  and `maxToolCalls`/`maxUpstreamBytes`/`maxInflight`/`subcallTimeoutMs` for
+  host-side per-run quotas (opt-in; see below).
+- **Opt-in host-side quotas (default off):** each of `maxToolCalls`,
+  `maxUpstreamBytes`, `maxInflight` and `subcallTimeoutMs` must be a positive
+  integer (`>= 1`); with none configured the run behaves exactly as in 1.9.1. They
+  are host-only — `run_code` arguments cannot set them. Enforcement happens at the
+  single host dispatch, shared by every front-end: exceeding a limit rejects that
+  sub-call before dispatch (nothing reaches upstream) with a stable error code
+  (`QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, `QUOTA_INFLIGHT`; `maxInflight`
+  rejects immediately instead of queueing), while `subcallTimeoutMs` aborts only
+  that sub-call (`SUBCALL_TIMEOUT`) and leaves the run alive. `maxUpstreamBytes` is
+  measured on the payload received by the host (MCP HTTP aborts mid-stream as soon
+  as the remaining budget is crossed; stdio/CLI transports compare per complete
+  response), and the existing buffer guards are unchanged. Audit receipts keep
+  their schema (`schemaVersion: 1`): a pre-dispatch rejection is
+  `decision: "denied"`, `status: "error"` with `errorCode: QUOTA_*`; upstream bytes
+  exceeded after a response is `decision: "allowed"`, `status: "error"`; a sub-call
+  timeout is `decision: "allowed"`, `status: "timeout"` with
+  `errorCode: "SUBCALL_TIMEOUT"`. When at least one quota is configured, the
+  envelope gains an additive `quota` field with `limits`, `used` (`toolCalls`,
+  `upstreamBytes`), `inflightPeak` and `rejected` (`toolCalls`, `upstreamBytes`,
+  `inflight`, `timeouts`); with no quota configured the field is absent. Quota and
+  cancellation never write to `stdout`, audit sink failures never break dispatch,
+  and the canonicalization limits are unchanged.
 - The returned envelope is the bounded one: on a large result it carries `truncated`,
   `hint` and `spill.path`, exactly as the CLI does. Nothing is printed for you.
 

@@ -3,6 +3,7 @@
 // Layer 2 (hard-kill): worker.terminate() after a short grace period if WASM is stuck in
 // synchronous C/GC thrashing and cannot reach a JS bytecode boundary.
 import { Worker } from 'node:worker_threads';
+import { mergeSignals } from '../core.mjs';
 import { ExecutionTimeoutError } from '../executor.mjs';
 import { reviveWorkerError, serializeWorkerError } from './quickjs-runner.mjs';
 
@@ -255,7 +256,11 @@ export function createQuickJSWorkerPool({
   const idle = [];
   const active = new Set();
   const waiters = [];
+  // Per-run abort controllers: close() fires them so an in-flight run settles
+  // instead of hanging on a worker that is being terminated (v1.10.0).
+  const inflightRuns = new Set();
   let closed = false;
+  let closing = null;
   let totalCreated = 0;
   let totalHardKills = 0;
 
@@ -322,8 +327,12 @@ export function createQuickJSWorkerPool({
   return {
     async run(opts) {
       const worker = await acquire();
+      const controller = new AbortController();
+      inflightRuns.add(controller);
+      const callerSignal = opts?.signal;
+      const signal = callerSignal ? mergeSignals(callerSignal, controller.signal) : controller.signal;
       try {
-        const { value, clean } = await runOnWorker(worker, opts);
+        const { value, clean } = await runOnWorker(worker, { ...opts, signal });
         release(worker, { clean, poisoned: false, hardKilled: false });
         return value;
       } catch (err) {
@@ -333,6 +342,11 @@ export function createQuickJSWorkerPool({
         }
         release(worker, meta);
         throw err;
+      } finally {
+        inflightRuns.delete(controller);
+        // Abort the per-run controller once the run settled so the merged AbortSignal.any
+        // releases its listener on the caller's signal instead of holding it for the run's life.
+        if (!controller.signal.aborted) controller.abort(new Error('run finished'));
       }
     },
     stats() {
@@ -345,15 +359,25 @@ export function createQuickJSWorkerPool({
         closed,
       };
     },
-    async close() {
-      if (closed) return;
+    close() {
+      // Memoized: overlapping close() calls share one shutdown promise, and a later
+      // call returns that same promise instead of starting a second shutdown.
+      if (closing) return closing;
       closed = true;
-      while (waiters.length > 0) {
-        waiters.shift().reject(new Error('QuickJS worker pool closed'));
-      }
-      const toTerminate = [...idle.splice(0, idle.length), ...active];
-      active.clear();
-      await Promise.allSettled(toTerminate.map((w) => w.terminate()));
+      closing = (async () => {
+        const closeError = new Error('QuickJS worker pool is closed');
+        for (const controller of [...inflightRuns]) {
+          try { controller.abort(closeError); } catch {}
+        }
+        inflightRuns.clear();
+        while (waiters.length > 0) {
+          waiters.shift().reject(new Error('QuickJS worker pool is closed'));
+        }
+        const toTerminate = [...idle.splice(0, idle.length), ...active];
+        active.clear();
+        await Promise.allSettled(toTerminate.map((w) => w.terminate()));
+      })();
+      return closing;
     },
   };
 }

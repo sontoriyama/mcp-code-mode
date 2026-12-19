@@ -4,6 +4,20 @@
 // paginated tools/list, and clean DELETE/abort shutdown.
 import { PKG_NAME, VERSION } from './version.mjs';
 import { mergeSignals, ToolCallError } from './core.mjs';
+import { QUOTA_BUDGET, QUOTA_CODES, QuotaError } from './quota.mjs';
+
+function byteBudgetOf(opts) {
+  const budget = opts && typeof opts === 'object' ? opts[QUOTA_BUDGET] : undefined;
+  return typeof budget === 'number' && budget >= 0 ? budget : null;
+}
+
+function quotaOverBudgetError(toolName) {
+  return new QuotaError(
+    QUOTA_CODES.UPSTREAM_BYTES,
+    `quota exceeded: response body for "${toolName}" passed the remaining maxUpstreamBytes budget`,
+    { toolName: typeof toolName === 'string' ? toolName.slice(0, 256) : null },
+  );
+}
 
 const DEFAULT_TIMEOUT_MS = 60000;
 const MAX_LIST_PAGES = 20;
@@ -216,15 +230,25 @@ function isRecoverableRpcStatus(status) {
   return false;
 }
 
-async function readBoundedText(body, maxChars = MAX_BUFFER_CHARS, { truncate = false } = {}) {
+async function readBoundedText(body, maxChars = MAX_BUFFER_CHARS, { truncate = false, byteBudget = null, toolName = 'mcp' } = {}) {
   if (!body || typeof body.getReader !== 'function') return '';
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
+  let receivedBytes = 0;
   let out = '';
   let finished = false;
   try {
     for (;;) {
       const { value, done } = await reader.read();
+      if (!done && value) {
+        receivedBytes += typeof value.byteLength === 'number' ? value.byteLength : value.length;
+        // Opt-in quota (v1.10.0): cut mid-stream before buffering the whole body.
+        if (byteBudget !== null && receivedBytes > byteBudget) {
+          finished = true;
+          await reader.cancel().catch(() => {});
+          throw quotaOverBudgetError(toolName);
+        }
+      }
       out += done ? decoder.decode() : decoder.decode(value, { stream: true });
       if (out.length > maxChars) {
         finished = true;
@@ -244,7 +268,7 @@ async function readBoundedText(body, maxChars = MAX_BUFFER_CHARS, { truncate = f
   }
 }
 
-async function readSseStream(body, onEvent, { signal, stopWhen } = {}) {
+async function readSseStream(body, onEvent, { signal, stopWhen, byteBudget = null, toolName = 'mcp' } = {}) {
   if (!body || typeof body.getReader !== 'function') return;
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -252,6 +276,7 @@ async function readSseStream(body, onEvent, { signal, stopWhen } = {}) {
   let eventName = 'message';
   let dataLines = [];
   let eventChars = 0;
+  let receivedBytes = 0;
   let stopped = false;
   let reachedDone = false;
 
@@ -277,6 +302,13 @@ async function readSseStream(body, onEvent, { signal, stopWhen } = {}) {
         reachedDone = true;
         buffer += decoder.decode();
       } else {
+        // Opt-in quota (v1.10.0): cut the stream as soon as the remaining budget is crossed.
+        receivedBytes += value && typeof value.byteLength === 'number' ? value.byteLength : (value ? value.length : 0);
+        if (byteBudget !== null && receivedBytes > byteBudget) {
+          stopped = true;
+          await reader.cancel().catch(() => {});
+          throw quotaOverBudgetError(toolName);
+        }
         buffer += decoder.decode(value, { stream: true });
       }
       if (buffer.length + eventChars > MAX_BUFFER_CHARS) {
@@ -480,6 +512,25 @@ export class McpHttpClient {
     }
   }
 
+  // Inbound `notifications/cancelled` (v1.10.0): best-effort settlement of the matching
+  // pending request. Unknown ids and malformed frames are ignored, never thrown: the read
+  // loop must not break and unrelated pending calls must stay untouched.
+  _handleInboundNotification(msg) {
+    try {
+      if (!msg || typeof msg !== 'object' || msg.method !== 'notifications/cancelled') return;
+      const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
+      const requestId = params.requestId;
+      if (requestId === undefined || requestId === null) return;
+      const entry = this.pending.get(requestId);
+      if (!entry) return;
+      this.pending.delete(requestId);
+      try { entry.cleanup(); } catch {}
+      entry.reject(new ToolCallError(entry.toolName, 'MCP request cancelled by server'));
+    } catch {
+      // Best-effort only: an inbound cancellation never breaks the transport loop.
+    }
+  }
+
   async _connectLegacySse(toolName, opts = {}) {
     if (this.closed) {
       throw new ToolCallError(toolName, 'MCP client is closed');
@@ -596,6 +647,10 @@ export class McpHttpClient {
           let msg;
           try { msg = JSON.parse(data); } catch { return; }
           if (!msg || typeof msg !== 'object') return;
+          if (msg.method === 'notifications/cancelled') {
+            this._handleInboundNotification(msg);
+            return;
+          }
           if (msg.id !== undefined && this.pending.has(msg.id)) {
             const entry = this.pending.get(msg.id);
             this.pending.delete(msg.id);
@@ -675,7 +730,7 @@ export class McpHttpClient {
     throw new ToolCallError(toolName, 'unexpected redirect loop');
   }
 
-  async _postJsonRpc(targetUrl, payload, { toolName, isNotification = false, timeout, signal, extraHeaders } = {}) {
+  async _postJsonRpc(targetUrl, payload, { toolName, isNotification = false, timeout, signal, extraHeaders, byteBudget = null } = {}) {
     const ms = Number.isInteger(timeout) && timeout > 0
       ? timeout
       : (this.config.timeout ?? DEFAULT_TIMEOUT_MS);
@@ -773,19 +828,23 @@ export class McpHttpClient {
             try { parsed = JSON.parse(data); } catch { return; }
             const items = Array.isArray(parsed) ? parsed : [parsed];
             for (const item of items) {
+              if (item && typeof item === 'object' && item.method === 'notifications/cancelled') {
+                this._handleInboundNotification(item);
+                continue;
+              }
               if (item && typeof item === 'object' && item.id === payload.id) {
                 matched = item;
                 break;
               }
             }
           },
-          { signal: guard.signal, stopWhen: () => matched !== null },
+          { signal: guard.signal, stopWhen: () => matched !== null, byteBudget, toolName },
         );
         if (matched === null) throwIfCancelled();
         return { status: res.status, message: matched };
       }
 
-      const rawText = await readBoundedText(res.body, MAX_BUFFER_CHARS);
+      const rawText = await readBoundedText(res.body, MAX_BUFFER_CHARS, { byteBudget, toolName });
       if (!rawText.trim()) {
         throwIfCancelled();
         return { status: res.status, message: null };
@@ -797,7 +856,7 @@ export class McpHttpClient {
       }
       return { status: res.status, message: parsed };
     } catch (err) {
-      if (err instanceof ToolCallError) throw err;
+      if (err instanceof ToolCallError || err instanceof QuotaError) throw err;
       throwIfCancelled();
       throw new ToolCallError(toolName, `MCP HTTP response parse error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -881,6 +940,7 @@ export class McpHttpClient {
       timeout: opts?.timeout,
       signal: opts?.signal,
       extraHeaders,
+      byteBudget: byteBudgetOf(opts),
     });
     if (!message || typeof message !== 'object') {
       throw new ToolCallError(toolName, `MCP HTTP server returned empty response for "${method}"`);
