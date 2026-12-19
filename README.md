@@ -6,7 +6,7 @@
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Bun compatible](https://img.shields.io/badge/bun-compatible-fbf0df)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~180 kB tarball](https://img.shields.io/badge/tarball-~180_kB-informational)
+![Size: ~253 kB tarball](https://img.shields.io/badge/tarball-~253_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Many tools. One turn. One bounded answer. Nothing lost.**

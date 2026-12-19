@@ -5,7 +5,7 @@ Thanks for your interest in contributing! This repository is intentionally small
 ## Requirements
 
 - **Node.js >= 20** (ESM only, **0 runtime dependencies** — do not add packages to `dependencies`).
-- **Additive stability (0.7.x–0.9.x):** CLI flags, JSON envelopes, exit codes, and defaults must remain backwards-compatible until `1.0.0`.
+- **Semantic Versioning from `1.0.0` onward:** CLI flags, JSON envelopes, exit codes, and defaults are backwards-compatible within `1.x` (additive changes and new optional fields only; breaking changes wait for a major).
 - **Cross-platform:** Keep Windows (`win32`, `.cmd`/`.bat` shims, PowerShell) and POSIX (`linux`, `darwin`) behavior aligned.
 
 ## Local Workflow

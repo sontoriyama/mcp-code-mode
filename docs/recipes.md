@@ -109,7 +109,7 @@ If your Windows path contains spaces (for example `C:/Users/First Last/...`) or 
 
 ## 3. Claude Code (`claude mcp add` or project `.mcp.json`)
 
-> **Note for Claude Code `>= v2.1.323`:** Claude Code's experimental native Code Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`) trims tool *output*, not the upstream tool *catalog*. Use `--catalog-limit 0` below when your goal is collapsing a large upstream MCP catalog into 3 static tools (~0.5k tokens).
+> **Note for Claude Code `>= v2.1.323`:** Claude Code's experimental native Code Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`) trims tool *output*, not the upstream tool *catalog*. Use `--catalog-limit 0` below when your goal is collapsing a large upstream MCP catalog into 3 static tools (~682 tokens, ~0.68k).
 
 One-liner via CLI:
 
@@ -206,8 +206,8 @@ If your client does not attach per-request `_meta`, use the standard legacy `ini
 ## Optional hardening flags
 
 - **Allowlist specific upstream tools:** add `"--allow-tools", "mcp.github.get_*,mcp.github.list_*,mcp.filesystem.read_*"` to `"args"` to filter `tools/list`, `listTools()`, and runtime execution. Because `--allow-tools` is a **strict allowlist**, include every upstream prefix you want to keep reachable (omitting `mcp.filesystem.*` hides it completely).
-- **Pure lazy catalog discovery (`--catalog-limit 0`):** add `"--catalog-limit", "0"` (or set `CODEMODE_CATALOG_LIMIT=0`) to keep `tools/list` at a constant ~0.5k tokens with zero upstream spawns during handshake — cuts schema tokens starting at ~9–10 upstream tools and keeps the schema invariant for prompt caching.
+- **Pure lazy catalog discovery (`--catalog-limit 0`):** add `"--catalog-limit", "0"` (or set `CODEMODE_CATALOG_LIMIT=0`) to keep `tools/list` at a constant ~682 tokens (~0.68k) with zero upstream spawns during handshake — cuts schema tokens starting at ~9–10 upstream tools and keeps the schema invariant for prompt caching.
 - **Adjust per-call timeout:** add `"--timeout-ms", "60000"` (default is `120000`).
 - **Keep small spills on disk:** add `"--always-spill"` if you want `spill.path` in the JSON envelope and MCP `read_spill({ name?, path?, offset?, maxChars? })` or CLI `spill.read(nameOrPath?: string)` available even for non-truncated runs.
 
-> **Security note:** `--allow-tools` limits which registered MCP/CLI tools `run_code` can invoke, **not** the underlying OS or Node.js runtime (`run_code` is not a sandbox — local `fs` access and child processes still execute with your user privileges). Keep read/filter workflows in `run_code` and keep destructive writes in explicit tool calls.
+> **Security note:** `--allow-tools` limits which registered MCP/CLI tools `run_code` can invoke, **not** the underlying OS or Node.js runtime (default `--sandbox none` is not a sandbox — local `fs` access and child processes still execute with your user privileges; for untrusted code use the opt-in `--sandbox quickjs`, see [`sandbox.md`](./sandbox.md)). Keep read/filter workflows in `run_code` and keep destructive writes in explicit tool calls.

@@ -19,8 +19,9 @@ const { envelope } = await runProgram({
   `TypeError`.
 - `config` uses the same names and defaults as the CLI flags: `mcpConfigPath`,
   `mcpServers`, `plugins`, `manifestPath`, `allowTools`, `timeoutMs`, `maxChars`,
-  `outDir`/`spillDir`, `alwaysSpill`, `includeStack`, `label`, `signal`, plus
-  `cacheDir`/`cacheTtlMs`/`noCache` for the call cache,
+  `outDir`/`spillDir`, `alwaysSpill`, `includeStack`, `label`, `signal`,
+  `sandbox`/`sandboxOptions`/`allowCliPlugins` for the optional QuickJS-WASM sandbox,
+  plus `cacheDir`/`cacheTtlMs`/`noCache` for the call cache,
   `auditLogPath`/`onAuditReceipt`/`auditActor`/`auditHmacKey`/`onAuditError` for
   host-side audit receipts (opt-in; receipts never include payloads or the key),
   and `maxToolCalls`/`maxUpstreamBytes`/`maxInflight`/`subcallTimeoutMs` for
@@ -64,8 +65,11 @@ carries `"types"` so TypeScript resolves it without configuration.
 
 ## What is deliberately not here
 
-- **No isolation.** Like the CLI, a program can `import('node:fs')`: this is not a
-  sandbox. `isolateProcess` stays `false` in the library path so an embedding never
-  loses control of its own process.
+- **No process isolation by default.** With the default `--sandbox none` (and no
+  `config.sandbox`), a program can `import('node:fs')`: host execution is not a
+  sandbox. `config.sandbox: 'quickjs'` opts into the optional QuickJS-ng WASM
+  isolation (fail-closed without the optional peers; see [`sandbox.md`](./sandbox.md)).
+  `isolateProcess` stays `false` in the library path so an embedding never loses
+  control of its own process.
 - **No `catalogLimit`.** That option sizes the MCP *server's* tool catalog; the
   embedding exposes tools through `tools.*` and does not build a catalog prompt.

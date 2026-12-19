@@ -18,7 +18,7 @@ Measured against `pig` 1.7.0 on Windows 11 (Node 24.22.1 available).
 `tool_search` is deliberately left out: with no MCP servers configured it has nothing to
 search, and PiG activates it by itself for a server with `deferred` exposure.
 
-If `codemode` is **off** (the PiG 1.7 default, or disabled via `"-builtin:codemode"`), any MCP servers configured with `codemode` exposure in `~/.pig/agent/mcp.json` cannot be invoked natively. In that case `mcp-code-mode --mcp-config ~/.pig/agent/mcp.json -e '...'` bridges all **stdio** MCP entries in that file immediately (HTTP/SSE entries are outside this runner's stdio-only scope).
+If `codemode` is **off** (the PiG 1.7 default, or disabled via `"-builtin:codemode"`), any MCP servers configured with `codemode` exposure in `~/.pig/agent/mcp.json` cannot be invoked natively. In that case `mcp-code-mode --mcp-config ~/.pig/agent/mcp.json -e '...'` bridges **stdio**, Streamable HTTP and legacy HTTP/SSE MCP entries in that file immediately (HTTP/SSE support arrived in v0.10.0; see the README).
 
 Reference: `pig docs path` → `codemode.md`.
 
