@@ -1,6 +1,6 @@
 {
   "name": "@sontoriyama/mcp-code-mode",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "mcpName": "io.github.sontoriyama/mcp-code-mode",
   "description": "Zero-dependency MCP Code Mode bridge (stdio + Streamable HTTP/SSE, Node.js >=20 & Bun) to cut tool bloat and context tokens: batch N MCP or CLI calls in 1 turn, or collapse upstream MCP servers into run_code + read_spill via --serve-mcp.",
   "type": "module",

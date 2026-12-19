@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.1] - 2026-12-19
+
+### Fixed
+
+- **Optional QuickJS peers in cancellation tests (`test/v110-cancellation.test.mjs`):** the three QuickJS worker-pool tests now detect the optional peer packages via `loadQuickJSModule()` and skip when they are absent (matching `test/sandbox-quickjs.test.mjs`), so CI and Publish pass without installing `quickjs-emscripten-core` / `@jitl/quickjs-ng-wasmfile-release-sync`.
+
+### Changed
+
+- **Documentation and packaged skills aligned with the 1.10.x runtime:** README (CI matrix, host vs QuickJS worker/timeout wording, built-in plugins `gh`/`engram`/`moli`/`obscura`, `--install-skill`/`--print-skill` targets including `generic`/`--dir`/`--slim`, sandbox flags/env and `--spill-index`, package specifier `@sontoriyama/mcp-code-mode/lib`, tarball size badge), docs (`lib.md`, `pig.md`, `setup.md`), `types.d.ts` (`compressionRatio`, env comment), `AGENTS.md` (security invariant and CI job breakdown), bench comments/probe prompt/results note, publish workflow example, and the packaged `SKILL.md` / `skills/*` (sandbox rule scoped to `--sandbox none` vs optional `--sandbox quickjs`; `CODEMODE_MAX_OUTPUT_CHARS` 8000 CLI / 32000 `--serve-mcp`). No runtime behavior change.
+- Release version bumped to `1.10.1` in `package.json`, `server.json` and `README.md`.
+
 ## [1.10.0] - 2026-12-19
 
 ### Added
