@@ -3,7 +3,7 @@
 > **Regla de oro:** Anunciar **el proyecto y el problema que resuelve**, NO el número de versión.
 > La prueba de fuego previa: pasar `cmdc` (Command Code) sobre `v1.10.1` publicada en npm y verificar que ya no tiene objeciones reales antes de publicar los posts.
 
-> **Estado al 2026-12-19 (verificado contra el repo y npm):** `package.json`, `server.json`, `README.md` y el tag `v1.10.1` están en `1.10.1`. El workflow **Publish** (disparado por el tag `v1.10.1`) es quien publica en npm y crea la GitHub Release; hasta que ese run termine en verde, `npm view @sontoriyama/mcp-code-mode version` no devuelve `1.10.1`. El tag/GitHub Release `v1.10.0` quedó en `de2eb17` y nunca llegó a npm: su Publish falló en `Run test suite and verify tarball` con `SandboxUnavailableError` en los tests del pool QuickJS (`test/v110-cancellation.test.mjs`, que no salteaba cuando faltan los peers opcionales); ese fix y la puesta al día de docs/skills viajan en `1.10.1`.
+> **Estado al 2026-12-19 (verificado contra el repo y npm):** `v1.10.1` está publicada en npm (`npm view @sontoriyama/mcp-code-mode version` → `1.10.1`, `dist-tags.latest` = `1.10.1`): el workflow **Publish** del tag `v1.10.1` terminó en success, publicó con provenance y la GitHub Release `v1.10.1` está publicada; `package.json`, `server.json`, `README.md` y el tag están en `1.10.1`. El tag/GitHub Release `v1.10.0` quedó en `de2eb17` y nunca llegó a npm: su Publish falló en `Run test suite and verify tarball` con `SandboxUnavailableError` en los tests del pool QuickJS (`test/v110-cancellation.test.mjs`, que no salteaba cuando falten los peers opcionales); ese fix y la puesta al día de docs/skills viajan en `1.10.1`.
 
 ---
 
@@ -42,8 +42,8 @@ son las de esa corrida y se citan con su fecha):**
 
 ## 2. Checklist pre-lanzamiento (puerta de salida)
 
-- [ ] `v1.10.1` publicada en npm: `npm view @sontoriyama/mcp-code-mode version` debe devolver `1.10.1` (el tag `v1.10.1` dispara Publish; el tag `v1.10.0` anterior nunca llegó a npm).
-- [ ] CI de `main` en verde (matriz `test` en Ubuntu/macOS/Windows × Node 20/22/24, `bun-test`, `pack-smoke`, `pack-binary`) y árbol limpio: `npm test`, `npm run skills:check`, `npm pack --dry-run`. Nunca publicar desde árbol sucio ni desde una rama que no sea `main`.
+- [x] `v1.10.1` publicada en npm: `npm view @sontoriyama/mcp-code-mode version` devuelve `1.10.1` (Publish del tag `v1.10.1` en success; el tag `v1.10.0` anterior nunca llegó a npm).
+- [ ] CI de `main` completamente en verde (matriz `test` en Ubuntu/Windows × Node 20/22/24 y macOS × Node 24, `bun-test`, `pack-smoke`, `pack-binary`) y árbol limpio: `npm test`, `npm run skills:check`, `npm pack --dry-run`. Al 2026-12-19, 11/13 jobs verdes: los dos `bun-test` fallan en `test/v093.test.mjs` con Bun 1.5.0 (fallo pre-existente desde `1.9.1`). Nunca publicar desde árbol sucio ni desde una rama que no sea `main`.
 - [ ] Prueba en vivo con `cmdc` (Command Code) en limpio: `--doctor`, `--mcp` stdio + HTTP/SSE, `--include-stack`, `stats.turnsSaved`, `spill.read`, `--serve-mcp --catalog-limit 0`, `--audit-log`/`--audit-actor`, y cuotas (`--max-tool-calls`, `--subcall-timeout-ms`, ver el campo `quota` en el envelope). Sin quejas bloqueantes.
 - [ ] Ejecutar `node bench/benchmark.mjs --provider gemini` (o `anthropic`) una vez para tener una cifra real medida de proveedor que citar en comentarios si alguien pregunta por `chars/4` (requiere `GEMINI_API_KEY` o `ANTHROPIC_API_KEY`; guardar la salida con su fecha si se va a citar).
 - [ ] Comprobar que el GIF (`assets/demo.gif`) carga bien en el README de GitHub y npmjs.com.
