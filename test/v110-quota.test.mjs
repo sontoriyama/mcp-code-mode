@@ -167,6 +167,51 @@ test('subcallTimeoutMs: aborts only that sub-call, one terminal timeout receipt,
   await auditor.close();
 });
 
+test('maxInflight stays enforced when a timed-out sub-call rejects late (slot released once)', async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const receipts = [];
+  const auditor = createAuditor({ onReceipt: (r) => receipts.push(r), hmacKey: KEY });
+  const dispatch = createRunDispatch({ auditor, quotas: { maxInflight: 2, subcallTimeoutMs: 200 } });
+  const hangUntilAbort = (_inp, signal) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(new Error('transport aborted')), { once: true });
+  });
+  const never = () => new Promise(() => {});
+  // t.a starts now (times out at ~200ms). t.c starts at ~150ms and ignores abort, so it
+  // stays in flight until its own timeout at ~350ms and overlaps t.a's late rejection.
+  const timedOut = dispatch.call('t.a', {}, hangUntilAbort);
+  timedOut.catch(() => {});
+  await sleep(150);
+  const slow = dispatch.call('t.c', {}, never);
+  slow.catch(() => {});
+  await sleep(70); // ~220ms: t.a timed out and its rejection microtask drained; t.c still live
+  const second = dispatch.call('t.d', {}, never);
+  second.catch(() => {});
+  await assert.rejects(
+    dispatch.call('t.e', {}, async () => 'e'),
+    (e) => e instanceof QuotaError && e.code === QUOTA_CODES.INFLIGHT,
+  );
+  assert.equal(dispatch.quotaStats().inflightPeak, 2);
+  await auditor.close();
+  assert.equal(receipts.length, 4, 'a (timeout), c (aborted at close), e (denied), d (aborted at close)');
+});
+
+test('a late QUOTA_UPSTREAM_BYTES rejection after timeout does not mutate the settled quota snapshot', async () => {
+  const receipts = [];
+  const auditor = createAuditor({ onReceipt: (r) => receipts.push(r), hmacKey: KEY });
+  const dispatch = createRunDispatch({ auditor, quotas: { maxUpstreamBytes: 10, subcallTimeoutMs: 20 } });
+  const lateRejection = () => new Promise((_resolve, reject) => {
+    setTimeout(() => reject(new QuotaError(QUOTA_CODES.UPSTREAM_BYTES, 'stream budget passed')), 60);
+  });
+  await assert.rejects(dispatch.call('t.late', {}, lateRejection), /stream budget passed/);
+  const snap = dispatch.quotaStats();
+  assert.equal(snap.rejected.upstreamBytes, 0, 'no post-settle rejection counted');
+  assert.equal(snap.used.upstreamBytes, 0, 'no post-settle bytes charged');
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].status, 'timeout');
+  assert.equal(receipts[0].errorCode, 'SUBCALL_TIMEOUT');
+  await auditor.close();
+});
+
 test('lib config: enforced end-to-end, additive envelope quota field, absent when off', async () => {
   await withCountFile(async (_dir, calls) => {
     const program = 'await tools.mcp.cm.write_item({ id: 1 }); await tools.mcp.cm.write_item({ id: 2 }); await tools.mcp.cm.write_item({ id: 3 }); return "done";';

@@ -364,6 +364,7 @@ export function createAuditor({
         }
         const effectiveSignal = quotaCall?.signal ? mergeSignals(signal, quotaCall.signal) : signal;
         let done = () => {};
+        let released = false;
         const onAbort = () => { finish(classifyError(null, effectiveSignal)); done(); };
         const abortNow = () => {
           // A run that already timed out keeps its timeout classification even when close()
@@ -373,7 +374,11 @@ export function createAuditor({
         };
         inflight.add(abortNow);
         effectiveSignal?.addEventListener('abort', onAbort, { once: true });
+        // Release exactly once: onAbort fires synchronously while the transport rejection
+        // arrives later, and a second release would free another call's in-flight slot.
         done = () => {
+          if (released) return;
+          released = true;
           inflight.delete(abortNow);
           effectiveSignal?.removeEventListener?.('abort', onAbort);
           quotaCall?.cleanup();
@@ -415,7 +420,8 @@ export function createAuditor({
             return value;
           },
           (e) => {
-            if (quota && e && e.code === QUOTA_CODES.UPSTREAM_BYTES) quota.noteStreamExceeded();
+            // A rejection that arrives after the receipt closed must not touch the snapshot.
+            if (!settled && quota && e && e.code === QUOTA_CODES.UPSTREAM_BYTES) quota.noteStreamExceeded();
             done();
             finish(classifyError(e, effectiveSignal));
             throw e;
