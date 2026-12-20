@@ -4,6 +4,8 @@
 // frozen capability-checked bindings: tools (Proxy), callTool, listTools, spill,
 // mapBounded, args, console, ToolCallError.
 
+import { SANDBOX_BLOCKED_GLOBALS, SANDBOX_ESCAPE_BLOCKED } from './index.mjs';
+
 export function buildGuestBootstrapSource({
   maxBridgeBytes = 10 * 1024 * 1024,
   maxLogChars = 16384,
@@ -64,6 +66,37 @@ export function buildGuestBootstrapSource({
   delete globalThis.__host_log;
   delete globalThis.__host_argsJson;
   delete globalThis.__host_userSource;
+
+  function makeSandboxEscapeError(surface) {
+    const err = new _Error('Sandbox escape blocked: "' + surface + '" is not available inside --sandbox quickjs');
+    _objectDefineProperty(err, 'name', {
+      value: 'SandboxEscapeError',
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
+    _objectDefineProperty(err, 'code', {
+      value: ${JSON.stringify(SANDBOX_ESCAPE_BLOCKED)},
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
+    return err;
+  }
+
+  const blockedGlobals = ${JSON.stringify(SANDBOX_BLOCKED_GLOBALS)};
+  for (let i = 0; i < blockedGlobals.length; i++) {
+    const surface = blockedGlobals[i];
+    const block = () => {
+      throw makeSandboxEscapeError(surface);
+    };
+    _objectDefineProperty(globalThis, surface, {
+      get: block,
+      set: block,
+      enumerable: false,
+      configurable: false,
+    });
+  }
 
   function safeJsonStringify(value, maxBytes) {
     const limit = typeof maxBytes === 'number' && maxBytes > 0 ? maxBytes : MAX_BRIDGE_BYTES;

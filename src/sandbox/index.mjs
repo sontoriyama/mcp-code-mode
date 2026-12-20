@@ -23,6 +23,16 @@ export const QUICKJS_META_PKG = 'quickjs-emscripten';
 
 export const SANDBOX_INSTALL_HINT = `npm install ${QUICKJS_CORE_PKG} ${QUICKJS_WASM_PKG}`;
 
+export const SANDBOX_ESCAPE_BLOCKED = 'SANDBOX_ESCAPE_BLOCKED';
+export const SANDBOX_BLOCKED_GLOBALS = Object.freeze([
+  'process',
+  'fetch',
+  'require',
+  'WebAssembly',
+  'execTool',
+  'execJson',
+]);
+
 export class SandboxConfigError extends Error {
   constructor(message) {
     super(message);
@@ -44,6 +54,14 @@ export class SandboxImportError extends Error {
     super(message);
     this.name = 'SandboxImportError';
     this.code = 'SANDBOX_IMPORT_ERROR';
+  }
+}
+
+export class SandboxEscapeError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SandboxEscapeError';
+    this.code = SANDBOX_ESCAPE_BLOCKED;
   }
 }
 

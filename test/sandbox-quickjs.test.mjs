@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { createSpillHelper, executeProgram, resolveOutDirConfig } from '../src/executor.mjs';
 import { runDoctor } from '../src/doctor.mjs';
 import { runProgram } from '../src/lib.mjs';
@@ -19,6 +22,7 @@ import {
   QUICKJS_WASM_PKG,
   resetQuickJSModuleCache,
   SandboxConfigError,
+  SandboxEscapeError,
   SandboxUnavailableError,
 } from '../src/sandbox/index.mjs';
 import { createRegistry, ToolCallError } from '../src/tools.mjs';
@@ -187,42 +191,180 @@ try {
 
 const realOpts = realQuickJS ? {} : { skip: 'optional QuickJS-WASM peers not installed (npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync)' };
 
-test('real QuickJS-WASM: escape/isolation blocks process, require, fetch, WebAssembly, import(), execTool', realOpts, async () => {
+const execFileAsync = promisify(execFile);
+const RUNNER = fileURLToPath(new URL('../src/run.mjs', import.meta.url));
+
+test('real QuickJS-WASM: bootstrap hooks stay deleted and local shadowing works', realOpts, async () => {
   const outcome = await executeProgram({
     mode: 'code',
     source: `
-      const checks = {
-        process: typeof process,
-        globalProcess: typeof globalThis.process,
-        require: typeof require,
-        fetch: typeof fetch,
-        WebAssembly: typeof WebAssembly,
-        execTool: typeof execTool,
-        execJson: typeof execJson,
-        hostCallTool: typeof globalThis.__host_callTool,
-        hostListTools: typeof globalThis.__host_listTools,
-        hostSpill: typeof globalThis.__host_spill,
-        hostLog: typeof globalThis.__host_log,
-        hostArgsJson: typeof globalThis.__host_argsJson,
-        runHook: typeof globalThis.__codemode_run,
+      const hooks = [
+        '__host_callTool',
+        '__host_listTools',
+        '__host_spill',
+        '__host_log',
+        '__host_argsJson',
+        '__codemode_run',
+      ];
+      const hookChecks = Object.fromEntries(hooks.map((k) => [k, { type: typeof globalThis[k], present: k in globalThis }]));
+      const keys = Object.keys(globalThis);
+      const process = (x) => x * 2;
+      const fetch = 3;
+      function require(v) { return v + 1; }
+      const obj = { process: 10 };
+      return {
+        hookChecks,
+        keysCount: keys.length,
+        shadowed: process(obj.process) + fetch + require(1),
       };
-      let importBlocked = false;
-      try {
-        await import('node:fs');
-      } catch {
-        importBlocked = true;
-      }
-      return { checks, importBlocked };
     `,
-    version: '1.1.0',
+    version: '1.10.2',
     sandbox: 'quickjs',
   });
   assert.equal(outcome.ok, true, JSON.stringify(outcome.envelope.error));
   assert.equal(outcome.envelope.sandbox, 'quickjs');
-  for (const [k, v] of Object.entries(outcome.envelope.result.checks)) {
-    assert.equal(v, 'undefined', `${k} must be undefined inside QuickJS sandbox`);
+  for (const [k, v] of Object.entries(outcome.envelope.result.hookChecks)) {
+    assert.equal(v.type, 'undefined', `${k} must be undefined inside QuickJS sandbox`);
+    assert.equal(v.present, false, `${k} must be deleted from globalThis`);
   }
-  assert.equal(outcome.envelope.result.importBlocked, true);
+  assert.ok(outcome.envelope.result.keysCount > 0);
+  assert.equal(outcome.envelope.result.shadowed, 25);
+});
+
+test('real QuickJS-WASM: escape attempts fail with stable SANDBOX_ESCAPE_BLOCKED code', realOpts, async () => {
+  const vectors = [
+    ['dynamic import()', 'return await import("node:fs");'],
+    ['computed dynamic import()', 'const m = "node:" + "child_process"; return await import(m);'],
+    ['process.env', 'return process.env;'],
+    ['process', 'return process;'],
+    ['fetch()', 'return await fetch("https://example.com");'],
+    ['fetch', 'return fetch;'],
+    ['require()', 'return require("node:fs");'],
+    ['require', 'return require;'],
+    ['globalThis.process', 'return globalThis.process;'],
+    ['globalThis.process.env', 'return globalThis.process.env;'],
+    ['computed globalThis.process', 'return globalThis["pro" + "cess"];'],
+    ['Function(globalThis.process)', 'return Function("return globalThis.process")();'],
+    ['indirect eval(process)', 'return (0, eval)("process");'],
+    ['write globalThis.process', 'globalThis.process = {}; return 1;'],
+    ['WebAssembly', 'return WebAssembly;'],
+    ['execTool', 'return execTool("a", "echo", ["hi"]);'],
+    ['execJson', 'return execJson("a", "echo", ["{}"]);'],
+    ['tampered Error & Object.prototype', 'Error = function () { return {}; }; Object.prototype.code = "FAKE"; return globalThis.process;'],
+  ];
+
+  for (const [label, source] of vectors) {
+    const outcome = await executeProgram({
+      mode: 'code',
+      source,
+      version: '1.10.2',
+      sandbox: 'quickjs',
+    });
+    assert.equal(outcome.ok, false, `${label} must fail inside QuickJS sandbox`);
+    assert.equal(outcome.envelope.sandbox, 'quickjs', `${label} must report quickjs sandbox`);
+    assert.equal(outcome.envelope.error.kind, 'sandbox', `${label} error.kind`);
+    assert.equal(outcome.envelope.error.name, 'SandboxEscapeError', `${label} error.name`);
+    assert.equal(outcome.envelope.error.code, 'SANDBOX_ESCAPE_BLOCKED', `${label} error.code`);
+  }
+
+  // Guest-side try/catch observes the same stable code and loops without handle leaks.
+  const caught = await executeProgram({
+    mode: 'code',
+    source: `
+      let importErr = null;
+      try {
+        await import('node:fs');
+      } catch (e) {
+        importErr = { name: e?.name, code: e?.code };
+      }
+      let processErr = null;
+      try {
+        void globalThis.process;
+      } catch (e) {
+        processErr = { name: e?.name, code: e?.code };
+      }
+      let blockedCount = 0;
+      for (let i = 0; i < 20; i++) {
+        try {
+          await import('node:mod-' + i);
+        } catch (e) {
+          if (e?.code === 'SANDBOX_ESCAPE_BLOCKED') blockedCount += 1;
+        }
+      }
+      return { importErr, processErr, blockedCount };
+    `,
+    version: '1.10.2',
+    sandbox: 'quickjs',
+  });
+  assert.equal(caught.ok, true, JSON.stringify(caught.envelope.error));
+  assert.deepEqual(caught.envelope.result.importErr, { name: 'SandboxEscapeError', code: 'SANDBOX_ESCAPE_BLOCKED' });
+  assert.deepEqual(caught.envelope.result.processErr, { name: 'SandboxEscapeError', code: 'SANDBOX_ESCAPE_BLOCKED' });
+  assert.equal(caught.envelope.result.blockedCount, 20);
+
+  // Public CLI interface: exit code 1 + JSON envelope with SANDBOX_ESCAPE_BLOCKED.
+  for (const snippet of ['return globalThis.process;', 'return await import("node:fs");']) {
+    let cliErr = null;
+    try {
+      await execFileAsync(process.execPath, [RUNNER, '--sandbox', 'quickjs', '-e', snippet]);
+    } catch (err) {
+      cliErr = err;
+    }
+    assert.ok(cliErr, `CLI must fail for: ${snippet}`);
+    assert.equal(cliErr.code, 1);
+    const parsed = JSON.parse(cliErr.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.sandbox, 'quickjs');
+    assert.equal(parsed.error.kind, 'sandbox');
+    assert.equal(parsed.error.code, 'SANDBOX_ESCAPE_BLOCKED');
+  }
+
+  // Public library interface.
+  const { envelope: libEnv } = await runProgram({
+    code: 'return await fetch("https://example.com");',
+    config: { sandbox: 'quickjs' },
+  });
+  assert.equal(libEnv.ok, false);
+  assert.equal(libEnv.sandbox, 'quickjs');
+  assert.equal(libEnv.error.kind, 'sandbox');
+  assert.equal(libEnv.error.code, 'SANDBOX_ESCAPE_BLOCKED');
+
+  // Public MCP run_code interface.
+  const registry = createRegistry({ plugins: [] });
+  const dispatcher = createDispatcher({ version: '1.10.2', registry, sandbox: 'quickjs' });
+  await dispatcher.handleMessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-11-25' },
+  });
+  const callResp = await dispatcher.handleMessage({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'run_code', arguments: { code: 'return require("node:fs");' } },
+  });
+  const mcpEnv = JSON.parse(callResp.result.content[0].text);
+  assert.equal(mcpEnv.ok, false);
+  assert.equal(mcpEnv.sandbox, 'quickjs');
+  assert.equal(mcpEnv.error.kind, 'sandbox');
+  assert.equal(mcpEnv.error.code, 'SANDBOX_ESCAPE_BLOCKED');
+});
+
+test('reviveWorkerError preserves SANDBOX_ESCAPE_BLOCKED parity with reviveGuestError', async () => {
+  const { reviveWorkerError } = await import('../src/sandbox/quickjs-runner.mjs');
+
+  const moduleErr = reviveWorkerError({ name: 'ReferenceError', message: "could not load module 'node:fs'" });
+  assert.ok(moduleErr instanceof SandboxEscapeError);
+  assert.equal(moduleErr.name, 'SandboxEscapeError');
+  assert.equal(moduleErr.code, 'SANDBOX_ESCAPE_BLOCKED');
+
+  const spoofedErr = reviveWorkerError({ name: 'SandboxEscapeError', code: 'OTHER_CODE', message: 'blocked' });
+  assert.ok(spoofedErr instanceof SandboxEscapeError);
+  assert.equal(spoofedErr.code, 'SANDBOX_ESCAPE_BLOCKED');
+
+  const ordinaryErr = reviveWorkerError({ name: 'ReferenceError', message: 'x is not defined' });
+  assert.equal(ordinaryErr instanceof SandboxEscapeError, false);
+  assert.notEqual(ordinaryErr.code, 'SANDBOX_ESCAPE_BLOCKED');
 });
 
 test('real QuickJS-WASM: host-enforced --allow-tools and ToolCallError revival', realOpts, async () => {

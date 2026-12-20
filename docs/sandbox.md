@@ -1,6 +1,17 @@
 # Optional QuickJS-WASM Sandbox (`--sandbox quickjs`)
 
-`@sontoriyama/mcp-code-mode` defaults to `--sandbox none` (a fast, zero-dependency local runner). When you want **capability-based isolation** for untrusted or prompt-injected JavaScript without giving up zero core dependencies, Docker, or sub-100ms execution, opt in to `--sandbox quickjs`.
+`@sontoriyama/mcp-code-mode` defaults to `--sandbox none` (a fast, zero-dependency host runner — **NOT** a sandbox). When you want **capability-based isolation** for untrusted or prompt-injected JavaScript without giving up zero core dependencies, Docker, or sub-100ms execution, opt in to `--sandbox quickjs`.
+
+## Sandbox Boundary
+
+**For hosts that let a model write and execute code without review, `--sandbox quickjs` is the recommended default.**
+
+| Mode | Trust & access boundary | Recommended use |
+| :--- | :--- | :--- |
+| `--sandbox quickjs` (QuickJS-WASM) | **Untrusted snippets:** no `fs`, `child_process`, network (`fetch`), `process`, `require`, `WebAssembly`, `execTool`, `execJson`, or `import()`. Runtime escapes fail with `SANDBOX_ESCAPE_BLOCKED`; missing optional peers fail closed with `SANDBOX_UNAVAILABLE`; host-enforced `--allow-tools`. | Default for hosts letting an LLM write code without review |
+| `--sandbox none` (default — host Node.js / Bun) | **Trusted programs with full OS/user access (NOT a sandbox):** full Node/Bun APIs, `execTool`, `execJson`, filesystem, processes, and network. `--allow-tools` is a tool-registry guardrail only. | Trusted local orchestration and heavy CLI/text processing |
+
+See [`README.md#sandbox-boundary`](../README.md#sandbox-boundary) and [`SECURITY.md#sandbox-boundary`](../SECURITY.md#sandbox-boundary). Escape vectors are pinned in CI by `test/sandbox-quickjs.test.mjs`.
 
 ## Design Goals
 
@@ -77,7 +88,7 @@ mcp-code-mode --doctor
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/sandbox/index.mjs` | Mode/limit parsers (`parseSandboxMode`, `parseSandboxMemoryMb`, `parseSandboxStackKb`), lazy `loadQuickJSModule` with singleton WASM cache and `/lib` `provider` injection, `probeQuickJSSandbox` for `--doctor`, typed errors (`SandboxUnavailableError`, `SandboxConfigError`, `SandboxImportError`). |
+| `src/sandbox/index.mjs` | Mode/limit parsers (`parseSandboxMode`, `parseSandboxMemoryMb`, `parseSandboxStackKb`), `SANDBOX_BLOCKED_GLOBALS` / `SANDBOX_ESCAPE_BLOCKED`, lazy `loadQuickJSModule` with singleton WASM cache and `/lib` `provider` injection, `probeQuickJSSandbox` for `--doctor`, typed errors (`SandboxUnavailableError`, `SandboxConfigError`, `SandboxImportError`, `SandboxEscapeError`). |
 | `src/sandbox/quickjs-bootstrap.mjs` | Pure ES2023 guest bootstrap executed in each fresh context before user code. Captures host primitives and built-in JS intrinsics (`JSON.stringify`, `Object.keys`, `Array.prototype.join`, etc.), deletes `__host_*` globals, defines `tools` Proxy, `ToolCallError` revival, sync `spill`, guest `mapBounded`, and one-shot `__codemode_run`. |
 | `src/sandbox/quickjs-runner.mjs` | Per-run `Runtime`/`Context` lifecycle, `setInterruptHandler`, `setMemoryLimit` / `setMaxStackSize`, deterministic micro-scheduler (`schedulePump`), `activeDeferreds` tracking, dual cancellation (`interruptHandler` + `Promise.race` + `AbortController`), host-side `Buffer.byteLength` enforcement, and reverse-order handle disposal in `finally`. |
 
@@ -136,7 +147,7 @@ const { envelope } = await runProgram({
 ## Security Boundaries & Limitations
 
 - **No host CLI plugins by default:** Built-in CLI plugins (`gh`, `engram`, etc.) spawn host processes (`child_process`), so combining `--sandbox quickjs` with `--plugins` fails closed unless `--allow-cli-plugins` (`config.allowCliPlugins: true`) is passed explicitly. Raw `execTool`/`execJson` are never exposed in sandbox mode.
-- **No multi-file host ESM imports:** Single-file `<program.mjs>` modules with `export default async function run(...)` and no `import`/re-exports are supported in `--sandbox quickjs`, while multi-file imports, dynamic `import()`, `import.meta`, and named exports are rejected with `SandboxImportError`. Inline (`-e`), stdin (`-`), `--body-file`, and MCP `run_code` also work.
+- **No multi-file host ESM imports or runtime escapes:** Single-file `<program.mjs>` modules with `export default async function run(...)` and no `import`/re-exports are supported in `--sandbox quickjs`; static/file-mode imports, `import.meta`, and named exports are rejected with `SandboxImportError` (`SANDBOX_IMPORT_ERROR`). Inside running guest code, dynamic `import()` (via `runtime.setModuleLoader`) and access to blocked host globals (`process`, `globalThis.process`, `fetch`, `require`, `WebAssembly`, `execTool`, `execJson` via non-configurable throwing accessors) fail with `SandboxEscapeError` (`SANDBOX_ESCAPE_BLOCKED`), pinned in `test/sandbox-quickjs.test.mjs`. Inline (`-e`), stdin (`-`), `--body-file`, and MCP `run_code` also work.
 - **Upstream tool privileges:** The sandbox prevents untrusted guest JavaScript from escaping to the host or bypassing `--allow-tools`. Upstream MCP servers still execute with the permissions they were configured with — pair `--sandbox quickjs` with least-privilege `--allow-tools` rules.
 - **CPU profile (QuickJS vs. host Node):** QuickJS-WASM adds ~70x CPU overhead on tight JS loops (negligible for I/O orchestration). Use `--sandbox quickjs` for I/O orchestration or untrusted logic, use `spill.grep` for large-payload search inside the sandbox, and delegate heavy text/JSON processing to host Node or `rg`/`jq`/`awk` via `execTool` outside `--sandbox quickjs`.
 - **Two-layer watchdog & Worker isolation:** Standard `--sandbox quickjs` runs execute inside a `worker_threads` Worker with a two-layer timeout/abort watchdog: (1) a `SharedArrayBuffer` soft-cancel flag checked by `setInterruptHandler` for clean bytecode preemption, and (2) a `worker.terminate()` hard-kill after a short grace period (~75 ms) so synchronous C/WASM loops or heavy GC thrashing (e.g. `while (true) a.push('x'.repeat(1024 * 1024))` at `8` MiB) are always bounded by `timeoutMs` without freezing `--serve-mcp`. In `--serve-mcp` (stdio and HTTP), a reusable Worker pool (1 active run per Worker) amortizes startup and recycles any Worker that hits a hard-kill or WASM error. Library/test callers passing non-cloneable custom `sandboxOptions.provider`, `sandboxOptions.importer`, or in-memory `spill` objects fall back to in-process execution (where only `setInterruptHandler` applies).

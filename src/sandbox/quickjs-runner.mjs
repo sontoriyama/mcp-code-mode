@@ -14,7 +14,9 @@ import {
   MIN_SANDBOX_MAX_BRIDGE_BYTES,
   MIN_SANDBOX_MEMORY_MB,
   MIN_SANDBOX_STACK_KB,
+  SANDBOX_ESCAPE_BLOCKED,
   SandboxConfigError,
+  SandboxEscapeError,
   SandboxImportError,
   SandboxUnavailableError,
 } from './index.mjs';
@@ -49,6 +51,12 @@ function serializeHostError(err) {
   });
 }
 
+function isModuleLoadEscape(err) {
+  return err?.name === 'ReferenceError'
+    && typeof err.message === 'string'
+    && /^could not load module\b/i.test(err.message);
+}
+
 function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }) {
   if (interrupted) {
     if (signal?.aborted) {
@@ -63,6 +71,16 @@ function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }) {
     if (dumped.name === 'ToolCallError') {
       const err = new ToolCallError(dumped.toolName || 'unknown', dumped.message || 'Tool call failed');
       if (dumped.exitCode !== undefined) err.exitCode = dumped.exitCode;
+      return err;
+    }
+    if (dumped.name === 'SandboxEscapeError' || dumped.code === SANDBOX_ESCAPE_BLOCKED) {
+      const err = new SandboxEscapeError(typeof dumped.message === 'string' ? dumped.message : 'Sandbox escape blocked');
+      if (typeof dumped.stack === 'string' && dumped.stack) err.stack = dumped.stack;
+      return err;
+    }
+    if (isModuleLoadEscape(dumped)) {
+      const err = new SandboxEscapeError(`Sandbox escape blocked: ${dumped.message}`);
+      if (typeof dumped.stack === 'string' && dumped.stack) err.stack = dumped.stack;
       return err;
     }
     const err = dumped.name === 'SyntaxError'
@@ -141,6 +159,10 @@ export function reviveWorkerError(payload, fallbackLabel = 'run_code') {
   let err;
   if (payload.name === 'SandboxConfigError') {
     err = new SandboxConfigError(payload.message || 'Sandbox config error');
+  } else if (payload.name === 'SandboxEscapeError' || payload.code === SANDBOX_ESCAPE_BLOCKED) {
+    err = new SandboxEscapeError(payload.message || 'Sandbox escape blocked');
+  } else if (isModuleLoadEscape(payload)) {
+    err = new SandboxEscapeError(`Sandbox escape blocked: ${payload.message}`);
   } else if (payload.name === 'SandboxImportError') {
     err = new SandboxImportError(payload.message || 'Sandbox import error');
   } else if (payload.name === 'SandboxUnavailableError') {
@@ -155,7 +177,7 @@ export function reviveWorkerError(payload, fallbackLabel = 'run_code') {
     err = new Error(payload.message || 'QuickJS execution failed');
     if (payload.name) err.name = payload.name;
   }
-  if (payload.code !== undefined) err.code = payload.code;
+  if (payload.code !== undefined && !(err instanceof SandboxEscapeError)) err.code = payload.code;
   if (payload.exitCode !== undefined) err.exitCode = payload.exitCode;
   if (payload.stack) err.stack = payload.stack;
   return err;
@@ -230,6 +252,27 @@ export async function executeInQuickJSInProcess({
   try {
     runtime.setMaxStackSize(maxStackSizeBytes);
     vm = runtime.newContext();
+    if (typeof runtime.setModuleLoader === 'function') {
+      runtime.setModuleLoader((moduleName, ctx) => {
+        const msg = `Sandbox escape blocked: dynamic import("${moduleName}") is not available inside --sandbox quickjs`;
+        const targetVm = ctx || vm;
+        if (!targetVm) return { error: new SandboxEscapeError(msg) };
+        let errHandle = null;
+        let codeHandle = null;
+        try {
+          errHandle = targetVm.newError({ name: 'SandboxEscapeError', message: msg });
+          codeHandle = targetVm.newString(SANDBOX_ESCAPE_BLOCKED);
+          targetVm.setProp(errHandle, 'code', codeHandle);
+          codeHandle.dispose();
+          codeHandle = null;
+          return { error: errHandle };
+        } catch {
+          try { codeHandle?.dispose(); } catch {}
+          try { errHandle?.dispose(); } catch {}
+          return { error: new SandboxEscapeError(msg) };
+        }
+      });
+    }
 
     runtime.setInterruptHandler(() => {
       if (disposed) return true;

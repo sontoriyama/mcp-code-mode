@@ -27,6 +27,7 @@ import {
 import {
   parseSandboxMode,
   SandboxConfigError,
+  SandboxEscapeError,
   SandboxImportError,
   SandboxUnavailableError,
 } from './sandbox/index.mjs';
@@ -554,6 +555,7 @@ function summarizeErrorForBoundedEnvelope(error) {
   return {
     kind: typeof error.kind === 'string' ? error.kind.slice(0, 64) : 'exception',
     ...(typeof error.name === 'string' && error.name ? { name: error.name.slice(0, 64) } : {}),
+    ...(typeof error.code === 'string' && error.code ? { code: error.code.slice(0, 64) } : {}),
     ...(typeof error.toolName === 'string' ? { toolName: error.toolName.slice(0, MAX_BOUNDED_TOOL_NAME_CHARS) } : {}),
     message,
   };
@@ -651,6 +653,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
   const bareError = outcome.ok ? undefined : {
     kind: errorSummary?.kind ?? 'exception',
     ...(errorSummary?.name ? { name: errorSummary.name } : {}),
+    ...(errorSummary?.code ? { code: errorSummary.code } : {}),
     ...(errorSummary?.toolName ? { toolName: errorSummary.toolName } : {}),
     message: 'Error truncated; see spill.path',
   };
@@ -933,7 +936,7 @@ export function normalizeError(err, { includeStack = false } = {}) {
   if (err instanceof ExecutionTimeoutError) {
     return { kind: 'timeout', name: safeErrorName(err, 'ExecutionTimeoutError'), timeoutMs: err.timeoutMs, message: err.message, ...stackField };
   }
-  if (err instanceof SandboxUnavailableError || err instanceof SandboxConfigError || err instanceof SandboxImportError) {
+  if (err instanceof SandboxUnavailableError || err instanceof SandboxConfigError || err instanceof SandboxImportError || err instanceof SandboxEscapeError) {
     return { kind: 'sandbox', name: safeErrorName(err, 'SandboxError'), code: err.code, message: err.message, ...stackField };
   }
   if (err instanceof Error) {
