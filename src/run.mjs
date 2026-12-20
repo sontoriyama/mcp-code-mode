@@ -703,7 +703,7 @@ function usageText() {
     '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
-    '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.0k static schema tokens, 0 upstream spawns until first use).',
+    '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.8k static schema tokens, 0 upstream spawns until first use).',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,

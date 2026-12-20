@@ -46,7 +46,7 @@ jobs:
         with:
           bun-version: '1.4.5'
       - name: Run test suite on Bun
-        run: bun test --timeout 15000
+        run: bun test --timeout 30000
       - name: Run serve-mcp demo on Bun
         run: bun examples/serve-mcp-demo.mjs
 

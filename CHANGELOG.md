@@ -5,11 +5,32 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-20
+
+### Breaking Changes
+
+- **Secret redaction enabled by default (`--redact`, B3):** spills and bounded envelope previews now scrub known credential prefixes (`sk-`, `ghp_`, `AKIA`), PEM private keys, URL `user:pass@` userinfo, and high-entropy 32+ char tokens (Shannon entropy >= 4.2) to `[redacted]`, reporting `stats.redaction.count` when matches occur. Pass `--redact=off` (library: `redact: false`) to restore unredacted output; `run_code` arguments cannot disable it.
+- **Destructive upstream MCP tools blocked by default (`--allow-destructive`, B6):** tools declaring `annotations.destructiveHint: true` are now rejected before dispatch inside code-mode programs (CLI, `--serve-mcp`, `--http`, and `runProgram`) with stable code `DESTRUCTIVE_TOOL_BLOCKED` (and unreadable upstream catalogs fail closed with `DESTRUCTIVE_POLICY_UNVERIFIED`, cached per run). Invoke destructive tools natively, or pass `--allow-destructive` (library: `allowDestructive: true`) to compose them in code; `run_code` arguments cannot relax the policy.
+- **Deterministic QuickJS escape blocking (`SANDBOX_ESCAPE_BLOCKED`, B7):** inside `--sandbox quickjs`, reading or writing blocked globals (`process`, `globalThis.process`, `fetch`, `require`, `WebAssembly`, `execTool`, `execJson`) and calling dynamic `import()` now throw `SandboxEscapeError` with stable code `SANDBOX_ESCAPE_BLOCKED` (and `error.kind: "sandbox"`) instead of returning `undefined` or generic errors, while preserving local lexical shadowing and `Object.keys(globalThis)`.
+
+### Added
+
+- **Typed output SDK (`src/ts-types.mjs`, B1):** `list_tools`, `describe_tool`, and the embedded `run_code` catalog emit compact TypeScript signatures derived from upstream `inputSchema` and `outputSchema` (without echoing raw `outputSchema` in `list_tools`); when an upstream omits `outputSchema`, return types are inferred from real `structuredContent` responses into a session-scoped in-memory LRU (cap 200, marked `[inferred]`).
+- **Progressive discovery (`src/tool-search.mjs`, B2):** added `search_tools(query, limit?)` (zero-dep BM25-style lexical ranking across name, parameters, and description; catalogs under 20 tools return everything with `smallCatalog: true`) and `describe_tool(name)` (returns only `{ name, signature }` with closest-match suggestions on typos), exposed alongside `list_tools` under `--catalog-limit 0` or over-budget catalogs.
+- **MCP 2026-07-28 `outputSchema` & `structuredContent` on own tools (B4):** all own tools (`run_code`, `read_spill`, `list_tools`, `search_tools`, `describe_tool`, `list_spills`) declare JSON Schema 2020-12 `outputSchema` in `tools/list` and return `structuredContent` matching `JSON.parse(content[0].text)` (`{ ok, text }` fallback when `--no-spill` truncates mid-envelope; errors stay plain text); verified stateless `tools/list` and `tools/call` over HTTP/stdio without `initialize` or `Mcp-Session-Id`.
+- **Bounded nested call trace (`src/call-trace.mjs`, B5):** added `stats.calls` (`{ alias, tool, durationMs, bytesIn, bytesOut, spilled }`, top-N slowest completed calls), `stats.callsSummary` (`total`, `limit`, `omitted`, `durationMs`, `bytesIn`, `bytesOut`, `spilled`), and host-owned `--call-trace-limit <n>` (default 20; library: `callTraceLimit`).
+- **Published 3-way typed-output benchmark (`bench/benchmark.mjs`, `bench/results/benchmark-2026-12-20.md`, B10):** added Scenario 6 comparing Plain MCP (untyped and with `outputSchema`) vs `mcp-code-mode` untyped vs `mcp-code-mode` typed on the 200-tool `test/fixtures/search-catalog-mcp-server.mjs` fixture (`--typed` opt-in), reporting exact UTF-8 bytes/KB alongside declared `chars / 4` estimates.
 
 ### Changed
 
-- **`--serve-mcp` initialize instructions (`src/mcp-server.mjs`):** both the host and QuickJS-WASM instruction strings now name `read_spill`'s two modes — paging (`offset`/`maxChars`) and regex search (`query`, optional `all: true` across every spill in the project) — plus `spill.read()`/`spill.grep()` inside the program, so a host that only reads `initialize` discovers the searchable-spill contract without the README. Pinned in `test/mcp-server.test.mjs`.
+- **`--serve-mcp` initialize instructions (`src/mcp-server.mjs`):** both host and QuickJS-WASM instruction strings name `read_spill`'s paging (`offset`/`maxChars`) and regex search (`query`, `all: true`) modes, `spill.read()`/`spill.grep()`, redaction, call trace, and destructive-tool policy contracts.
+- **Sandbox boundary documentation (`README.md`, `SECURITY.md`, `docs/sandbox.md`, `src/run.mjs`):** added the 2-row `Sandbox Boundary` table clarifying that `--sandbox none` is host Node/Bun (NOT a sandbox) and recommending `--sandbox quickjs` for hosts where models write unreviewed code.
+- **Packaged skills (`skill_version` `8`), docs, and types:** synced all 4 `SKILL.md` files and `--print-skill --slim` (`DESTRUCTIVE_TOOL_BLOCKED`, `SANDBOX_ESCAPE_BLOCKED`, default redaction, `~1.8k` static schema tokens), aligned `--help` and `docs/recipes.md` to `~1.8k` (`~1,773 tok`, `6.9 KB`), added `EnvelopeStats.redaction` in `types.d.ts`, and bumped version to `2.0.0` in `package.json`, `server.json`, and `README.md`.
+
+### Fixed
+
+- **`examples/serve-mcp-demo.mjs`:** raised `CODEMODE_MAX_OUTPUT_CHARS` from `1200` to `4200` and asserted Step 2's 5 filtered open issues return inline (preventing `stats.calls` from pushing Step 2 into a spill and printing `Returned JSON : undefined`, while keeping Step 3's lossless disk spill intact).
+- **`bench/benchmark.mjs`:** fixed negative-reduction formatting (`--57%`) and winner selection on row `1e` (`Direct MCP` now wins honestly with guarded `breakEvenTools` break-even calculation).
 
 ## [1.10.2] - 2026-12-19
 

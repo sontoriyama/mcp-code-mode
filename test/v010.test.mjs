@@ -236,11 +236,11 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
 });
 
 test('skill_version frontmatter prevents false outdated drift and --doctor reports Windows direct entrypoint', () => {
-  // All 4 packaged skills share unified skill_version "7" from src/skills-source.mjs.
-  assert.equal(parseSkillVersion(renderSkill('default')), '7');
-  assert.equal(parseSkillVersion(renderSkill('commandcode')), '7');
-  assert.equal(parseSkillVersion(renderSkill('antigravity')), '7');
-  assert.equal(parseSkillVersion(renderSkill('pig')), '7');
+  // All 4 packaged skills share unified skill_version "8" from src/skills-source.mjs.
+  assert.equal(parseSkillVersion(renderSkill('default')), '8');
+  assert.equal(parseSkillVersion(renderSkill('commandcode')), '8');
+  assert.equal(parseSkillVersion(renderSkill('antigravity')), '8');
+  assert.equal(parseSkillVersion(renderSkill('pig')), '8');
 
   const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-v010-skillver-'));
   try {
@@ -257,7 +257,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     assert.match(report.entrypoint.directCommand, /run\.mjs/);
     const ccEntry = report.skills.find((s) => s.target === 'commandcode');
     assert.equal(ccEntry.status, 'drift');
-    assert.equal(ccEntry.skillVersion, '7');
+    assert.equal(ccEntry.skillVersion, '8');
     assert.equal(ccEntry.contentDrift, true);
     assert.match(ccEntry.fix, /--install-skill commandcode --force/);
     assert.equal(ccEntry.blocking, false);
@@ -281,7 +281,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     const oldEntry = oldReport.skills.find((s) => s.target === 'commandcode');
     assert.equal(oldEntry.status, 'outdated');
     assert.equal(oldEntry.skillVersion, '1');
-    assert.equal(oldEntry.expectedSkillVersion, '7');
+    assert.equal(oldEntry.expectedSkillVersion, '8');
     assert.equal(oldEntry.blocking, true);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });

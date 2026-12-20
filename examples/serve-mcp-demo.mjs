@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Self-contained demo of `mcp-code-mode --serve-mcp`:
-//   1. Collapses an 80-tool upstream stdio MCP server into 3 tools (run_code, read_spill, list_tools)
+//   1. Collapses an 80-tool upstream stdio MCP server into 5 tools (run_code, read_spill, list_tools, search_tools, describe_tool)
 //   2. Batches 10x ~4 KB calls in 1 turn with mapBounded and filters in JS vs measured direct calls
 //   3. Triggers lossless disk spill on an oversized payload and pages it with read_spill
 //
@@ -192,7 +192,7 @@ async function main() {
     [RUNNER, '--serve-mcp', '--mcp-config', mcpConfigPath],
     {
       CODEMODE_OUT_DIR: outDir,
-      CODEMODE_MAX_OUTPUT_CHARS: '1200',
+      CODEMODE_MAX_OUTPUT_CHARS: '4200',
       CODEMODE_PLUGINS: '',
       CODEMODE_ALWAYS_SPILL: '',
     },
@@ -249,12 +249,16 @@ async function main() {
       },
     });
     const batchText = assertToolResult(batchRes, 'run_code batch');
+    const batchEnvelope = JSON.parse(batchText);
+    if (!batchEnvelope.ok || !Array.isArray(batchEnvelope.result) || batchEnvelope.result.length !== 5) {
+      throw new Error(`Expected 5 filtered open issues inline, got: ${batchText}`);
+    }
     const rawMeasuredTokens = estTokens(directPayloadChars);
     const filteredTokens = estTokens(batchText.length);
     const savedPct = ((1 - filteredTokens / rawMeasuredTokens) * 100).toFixed(1);
     console.log(`Raw 10x issues  : 10 turns, ~${rawMeasuredTokens.toLocaleString('en-US')} tokens (measured)`);
     console.log(`Filtered result : 1 turn,  ~${filteredTokens} tokens (-${savedPct}%)`);
-    console.log('Returned JSON   :', JSON.stringify(JSON.parse(batchText).result));
+    console.log('Returned JSON   :', JSON.stringify(batchEnvelope.result));
 
     console.log('\n=== 3. Oversized output -> lossless disk spill + read_spill ===');
     const spillRun = await bridge.call('tools/call', {

@@ -139,6 +139,8 @@ export interface EnvelopeStats {
   calls?: ToolCallTraceRow[];
   /** Aggregates over every completed nested call, including the omitted ones. */
   callsSummary?: ToolCallTraceSummary;
+  /** Present only when secret redaction scrubbed at least one match (`--redact`, on by default). */
+  redaction?: { count: number };
   /** Present only when a destructive tool was blocked or called under the policy. */
   policy?: {
     allowDestructive: boolean;

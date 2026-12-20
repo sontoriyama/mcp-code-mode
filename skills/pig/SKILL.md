@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode-pig
-skill_version: "7"
+skill_version: "8"
 description: "Batch many read-only MCP/CLI queries into one turn on PiG. Trigger: 4+ homogeneous reads (PRs, issues, memory, files), fan-out with a concurrency cap, or filtering a huge payload before it reaches the model. Use PiG's native codemode tool when enabled; fall back to the Node runner when codemode is off or for the listed cases."
 ---
 
@@ -73,4 +73,4 @@ Reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) inside PiG when 
 
 Full comparison and verification recipe: `docs/pig.md` in that repository.
 
-Host limits (Node runner fallback): when the host sets quotas, a rejected sub-call throws `QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, `QUOTA_INFLIGHT` or `SUBCALL_TIMEOUT` before dispatch — report the code and lower fan-out instead of retrying in a loop.
+Host limits & defaults (Node runner fallback): when the host sets quotas, a rejected sub-call throws `QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, `QUOTA_INFLIGHT` or `SUBCALL_TIMEOUT` before dispatch — report the code and lower fan-out instead of retrying in a loop. Tools declaring `destructiveHint: true` fail with `DESTRUCTIVE_TOOL_BLOCKED` unless `--allow-destructive` is set, spills scrub secrets by default (`--redact`), and `--sandbox quickjs` escapes fail with `SANDBOX_ESCAPE_BLOCKED`.
