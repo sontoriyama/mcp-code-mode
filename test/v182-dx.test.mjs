@@ -355,6 +355,11 @@ test('D2: searchTools splits camelCase/PascalCase, normalizes plurals, and score
   assert.equal(searchTools(catalog, 'http server').hits[0]?.name, 'mcp.net.parseHTTPServer');
   assert.equal(searchTools(catalog, 'url').hits[0]?.name, 'mcp.api.listURLs');
   assert.deepEqual(searchTools(catalog, 'nonexistent zzz').hits, []);
+
+  // Linear-time guard: long unbroken uppercase runs must not trigger quadratic regex backtracking.
+  const started = Date.now();
+  assert.deepEqual(tokenize('A'.repeat(50_000)), ['a'.repeat(50_000)]);
+  assert.ok(Date.now() - started < 1000, 'tokenize must stay linear on long uppercase runs');
 });
 
 test('D2: describe_tool resolves unique rawName, reports ambiguous rawName, suggests via rawName, and exposes description + policy/readOnly flags', async () => {

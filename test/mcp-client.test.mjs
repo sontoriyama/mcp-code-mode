@@ -240,6 +240,14 @@ test('D2: B1 return-type inference records parsed JSON object/array from content
   recordInferredType(cache, 'a', 'err_json', { isError: true, content: [{ type: 'text', text: '{"err":"boom"}' }] });
   assert.equal(cache.get('a', 'err_json'), undefined);
 
+  // 5-arg unwrapped fast path records objects/arrays and ignores primitive/null unwrapped values.
+  recordInferredType(cache, 'a', 'unwrapped_arr', { content: [{ type: 'text', text: '[1,2]' }] }, [1, 2]);
+  assert.equal(cache.get('a', 'unwrapped_arr'), 'number[]');
+  recordInferredType(cache, 'a', 'unwrapped_str', { content: [{ type: 'text', text: 'plain' }] }, 'plain');
+  assert.equal(cache.get('a', 'unwrapped_str'), undefined);
+  recordInferredType(cache, 'a', 'unwrapped_null', { content: [{ type: 'text', text: 'null' }] }, null);
+  assert.equal(cache.get('a', 'unwrapped_null'), undefined);
+
   // End-to-end stdio bridge against cache-mock (returns JSON only in content[0].text, no structuredContent).
   const bridge = createMcpBridge({ cache: { command: process.execPath, args: [CACHE_MOCK] } });
   try {

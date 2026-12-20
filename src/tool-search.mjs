@@ -27,7 +27,7 @@ function normalizeToken(token) {
 export function tokenize(text) {
   return String(text ?? '')
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z](?:[a-rt-z]|[a-z]{2,}))/g, '$1 $2')
+    .replace(/([A-Z])([A-Z](?:[a-rt-z]|[a-z]{2,}))/g, '$1 $2')
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter((token) => token.length >= 2)
