@@ -7,8 +7,10 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { mapBounded } from '../src/core.mjs';
 import { createSpillHelper } from '../src/executor.mjs';
+import { createMcpBridge } from '../src/mcp-client.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
 import { loadQuickJSModule } from '../src/sandbox/index.mjs';
+import { searchTools, tokenize } from '../src/tool-search.mjs';
 import { createRegistry } from '../src/tools.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -303,5 +305,208 @@ test('--help, MCP initialize instructions, and run_code schema clarify tools.mcp
     assert.match(runCode.description, /mapBounded\(items, limit, \(item, i, signal\) => \.\.\.\)/, sandbox);
     assert.match(runCode.description, /no TypeScript annotations/i, sandbox);
     assert.match(runCode.inputSchema.properties.code.description, /no TypeScript annotations/i, sandbox);
+  }
+});
+
+test('D2: searchTools splits camelCase/PascalCase, normalizes plurals, and scores prefix matches below exact matches', () => {
+  assert.deepEqual(tokenize('mcp.k8s.getPods'), ['mcp', 'k8s', 'get', 'pod']);
+  assert.deepEqual(tokenize('gh.searchPRs'), ['gh', 'search', 'prs']);
+  assert.deepEqual(tokenize('mcp.net.parseHTTPServer'), ['mcp', 'net', 'parse', 'http', 'server']);
+  assert.deepEqual(tokenize('mcp.api.listURLs'), ['mcp', 'api', 'list', 'url']);
+  assert.deepEqual(tokenize('mcp.db.listEntries'), ['mcp', 'db', 'list', 'entry']);
+
+  const catalog = [
+    { name: 'mcp.github.list_issues', description: 'List GitHub issues for a repository', params: { repo: 'string (required)' } },
+    { name: 'mcp.k8s.getPods', description: 'Fetch Kubernetes pods in a namespace', params: { namespace: 'string (optional)' } },
+    { name: 'gh.searchPRs', description: 'Search GitHub PRs by author and state', params: { author: 'string (required)' } },
+    { name: 'gh.prStatus', description: 'Fetch GitHub PR status and checks', params: { repo: 'string (required)' } },
+    { name: 'gh.searchIssues', description: 'Search GitHub issues by query', params: { query: 'string (required)' } },
+    { name: 'gh.searchProfiles', description: 'Search user profiles in an organization', params: { org: 'string (required)' } },
+    { name: 'mcp.api.listURLs', description: 'List configured callback URLs', params: {} },
+    { name: 'mcp.net.parseHTTPServer', description: 'Parse HTTP server endpoints', params: {} },
+    { name: 'mcp.db.listEntries', description: 'List database entries', params: {} },
+    ...Array.from({ length: 16 }, (_, i) => ({
+      name: `mcp.ledger.noise_tool_${String(i).padStart(2, '0')}`,
+      description: `Synthetic accounting ledger helper ${i}`,
+      params: { ledger: 'string (required)' },
+    })),
+  ];
+
+  const issueHits = searchTools(catalog, 'issue').hits.map((h) => h.name);
+  assert.equal(issueHits.includes('mcp.github.list_issues'), true, `expected list_issues, got ${JSON.stringify(issueHits)}`);
+
+  const podsHits = searchTools(catalog, 'pods').hits.map((h) => h.name);
+  assert.equal(podsHits[0], 'mcp.k8s.getPods');
+  const podHits = searchTools(catalog, 'pod').hits.map((h) => h.name);
+  assert.equal(podHits[0], 'mcp.k8s.getPods');
+
+  const searchPrHits = searchTools(catalog, 'search pr').hits.map((h) => h.name);
+  assert.equal(searchPrHits[0], 'gh.searchPRs', `expected gh.searchPRs first, got ${JSON.stringify(searchPrHits)}`);
+
+  const searchPrsHits = searchTools(catalog, 'search prs').hits.map((h) => h.name);
+  assert.equal(searchPrsHits[0], 'gh.searchPRs');
+
+  // Exact match ('pr' in gh.prStatus) must rank ahead of prefix-only matches ('prs', 'profiles').
+  const barePrHits = searchTools(catalog, 'pr').hits.map((h) => h.name);
+  assert.equal(barePrHits[0], 'gh.prStatus', `expected exact match gh.prStatus first, got ${JSON.stringify(barePrHits)}`);
+  assert.ok(barePrHits.indexOf('gh.searchPRs') > 0 && barePrHits.indexOf('gh.searchPRs') < barePrHits.indexOf('gh.searchProfiles'));
+
+  assert.equal(searchTools(catalog, 'entry').hits[0]?.name, 'mcp.db.listEntries');
+  assert.equal(searchTools(catalog, 'http server').hits[0]?.name, 'mcp.net.parseHTTPServer');
+  assert.equal(searchTools(catalog, 'url').hits[0]?.name, 'mcp.api.listURLs');
+  assert.deepEqual(searchTools(catalog, 'nonexistent zzz').hits, []);
+});
+
+test('D2: describe_tool resolves unique rawName, reports ambiguous rawName, suggests via rawName, and exposes description + policy/readOnly flags', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcm-d2-describe-'));
+  const bridge = createMcpBridge({
+    github_enterprise: { command: process.execPath, args: [CACHE_MOCK] },
+  });
+  const registry = createRegistry({ mcpBridge: bridge });
+  const dispatcher = createDispatcher({
+    version: '2.1.0-test',
+    registry,
+    mcpBridge: bridge,
+    outDir: dir,
+    catalogLimit: 0,
+    stderrWrite: () => {},
+  });
+  const call = async (id, name, args) => {
+    const res = await dispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: {
+        name,
+        arguments: args,
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} },
+      },
+    });
+    return res.result;
+  };
+  try {
+    // Unique rawName resolves to full prefixed name with description and readOnly flag.
+    const readRes = await call(1, 'describe_tool', { name: 'read_item' });
+    assert.notEqual(readRes.isError, true, readRes.content[0].text);
+    const readDesc = readRes.structuredContent;
+    assert.equal(readDesc.name, 'mcp.github_enterprise.read_item');
+    assert.match(readDesc.signature, /^mcp\.github_enterprise\.read_item\(/);
+    assert.equal(readDesc.description, 'Reads an item (declared read-only)');
+    assert.equal(readDesc.readOnly, true);
+    assert.equal('destructive' in readDesc, false);
+    assert.equal('policy' in readDesc, false);
+
+    // Destructive tool reports destructive: true, policy: 'blocked', no readOnly.
+    const writeRes = await call(2, 'describe_tool', { name: 'write_item' });
+    assert.notEqual(writeRes.isError, true, writeRes.content[0].text);
+    const writeDesc = writeRes.structuredContent;
+    assert.equal(writeDesc.name, 'mcp.github_enterprise.write_item');
+    assert.equal(writeDesc.description, 'Writes an item (mutating)');
+    assert.equal(writeDesc.destructive, true);
+    assert.equal(writeDesc.policy, 'blocked');
+    assert.equal('readOnly' in writeDesc, false);
+
+    // search_tools also surfaces readOnly and destructive/policy flags.
+    const searched = await call(3, 'search_tools', { query: 'item' });
+    assert.notEqual(searched.isError, true);
+    const byName = Object.fromEntries(searched.structuredContent.tools.map((t) => [t.name, t]));
+    assert.equal(byName['mcp.github_enterprise.read_item'].readOnly, true);
+    assert.equal('destructive' in byName['mcp.github_enterprise.read_item'], false);
+    assert.equal(byName['mcp.github_enterprise.write_item'].destructive, true);
+    assert.equal(byName['mcp.github_enterprise.write_item'].policy, 'blocked');
+    assert.equal('readOnly' in byName['mcp.github_enterprise.write_item'], false);
+
+    // Typo on rawName with long prefix still suggests full prefixed tool name via findClosestMatch on rawName.
+    const typo = await call(4, 'describe_tool', { name: 'read_itm' });
+    assert.equal(typo.isError, true);
+    assert.match(typo.content[0].text, /did you mean "mcp\.github_enterprise\.read_item"\?/);
+  } finally {
+    await bridge.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Ambiguous rawName across two upstreams fails with all exact candidate full names, and allowDestructive sets policy: 'allowed'.
+  const dir2 = mkdtempSync(join(tmpdir(), 'mcm-d2-ambig-'));
+  const bridge2 = createMcpBridge({
+    alpha: { command: process.execPath, args: [CACHE_MOCK] },
+    beta: { command: process.execPath, args: [CACHE_MOCK] },
+  });
+  const dispatcher2 = createDispatcher({
+    version: '2.1.0-test',
+    registry: createRegistry({ mcpBridge: bridge2 }),
+    mcpBridge: bridge2,
+    outDir: dir2,
+    catalogLimit: 0,
+    allowDestructive: true,
+    stderrWrite: () => {},
+  });
+  const call2 = async (id, name, args) => (await dispatcher2.handleMessage({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: {
+      name,
+      arguments: args,
+      _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} },
+    },
+  })).result;
+  try {
+    const ambig = await call2(1, 'describe_tool', { name: 'read_item' });
+    assert.equal(ambig.isError, true);
+    assert.match(ambig.content[0].text, /ambiguous/i);
+    assert.match(ambig.content[0].text, /mcp\.alpha\.read_item/);
+    assert.match(ambig.content[0].text, /mcp\.beta\.read_item/);
+
+    const allowedDesc = await call2(2, 'describe_tool', { name: 'mcp.alpha.write_item' });
+    assert.notEqual(allowedDesc.isError, true);
+    assert.equal(allowedDesc.structuredContent.destructive, true);
+    assert.equal(allowedDesc.structuredContent.policy, 'allowed');
+
+    const allowedSearch = await call2(3, 'search_tools', { query: 'write' });
+    const writeHit = allowedSearch.structuredContent.tools.find((t) => t.name === 'mcp.alpha.write_item');
+    assert.equal(writeHit.destructive, true);
+    assert.equal(writeHit.policy, 'allowed');
+  } finally {
+    await bridge2.closeAll();
+    rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test('D2: describe_tool reflects B1 return type inferred from content[0].text after first run_code call', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcm-d2-b1-stdio-'));
+  const bridge = createMcpBridge({ cache: { command: process.execPath, args: [CACHE_MOCK] } });
+  const dispatcher = createDispatcher({
+    version: '2.1.0-test',
+    registry: createRegistry({ mcpBridge: bridge }),
+    mcpBridge: bridge,
+    outDir: dir,
+    catalogLimit: 0,
+    stderrWrite: () => {},
+  });
+  const call = async (id, name, args) => (await dispatcher.handleMessage({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: {
+      name,
+      arguments: args,
+      _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} },
+    },
+  })).result;
+  try {
+    const before = await call(1, 'describe_tool', { name: 'read_item' });
+    assert.match(before.structuredContent.signature, /: unknown$/);
+
+    const ran = await call(2, 'run_code', { code: 'return await tools.mcp.cache.read_item({ id: 7 });' });
+    assert.notEqual(ran.isError, true);
+
+    const after = await call(3, 'describe_tool', { name: 'read_item' });
+    assert.equal(
+      after.structuredContent.signature,
+      'mcp.cache.read_item(id: integer (required)): { tool: string; args: { id: number }; seq: number } [inferred]',
+    );
+  } finally {
+    await bridge.closeAll();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

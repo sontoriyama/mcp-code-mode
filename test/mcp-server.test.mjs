@@ -1374,8 +1374,14 @@ test('search_tools ranks a 200-tool catalog and describe_tool returns one TS dec
     assert.equal(empty.total, 200);
     assert.deepEqual(empty.tools, [], 'no lexical match yields no hits');
 
+    const singularIssue = JSON.parse((await call('search_tools', { query: 'issue' })).content[0].text);
+    assert.equal(singularIssue.tools[0]?.name, 'mcp.search.list_issues', 'singular query matches plural list_issues');
+
     const desc = JSON.parse((await call('describe_tool', { name: 'mcp.search.get_pull_request' })).content[0].text);
-    assert.deepEqual(Object.keys(desc).sort(), ['name', 'signature']);
+    assert.deepEqual(Object.keys(desc).sort(), ['description', 'name', 'signature']);
+    assert.match(desc.description, /pull request/i);
+    const rawDesc = JSON.parse((await call('describe_tool', { name: 'get_pull_request' })).content[0].text);
+    assert.deepEqual(rawDesc, desc, 'unique rawName resolves identically to the full prefixed name');
     const listedTool = JSON.parse((await call('list_tools', { filter: 'get_pull_request' })).content[0].text).tools[0];
     assert.equal(desc.signature, listedTool.signature, 'describe_tool reuses the list_tools signature renderer');
     assert.equal(desc.signature, 'mcp.search.get_pull_request(repo: string (required), number: integer (required)): unknown');

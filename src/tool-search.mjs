@@ -9,16 +9,41 @@ const FIELDS = ['name', 'params', 'description'];
 const BOOSTS = { name: 3, params: 2, description: 1 };
 const K1 = 1.2;
 const B = 0.75;
+const PREFIX_WEIGHT = 0.6;
+
+function normalizeToken(token) {
+  if (token.length >= 4 && token.endsWith('ies')) {
+    return `${token.slice(0, -3)}y`;
+  }
+  if (token.length >= 5 && /(?:ch|sh|ss|x|z)es$/.test(token)) {
+    return token.slice(0, -2);
+  }
+  if (token.length >= 4 && token.endsWith('s') && !token.endsWith('ss')) {
+    return token.slice(0, -1);
+  }
+  return token;
+}
 
 export function tokenize(text) {
   return String(text ?? '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z](?:[a-rt-z]|[a-z]{2,}))/g, '$1 $2')
     .toLowerCase()
     .split(/[^a-z0-9]+/)
-    .filter((token) => token.length >= 2);
+    .filter((token) => token.length >= 2)
+    .map(normalizeToken);
 }
 
 function compareBinary(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function docMatchesTerm(doc, term) {
+  if (doc.set.has(term)) return true;
+  for (const token of doc.set) {
+    if (token.length > term.length && token.startsWith(term)) return true;
+  }
+  return false;
 }
 
 function buildDoc(entry) {
@@ -44,7 +69,7 @@ function rankDocs(docs, terms) {
   const idf = Object.create(null);
   for (const term of terms) {
     let df = 0;
-    for (const doc of docs) if (doc.set.has(term)) df += 1;
+    for (const doc of docs) if (docMatchesTerm(doc, term)) df += 1;
     idf[term] = df === 0 ? 0 : Math.log(1 + (n - df + 0.5) / (df + 0.5));
   }
   const scored = [];
@@ -56,7 +81,13 @@ function rankDocs(docs, terms) {
       for (const field of FIELDS) {
         const tokens = doc.fields[field];
         let tf = 0;
-        for (const token of tokens) if (token === term) tf += 1;
+        for (const token of tokens) {
+          if (token === term) {
+            tf += 1;
+          } else if (token.length > term.length && token.startsWith(term)) {
+            tf += PREFIX_WEIGHT * (term.length / token.length);
+          }
+        }
         if (tf > 0) weight += BOOSTS[field] * (tf / (1 - B + B * (tokens.length / avgLen[field])));
       }
       if (weight > 0) score += idf[term] * ((weight * (K1 + 1)) / (weight + K1));

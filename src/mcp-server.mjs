@@ -12,7 +12,7 @@ import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { runWithCacheStatsScope } from './cache.mjs';
 import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
-import { compactJsonSchemaType } from './ts-types.mjs';
+import { formatEntrySignature } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools } from './tool-search.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
@@ -146,7 +146,9 @@ function schemaSearchTools() {
 function schemaDescribeTool() {
   return {
     type: 'object',
-    properties: { name: { type: 'string', description: 'Exact tool name, as returned by search_tools or list_tools.' } },
+    properties: {
+      name: { type: 'string', description: 'Tool name (full prefixed name like mcp.<alias>.<tool>, or unique raw tool name).' },
+    },
     required: ['name'],
     additionalProperties: false,
   };
@@ -237,7 +239,22 @@ function schemaSearchToolsOutput() {
       query: { type: 'string' },
       total: { type: 'integer', description: 'Total matches before the limit, or the full catalog when smallCatalog is true.' },
       smallCatalog: { type: 'boolean' },
-      tools: { type: 'array', description: 'Ranked matches with name, signature and description.' },
+      tools: {
+        type: 'array',
+        description: 'Ranked matches with name, signature, description, and optional policy/readOnly flags.',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            signature: { type: 'string' },
+            description: { type: 'string' },
+            destructive: { type: 'boolean', description: 'Present and true when upstream annotations.destructiveHint is true.' },
+            policy: { type: 'string', enum: ['blocked', 'allowed'], description: 'Present on destructive tools to report whether run_code blocks or allows them.' },
+            readOnly: { type: 'boolean', description: 'Present and true when annotations.readOnlyHint is true.' },
+          },
+          additionalProperties: true,
+        },
+      },
     },
     additionalProperties: true,
   };
@@ -251,6 +268,10 @@ function schemaDescribeToolOutput() {
     properties: {
       name: { type: 'string' },
       signature: { type: 'string', description: 'Compact TypeScript declaration: parameters plus return type.' },
+      description: { type: 'string', description: 'Short summary of the tool.' },
+      destructive: { type: 'boolean', description: 'Present and true when upstream annotations.destructiveHint is true.' },
+      policy: { type: 'string', enum: ['blocked', 'allowed'], description: 'Present on destructive tools to report whether run_code blocks or allows them.' },
+      readOnly: { type: 'boolean', description: 'Present and true when annotations.readOnlyHint is true.' },
     },
     additionalProperties: true,
   };
@@ -494,27 +515,24 @@ export function createDispatcher({
     }
   }
 
-  function formatParams(params) {
-    if (!params || typeof params !== 'object') return '';
-    return Object.entries(params).map(([key, label]) => `${key}: ${label}`).join(', ');
-  }
-
-  function entryReturnType(entry) {
-    if (entry.outputSchema && typeof entry.outputSchema === 'object') {
-      return { type: compactJsonSchemaType(entry.outputSchema), inferred: false };
-    }
-    const alias = entry.alias
-      ?? (typeof entry.source === 'string' && entry.source.startsWith('mcp:') ? entry.source.slice(4) : null);
-    if (alias && entry.rawName && typeof mcpBridge?.getInferredType === 'function') {
-      const inferred = mcpBridge.getInferredType(alias, entry.rawName);
-      if (inferred) return { type: inferred, inferred: true };
-    }
-    return { type: 'unknown', inferred: false };
-  }
-
   function entrySignature(entry) {
-    const { type, inferred } = entryReturnType(entry);
-    return `${entry.name}(${formatParams(entry.params)}): ${type}${inferred ? ' [inferred]' : ''}`;
+    return formatEntrySignature(entry, { getInferredType: mcpBridge?.getInferredType });
+  }
+
+  function toolPolicyAndReadOnlyFlags(name) {
+    const annotations = annotationsFor(name);
+    const policyFlags = policyFlagsFor(annotations, { allowDestructive });
+    const readOnly = annotations && typeof annotations === 'object' && annotations.readOnlyHint === true
+      ? { readOnly: true }
+      : null;
+    return { ...(policyFlags ?? {}), ...(readOnly ?? {}) };
+  }
+
+  function rawNameOf(entry) {
+    if (typeof entry?.rawName === 'string' && entry.rawName.length > 0) return entry.rawName;
+    const full = typeof entry?.name === 'string' ? entry.name : '';
+    const dot = full.lastIndexOf('.');
+    return dot > 0 && dot < full.length - 1 ? full.slice(dot + 1) : null;
   }
 
   function catalogText(entries) {
@@ -539,7 +557,7 @@ export function createDispatcher({
       {
         name: 'describe_tool',
         title: 'Describe one tool',
-        description: 'Return only the compact TypeScript declaration (parameters and return type) of one callable tool, by exact name.',
+        description: 'Return the compact TypeScript signature, description, and policy/readOnly flags of one callable tool (accepts full prefixed name or unique raw name).',
         inputSchema: schemaDescribeTool(),
       },
     ];
@@ -949,7 +967,8 @@ export function createDispatcher({
         tools: found.hits.map((entry) => ({
           name: entry.name,
           signature: entrySignature(entry),
-          description: clip(entry.description, 110),
+          description: clip(entry.description ?? '', 110),
+          ...toolPolicyAndReadOnlyFlags(entry.name),
         })),
       });
     } catch (e) {
@@ -964,12 +983,38 @@ export function createDispatcher({
         throw new Error('describe_tool: name must be a non-empty string');
       }
       const entries = await ensureCatalog();
-      const entry = entries.find((candidate) => candidate.name === name);
+      let entry = entries.find((candidate) => candidate.name === name);
       if (!entry) {
-        const suggestion = findClosestMatch(name, entries.map((candidate) => candidate.name));
-        throw new Error(`describe_tool: unknown tool "${name}"${suggestion ? ` (did you mean "${suggestion}"?)` : ''}. Use search_tools or list_tools to discover exact names.`);
+        const rawMatches = entries.filter((candidate) => rawNameOf(candidate) === name);
+        if (rawMatches.length === 1) {
+          entry = rawMatches[0];
+        } else if (rawMatches.length > 1) {
+          const candidates = rawMatches.map((candidate) => candidate.name).join(', ');
+          throw new Error(`describe_tool: ambiguous tool name "${name}" matches multiple tools: ${candidates}. Pass the full prefixed name.`);
+        } else {
+          const fullNames = entries.map((candidate) => candidate.name);
+          const rawNames = [...new Set(entries.map(rawNameOf).filter(Boolean))];
+          const closest = findClosestMatch(name, [...fullNames, ...rawNames]);
+          let didYouMean = '';
+          if (closest) {
+            const matched = entries.some((candidate) => candidate.name === closest)
+              ? entries.filter((candidate) => candidate.name === closest)
+              : entries.filter((candidate) => rawNameOf(candidate) === closest);
+            const suggestedNames = matched.length > 0
+              ? [...new Set(matched.map((candidate) => candidate.name))]
+              : [closest];
+            didYouMean = ` (did you mean ${suggestedNames.map((n) => `"${n}"`).join(' or ')}?)`;
+          }
+          throw new Error(`describe_tool: unknown tool "${name}"${didYouMean}. Use search_tools or list_tools to discover exact names.`);
+        }
       }
-      return toolStructured(id, { name: entry.name, signature: entrySignature(entry) });
+      const description = typeof entry.description === 'string' ? entry.description.trim() : '';
+      return toolStructured(id, {
+        name: entry.name,
+        signature: entrySignature(entry),
+        ...(description ? { description } : {}),
+        ...toolPolicyAndReadOnlyFlags(entry.name),
+      });
     } catch (e) {
       return toolError(id, e instanceof Error ? e.message : String(e));
     }
