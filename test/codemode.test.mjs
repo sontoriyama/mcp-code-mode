@@ -1174,6 +1174,87 @@ test('mapBounded propagates parent signal abort to worker signals and stops sche
   assert.equal(ran, false);
 });
 
+test('mapBounded({ settle: true }) collects per-item outcomes without aborting siblings while external abort/timeout still aborts immediately', async () => {
+  const { ToolDeniedError } = await import('../src/tools.mjs');
+  let siblingSawAborted = false;
+
+  const settled = await mapBounded([1, 2, 3, 4], 2, async (item, _idx, signal) => {
+    if (item === 2) throw new ToolDeniedError('mcp.cat.rm', 'denied rm');
+    if (item === 3) throw 'raw-failure';
+    if (item === 4) {
+      await new Promise((r) => setTimeout(r, 25));
+      siblingSawAborted = signal.aborted;
+    }
+    return item * 10;
+  }, { settle: true });
+
+  assert.equal(siblingSawAborted, false, 'sibling errors must not abort batch signal in settle mode');
+  assert.deepEqual(settled, [
+    { ok: true, value: 10 },
+    {
+      ok: false,
+      error: {
+        name: 'ToolDeniedError',
+        message: 'denied rm',
+        code: 'TOOL_DENIED',
+        toolName: 'mcp.cat.rm',
+      },
+    },
+    { ok: false, error: { name: 'Error', message: 'raw-failure' } },
+    { ok: true, value: 40 },
+  ]);
+  assert.equal('code' in settled[2].error, false);
+  assert.equal('toolName' in settled[2].error, false);
+
+  // Explicit settle: false preserves fail-fast and aborts sibling signal.
+  let failFastAborted = false;
+  await assert.rejects(
+    () => mapBounded(['slow', 'fail'], 2, async (kind, _idx, signal) => {
+      if (kind === 'fail') throw new Error('boom-fast');
+      return new Promise((_res, rej) => {
+        signal.addEventListener('abort', () => {
+          failFastAborted = true;
+          rej(signal.reason);
+        }, { once: true });
+      });
+    }, { settle: false }),
+    /boom-fast/,
+  );
+  assert.equal(failFastAborted, true);
+
+  // External signal abort still aborts immediately in settle mode (even when fn ignores signal).
+  const ac = new AbortController();
+  let scheduled = 0;
+  setTimeout(() => ac.abort(new Error('external-stop')), 25);
+  const startedAt = Date.now();
+  await assert.rejects(
+    () => mapBounded([1, 2, 3, 4], 1, async () => {
+      scheduled += 1;
+      await new Promise((r) => setTimeout(r, 500));
+      return 'late';
+    }, { settle: true, signal: ac.signal }),
+    /external-stop/,
+  );
+  assert.equal(scheduled, 1);
+  assert.ok(Date.now() - startedAt < 400, 'external abort must reject promptly');
+
+  // External timeout in executeProgram still aborts mapBounded({ settle: true }).
+  const timedOut = await executeProgram({
+    mode: 'code',
+    source: 'return await mapBounded([1, 2], 1, async (_x, _i, signal) => new Promise((_res, rej) => { signal.addEventListener("abort", () => rej(signal.reason), { once: true }); }), { settle: true });',
+    registry: createRegistry(),
+    timeoutMs: 80,
+  });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.timedOut, true);
+
+  // Non-boolean settle option fails fast with TypeError.
+  await assert.rejects(
+    () => mapBounded([1], 1, async (x) => x, { settle: 'true' }),
+    /TypeError|boolean/,
+  );
+});
+
 test('executeProgram timeout aborts mapBounded and terminates execTool children without orphans', { timeout: 20000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-timeout-orphan-'));
   const markerA = join(dir, 'orphan-a.txt');

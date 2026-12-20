@@ -191,24 +191,82 @@ export function clampConcurrency(concurrency, fallback = 4) {
   return Math.min(Math.floor(n), MAX_CONCURRENCY);
 }
 
+function serializeSettledError(err) {
+  if (err && typeof err === 'object') {
+    let name = 'Error';
+    let message = '';
+    let code;
+    let toolName;
+    try {
+      if (typeof err.name === 'string' && err.name) name = err.name;
+    } catch {}
+    try {
+      message = typeof err.message === 'string' ? err.message : String(err);
+    } catch {
+      message = 'Error';
+    }
+    try {
+      if (
+        (typeof err.code === 'string' && err.code)
+        || (typeof err.code === 'number' && Number.isFinite(err.code))
+      ) {
+        code = err.code;
+      }
+    } catch {}
+    try {
+      if (typeof err.toolName === 'string' && err.toolName) {
+        toolName = err.toolName;
+      }
+    } catch {}
+    return {
+      name,
+      message,
+      ...(code !== undefined ? { code } : {}),
+      ...(toolName !== undefined ? { toolName } : {}),
+    };
+  }
+  return {
+    name: 'Error',
+    message: typeof err === 'string' ? err : String(err),
+  };
+}
+
 export async function mapBounded(items, concurrency, fn, opts) {
   if (!Array.isArray(items)) {
     throw new TypeError('mapBounded: items must be an array');
   }
+  if (typeof fn !== 'function') {
+    throw new TypeError('mapBounded: fn must be a function');
+  }
+  if (opts !== undefined && opts !== null && (typeof opts !== 'object' || Array.isArray(opts))) {
+    throw new TypeError('mapBounded: opts must be an object');
+  }
+  if (opts?.settle !== undefined && typeof opts.settle !== 'boolean') {
+    throw new TypeError('mapBounded: opts.settle must be a boolean');
+  }
+  const settle = opts?.settle === true;
   const limit = clampConcurrency(concurrency, 4);
   const results = new Array(items.length);
   const controller = new AbortController();
   const parentSignal = assertValidSignal(opts?.signal);
+  if (parentSignal?.aborted) {
+    const reason = parentSignal.reason ?? new Error('aborted');
+    controller.abort(reason);
+    throw controller.signal.reason;
+  }
+  let rejectOnParentAbort = null;
+  const parentAbortPromise = parentSignal
+    ? new Promise((_resolve, reject) => { rejectOnParentAbort = reject; })
+    : null;
+  parentAbortPromise?.catch(() => {});
   const onParentAbort = () => {
+    const reason = parentSignal.reason ?? new Error('aborted');
     if (!controller.signal.aborted) {
-      controller.abort(parentSignal.reason ?? new Error('aborted'));
+      controller.abort(reason);
     }
+    rejectOnParentAbort?.(reason);
   };
   if (parentSignal) {
-    if (parentSignal.aborted) {
-      onParentAbort();
-      throw controller.signal.reason;
-    }
     parentSignal.addEventListener('abort', onParentAbort, { once: true });
   }
   let next = 0;
@@ -217,17 +275,34 @@ export async function mapBounded(items, concurrency, fn, opts) {
     while (next < items.length && !controller.signal.aborted) {
       const idx = next++;
       try {
-        results[idx] = await fn(items[idx], idx, controller.signal);
+        const value = await fn(items[idx], idx, controller.signal);
+        if (parentSignal?.aborted) {
+          throw controller.signal.reason ?? parentSignal.reason ?? new Error('aborted');
+        }
+        results[idx] = settle ? { ok: true, value } : value;
       } catch (err) {
-        if (!controller.signal.aborted) controller.abort(err);
-        throw err;
+        if (settle) {
+          if (parentSignal?.aborted) {
+            throw controller.signal.reason ?? parentSignal.reason ?? new Error('aborted');
+          }
+          results[idx] = { ok: false, error: serializeSettledError(err) };
+        } else {
+          if (!controller.signal.aborted) controller.abort(err);
+          throw err;
+        }
       }
     }
   }
 
   try {
     const workers = Array.from({ length: Math.min(limit, items.length) }, () => worker());
-    await Promise.all(workers);
+    const allDone = Promise.all(workers);
+    if (parentAbortPromise) {
+      allDone.catch(() => {});
+      await Promise.race([allDone, parentAbortPromise]);
+    } else {
+      await allDone;
+    }
     if (parentSignal?.aborted) {
       throw controller.signal.reason ?? parentSignal.reason ?? new Error('aborted');
     }

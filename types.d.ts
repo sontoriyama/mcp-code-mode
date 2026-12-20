@@ -13,6 +13,24 @@ export interface McpServerConfig {
 export type SandboxMode = 'none' | 'quickjs';
 export type PolicyMode = 'default' | 'readonly';
 
+export interface MapBoundedOptions {
+  /** Optional external AbortSignal; aborting it immediately cancels the batch even when `settle` is `true`. */
+  signal?: AbortSignal;
+  /** When `true`, collect `{ ok: true, value }` or `{ ok: false, error }` per item without aborting sibling items. Default `false` (fail-fast). */
+  settle?: boolean;
+}
+
+export interface MapBoundedSettledError {
+  name: string;
+  message: string;
+  code?: string | number;
+  toolName?: string;
+}
+
+export type MapBoundedSettledResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: MapBoundedSettledError };
+
 export interface SandboxOptions {
   /** QuickJS heap memory limit in MiB (8..1024). Default 64. */
   memoryMb?: number;
