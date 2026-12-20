@@ -1209,8 +1209,13 @@ export class McpHttpClient {
         name: rawToolName,
         arguments: args && typeof args === 'object' ? args : {},
       }, opts, extraHeaders);
+      if (typeof this.unwrapMcpResult === 'function') {
+        const unwrapped = this.unwrapMcpResult(fullName, res);
+        recordInferredType(this.inferredTypes, this.alias, rawToolName, res, unwrapped);
+        return unwrapped;
+      }
       recordInferredType(this.inferredTypes, this.alias, rawToolName, res);
-      return typeof this.unwrapMcpResult === 'function' ? this.unwrapMcpResult(fullName, res) : res;
+      return res;
     };
     try {
       return await callOnce();

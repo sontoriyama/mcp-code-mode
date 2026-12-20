@@ -13,9 +13,11 @@ import {
   parseMcpInlineSpec,
   quoteCmdArg,
 } from '../src/mcp-client.mjs';
+import { createInferredTypeCache, formatEntrySignature, recordInferredType } from '../src/ts-types.mjs';
 
 const execFileAsync = promisify(execFile);
 const MOCK_SERVER = resolve('test/fixtures/mock-mcp-server.mjs');
+const CACHE_MOCK = resolve('test/fixtures/cache-mock-mcp-server.mjs');
 const RUNNER = resolve('src/run.mjs');
 
 test('parseMcpInlineSpec preserves empty quoted args and compactInputSchema handles union types', () => {
@@ -215,5 +217,44 @@ rl.on('line', (line) => {
   } finally {
     await bridge.closeAll();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D2: B1 return-type inference records parsed JSON object/array from content[0].text without structuredContent', async () => {
+  const cache = createInferredTypeCache();
+  recordInferredType(cache, 'a', 'json_obj', { content: [{ type: 'text', text: '  {"ok":true,"count":3}  ' }] });
+  assert.equal(cache.get('a', 'json_obj'), '{ ok: boolean; count: number }');
+
+  recordInferredType(cache, 'a', 'json_arr', { content: [{ type: 'text', text: '[{"id":1,"name":"x"}]' }] });
+  assert.equal(cache.get('a', 'json_arr'), '{ id: number; name: string }[]');
+
+  recordInferredType(cache, 'a', 'plain_text', { content: [{ type: 'text', text: 'just plain text' }] });
+  assert.equal(cache.get('a', 'plain_text'), undefined);
+
+  recordInferredType(cache, 'a', 'bad_json', { content: [{ type: 'text', text: '{broken json}' }] });
+  assert.equal(cache.get('a', 'bad_json'), undefined);
+
+  recordInferredType(cache, 'a', 'multi_block', { content: [{ type: 'text', text: '{"ok":true}' }, { type: 'text', text: 'extra' }] });
+  assert.equal(cache.get('a', 'multi_block'), undefined);
+
+  recordInferredType(cache, 'a', 'err_json', { isError: true, content: [{ type: 'text', text: '{"err":"boom"}' }] });
+  assert.equal(cache.get('a', 'err_json'), undefined);
+
+  // End-to-end stdio bridge against cache-mock (returns JSON only in content[0].text, no structuredContent).
+  const bridge = createMcpBridge({ cache: { command: process.execPath, args: [CACHE_MOCK] } });
+  try {
+    const listed = await bridge.listTools('cache');
+    const readEntry = listed.find((t) => t.rawName === 'read_item');
+    assert.equal(formatEntrySignature(readEntry, { getInferredType: bridge.getInferredType }), 'mcp.cache.read_item(id: integer (required)): unknown');
+
+    const res = await bridge.namespace.cache.read_item({ id: 7 });
+    assert.equal(res.tool, 'read_item');
+    assert.equal(bridge.getInferredType('cache', 'read_item'), '{ tool: string; args: { id: number }; seq: number }');
+    assert.equal(
+      formatEntrySignature(readEntry, { getInferredType: bridge.getInferredType }),
+      'mcp.cache.read_item(id: integer (required)): { tool: string; args: { id: number }; seq: number } [inferred]',
+    );
+  } finally {
+    await bridge.closeAll();
   }
 });

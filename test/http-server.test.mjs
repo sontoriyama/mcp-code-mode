@@ -417,17 +417,32 @@ test('http upstream: listTools keeps outputSchema so typed signatures survive th
           jsonrpc: '2.0',
           id: msg.id,
           result: {
-            tools: [{
-              name: 'typed_http',
-              description: 'typed http tool',
-              inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
-              outputSchema,
-            }],
+            tools: [
+              {
+                name: 'typed_http',
+                description: 'typed http tool',
+                inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+                outputSchema,
+              },
+              {
+                name: 'text_json_http',
+                description: 'returns JSON in content[0].text without structuredContent',
+                inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+              },
+            ],
           },
         });
         return;
       }
       if (msg.method === 'tools/call') {
+        if (msg.params?.name === 'text_json_http') {
+          reply({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, count: 4 }) }] },
+          });
+          return;
+        }
         reply({ jsonrpc: '2.0', id: msg.id, result: { structuredContent: { ok: true } } });
         return;
       }
@@ -436,13 +451,19 @@ test('http upstream: listTools keeps outputSchema so typed signatures survive th
   });
   await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
   const { port } = server.address();
+  const { createMcpBridge } = await import('../src/mcp-client.mjs');
   const client = new McpHttpClient('httpup', { url: `http://127.0.0.1:${port}/mcp`, transport: 'http' });
+  const bridge = createMcpBridge({ httpup: { url: `http://127.0.0.1:${port}/mcp`, transport: 'http' } });
   try {
     const entries = await client.listTools();
-    assert.equal(entries.length, 1);
+    assert.equal(entries.length, 2);
     assert.deepEqual(entries[0].outputSchema, outputSchema);
     assert.deepEqual(await client.callTool('typed_http', { q: 'x' }), { structuredContent: { ok: true } });
+    const parsed = await bridge.namespace.httpup.text_json_http({ q: 'y' });
+    assert.deepEqual(parsed, { ok: true, count: 4 });
+    assert.equal(bridge.getInferredType('httpup', 'text_json_http'), '{ ok: boolean; count: number }');
   } finally {
+    await bridge.closeAll();
     await client.close();
     await new Promise((resolveClose) => server.close(resolveClose));
   }

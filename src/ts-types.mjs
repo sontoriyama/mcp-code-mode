@@ -67,12 +67,59 @@ export function inferTypeFromValue(value, depth = 0) {
   return 'unknown';
 }
 
-// Record the last real `structuredContent` for (alias, tool) when the response is not an error.
-// No-op when the cache is absent, malformed, or the payload is non-serializable (all infer to unknown).
-export function recordInferredType(cache, alias, tool, res) {
+// Record the last real payload for (alias, tool) when the response is not an error:
+// prefers `structuredContent`, and falls back to a parsed JSON object/array from a single
+// `content[0].text` block (reusing an already-unwrapped value when provided to avoid double parsing).
+export function recordInferredType(cache, alias, tool, res, unwrapped) {
   if (!cache || typeof cache.set !== 'function') return;
-  if (!res || typeof res !== 'object' || res.isError || res.structuredContent === undefined) return;
-  cache.set(alias, tool, inferTypeFromValue(res.structuredContent));
+  if (!res || typeof res !== 'object' || res.isError) return;
+  if (res.structuredContent !== undefined) {
+    cache.set(alias, tool, inferTypeFromValue(res.structuredContent));
+    return;
+  }
+  if (!Array.isArray(res.content) || res.content.length !== 1 || res.content[0]?.type !== 'text') return;
+  const text = res.content[0].text;
+  if (typeof text !== 'string') return;
+  if (unwrapped !== undefined) {
+    if (unwrapped !== null && typeof unwrapped === 'object') {
+      cache.set(alias, tool, inferTypeFromValue(unwrapped));
+    }
+    return;
+  }
+  const trimmed = text.trim();
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === 'object') {
+        cache.set(alias, tool, inferTypeFromValue(parsed));
+      }
+    } catch {
+      // Non-JSON text stays unknown.
+    }
+  }
+}
+
+export function formatEntryParams(params) {
+  if (!params || typeof params !== 'object') return '';
+  return Object.entries(params).map(([key, label]) => `${key}: ${label}`).join(', ');
+}
+
+export function resolveEntryReturnType(entry, { getInferredType } = {}) {
+  if (entry?.outputSchema && typeof entry.outputSchema === 'object') {
+    return { type: compactJsonSchemaType(entry.outputSchema), inferred: false };
+  }
+  const alias = entry?.alias
+    ?? (typeof entry?.source === 'string' && entry.source.startsWith('mcp:') ? entry.source.slice(4) : null);
+  if (alias && entry?.rawName && typeof getInferredType === 'function') {
+    const inferred = getInferredType(alias, entry.rawName);
+    if (inferred) return { type: inferred, inferred: true };
+  }
+  return { type: 'unknown', inferred: false };
+}
+
+export function formatEntrySignature(entry, opts) {
+  const { type, inferred } = resolveEntryReturnType(entry, opts);
+  return `${entry.name}(${formatEntryParams(entry.params)}): ${type}${inferred ? ' [inferred]' : ''}`;
 }
 
 // In-memory LRU keyed by (alias, tool), explicit cap <= 200, no persistence.

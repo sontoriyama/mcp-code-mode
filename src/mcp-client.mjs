@@ -882,8 +882,9 @@ export class McpStdioClient {
       name: rawToolName,
       arguments: args && typeof args === 'object' ? args : {},
     }, opts);
-    recordInferredType(this.inferredTypes, this.alias, rawToolName, res);
-    return unwrapMcpResult(fullName, res);
+    const unwrapped = unwrapMcpResult(fullName, res);
+    recordInferredType(this.inferredTypes, this.alias, rawToolName, res, unwrapped);
+    return unwrapped;
   }
 
   recycleIfNotReady() {
