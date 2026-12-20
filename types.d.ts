@@ -146,8 +146,9 @@ export interface EnvelopeStats {
   callsSummary?: ToolCallTraceSummary;
   /** Present only when secret redaction scrubbed at least one match (`--redact`, on by default). */
   redaction?: { count: number };
-  /** Present only when a tool was blocked or allowed under the active policy. */
+  /** Present only when a call was blocked or unverified by the active policy, or a destructive tool ran under `allowDestructive`. */
   policy?: {
+    /** Present when `policy` is not `'default'` (e.g. `'readonly'`). */
     mode?: PolicyMode;
     allowDestructive: boolean;
     destructiveCalls?: number;
