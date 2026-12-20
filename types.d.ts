@@ -58,6 +58,8 @@ export interface RunProgramConfig {
   alwaysSpill?: boolean;
   /** Scrub secrets from spills and bounded previews (`--redact=off` disables; default on). */
   redact?: boolean;
+  /** Rows kept in `stats.calls` (top-N by duration; default 20, `--call-trace-limit`). Host-owned: never a `run_code` argument. */
+  callTraceLimit?: number;
   /** Include stack traces in the envelope error (`--include-stack`). */
   includeStack?: boolean;
   /** Program label in the envelope; defaults to `inline` or the file's basename. */
@@ -131,6 +133,33 @@ export interface EnvelopeStats {
   tokens?: EnvelopeTokenStats;
   /** Cross-run session stats; only when the host supplied a session tracker. */
   session?: Record<string, unknown>;
+  /** The N slowest nested tool calls; present only when at least one call completed. */
+  calls?: ToolCallTraceRow[];
+  /** Aggregates over every completed nested call, including the omitted ones. */
+  callsSummary?: ToolCallTraceSummary;
+}
+
+export interface ToolCallTraceRow {
+  /** Namespace path before the last dot (`mcp.<alias>`), or `''` for a flat tool name. */
+  alias: string;
+  tool: string;
+  /** Wall-clock duration of the call in milliseconds (> 0). */
+  durationMs: number;
+  bytesIn: number;
+  bytesOut: number;
+  /** True when the result carries a spill reference (`spill.path`). */
+  spilled: boolean;
+}
+
+export interface ToolCallTraceSummary {
+  /** Completed calls only: a sub-call that throws or is aborted leaves no row, so this can be lower than `stats.toolCalls`. */
+  total: number;
+  limit: number;
+  omitted: number;
+  durationMs: number;
+  bytesIn: number;
+  bytesOut: number;
+  spilled: number;
 }
 
 export interface EnvelopeError {

@@ -89,6 +89,7 @@ export async function startHttpServer({
   redact = true,
   includeStack,
   allowTools = null,
+  callTraceLimit,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit,
   spillIndex = false,
@@ -122,6 +123,7 @@ export async function startHttpServer({
   }
   const dispatcherOptions = {
     version, registry, mcpBridge, alwaysSpill, noSpill, redact, allowTools, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
+    ...(callTraceLimit !== undefined ? { callTraceLimit } : {}),
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),
     ...(catalogLimit !== undefined ? { catalogLimit } : {}),

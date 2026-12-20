@@ -38,6 +38,11 @@ function stable(envelope) {
   delete copy.finishedAt;
   if (copy.stats) {
     delete copy.stats.durationMs;
+    // B5: call durations are wall-clock too; everything else in stats.calls is deterministic.
+    if (Array.isArray(copy.stats.calls)) {
+      for (const row of copy.stats.calls) delete row.durationMs;
+      if (copy.stats.callsSummary) delete copy.stats.callsSummary.durationMs;
+    }
     // `stats.context` y `stats.tokens` miden el propio sobre, y el sobre lleva `durationMs`, cuyos
     // dígitos cambian entre dos corridas del mismo programa. Un char de diferencia ahí es
     // comportamiento correcto: compararlo exigiría que dos ejecuciones durasen lo mismo.

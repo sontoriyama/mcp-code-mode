@@ -301,7 +301,7 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
       if (countable && dispatch) dispatch.denied(name, input);
       throw denied(name);
     }
-    if (countable && track) track(name);
+    if (countable && track) track(name, input);
     const nextOpts = withSignal(opts);
     const invoke = (inp, extraSignal, budget) => {
       const merged = withDispatchArgs(nextOpts, extraSignal, budget);
@@ -332,7 +332,7 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
                 if (dispatch) dispatch.denied(full, input);
                 throw denied(full);
               }
-              if (track) track(full);
+              if (track) track(full, input);
               const nextOpts = withSignal(opts);
               const invoke = (inp, extraSignal, budget) => {
                 const merged = withDispatchArgs(nextOpts, extraSignal, budget);

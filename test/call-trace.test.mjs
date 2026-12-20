@@ -1,0 +1,158 @@
+// Session 5/7 — B5 nested call trace (stats.calls / stats.callsSummary).
+// Observed through the public CLI and MCP interfaces: exit code, envelope JSON
+// and the upstream call counter.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+
+const RUNNER = resolve('src/run.mjs');
+const CACHE_MOCK = resolve('test/fixtures/cache-mock-mcp-server.mjs');
+const READ3 = 'const out = []; for (const id of [1, 2, 3]) out.push(await tools.mcp.cache.read_item({ id })); return out;';
+
+function runCli(args, env = {}) {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [RUNNER, ...args], {
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.stdin.end();
+    child.on('close', (code) => {
+      let envelope = null;
+      try { envelope = JSON.parse(stdout.trim()); } catch { envelope = null; }
+      resolveRun({ code, stdout, stderr, envelope });
+    });
+  });
+}
+
+function scratch() {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-trace-'));
+  return { counter: join(dir, 'calls.log'), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+function counts(counterPath) {
+  if (!existsSync(counterPath)) return { read: 0, write: 0 };
+  const lines = readFileSync(counterPath, 'utf8').split('\n').filter(Boolean);
+  return { read: lines.filter((l) => l === 'read_item').length, write: lines.filter((l) => l === 'write_item').length };
+}
+
+function mcpArgs(program, extra = []) {
+  return ['-e', program, '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`, ...extra];
+}
+
+function bytes(value) {
+  return Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value), 'utf8');
+}
+
+function resultBytes(envelope) {
+  return envelope.result.map((row) => bytes(row));
+}
+
+test('B5: stats.calls lists each nested call with duration, payload sizes and a summary', { timeout: 120000 }, async () => {
+  const s = scratch();
+  try {
+    const res = await runCli(mcpArgs(READ3), { CACHE_MOCK_COUNT_FILE: s.counter });
+    assert.equal(res.code, 0, res.stderr);
+    const { stats } = res.envelope;
+    assert.equal(stats.calls.length, 3);
+    for (const [i, row] of stats.calls.entries()) {
+      assert.deepEqual(Object.keys(row).sort(), ['alias', 'bytesIn', 'bytesOut', 'durationMs', 'spilled', 'tool']);
+      assert.equal(row.alias, 'mcp.cache');
+      assert.equal(row.tool, 'read_item');
+      assert.ok(row.durationMs > 0, 'durationMs must be positive');
+      assert.equal(row.bytesIn, bytes({ id: i + 1 }));
+      assert.equal(row.spilled, false);
+    }
+    assert.deepEqual(stats.calls.map((row) => row.bytesOut).sort((a, b) => a - b), resultBytes(res.envelope).sort((a, b) => a - b));
+    for (let i = 1; i < stats.calls.length; i += 1) {
+      assert.ok(stats.calls[i - 1].durationMs >= stats.calls[i].durationMs, 'rows are ordered by durationMs desc');
+    }
+    assert.equal(stats.callsSummary.total, 3);
+    assert.equal(stats.callsSummary.omitted, 0);
+    assert.equal(stats.callsSummary.limit, 20);
+    assert.equal(stats.callsSummary.bytesIn, bytes({ id: 1 }) + bytes({ id: 2 }) + bytes({ id: 3 }));
+    assert.equal(stats.callsSummary.bytesOut, resultBytes(res.envelope).reduce((a, b) => a + b, 0));
+    assert.equal(stats.callsSummary.spilled, 0);
+    assert.ok(stats.callsSummary.durationMs > 0);
+    assert.deepEqual(counts(s.counter), { read: 3, write: 0 });
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('B5: --call-trace-limit caps stats.calls and still aggregates every call', { timeout: 120000 }, async () => {
+  const s = scratch();
+  try {
+    const res = await runCli(mcpArgs(READ3, ['--call-trace-limit', '2']), { CACHE_MOCK_COUNT_FILE: s.counter });
+    assert.equal(res.code, 0, res.stderr);
+    const { stats } = res.envelope;
+    assert.equal(stats.calls.length, 2, 'only top-N rows are kept');
+    assert.equal(stats.callsSummary.total, 3);
+    assert.equal(stats.callsSummary.omitted, 1);
+    assert.equal(stats.callsSummary.limit, 2);
+    assert.equal(stats.callsSummary.bytesIn, bytes({ id: 1 }) + bytes({ id: 2 }) + bytes({ id: 3 }));
+    assert.equal(stats.callsSummary.bytesOut, resultBytes(res.envelope).reduce((a, b) => a + b, 0));
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('B5: --call-trace-limit rejects a non-positive value before touching upstreams', { timeout: 120000 }, async () => {
+  const s = scratch();
+  try {
+    const res = await runCli(mcpArgs(READ3, ['--call-trace-limit', '0']), { CACHE_MOCK_COUNT_FILE: s.counter });
+    assert.equal(res.code, 2);
+    assert.match(res.stderr, /--call-trace-limit requires a positive integer/);
+    assert.equal(existsSync(s.counter), false, 'a rejected flag must reach no upstream');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('B5: run_code reports stats.calls through the MCP wire', { timeout: 120000 }, async () => {
+  const s = scratch();
+  let child;
+  try {
+    child = spawn(
+      process.execPath,
+      [RUNNER, '--serve-mcp', '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`],
+      { env: { ...process.env, CACHE_MOCK_COUNT_FILE: s.counter }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+    );
+    const pending = new Map();
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const resolver = pending.get(msg.id);
+        if (resolver) { pending.delete(msg.id); resolver(msg); }
+      }
+    });
+    const rpc = (id, method, params) => new Promise((res) => {
+      pending.set(id, res);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+    await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    // callTraceLimit is host-owned: a run_code argument must not change the cap.
+    const ran = await rpc(2, 'tools/call', { name: 'run_code', arguments: { code: READ3, callTraceLimit: 1 } });
+    const env = JSON.parse(ran.result.content[0].text);
+    assert.equal(env.ok, true);
+    assert.equal(env.stats.calls.length, 3, 'run_code arguments cannot override --call-trace-limit');
+    assert.equal(env.stats.callsSummary.limit, 20);
+    assert.deepEqual(env.stats.calls.map((row) => row.bytesOut).sort((a, b) => a - b), resultBytes(env).sort((a, b) => a - b));
+    assert.equal(env.stats.callsSummary.total, 3);
+  } finally {
+    if (child && !child.killed) child.kill();
+    s.cleanup();
+  }
+});

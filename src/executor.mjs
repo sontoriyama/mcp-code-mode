@@ -1827,6 +1827,7 @@ export async function executeProgram({
   commitSessionStats,
   getCacheStats,
   getQuotaStats,
+  getCallTrace,
   isolateProcess = false,
   sandbox = 'none',
   sandboxOptions = {},
@@ -2082,6 +2083,13 @@ export async function executeProgram({
     ...(cacheStats ? { cache: cacheStats } : {}),
     ...(sessionSnapshot ? { session: sessionSnapshot } : {}),
   };
+  // B5: nested call trace (absent when the program made no traced call, so
+  // envelopes without nested calls stay byte-identical).
+  const callTrace = typeof getCallTrace === 'function' ? getCallTrace() : null;
+  if (callTrace && callTrace.calls.length > 0) {
+    stats.calls = callTrace.calls;
+    stats.callsSummary = callTrace.summary;
+  }
   const stamp = startedAt.replace(/[:.]/g, '-');
   const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const outConfig = normalizeOutConfig(outDir);

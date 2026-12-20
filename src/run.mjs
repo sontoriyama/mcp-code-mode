@@ -20,6 +20,7 @@ import { installSkill, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIE
 import { renderSlimSkill } from './skills-source.mjs';
 import { setupMcpEntries, SetupUsageError } from './setup.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
+import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import {
   DEFAULT_SANDBOX_MEMORY_MB,
@@ -123,6 +124,12 @@ function parsePortFlag(raw) {
   return n;
 }
 
+export function parseCallTraceLimit(raw) {
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text) || Number(text) < 1) throw new Error('--call-trace-limit requires a positive integer');
+  return Number(text);
+}
+
 export function parseCacheTtlSeconds(raw) {
   const text = String(raw).trim();
   if (!/^\d+$/.test(text)) throw new Error('--cache-ttl requires a non-negative integer number of seconds');
@@ -166,6 +173,7 @@ export function parseCliArgs(argv, env = process.env) {
     directNode: undefined,
     directNodeExplicit: false,
     allowTools: null,
+    callTraceLimit: DEFAULT_CALL_TRACE_LIMIT,
     sandbox: parseSandboxMode(env.CODEMODE_SANDBOX, 'CODEMODE_SANDBOX'),
     sandboxMemoryMb: parseSandboxMemoryMb(env.CODEMODE_SANDBOX_MEMORY_MB, 'CODEMODE_SANDBOX_MEMORY_MB'),
     sandboxStackKb: parseSandboxStackKb(env.CODEMODE_SANDBOX_STACK_KB, 'CODEMODE_SANDBOX_STACK_KB'),
@@ -352,6 +360,11 @@ export function parseCliArgs(argv, env = process.env) {
       opts.allowTools = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     } else if (arg.startsWith('--allow-tools=')) {
       opts.allowTools = arg.slice('--allow-tools='.length).split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (arg === '--call-trace-limit') {
+      if (i + 1 >= argv.length) throw new Error('--call-trace-limit requires a positive integer');
+      opts.callTraceLimit = parseCallTraceLimit(argv[++i]);
+    } else if (arg.startsWith('--call-trace-limit=')) {
+      opts.callTraceLimit = parseCallTraceLimit(arg.slice('--call-trace-limit='.length));
     } else if (arg === '--sandbox') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--sandbox requires a mode (none, quickjs)');
@@ -680,12 +693,12 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
-    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
+    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--call-trace-limit <n>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
     '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.0k static schema tokens, 0 upstream spawns until first use).',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
@@ -705,6 +718,7 @@ function usageText() {
     'cache: --cache <dir> reuses read-only tool results across runs (built-in gh/engram plugins with 60s default TTL, and MCP tools declaring readOnlyHint: true); --cache-ttl <s> overrides TTL; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. --no-cache also bypasses the cache per run.',
     'quota: opt-in per-run host limits (default off, nothing changes without them): --max-tool-calls <n>, --max-upstream-bytes <n>, --max-inflight <n>, --subcall-timeout-ms <n>. An exceeded limit rejects that sub-call before dispatch with a stable code (QUOTA_TOOL_CALLS, QUOTA_UPSTREAM_BYTES, QUOTA_INFLIGHT) or aborts just that sub-call (SUBCALL_TIMEOUT); run_code arguments cannot set these limits.',
+    'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
     'redaction: on by default for spills and bounded envelope previews; scrubs known prefixes (sk-, ghp_, AKIA), PEM private keys, URL user:pass@ and high-entropy long tokens to [redacted], counted in stats.redaction.count. Pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
@@ -1035,6 +1049,7 @@ async function main() {
         redact: opts.redact,
         includeStack: opts.includeStack,
         allowTools: opts.allowTools,
+        callTraceLimit: opts.callTraceLimit,
         timeoutMs: opts.timeoutMs,
         catalogLimit: opts.catalogLimit,
         spillIndex: opts.spillIndex,
@@ -1080,6 +1095,7 @@ async function main() {
       redact: opts.redact,
       includeStack: opts.includeStack,
       allowTools: opts.allowTools,
+      callTraceLimit: opts.callTraceLimit,
       timeoutMs: opts.timeoutMs,
       catalogLimit: opts.catalogLimit,
       spillIndex: opts.spillIndex,
@@ -1248,13 +1264,17 @@ async function main() {
   const cliController = new AbortController();
   let cliToolCalls = 0;
   let cliUpstreamChars = 0;
+  const cliTrace = createCallTrace({ limit: opts.callTraceLimit });
   const dispatch = createRunDispatch({ auditor, noCache: opts.noCache, quotas: quotaLimits });
   const scopedRegistry = createScopedTools(registry, {
     signal: cliController.signal,
     isAllowed,
     dispatch,
-    onToolCall: () => { cliToolCalls += 1; },
-    onToolResult: (_name, val) => { cliUpstreamChars += measurePayloadChars(val); },
+    onToolCall: (name, input) => { cliToolCalls += 1; cliTrace.begin(name, input); },
+    onToolResult: (name, val) => {
+      cliUpstreamChars += measurePayloadChars(val);
+      cliTrace.end(name, val);
+    },
   });
   const runUnavailable = new Set();
   const cliListTools = async (filter) => {
@@ -1277,6 +1297,7 @@ async function main() {
       throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
     }
     cliToolCalls += 1;
+    cliTrace.begin(toolName, input);
     const callSignal = mergeSignals(cliController.signal, callOpts?.signal);
     const invoke = (inp, extraSignal, budget) => {
       const merged = { ...(callOpts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
@@ -1285,6 +1306,7 @@ async function main() {
     };
     const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, cliController.signal) : invoke(input ?? {}));
     cliUpstreamChars += measurePayloadChars(res);
+    cliTrace.end(toolName, res);
     return res;
   };
 
@@ -1326,6 +1348,7 @@ async function main() {
         getUpstreamChars: () => cliUpstreamChars,
         getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
         getCacheStats,
+        getCallTrace: () => cliTrace.snapshot(),
         isolateProcess: true,
         sandbox: opts.sandbox,
         sandboxOptions: {

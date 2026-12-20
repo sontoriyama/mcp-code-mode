@@ -15,6 +15,7 @@ import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { compactJsonSchemaType } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools } from './tool-search.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
+import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 
 export { createScopedTools, makeAllowMatcher };
 
@@ -45,6 +46,7 @@ const SERVER_INSTRUCTIONS = [
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
+  'The envelope stats report the slowest nested tool calls in stats.calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) plus aggregates in stats.callsSummary; the row cap is the --call-trace-limit startup flag (never a run_code argument).',
 ].join(' ');
 
 const SERVER_INSTRUCTIONS_SANDBOX = [
@@ -54,6 +56,7 @@ const SERVER_INSTRUCTIONS_SANDBOX = [
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
+  'The envelope stats report the slowest nested tool calls in stats.calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) plus aggregates in stats.callsSummary; the row cap is the --call-trace-limit startup flag (never a run_code argument).',
 ].join(' ');
 
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
@@ -262,6 +265,7 @@ export function createDispatcher({
   redact = true,
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
+  callTraceLimit = DEFAULT_CALL_TRACE_LIMIT,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
   spillIndex = false,
@@ -703,6 +707,7 @@ export function createDispatcher({
         try {
           let runToolCalls = 0;
           let runUpstreamChars = 0;
+          const callTrace = createCallTrace({ limit: callTraceLimit });
           // Host-generated runId; _meta is only an untrusted correlation tag. All per-run state
           // lives in this closure, never in module globals.
           const dispatch = createRunDispatch({
@@ -717,8 +722,11 @@ export function createDispatcher({
             signal: controller.signal,
             isAllowed,
             dispatch,
-            onToolCall: () => { runToolCalls += 1; },
-            onToolResult: (_name, val) => { runUpstreamChars += measurePayloadChars(val); },
+            onToolCall: (name, input) => { runToolCalls += 1; callTrace.begin(name, input); },
+            onToolResult: (name, val) => {
+              runUpstreamChars += measurePayloadChars(val);
+              callTrace.end(name, val);
+            },
           });
           const runUnavailable = new Set();
           if (typeof ensureCacheableTools === 'function') {
@@ -750,6 +758,7 @@ export function createDispatcher({
             getUpstreamChars: () => runUpstreamChars,
             getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
             getCacheStats: typeof getCacheStats === 'function' ? () => getCacheStats() : undefined,
+            getCallTrace: () => callTrace.snapshot(),
             // Projected inside the run's fixed point (pure, repeatable) and committed once after
             // it: committing on every pass would double count, and a session block appended after
             // the loop would change the envelope its own numbers claim to describe.
@@ -802,6 +811,7 @@ export function createDispatcher({
                 throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
               }
               runToolCalls += 1;
+              callTrace.begin(toolName, input);
               const callSignal = mergeSignals(controller.signal, opts?.signal);
               const invoke = (inp, extraSignal, budget) => {
                 const merged = { ...(opts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
@@ -810,6 +820,7 @@ export function createDispatcher({
               };
               const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, controller.signal) : invoke(input ?? {}));
               runUpstreamChars += measurePayloadChars(res);
+              callTrace.end(toolName, res);
               return res;
             },
           }));
@@ -1162,6 +1173,7 @@ export async function runMcpServer({
   redact = true,
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
+  callTraceLimit = DEFAULT_CALL_TRACE_LIMIT,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
   spillIndex = false,
@@ -1191,7 +1203,7 @@ export async function runMcpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcher = createDispatcher({
-    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, redact, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, stderrWrite,
+    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, redact, includeStack, allowTools, callTraceLimit, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, stderrWrite,
   });
   let shuttingDown = false;
   let writeChain = Promise.resolve();

@@ -24,6 +24,7 @@ import { parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
 import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
+import { createCallTrace } from './call-trace.mjs';
 import { VERSION } from './version.mjs';
 
 export const DEFAULT_LIBRARY_TIMEOUT_MS = 120000;
@@ -114,6 +115,8 @@ export async function runProgram(options = {}) {
   }
 
   const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
+  // B5: bounded nested call trace (host-owned observation, never program-controlled).
+  const callTrace = createCallTrace({ limit: cfg.callTraceLimit ?? undefined });
   const outConfig = resolveOutDirConfig(process.env, process.cwd(), cfg.spillDir ?? cfg.outDir);
   let auditor;
   try {
@@ -138,8 +141,11 @@ export async function runProgram(options = {}) {
     signal,
     isAllowed,
     dispatch,
-    onToolCall: () => { toolCalls += 1; },
-    onToolResult: (_name, value) => { upstreamChars += measurePayloadChars(value); },
+    onToolCall: (name, input) => { toolCalls += 1; callTrace.begin(name, input); },
+    onToolResult: (name, value) => {
+      upstreamChars += measurePayloadChars(value);
+      callTrace.end(name, value);
+    },
   });
 
   const listTools = async (filter) => {
@@ -164,6 +170,7 @@ export async function runProgram(options = {}) {
       throw new ToolCallError(toolName, `tool not allowed by allowTools: ${toolName}`);
     }
     toolCalls += 1;
+    callTrace.begin(toolName, input);
     const callSignal = mergeSignals(signal, callOpts?.signal);
     const invoke = (inp, extraSignal, budget) => {
       const opts = { ...(callOpts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
@@ -172,6 +179,7 @@ export async function runProgram(options = {}) {
     };
     const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, signal) : invoke(input ?? {}));
     upstreamChars += measurePayloadChars(res);
+    callTrace.end(toolName, res);
     return res;
   };
 
@@ -219,6 +227,7 @@ export async function runProgram(options = {}) {
       getToolCallCount: () => toolCalls,
       getUpstreamChars: () => upstreamChars,
       getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
+      getCallTrace: () => callTrace.snapshot(),
       getCacheStats: cache
         ? () => ({
           ...cache.stats(),
