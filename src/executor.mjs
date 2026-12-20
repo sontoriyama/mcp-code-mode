@@ -13,6 +13,7 @@ import { inspect } from 'node:util';
 import vm from 'node:vm';
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { QUOTA_BUDGET, isQuotaErrorCode } from './quota.mjs';
+import { createSessionState, isStateLimitErrorCode } from './session-state.mjs';
 import { redactDeep } from './redact.mjs';
 import {
   ensureOutDir,
@@ -325,7 +326,7 @@ function prepareQuickJSSingleFileModule(fileSource) {
   }
 
   return [
-    'const __codemode_ctx__ = { tools, args, mapBounded, spill, listTools, callTool, console };',
+    'const __codemode_ctx__ = { tools, args, mapBounded, spill, state, listTools, callTool, console };',
     'const __codemode_entry__ = await (async () => {',
     rewritten,
     `;return ${exportBinding};`,
@@ -849,7 +850,7 @@ function matchesUndeclaredAssignment(source, ident) {
 }
 
 const FILE_MODE_HELPERS = new Set([
-  'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'listTools', 'callTool', 'signal',
+  'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'state', 'listTools', 'callTool', 'signal',
 ]);
 
 const TS_VAR_ANNOT_RE = /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*(?:[A-Za-z_$][\w$]*(?:<[^>]+>|\[\])*|\{[^}]*\})\s*(?:[;=]|$)/m;
@@ -989,9 +990,11 @@ export function normalizeError(err, { includeStack = false } = {}) {
     return { kind: 'sandbox', name: safeErrorName(err, 'SandboxError'), code: err.code, message: err.message, ...stackField };
   }
   if (err instanceof Error) {
-    // Stable quota codes (v1.10.0) travel in the envelope so a host reading the
+    // Stable quota and session-state limit codes travel in the envelope so a host reading the
     // error sees which limit fired, never the payload that tripped it.
-    const codeField = typeof err.code === 'string' && isQuotaErrorCode(err.code) ? { code: err.code } : {};
+    const codeField = typeof err.code === 'string' && (isQuotaErrorCode(err.code) || isStateLimitErrorCode(err.code))
+      ? { code: err.code }
+      : {};
     return { kind: 'exception', name: safeErrorName(err, 'Error'), ...codeField, message: err.message, ...stackField };
   }
   return { kind: 'exception', message: formatLogPart(err) };
@@ -1541,6 +1544,7 @@ async function executeSourceCode(code, scope, meta = null) {
       'execTool',
       'execJson',
       'spill',
+      'state',
       'listTools',
       'callTool',
       'signal',
@@ -1559,6 +1563,7 @@ async function executeSourceCode(code, scope, meta = null) {
     scope.execTool ?? execTool,
     scope.execJson ?? execJson,
     scope.spill,
+    scope.state,
     scope.listTools,
     scope.callTool,
     scope.signal,
@@ -1610,7 +1615,7 @@ export function validateProgram({
       const fileSource = readFileSync(resolvedPath, 'utf8');
       validatedSource = fileSource;
       const quickjsSource = prepareQuickJSSingleFileModule(fileSource);
-      new AsyncFunction('tools', 'args', 'mapBounded', 'spill', 'listTools', 'callTool', 'console', `"use strict";\n${quickjsSource}`);
+      new AsyncFunction('tools', 'args', 'mapBounded', 'spill', 'state', 'listTools', 'callTool', 'console', `"use strict";\n${quickjsSource}`);
       return { ok: true, valid: true, syntax: 'module' };
     }
     if (mode === 'file') {
@@ -1631,6 +1636,7 @@ export function validateProgram({
         'execTool',
         'execJson',
         'spill',
+        'state',
         'listTools',
         'callTool',
         'signal',
@@ -1861,6 +1867,7 @@ export async function executeProgram({
   args = {},
   registry,
   spill,
+  sessionState = null,
   outDir = resolveOutDirConfig(),
   alwaysSpill = false,
   includeStack = false,
@@ -1965,6 +1972,7 @@ export async function executeProgram({
 
   let timer = null;
   let lastImplicitSpillRead = null;
+  const runState = sessionState ?? createSessionState();
   const trackedSpillConfig = spill?.[SPILL_OUT_CONFIG] ?? null;
   const runSpill = trackedSpillConfig
     ? createSpillHelper(trackedSpillConfig, {
@@ -2035,6 +2043,7 @@ export async function executeProgram({
         tools: registry,
         args,
         spill: runSpill,
+        state: runState,
         listTools,
         callTool,
         mapBounded: scopedMapBounded,

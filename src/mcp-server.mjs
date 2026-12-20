@@ -18,6 +18,7 @@ import { DEFAULT_SEARCH_LIMIT, searchTools } from './tool-search.mjs';
 import { createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
+import { createSessionState } from './session-state.mjs';
 
 export { createScopedTools, makeAllowMatcher, makeDenyMatcher };
 
@@ -45,8 +46,8 @@ export function parseCatalogTimeoutMs(raw = process.env.CODEMODE_CATALOG_TIMEOUT
 const SERVER_NAME = 'mcp-code-mode';
 const SERVER_INSTRUCTIONS = [
   'Code-mode runner: call run_code with { code, args? } to execute plain JavaScript (no TypeScript annotations) in a local Node process',
-  '(not a sandbox). Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...),',
-  'await execTool, await execJson, await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep() on a spill.path.',
+  '(not a sandbox). Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } to return per-item { ok, value|error } without aborting siblings),',
+  'state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never persisted to disk), await execTool, await execJson, await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep() on a spill.path.',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
@@ -57,7 +58,7 @@ const SERVER_INSTRUCTIONS = [
 const SERVER_INSTRUCTIONS_SANDBOX = [
   'Code-mode runner (QuickJS-WASM sandbox): call run_code with { code, args? } to execute plain JavaScript (no TypeScript annotations) inside an isolated',
   'QuickJS-WASM sandbox (no fs/child_process/network). Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args,',
-  'await mapBounded(items, limit, (item, i, signal) => ...), spill.read()/spill.grep(), await listTools(filter) and await callTool(name, args).',
+  'await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } to return per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never persisted to disk), spill.read()/spill.grep(), await listTools(filter) and await callTool(name, args).',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
@@ -329,6 +330,7 @@ export function createDispatcher({
   getCacheStats = null,
   auditor = null,
   quotas = null,
+  sessionState = createSessionState(),
   sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false },
   notifyToolsListChanged = null,
   stderrWrite = process.stderr.write.bind(process.stderr),
@@ -661,13 +663,13 @@ export function createDispatcher({
       ? [
         'Run a plain JavaScript program (no TypeScript annotations) inside an isolated QuickJS-WASM sandbox (no fs/child_process/network) and get one bounded envelope back.',
         'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
-        'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...), spill.read()/grep()/list(), await listTools(filter), await callTool(name, args, opts).',
+        'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) ({ settle: true } collects per-item results), state.get/set/delete/keys/clear (RAM session scratchpad), spill.read()/grep()/list(), await listTools(filter), await callTool(name, args, opts).',
         'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n')
       : [
         'Run a plain JavaScript program (no TypeScript annotations) in a local Node process (NOT a sandbox) and get one bounded envelope back.',
         'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
-        'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...), await execTool, await execJson, spill.read()/grep(), await listTools(filter), await callTool(name, args, opts).',
+        'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) ({ settle: true } collects per-item results), state.get/set/delete/keys/clear (RAM session scratchpad), await execTool, await execJson, spill.read()/grep(), await listTools(filter), await callTool(name, args, opts).',
         'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n');
 
@@ -879,6 +881,7 @@ export function createDispatcher({
             args: args?.args && typeof args.args === 'object' ? args.args : {},
             registry: scopeTools,
             spill,
+            sessionState,
             outDir,
             alwaysSpill,
             noSpill,
@@ -1295,6 +1298,7 @@ export function createDispatcher({
       unsubscribeListChanged();
       unsubscribeListChanged = null;
     }
+    try { sessionState?.clear?.(); } catch {}
     abortAll(reason);
   }
 
