@@ -351,7 +351,8 @@ test('real QuickJS-WASM: escape attempts fail with stable SANDBOX_ESCAPE_BLOCKED
 });
 
 test('reviveWorkerError preserves SANDBOX_ESCAPE_BLOCKED parity with reviveGuestError', async () => {
-  const { reviveWorkerError } = await import('../src/sandbox/quickjs-runner.mjs');
+  const { reviveWorkerError, serializeWorkerError } = await import('../src/sandbox/quickjs-runner.mjs');
+  const { DestructiveToolBlockedError, DestructivePolicyUnverifiedError } = await import('../src/policy.mjs');
 
   const moduleErr = reviveWorkerError({ name: 'ReferenceError', message: "could not load module 'node:fs'" });
   assert.ok(moduleErr instanceof SandboxEscapeError);
@@ -361,6 +362,22 @@ test('reviveWorkerError preserves SANDBOX_ESCAPE_BLOCKED parity with reviveGuest
   const spoofedErr = reviveWorkerError({ name: 'SandboxEscapeError', code: 'OTHER_CODE', message: 'blocked' });
   assert.ok(spoofedErr instanceof SandboxEscapeError);
   assert.equal(spoofedErr.code, 'SANDBOX_ESCAPE_BLOCKED');
+
+  const spoofedTce = reviveWorkerError({ isToolCallError: true, name: 'SandboxEscapeError', code: 'SANDBOX_ESCAPE_BLOCKED', toolName: 'x', message: 'blocked' });
+  assert.ok(spoofedTce instanceof SandboxEscapeError);
+  assert.equal(spoofedTce.code, 'SANDBOX_ESCAPE_BLOCKED');
+
+  const blocked = reviveWorkerError(serializeWorkerError(new DestructiveToolBlockedError('mcp.cat.rm')));
+  assert.ok(blocked instanceof ToolCallError);
+  assert.equal(blocked.name, 'DestructiveToolBlockedError');
+  assert.equal(blocked.code, 'DESTRUCTIVE_TOOL_BLOCKED');
+  assert.equal(blocked.toolName, 'mcp.cat.rm');
+
+  const unverified = reviveWorkerError(serializeWorkerError(new DestructivePolicyUnverifiedError('mcp.cat.rm')));
+  assert.ok(unverified instanceof ToolCallError);
+  assert.equal(unverified.name, 'DestructivePolicyUnverifiedError');
+  assert.equal(unverified.code, 'DESTRUCTIVE_POLICY_UNVERIFIED');
+  assert.equal(unverified.toolName, 'mcp.cat.rm');
 
   const ordinaryErr = reviveWorkerError({ name: 'ReferenceError', message: 'x is not defined' });
   assert.equal(ordinaryErr instanceof SandboxEscapeError, false);
@@ -830,6 +847,66 @@ test('QuickJS: mapBounded provides cooperative signal and callTool honors aborte
   assert.equal(abortOut.listenerFired, true);
   assert.equal(abortOut.seenAborted, true);
   assert.equal(upstreamCalls, 0);
+});
+
+test('real QuickJS-WASM: ToolCallError subclass code/name survive both inProcess and worker modes, and invalid opts.signal throws actionable TypeError', realOpts, async () => {
+  const { DestructiveToolBlockedError } = await import('../src/policy.mjs');
+  for (const inProcess of [true, false]) {
+    const uncaught = await executeProgram({
+      mode: 'code',
+      source: 'return await tools.mcp.cat.rm({ id: 1 });',
+      callTool: async (name) => { throw new DestructiveToolBlockedError(name); },
+      version: '2.0.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(uncaught.ok, false);
+    assert.equal(uncaught.envelope.error.kind, 'tool-call', `inProcess=${inProcess}`);
+    assert.equal(uncaught.envelope.error.name, 'DestructiveToolBlockedError', `inProcess=${inProcess}`);
+    assert.equal(uncaught.envelope.error.code, 'DESTRUCTIVE_TOOL_BLOCKED', `inProcess=${inProcess}`);
+    assert.equal(uncaught.envelope.error.toolName, 'mcp.cat.rm', `inProcess=${inProcess}`);
+
+    const frozenRethrow = await executeProgram({
+      mode: 'code',
+      source: 'try { await tools.mcp.cat.rm({ id: 1 }); } catch (e) { Object.freeze(e); throw e; }',
+      callTool: async (name) => { throw new DestructiveToolBlockedError(name); },
+      version: '2.0.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(frozenRethrow.ok, false);
+    assert.equal(frozenRethrow.envelope.error.kind, 'tool-call', `frozen inProcess=${inProcess}`);
+    assert.equal(frozenRethrow.envelope.error.name, 'DestructiveToolBlockedError', `frozen inProcess=${inProcess}`);
+    assert.equal(frozenRethrow.envelope.error.code, 'DESTRUCTIVE_TOOL_BLOCKED', `frozen inProcess=${inProcess}`);
+  }
+
+  let upstreamCalls = 0;
+  const badSignal = await executeProgram({
+    mode: 'code',
+    source: 'return await mapBounded([1, 2], 2, (x, signal) => tools.mcp.cat.echo({ x }, { signal }));',
+    callTool: async (_name, input) => {
+      upstreamCalls += 1;
+      return input;
+    },
+    version: '2.0.0',
+    sandbox: 'quickjs',
+  });
+  assert.equal(badSignal.ok, false);
+  assert.equal(badSignal.envelope.error.name, 'TypeError');
+  assert.match(badSignal.envelope.error.message, /AbortSignal/);
+  assert.match(badSignal.envelope.error.message, /\(item, index, signal\)/);
+  assert.equal(upstreamCalls, 0, 'invalid opts.signal must fail before dispatching upstream');
+
+  const badOuterSignal = await executeProgram({
+    mode: 'code',
+    source: 'return await mapBounded([1], 2, (x) => x, { signal: 0 });',
+    version: '2.0.0',
+    sandbox: 'quickjs',
+  });
+  assert.equal(badOuterSignal.ok, false);
+  assert.equal(badOuterSignal.envelope.error.name, 'TypeError');
+  assert.match(badOuterSignal.envelope.error.message, /AbortSignal/);
+  assert.match(badOuterSignal.envelope.error.message, /\(item, index, signal\)/);
 });
 
 test('worker watchdog hard-kills QuickJS GC thrash within timeoutMs', realOpts, async () => {

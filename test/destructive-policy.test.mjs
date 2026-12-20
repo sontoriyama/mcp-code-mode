@@ -8,7 +8,16 @@ import test from 'node:test';
 import { runProgram } from '../src/lib.mjs';
 import { createMcpBridge } from '../src/mcp-client.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
+import { loadQuickJSModule } from '../src/sandbox/index.mjs';
 import { createRegistry } from '../src/tools.mjs';
+
+let realQuickJS = null;
+try {
+  realQuickJS = await loadQuickJSModule();
+} catch {
+  realQuickJS = null;
+}
+const quickjsOpts = realQuickJS ? { timeout: 120000 } : { skip: 'optional QuickJS-WASM peers not installed' };
 
 const RUNNER = resolve('src/run.mjs');
 const CACHE_MOCK = resolve('test/fixtures/cache-mock-mcp-server.mjs');
@@ -298,6 +307,79 @@ return { read, writeCode };`);
     assert.equal(listCount(), 2, 're-listed once after backoff expired');
   } finally {
     await bridge.closeAll();
+    s.cleanup();
+  }
+});
+
+test('B6: --sandbox quickjs preserves DestructiveToolBlockedError and DestructivePolicyUnverifiedError name and code', quickjsOpts, async () => {
+  const s = scratch();
+  try {
+    // 1. Uncaught DestructiveToolBlockedError through CLI --sandbox quickjs.
+    const blocked = runCli(mcpArgs(WRITE, ['--sandbox', 'quickjs']), { CACHE_MOCK_COUNT_FILE: s.counter });
+    assert.equal(blocked.code, 1);
+    assert.equal(blocked.envelope.ok, false);
+    assert.equal(blocked.envelope.sandbox, 'quickjs');
+    assert.equal(blocked.envelope.error.kind, 'tool-call');
+    assert.equal(blocked.envelope.error.name, 'DestructiveToolBlockedError');
+    assert.equal(blocked.envelope.error.code, 'DESTRUCTIVE_TOOL_BLOCKED');
+    assert.equal(blocked.envelope.error.toolName, DESTRUCTIVE_TOOL);
+    assert.deepEqual(blocked.envelope.stats.policy, { allowDestructive: false, blocked: [DESTRUCTIVE_TOOL] });
+    assert.deepEqual(counts(s.counter), { read: 0, write: 0 });
+
+    // 2. Caught DestructiveToolBlockedError inside guest try/catch.
+    const caught = runCli(
+      mcpArgs(`
+        const out = [];
+        for (const fn of [
+          () => tools.mcp.cache.write_item({ id: 1 }),
+          () => callTool('mcp.cache.write_item', { id: 1 }),
+        ]) {
+          try { await fn(); } catch (e) {
+            out.push({ isTce: e instanceof ToolCallError, name: e.name, code: e.code, toolName: e.toolName });
+          }
+        }
+        return out;
+      `, ['--sandbox', 'quickjs']),
+      { CACHE_MOCK_COUNT_FILE: s.counter },
+    );
+    assert.equal(caught.code, 0, caught.stderr);
+    assert.deepEqual(caught.envelope.result, [
+      { isTce: true, name: 'DestructiveToolBlockedError', code: 'DESTRUCTIVE_TOOL_BLOCKED', toolName: DESTRUCTIVE_TOOL },
+      { isTce: true, name: 'DestructiveToolBlockedError', code: 'DESTRUCTIVE_TOOL_BLOCKED', toolName: DESTRUCTIVE_TOOL },
+    ]);
+
+    // 3. Uncaught and caught DestructivePolicyUnverifiedError through CLI --sandbox quickjs.
+    const env = { BROKEN_CATALOG_LOG: s.catalogs };
+    const unverifiedUncaught = runCli(
+      ['-e', 'return await tools.mcp.broken.wipe({ id: 1 });', '--mcp', `broken=${process.execPath} "${BROKEN_CATALOG}"`, '--sandbox', 'quickjs'],
+      env,
+    );
+    assert.equal(unverifiedUncaught.code, 1);
+    assert.equal(unverifiedUncaught.envelope.ok, false);
+    assert.equal(unverifiedUncaught.envelope.error.kind, 'tool-call');
+    assert.equal(unverifiedUncaught.envelope.error.name, 'DestructivePolicyUnverifiedError');
+    assert.equal(unverifiedUncaught.envelope.error.code, 'DESTRUCTIVE_POLICY_UNVERIFIED');
+    assert.equal(unverifiedUncaught.envelope.error.toolName, 'mcp.broken.wipe');
+
+    const unverifiedCaught = runCli(
+      [
+        '-e',
+        'try { await tools.mcp.broken.wipe({ id: 2 }); } catch (e) { return { isTce: e instanceof ToolCallError, name: e.name, code: e.code, toolName: e.toolName }; }',
+        '--mcp',
+        `broken=${process.execPath} "${BROKEN_CATALOG}"`,
+        '--sandbox',
+        'quickjs',
+      ],
+      env,
+    );
+    assert.equal(unverifiedCaught.code, 0, unverifiedCaught.stderr);
+    assert.deepEqual(unverifiedCaught.envelope.result, {
+      isTce: true,
+      name: 'DestructivePolicyUnverifiedError',
+      code: 'DESTRUCTIVE_POLICY_UNVERIFIED',
+      toolName: 'mcp.broken.wipe',
+    });
+  } finally {
     s.cleanup();
   }
 });

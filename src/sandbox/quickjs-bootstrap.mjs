@@ -210,8 +210,12 @@ export function buildGuestBootstrapSource({
     try {
       const parsed = _jsonParse(str);
       if (parsed && typeof parsed === 'object' && parsed.__mcpErr === true) {
-        if (parsed.name === 'ToolCallError') {
-          return new ToolCallError(parsed.toolName || 'unknown', parsed.message || 'Tool call failed', parsed);
+        if (parsed.isToolCallError === true || parsed.name === 'ToolCallError') {
+          const err = new ToolCallError(parsed.toolName || 'unknown', parsed.message || 'Tool call failed', parsed);
+          if (typeof parsed.name === 'string' && parsed.name && parsed.name !== 'ToolCallError') {
+            err.name = parsed.name;
+          }
+          return err;
         }
         const err = new _Error(parsed.message || 'Host error');
         if (typeof parsed.name === 'string' && parsed.name) err.name = parsed.name;
@@ -274,6 +278,17 @@ export function buildGuestBootstrapSource({
     debug: (...parts) => emitLog('debug', parts),
   });
 
+  function assertValidSignal(value) {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'object' || typeof value.aborted !== 'boolean') {
+      const detail = typeof value === 'number'
+        ? 'got number (' + value + ')'
+        : 'got ' + typeof value;
+      throw new _TypeError('opts.signal must be an AbortSignal (note: mapBounded passes 3 arguments: (item, index, signal) => ...); ' + detail);
+    }
+    return value;
+  }
+
   async function callTool(name, input, opts) {
     if (typeof name !== 'string' || _call.call(_strTrim, name).length === 0) {
       throw new _TypeError('callTool(name, input, opts) requires a non-empty tool name');
@@ -281,8 +296,9 @@ export function buildGuestBootstrapSource({
     const paramsJson = safeJsonStringify(input === undefined ? {} : input, MAX_BRIDGE_BYTES);
     const safeOpts = {};
     if (opts && typeof opts === 'object') {
-      if (opts.signal && opts.signal.aborted) {
-        throw opts.signal.reason || new _Error('aborted');
+      const sig = assertValidSignal(opts.signal);
+      if (sig && sig.aborted) {
+        throw sig.reason || new _Error('aborted');
       }
       if (typeof opts.timeout === 'number' && _numberIsFinite(opts.timeout) && opts.timeout > 0) {
         safeOpts.timeout = _mathFloor(opts.timeout);
@@ -368,7 +384,7 @@ export function buildGuestBootstrapSource({
     if (list.length === 0) return [];
     const limit = _mathMax(1, _mathMin(32, _mathFloor(Number(concurrency) || 1)));
     const results = new Array(list.length);
-    const outerSignal = opts && typeof opts === 'object' ? opts.signal : undefined;
+    const outerSignal = assertValidSignal(opts && typeof opts === 'object' ? opts.signal : undefined);
     let localAborted = false;
     let localReason = undefined;
     const abortListeners = [];
@@ -478,8 +494,23 @@ export function buildGuestBootstrapSource({
         'console',
         "'use strict';\\n" + _userSource,
       );
-      const value = await userFn(tools, args, spill, listTools, callTool, mapBounded, sandboxConsole);
-      return safeJsonStringify(value, MAX_BRIDGE_BYTES);
+      try {
+        const value = await userFn(tools, args, spill, listTools, callTool, mapBounded, sandboxConsole);
+        return safeJsonStringify(value, MAX_BRIDGE_BYTES);
+      } catch (err) {
+        if (err instanceof ToolCallError) {
+          try {
+            err.__isToolCallError = true;
+          } catch {
+            const copy = new ToolCallError(err.toolName || 'unknown', err.message || 'Tool call failed', err);
+            if (typeof err.name === 'string' && err.name) copy.name = err.name;
+            if (typeof err.stack === 'string' && err.stack) copy.stack = err.stack;
+            copy.__isToolCallError = true;
+            throw copy;
+          }
+        }
+        throw err;
+      }
     },
     writable: false,
     enumerable: false,

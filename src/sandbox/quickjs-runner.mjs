@@ -30,9 +30,11 @@ function serializeHostError(err) {
   if (err instanceof ToolCallError) {
     return JSON.stringify({
       __mcpErr: true,
-      name: 'ToolCallError',
+      isToolCallError: true,
+      name: typeof err.name === 'string' && err.name ? err.name : 'ToolCallError',
       toolName: err.toolName,
       message: err.message,
+      ...(err.code !== undefined ? { code: err.code } : {}),
       ...(err.exitCode !== undefined ? { exitCode: err.exitCode } : {}),
     });
   }
@@ -68,11 +70,6 @@ function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }) {
     return new Error(`${label} interrupted`);
   }
   if (dumped && typeof dumped === 'object') {
-    if (dumped.name === 'ToolCallError') {
-      const err = new ToolCallError(dumped.toolName || 'unknown', dumped.message || 'Tool call failed');
-      if (dumped.exitCode !== undefined) err.exitCode = dumped.exitCode;
-      return err;
-    }
     if (dumped.name === 'SandboxEscapeError' || dumped.code === SANDBOX_ESCAPE_BLOCKED) {
       const err = new SandboxEscapeError(typeof dumped.message === 'string' ? dumped.message : 'Sandbox escape blocked');
       if (typeof dumped.stack === 'string' && dumped.stack) err.stack = dumped.stack;
@@ -83,9 +80,26 @@ function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }) {
       if (typeof dumped.stack === 'string' && dumped.stack) err.stack = dumped.stack;
       return err;
     }
+    if (
+      dumped.name === 'ToolCallError'
+      || (Object.hasOwn(dumped, '__isToolCallError') && dumped.__isToolCallError === true && typeof dumped.toolName === 'string')
+    ) {
+      const err = new ToolCallError(dumped.toolName || 'unknown', dumped.message || 'Tool call failed');
+      if (typeof dumped.name === 'string' && dumped.name && dumped.name !== 'ToolCallError') {
+        err.name = dumped.name;
+      }
+      if (dumped.code !== undefined) err.code = dumped.code;
+      if (dumped.exitCode !== undefined) err.exitCode = dumped.exitCode;
+      if (typeof dumped.stack === 'string' && dumped.stack) err.stack = dumped.stack;
+      return err;
+    }
     const err = dumped.name === 'SyntaxError'
       ? new SyntaxError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
-      : new Error(typeof dumped.message === 'string' ? dumped.message : String(dumped));
+      : dumped.name === 'TypeError'
+        ? new TypeError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
+        : dumped.name === 'RangeError'
+          ? new RangeError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
+          : new Error(typeof dumped.message === 'string' ? dumped.message : String(dumped));
     if (typeof dumped.name === 'string' && dumped.name) err.name = dumped.name;
     if (typeof dumped.stack === 'string' && dumped.stack) err.stack = dumped.stack;
     if (dumped.code !== undefined) err.code = dumped.code;
@@ -150,8 +164,22 @@ export function reviveWorkerError(payload, fallbackLabel = 'run_code') {
     if (payload.stack) err.stack = payload.stack;
     return err;
   }
+  if (payload.name === 'SandboxEscapeError' || payload.code === SANDBOX_ESCAPE_BLOCKED) {
+    const err = new SandboxEscapeError(payload.message || 'Sandbox escape blocked');
+    if (payload.stack) err.stack = payload.stack;
+    return err;
+  }
+  if (isModuleLoadEscape(payload)) {
+    const err = new SandboxEscapeError(`Sandbox escape blocked: ${payload.message}`);
+    if (payload.stack) err.stack = payload.stack;
+    return err;
+  }
   if (payload.isToolCallError || payload.name === 'ToolCallError') {
     const err = new ToolCallError(payload.toolName || 'unknown', payload.message || 'Tool call failed');
+    if (typeof payload.name === 'string' && payload.name && payload.name !== 'ToolCallError') {
+      err.name = payload.name;
+    }
+    if (payload.code !== undefined) err.code = payload.code;
     if (payload.exitCode !== undefined) err.exitCode = payload.exitCode;
     if (payload.stack) err.stack = payload.stack;
     return err;
@@ -159,10 +187,6 @@ export function reviveWorkerError(payload, fallbackLabel = 'run_code') {
   let err;
   if (payload.name === 'SandboxConfigError') {
     err = new SandboxConfigError(payload.message || 'Sandbox config error');
-  } else if (payload.name === 'SandboxEscapeError' || payload.code === SANDBOX_ESCAPE_BLOCKED) {
-    err = new SandboxEscapeError(payload.message || 'Sandbox escape blocked');
-  } else if (isModuleLoadEscape(payload)) {
-    err = new SandboxEscapeError(`Sandbox escape blocked: ${payload.message}`);
   } else if (payload.name === 'SandboxImportError') {
     err = new SandboxImportError(payload.message || 'Sandbox import error');
   } else if (payload.name === 'SandboxUnavailableError') {
