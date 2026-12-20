@@ -1432,6 +1432,8 @@ export async function runMcpServer({
   ) {
     const { createQuickJSWorkerPool } = await import('./sandbox/quickjs-worker-host.mjs');
     ownedWorkerPool = createQuickJSWorkerPool();
+    // Pre-warm 1 unref'd worker in the background so the first run_code skips cold WASM init.
+    void ownedWorkerPool.warm().catch(() => {});
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   let shuttingDown = false;

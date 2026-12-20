@@ -1220,3 +1220,123 @@ test('real QuickJS-WASM: mapBounded({ settle: true }) settles per-item errors wh
     assert.equal(badSettle.envelope.error.name, 'TypeError');
   }
 });
+
+test('QuickJS worker pool: warm() preloads 1 unrefd idle worker, deduplicates concurrent calls, hands off to run(), and closes cleanly', realOpts, async (t) => {
+  const { createQuickJSWorkerPool } = await import('../src/sandbox/quickjs-worker-host.mjs');
+  const pool = createQuickJSWorkerPool({ maxWorkers: 2, maxRunsPerWorker: 10 });
+  t.after(() => pool.close());
+
+  // Concurrent warm() calls coalesce into 1 worker.
+  const [w1, w2] = await Promise.all([pool.warm(), pool.warm()]);
+  assert.equal(w1, true);
+  assert.equal(w2, true);
+  assert.equal(pool.stats().totalCreated, 1);
+  assert.equal(pool.stats().idle, 1);
+  assert.equal(pool.stats().warming, 0);
+
+  // Subsequent run() reuses the warmed idle worker without spawning another.
+  const val = await pool.run({ source: 'return 6 * 7;', label: 'warm-hit', maxChars: 8000 });
+  assert.equal(val, 42);
+  assert.equal(pool.stats().totalCreated, 1);
+  assert.equal(pool.stats().idle, 1);
+
+  // Calling warm() again while idle is a no-op.
+  assert.equal(await pool.warm(), true);
+  assert.equal(pool.stats().totalCreated, 1);
+
+  await pool.close();
+  assert.equal(pool.stats().closed, true);
+  assert.equal(pool.stats().idle, 0);
+  assert.equal(pool.stats().warming, 0);
+  assert.equal(await pool.warm(), false);
+
+  // A run() arriving while warm() is still in flight claims the warming worker (no duplicate spawn).
+  const poolRace = createQuickJSWorkerPool({ maxWorkers: 2 });
+  t.after(() => poolRace.close());
+  const inFlightWarm = poolRace.warm();
+  const raceVal = await poolRace.run({ source: 'return "claimed";', label: 'claim-warm', maxChars: 8000 });
+  assert.equal(raceVal, 'claimed');
+  assert.equal(await inFlightWarm, true);
+  assert.equal(poolRace.stats().totalCreated, 1);
+  await poolRace.close();
+
+  // close() mid-warm terminates cleanly without hanging or rejecting.
+  const poolClose = createQuickJSWorkerPool({ maxWorkers: 1 });
+  const abortedWarm = poolClose.warm();
+  await poolClose.close();
+  assert.equal(await abortedWarm, false);
+  assert.equal(poolClose.stats().idle, 0);
+  assert.equal(poolClose.stats().warming, 0);
+
+  // Unref guarantee: once warmed, an idle worker never keeps the event loop alive without close().
+  const execFileAsync = promisify(execFile);
+  const hostModUrl = new URL('../src/sandbox/quickjs-worker-host.mjs', import.meta.url).href;
+  const scriptDir = mkdtempSync(join(tmpdir(), 'codemode-qjs-unref-'));
+  const scriptPath = join(scriptDir, 'unref-warm.mjs');
+  writeFileSync(
+    scriptPath,
+    `import { createQuickJSWorkerPool } from ${JSON.stringify(hostModUrl)};\nconst p = createQuickJSWorkerPool();\nconst hold = setInterval(() => {}, 1000);\nconst ok = await p.warm();\nclearInterval(hold);\nconsole.log(JSON.stringify({ ok, idle: p.stats().idle }));\n`,
+    'utf8',
+  );
+  try {
+    const unrefRes = await execFileAsync(process.execPath, [scriptPath], { timeout: 10000, windowsHide: true });
+    assert.deepEqual(JSON.parse(unrefRes.stdout.trim()), { ok: true, idle: 1 });
+  } finally {
+    rmSync(scriptDir, { recursive: true, force: true });
+  }
+});
+
+test('QuickJS pre-warm closes cleanly in stdio --serve-mcp and HTTP startHttpServer without hanging handles', realOpts, async () => {
+  const { spawn } = await import('node:child_process');
+  const { startHttpServer } = await import('../src/http-server.mjs');
+  const runnerPath = fileURLToPath(new URL('../src/run.mjs', import.meta.url));
+  const spillDir = mkdtempSync(join(tmpdir(), 'codemode-qjs-warm-'));
+
+  try {
+    // 1. stdio --serve-mcp --sandbox quickjs exits cleanly even on immediate EOF while warming.
+    const stdioExitCode = await new Promise((resolveExit, rejectExit) => {
+      const child = spawn(process.execPath, [runnerPath, '--serve-mcp', '--sandbox', 'quickjs', '--spill-dir', spillDir], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch {}
+        rejectExit(new Error('stdio --serve-mcp --sandbox quickjs hung on shutdown'));
+      }, 10000);
+      child.once('exit', (code) => { clearTimeout(timer); resolveExit(code); });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'warm', version: '1' } } })}\n`);
+      child.stdout.once('data', () => { child.stdin.end(); });
+    });
+    assert.equal(stdioExitCode, 0);
+
+    // 2. HTTP startHttpServer with sandbox quickjs pre-warms, executes run_code, and closes cleanly.
+    const handle = await startHttpServer({
+      host: '127.0.0.1',
+      port: 0,
+      version: '2.1.0',
+      registry: createRegistry(),
+      outDir: resolveOutDirConfig(process.env, process.cwd(), spillDir),
+      sandbox: 'quickjs',
+      stderrWrite: () => {},
+    });
+    try {
+      const init = await fetch(handle.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'warm', version: '1' } } }),
+      });
+      const sid = init.headers.get('mcp-session-id');
+      const runRes = await fetch(handle.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'Mcp-Session-Id': sid },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'run_code', arguments: { code: 'return 2 + 2;' } } }),
+      });
+      const body = await runRes.json();
+      assert.equal(JSON.parse(body.result.content[0].text).result, 4);
+    } finally {
+      await handle.close();
+    }
+  } finally {
+    rmSync(spillDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});

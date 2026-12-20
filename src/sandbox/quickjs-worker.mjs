@@ -3,6 +3,7 @@
 // Node.js event loop so the host watchdog can always hard-kill via worker.terminate().
 import { parentPort, receiveMessageOnPort } from 'node:worker_threads';
 import { createSpillHelper } from '../executor.mjs';
+import { loadQuickJSModule } from './index.mjs';
 import {
   executeInQuickJSInProcess,
   reviveWorkerError,
@@ -64,6 +65,16 @@ parentPort.on('message', async (msg) => {
     const runState = activeRuns.get(msg.runId);
     if (!runState) return;
     runState.controller.abort(msg.reason ? reviveWorkerError(msg.reason, runState.label) : new Error('aborted'));
+    return;
+  }
+
+  if (msg.type === 'warm') {
+    try {
+      await loadQuickJSModule();
+      parentPort.postMessage({ type: 'warmed', ok: true });
+    } catch (err) {
+      parentPort.postMessage({ type: 'warmed', ok: false, error: serializeWorkerError(err) });
+    }
     return;
   }
 

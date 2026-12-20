@@ -265,13 +265,20 @@ export async function startHttpServer({
     });
   });
 
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, host, () => {
-      server.off('error', reject);
-      resolve();
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => {
+        server.off('error', reject);
+        resolve();
+      });
     });
-  });
+  } catch (err) {
+    try { await ownedWorkerPool?.close(); } catch {}
+    throw err;
+  }
+  // Pre-warm 1 unref'd QuickJS worker asynchronously only after the socket binds cleanly.
+  void ownedWorkerPool?.warm().catch(() => {});
   const address = server.address();
   const boundPort = typeof address === 'object' && address ? address.port : port;
   const displayHost = host.includes(':') ? `[${host}]` : host;

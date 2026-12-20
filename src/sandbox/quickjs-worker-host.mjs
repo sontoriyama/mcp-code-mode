@@ -313,6 +313,7 @@ export function createQuickJSWorkerPool({
   maxRunsPerWorker = DEFAULT_MAX_RUNS_PER_WORKER,
 } = {}) {
   const idle = [];
+  const warming = new Set();
   const active = new Set();
   const waiters = [];
   // Per-run abort controllers: close() fires them so an in-flight run settles
@@ -320,6 +321,7 @@ export function createQuickJSWorkerPool({
   const inflightRuns = new Set();
   let closed = false;
   let closing = null;
+  let warmPromise = null;
   let totalCreated = 0;
   let totalHardKills = 0;
 
@@ -327,12 +329,13 @@ export function createQuickJSWorkerPool({
     totalCreated++;
     const worker = new Worker(WORKER_URL);
     worker._runs = 0;
-    const evictIdle = () => {
+    const evict = () => {
       const idx = idle.indexOf(worker);
       if (idx !== -1) idle.splice(idx, 1);
+      warming.delete(worker);
     };
-    worker.on('error', evictIdle);
-    worker.on('exit', evictIdle);
+    worker.on('error', evict);
+    worker.on('exit', evict);
     return worker;
   };
 
@@ -342,6 +345,13 @@ export function createQuickJSWorkerPool({
     }
     if (idle.length > 0) {
       const worker = idle.pop();
+      worker.ref();
+      active.add(worker);
+      return Promise.resolve(worker);
+    }
+    if (warming.size > 0) {
+      const worker = warming.values().next().value;
+      warming.delete(worker);
       worker.ref();
       active.add(worker);
       return Promise.resolve(worker);
@@ -384,6 +394,55 @@ export function createQuickJSWorkerPool({
   };
 
   return {
+    warm() {
+      if (closed || maxWorkers < 1) return Promise.resolve(false);
+      if (idle.length > 0 || active.size > 0) return Promise.resolve(true);
+      if (warmPromise) return warmPromise;
+      const worker = spawnWorker();
+      worker.unref();
+      warming.add(worker);
+      warmPromise = new Promise((resolve) => {
+        let done = false;
+        const finish = (ok) => {
+          if (done) return;
+          done = true;
+          worker.off('message', onMessage);
+          worker.off('error', onFail);
+          worker.off('exit', onFail);
+          warmPromise = null;
+          const stillWarming = warming.delete(worker);
+          if (stillWarming) {
+            if (!ok || closed) {
+              Promise.resolve(worker.terminate()).catch(() => {});
+            } else if (waiters.length > 0) {
+              const next = waiters.shift();
+              worker.ref();
+              active.add(worker);
+              next.resolve(worker);
+            } else {
+              worker.unref();
+              idle.push(worker);
+            }
+          }
+          resolve(ok);
+        };
+        const onMessage = (msg) => {
+          if (msg && typeof msg === 'object' && msg.type === 'warmed') {
+            finish(msg.ok === true);
+          }
+        };
+        const onFail = () => finish(false);
+        worker.on('message', onMessage);
+        worker.on('error', onFail);
+        worker.on('exit', onFail);
+        try {
+          worker.postMessage({ type: 'warm' });
+        } catch {
+          finish(false);
+        }
+      });
+      return warmPromise;
+    },
     async run(opts) {
       const worker = await acquire();
       const controller = new AbortController();
@@ -411,6 +470,7 @@ export function createQuickJSWorkerPool({
     stats() {
       return {
         idle: idle.length,
+        warming: warming.size,
         active: active.size,
         queued: waiters.length,
         totalCreated,
@@ -432,7 +492,8 @@ export function createQuickJSWorkerPool({
         while (waiters.length > 0) {
           waiters.shift().reject(new Error('QuickJS worker pool is closed'));
         }
-        const toTerminate = [...idle.splice(0, idle.length), ...active];
+        const toTerminate = [...idle.splice(0, idle.length), ...warming, ...active];
+        warming.clear();
         active.clear();
         await Promise.allSettled(toTerminate.map((w) => w.terminate()));
       })();
