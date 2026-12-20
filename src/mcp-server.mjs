@@ -146,6 +146,109 @@ function schemaDescribeTool() {
   };
 }
 
+// MCP 2026-07-28 expects outputSchema (JSON Schema 2020-12) plus structuredContent
+// on every tool we own. Each schema documents the object we hand back in
+// structuredContent, which is the same JSON serialized into content[0].text.
+// Unknown keys are allowed on purpose: a fuller envelope must never break a
+// client that validates against the declared shape.
+const JSON_SCHEMA_2020_12 = 'https://json-schema.org/draft/2020-12/schema';
+
+function schemaRunCodeOutput() {
+  return {
+    $schema: JSON_SCHEMA_2020_12,
+    type: 'object',
+    description: 'Run envelope: the same JSON returned in content[0].text.',
+    required: ['ok'],
+    properties: {
+      ok: { type: 'boolean', description: 'Whether the program finished without throwing.' },
+      result: { description: 'Value returned by the program (any JSON value).' },
+      logs: { type: 'array', description: 'Captured console output.' },
+      error: { type: 'object', description: 'Error summary when ok is false.' },
+      spill: {
+        type: 'object',
+        description: 'Spill file holding the full output.',
+        required: ['path'],
+        properties: { path: { type: 'string' } },
+      },
+      stats: { type: 'object', description: 'Call, token and context statistics for this run.' },
+      truncated: { type: 'boolean', description: 'True when the envelope was bounded; page the spill file for the rest.' },
+    },
+    additionalProperties: true,
+  };
+}
+
+function schemaReadSpillOutput() {
+  return {
+    $schema: JSON_SCHEMA_2020_12,
+    type: 'object',
+    description: 'One spill page ({ text, totalChars, offset, truncated, nextOffset }) or the matches of a regex query.',
+    properties: {
+      text: { type: 'string' },
+      totalChars: { type: 'integer' },
+      offset: { type: 'integer' },
+      truncated: { type: 'boolean' },
+      nextOffset: { type: 'integer' },
+      matches: { type: 'array' },
+      returned: { type: 'integer' },
+    },
+    additionalProperties: true,
+  };
+}
+
+function schemaListToolsOutput() {
+  return {
+    $schema: JSON_SCHEMA_2020_12,
+    type: 'object',
+    required: ['tools'],
+    properties: {
+      tools: { type: 'array', description: 'Callable tools with their compact TypeScript signature.' },
+      unavailable: { type: 'array', description: 'Upstream aliases that failed or timed out during discovery.' },
+      unavailableReasons: { type: 'object', description: 'Failure reason per unavailable alias.' },
+    },
+    additionalProperties: true,
+  };
+}
+
+function schemaSearchToolsOutput() {
+  return {
+    $schema: JSON_SCHEMA_2020_12,
+    type: 'object',
+    required: ['query', 'total', 'tools'],
+    properties: {
+      query: { type: 'string' },
+      total: { type: 'integer', description: 'Total matches before the limit, or the full catalog when smallCatalog is true.' },
+      smallCatalog: { type: 'boolean' },
+      tools: { type: 'array', description: 'Ranked matches with name, signature and description.' },
+    },
+    additionalProperties: true,
+  };
+}
+
+function schemaDescribeToolOutput() {
+  return {
+    $schema: JSON_SCHEMA_2020_12,
+    type: 'object',
+    required: ['name', 'signature'],
+    properties: {
+      name: { type: 'string' },
+      signature: { type: 'string', description: 'Compact TypeScript declaration: parameters plus return type.' },
+    },
+    additionalProperties: true,
+  };
+}
+
+function schemaListSpillsOutput() {
+  return {
+    $schema: JSON_SCHEMA_2020_12,
+    type: 'object',
+    required: ['spills'],
+    properties: {
+      spills: { type: 'array', description: 'Spill files ordered newest-first.' },
+    },
+    additionalProperties: true,
+  };
+}
+
 
 // Transport-agnostic JSON-RPC dispatcher shared by stdio and HTTP. It never writes anywhere:
 // handleLine/handleMessage resolve to the response payload (or undefined for notifications).
@@ -198,6 +301,31 @@ export function createDispatcher({
     ...(isError ? { isError: true } : {}),
   });
   const toolError = (id, message) => toolText(id, message, true);
+
+  // Structured tool result: structuredContent carries the same JSON that is
+  // serialized into content[0].text, so legacy hosts keep reading the text and
+  // modern ones read the object. Errors stay plain text (no structuredContent).
+  // structuredContent is derived from the serialized text on purpose: both are
+  // then the exact same value on the wire (JSON normalization included).
+  const toolStructured = (id, payload) => {
+    const text = JSON.stringify(payload);
+    return ok(id, {
+      resultType: 'complete',
+      content: [{ type: 'text', text }],
+      structuredContent: JSON.parse(text),
+    });
+  };
+
+  // The bounded envelope is JSON except when it was cut mid-envelope (no spill
+  // available); structured output must always stay an object that satisfies
+  // schemaRunCodeOutput().
+  function structuredRunOutput(outcome, text) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch {}
+    return { ok: outcome.ok, text };
+  }
 
   // executeProgram spills oversized envelopes to disk; never hand an oversized
   // text verbatim to the host: return a small, valid-JSON envelope that points
@@ -381,6 +509,23 @@ export function createDispatcher({
     ];
   }
 
+  // MCP 2026-07-28: every tool we own declares the shape of its structured output.
+  const TOOL_OUTPUT_SCHEMAS = {
+    run_code: schemaRunCodeOutput,
+    read_spill: schemaReadSpillOutput,
+    list_tools: schemaListToolsOutput,
+    search_tools: schemaSearchToolsOutput,
+    describe_tool: schemaDescribeToolOutput,
+    list_spills: schemaListSpillsOutput,
+  };
+  function withOutputSchemas(tools) {
+    return tools.map((tool) => {
+      const schemaFor = TOOL_OUTPUT_SCHEMAS[tool.name];
+      // An unmapped tool must never break tools/list for the whole server.
+      return schemaFor ? { ...tool, outputSchema: schemaFor() } : tool;
+    });
+  }
+
   async function wireTools() {
     const base = sandbox === 'quickjs'
       ? [
@@ -430,7 +575,7 @@ export function createDispatcher({
           inputSchema: schemaListSpills(),
         });
       }
-      return zeroTools;
+      return withOutputSchemas(zeroTools);
     }
 
     const entries = await ensureCatalog();
@@ -490,7 +635,7 @@ export function createDispatcher({
         inputSchema: schemaListSpills(),
       });
     }
-    return tools;
+    return withOutputSchemas(tools);
   }
 
   function enqueueRun(task) {
@@ -672,7 +817,13 @@ export function createDispatcher({
           clearTimeout(timeoutTimer);
         }
       });
-      return toolText(id, boundRunText(outcome), !outcome.ok);
+      const boundText = boundRunText(outcome);
+      return ok(id, {
+        resultType: 'complete',
+        content: [{ type: 'text', text: boundText }],
+        structuredContent: structuredRunOutput(outcome, boundText),
+        ...(outcome.ok ? {} : { isError: true }),
+      });
     } catch (e) {
       return toolError(id, e instanceof Error ? e.message : String(e));
     } finally {
@@ -703,7 +854,7 @@ export function createDispatcher({
           contextChars: args?.contextChars,
           offsetsOnly: args?.offsetsOnly,
         });
-        return toolText(id, JSON.stringify(all ? found : capGrepPayload(found)));
+        return toolStructured(id, all ? found : capGrepPayload(found));
       }
       if (all) {
         throw new Error('read_spill: all: true requires query');
@@ -713,7 +864,7 @@ export function createDispatcher({
         offset: args?.offset,
         maxChars: args?.maxChars,
       });
-      return toolText(id, JSON.stringify(page));
+      return toolStructured(id, page);
     } catch (e) {
       return toolError(id, e instanceof Error ? e.message : String(e));
     }
@@ -731,7 +882,7 @@ export function createDispatcher({
       }
       const entries = await ensureCatalog();
       const found = searchTools(entries, query, limit);
-      return toolText(id, JSON.stringify({
+      return toolStructured(id, {
         query,
         total: found.total,
         ...(found.smallCatalog ? { smallCatalog: true } : {}),
@@ -740,7 +891,7 @@ export function createDispatcher({
           signature: entrySignature(entry),
           description: clip(entry.description, 110),
         })),
-      }));
+      });
     } catch (e) {
       return toolError(id, e instanceof Error ? e.message : String(e));
     }
@@ -758,7 +909,7 @@ export function createDispatcher({
         const suggestion = findClosestMatch(name, entries.map((candidate) => candidate.name));
         throw new Error(`describe_tool: unknown tool "${name}"${suggestion ? ` (did you mean "${suggestion}"?)` : ''}. Use search_tools or list_tools to discover exact names.`);
       }
-      return toolText(id, JSON.stringify({ name: entry.name, signature: entrySignature(entry) }));
+      return toolStructured(id, { name: entry.name, signature: entrySignature(entry) });
     } catch (e) {
       return toolError(id, e instanceof Error ? e.message : String(e));
     }
@@ -796,7 +947,7 @@ export function createDispatcher({
           limit: args?.limit,
           sinceMs: args?.sinceMs,
         });
-        return toolText(id, JSON.stringify({ spills }));
+        return toolStructured(id, { spills });
       } catch (e) {
         return toolError(id, e instanceof Error ? e.message : String(e));
       }
@@ -814,7 +965,7 @@ export function createDispatcher({
         const failure = aliasFailures.get(alias);
         if (failure?.reason) unavailableReasons[alias] = failure.reason;
       }
-      return toolText(id, JSON.stringify({
+      return toolStructured(id, {
         tools: filtered.map((entry) => {
           const { outputSchema: _outputSchema, ...rest } = entry;
           return { ...rest, signature: entrySignature(entry) };
@@ -823,7 +974,7 @@ export function createDispatcher({
           unavailable,
           ...(Object.keys(unavailableReasons).length > 0 ? { unavailableReasons } : {}),
         } : {}),
-      }));
+      });
     }
     return fail(id, -32602, `Unknown tool: ${name}`);
   }

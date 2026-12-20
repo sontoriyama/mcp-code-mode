@@ -201,6 +201,8 @@ In stateless `2026-07-28` mode, `server/discover` accepts calls with or without 
 
 If your client does not attach per-request `_meta`, use the standard legacy `initialize` + `notifications/initialized` handshake instead.
 
+No `initialize` is needed on the stateless path: `tools/list` answers with `_meta` alone, over stdio or over HTTP (`POST /mcp` with the `MCP-Protocol-Version: 2026-07-28` header, no `Mcp-Session-Id` — no session is minted). Each tool we own declares an `outputSchema` (JSON Schema 2020-12) and every `tools/call` result carries `structuredContent` next to the serialized `TextContent` (the same value: `JSON.parse` of that text, except a run text cut mid-envelope, where it is `{ ok, text }`); a legacy `initialize` client sees the same tool definitions and the same structured results.
+
 ---
 
 ## Optional hardening flags

@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import test from 'node:test';
 import { tokenEstimate } from '../src/core.mjs';
 import { createMcpBridge } from '../src/mcp-client.mjs';
@@ -126,6 +126,28 @@ async function waitFor(predicate, timeoutMs = 5000) {
     await new Promise((r) => setTimeout(r, 50));
   }
   return false;
+}
+
+// structuredContent must satisfy the tool's own outputSchema. No JSON Schema
+// validator on purpose (0 deps): check required keys and the declared types.
+function assertStructuredMatches(outputSchema, structured) {
+  assert.equal(outputSchema.type, 'object');
+  assert.ok(structured && typeof structured === 'object' && !Array.isArray(structured), 'structuredContent must be an object');
+  for (const key of outputSchema.required ?? []) {
+    assert.ok(Object.hasOwn(structured, key), `structuredContent is missing required "${key}"`);
+  }
+  for (const [key, spec] of Object.entries(outputSchema.properties ?? {})) {
+    if (!Object.hasOwn(structured, key) || !spec || !spec.type) continue;
+    const value = structured[key];
+    if (spec.type === 'integer') assert.ok(Number.isInteger(value), `${key} must be an integer`);
+    else if (spec.type === 'array') assert.ok(Array.isArray(value), `${key} must be an array`);
+    else assert.equal(typeof value, spec.type, `${key} must be a ${spec.type}`);
+    if (spec.type === 'object' && spec.properties) {
+      for (const nested of spec.required ?? []) {
+        assert.ok(Object.hasOwn(value, nested), `${key}.${nested} is required by outputSchema`);
+      }
+    }
+  }
 }
 
 test('serve-mcp exposes dual-era discovery and rejects era-less or version-less requests', async () => {
@@ -1431,4 +1453,157 @@ test('search_tools returns the whole catalog when it is smaller than the ranking
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
   }});
+
+test('modern stateless tools/list declares a JSON Schema 2020-12 outputSchema on every own tool', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-out-schema-'));
+  const srv = startServer(['--catalog-limit', '0', '--spill-index', '--mcp', mockSpec()], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    // No initialize at all: the era travels in params._meta (protocolVersion 2026-07-28).
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    assert.deepEqual(listed.result.tools.map((t) => t.name), [
+      'run_code', 'read_spill', 'list_tools', 'search_tools', 'describe_tool', 'list_spills',
+    ]);
+    for (const tool of listed.result.tools) {
+      assert.equal(tool.outputSchema?.$schema, 'https://json-schema.org/draft/2020-12/schema', `${tool.name} declares a 2020-12 outputSchema`);
+      assert.equal(tool.outputSchema.type, 'object', `${tool.name} outputSchema is an object shape`);
+    }
+    const byName = Object.fromEntries(listed.result.tools.map((t) => [t.name, t]));
+    assert.deepEqual(byName.run_code.outputSchema.required, ['ok']);
+    assert.ok(byName.run_code.outputSchema.properties.spill.properties.path.type === 'string');
+    assert.deepEqual(byName.list_tools.outputSchema.required, ['tools']);
+    assert.deepEqual(byName.search_tools.outputSchema.required, ['query', 'total', 'tools']);
+    assert.deepEqual(byName.describe_tool.outputSchema.required, ['name', 'signature']);
+    assert.deepEqual(byName.list_spills.outputSchema.required, ['spills']);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('modern stateless tools/call returns structuredContent next to the serialized text, legacy untouched', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-structured-'));
+  const srv = startServer([], { CODEMODE_OUT_DIR: join(dir, 'out'), CODEMODE_MAX_OUTPUT_CHARS: '1200' });
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    const byName = Object.fromEntries(listed.result.tools.map((t) => [t.name, t]));
+
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'console.log("hi"); return { n: 42 };' },
+    }).promise;
+    assert.notEqual(ran.result.isError, true);
+    assert.deepEqual(JSON.parse(ran.result.content[0].text), ran.result.structuredContent, 'text and structuredContent carry the same envelope');
+    assertStructuredMatches(byName.run_code.outputSchema, ran.result.structuredContent);
+    assert.equal(ran.result.structuredContent.ok, true);
+    assert.deepEqual(ran.result.structuredContent.result, { n: 42 });
+    assert.deepEqual(ran.result.structuredContent.logs, ['hi']);
+
+    const big = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return "x".repeat(80000);' },
+    }).promise;
+    const spillName = basename(big.result.structuredContent.spill.path);
+    const page = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { name: spillName, maxChars: 50 },
+    }).promise;
+    assert.deepEqual(JSON.parse(page.result.content[0].text), page.result.structuredContent, 'read_spill text and structuredContent match');
+    assertStructuredMatches(byName.read_spill.outputSchema, page.result.structuredContent);
+    assert.equal(page.result.structuredContent.text.length, 50);
+    assert.equal(page.result.structuredContent.truncated, true);
+
+    const bad = await srv.call('tools/call', { _meta: meta(), name: 'run_code', arguments: { code: '   ' } }).promise;
+    assert.equal(bad.result.isError, true);
+    assert.equal(bad.result.structuredContent, undefined, 'errors stay plain text without structuredContent');
+    assert.equal(bad.result.content[0].text, 'run_code requires a non-empty "code" string');
+
+    // Legacy handshake: same tool definitions, same structured results.
+    const init = await srv.call('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'legacy-client', version: '0.0.0' },
+    }).promise;
+    assert.equal(init.result.protocolVersion, '2024-11-05');
+    const legacyListed = await srv.call('tools/list', {}).promise;
+    assert.deepEqual(legacyListed.result.tools, listed.result.tools, 'legacy tools/list keeps the same definitions');
+    const legacyRun = await srv.call('tools/call', { name: 'run_code', arguments: { code: 'return 7;' } }).promise;
+    assert.equal(legacyRun.result.structuredContent.ok, true);
+    assert.equal(legacyRun.result.structuredContent.result, 7);
+    assert.deepEqual(JSON.parse(legacyRun.result.content[0].text), legacyRun.result.structuredContent);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('run_code with --no-spill keeps the schema-valid { ok, text } fallback when the text is cut mid-envelope', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-nospill-structured-'));
+  const srv = startServer(['--no-spill'], { CODEMODE_OUT_DIR: join(dir, 'out'), CODEMODE_MAX_OUTPUT_CHARS: '1200' });
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    const runCodeSchema = listed.result.tools.find((t) => t.name === 'run_code').outputSchema;
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return "z".repeat(80000);' },
+    }).promise;
+    const text = ran.result.content[0].text;
+    assert.throws(() => JSON.parse(text), 'without a spill the bounded text is cut mid-envelope');
+    assert.match(text, /code mode output truncated/);
+    assert.deepEqual(Object.keys(ran.result.structuredContent).sort(), ['ok', 'text']);
+    assert.equal(ran.result.structuredContent.ok, true);
+    assert.equal(ran.result.structuredContent.text, text, 'the fallback carries the exact bounded text');
+    assertStructuredMatches(runCodeSchema, ran.result.structuredContent);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('discovery and spill-index tools answer with structuredContent matching their outputSchema', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-discovery-structured-'));
+  const srv = startServer(['--catalog-limit', '0', '--spill-index', '--mcp', mockSpec()], {
+    CODEMODE_OUT_DIR: join(dir, 'out'),
+    CODEMODE_MAX_OUTPUT_CHARS: '1200',
+  });
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    const byName = Object.fromEntries(listed.result.tools.map((t) => [t.name, t]));
+    await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return "y".repeat(80000);' },
+    }).promise;
+
+    const listTools = await srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: { filter: 'echo' } }).promise;
+    const lt = listTools.result.structuredContent;
+    assert.ok(Array.isArray(lt.tools) && lt.tools.length > 0);
+    assert.deepEqual(JSON.parse(listTools.result.content[0].text), lt);
+    assertStructuredMatches(byName.list_tools.outputSchema, lt);
+
+    const searched = await srv.call('tools/call', { _meta: meta(), name: 'search_tools', arguments: { query: 'echo' } }).promise;
+    const st = searched.result.structuredContent;
+    assertStructuredMatches(byName.search_tools.outputSchema, st);
+    assert.deepEqual(JSON.parse(searched.result.content[0].text), st);
+
+    const described = await srv.call('tools/call', { _meta: meta(), name: 'describe_tool', arguments: { name: st.tools[0].name } }).promise;
+    const dt = described.result.structuredContent;
+    assertStructuredMatches(byName.describe_tool.outputSchema, dt);
+    assert.equal(dt.name, st.tools[0].name);
+    assert.match(dt.signature, /^mcp\.mock\.echo_item\(/);
+    assert.deepEqual(JSON.parse(described.result.content[0].text), dt);
+
+    const spills = await srv.call('tools/call', { _meta: meta(), name: 'list_spills', arguments: { limit: 5 } }).promise;
+    const sp = spills.result.structuredContent;
+    assertStructuredMatches(byName.list_spills.outputSchema, sp);
+    assert.ok(sp.spills.length >= 1, 'the spilled run_code output is indexed');
+    assert.deepEqual(JSON.parse(spills.result.content[0].text), sp);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 

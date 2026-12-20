@@ -183,6 +183,45 @@ test('http: --host/--port without --http is a usage error', () => {
   assert.match(res.stderr, /require --http/);
 });
 
+test('http: stateless modern tools/list and tools/call work with MCP-Protocol-Version 2026-07-28 and no session', async () => {
+  const srv = startHttp();
+  try {
+    const { url } = await srv.ready;
+    const H = { 'MCP-Protocol-Version': '2026-07-28' };
+    const META = {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': {},
+    };
+    // No initialize and no Mcp-Session-Id: the era rides on params._meta.
+    const listed = await post(url, rpc(1, 'tools/list', { _meta: META }), { headers: H });
+    assert.equal(listed.status, 200);
+    assert.equal(listed.headers.get('mcp-session-id'), null, 'stateless modern calls do not mint a session');
+    const names = listed.json.result.tools.map((t) => t.name);
+    assert.deepEqual(names, ['run_code', 'read_spill']);
+    for (const tool of listed.json.result.tools) {
+      assert.equal(tool.outputSchema?.$schema, 'https://json-schema.org/draft/2020-12/schema', `${tool.name} declares a 2020-12 outputSchema`);
+    }
+
+    const ran = await post(url, rpc(2, 'tools/call', {
+      _meta: META,
+      name: 'run_code',
+      arguments: { code: 'return 6 * 7;' },
+    }), { headers: H });
+    assert.equal(ran.status, 200);
+    assert.equal(ran.headers.get('mcp-session-id'), null);
+    assert.equal(ran.json.result.structuredContent.result, 42);
+    assert.deepEqual(JSON.parse(ran.json.result.content[0].text), ran.json.result.structuredContent);
+
+    // The legacy initialized session keeps working and sees the same tool definitions.
+    const { sid } = await initSession(url);
+    const legacy = await post(url, rpc(3, 'tools/list', {}), { headers: { 'Mcp-Session-Id': sid } });
+    assert.equal(legacy.status, 200);
+    assert.deepEqual(legacy.json.result.tools, listed.json.result.tools);
+  } finally {
+    await srv.stop();
+  }
+});
+
 test('http: loopback guards reject foreign Host/Origin headers (DNS rebinding)', async () => {
   const srv = startHttp();
   try {
