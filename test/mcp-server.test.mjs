@@ -735,9 +735,30 @@ test('an oversized catalog is truncated and list_tools is exposed as the escape 
     assert.ok(runCode.description.length <= 6000, `description was ${runCode.description.length} chars`);
 
     const all = await srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: {} }).promise;
-    const catalog = JSON.parse(all.result.content[0].text);
-    assert.equal(catalog.tools.length, 120);
+    const rawText = all.result.content[0].text;
+    assert.ok(rawText.length < 20_000, `expected bounded list_tools({}) < 20 KB, got ${rawText.length}`);
+    const catalog = JSON.parse(rawText);
+    assert.equal(catalog.total, 120);
+    assert.equal(catalog.offset, 0);
+    assert.equal(catalog.truncated, true);
+    assert.ok(catalog.tools.length > 0 && catalog.tools.length <= 50);
+    assert.equal(catalog.nextOffset, catalog.tools.length);
+    assert.match(catalog.hint, /search_tools/);
     assert.equal(catalog.tools[0].name, 'mcp.big.tool_0');
+
+    // Paginating from nextOffset reaches all 120 tools without duplicates.
+    const seen = [...catalog.tools.map((t) => t.name)];
+    let offset = catalog.nextOffset;
+    while (offset !== undefined) {
+      const pageRes = await srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: { offset } }).promise;
+      const page = JSON.parse(pageRes.result.content[0].text);
+      assert.equal(page.total, 120);
+      assert.equal(page.offset, offset);
+      seen.push(...page.tools.map((t) => t.name));
+      offset = page.truncated ? page.nextOffset : undefined;
+    }
+    assert.equal(new Set(seen).size, 120);
+    assert.equal(seen.length, 120);
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
@@ -1398,9 +1419,43 @@ test('search_tools ranks a 200-tool catalog and describe_tool returns one TS dec
     assert.equal(badLimit.isError, true);
     assert.match(badLimit.content[0].text, /search_tools: limit must be a positive integer/);
 
-    // list_tools stays intact as the compatibility escape hatch
-    const compat = JSON.parse((await call('list_tools', {})).content[0].text);
-    assert.equal(compat.tools.length, 200);
+    // list_tools stays as a bounded, paginated escape hatch and redirects to search_tools
+    const listToolDef = listed.result.tools.find((t) => t.name === 'list_tools');
+    assert.match(listToolDef.description, /search_tools/);
+    assert.equal(listToolDef.inputSchema.properties.limit.type, 'integer');
+    assert.equal(listToolDef.inputSchema.properties.offset.type, 'integer');
+
+    const compatRaw = (await call('list_tools', {})).content[0].text;
+    assert.ok(compatRaw.length < 20_000, `expected bounded list_tools({}) < 20 KB, got ${compatRaw.length}`);
+    const compat = JSON.parse(compatRaw);
+    assert.equal(compat.total, 200);
+    assert.equal(compat.offset, 0);
+    assert.equal(compat.truncated, true);
+    assert.ok(compat.tools.length > 0 && compat.tools.length <= 50);
+    assert.equal(compat.nextOffset, compat.tools.length);
+    assert.match(compat.hint, /search_tools/);
+
+    const slice = JSON.parse((await call('list_tools', { limit: 10, offset: 5 })).content[0].text);
+    assert.equal(slice.tools.length, 10);
+    assert.equal(slice.total, 200);
+    assert.equal(slice.offset, 5);
+    assert.equal(slice.truncated, true);
+    assert.equal(slice.nextOffset, 15);
+
+    const pastEnd = JSON.parse((await call('list_tools', { offset: 500 })).content[0].text);
+    assert.deepEqual(pastEnd.tools, []);
+    assert.equal(pastEnd.total, 200);
+    assert.equal(pastEnd.offset, 500);
+    assert.equal(pastEnd.truncated, false);
+    assert.equal('nextOffset' in pastEnd, false);
+
+    const badListLimit = await call('list_tools', { limit: 0 });
+    assert.equal(badListLimit.isError, true);
+    assert.match(badListLimit.content[0].text, /list_tools: limit must be a positive integer/);
+
+    const badListOffset = await call('list_tools', { offset: -1 });
+    assert.equal(badListOffset.isError, true);
+    assert.match(badListOffset.content[0].text, /list_tools: offset must be a non-negative integer/);
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
@@ -1607,6 +1662,32 @@ test('discovery and spill-index tools answer with structuredContent matching the
     assertStructuredMatches(byName.list_spills.outputSchema, sp);
     assert.ok(sp.spills.length >= 1, 'the spilled run_code output is indexed');
     assert.deepEqual(JSON.parse(spills.result.content[0].text), sp);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D2: list_tools({}) stays under 20 KB even on a 200-tool typed catalog and paginates losslessly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-d2-typed-list-'));
+  const typedSearchSpec = `search="${process.execPath}" "${SEARCH_CATALOG}" 200 --typed`;
+  const srv = startServer(['--catalog-limit', '0', '--mcp', typedSearchSpec], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const firstRes = await srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: {} }).promise;
+    assert.notEqual(firstRes.result.isError, true);
+    const firstText = firstRes.result.content[0].text;
+    assert.ok(firstText.length < 20_000, `expected typed list_tools({}) < 20 KB, got ${firstText.length}`);
+    const first = firstRes.result.structuredContent;
+    assert.equal(first.total, 200);
+    assert.equal(first.truncated, true);
+    assert.equal(first.nextOffset, first.tools.length);
+    assert.match(first.hint, /search_tools/);
+
+    // Unbounded broad filter (matches all 200 tools) without explicit limit is also bounded safely.
+    const broadRes = await srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: { filter: 'mcp.search.' } }).promise;
+    assert.ok(broadRes.result.content[0].text.length < 20_000, `expected broad filtered list_tools < 20 KB, got ${broadRes.result.content[0].text.length}`);
+    assert.equal(broadRes.result.structuredContent.truncated, true);
+    assert.equal(broadRes.result.structuredContent.total, 200);
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });

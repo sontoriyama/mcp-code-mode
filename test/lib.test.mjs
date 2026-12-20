@@ -147,3 +147,30 @@ test('M6: config.signal aborts an in-flight MCP call instead of waiting it out',
   assert.equal(envelope.cancelled, true);
   assert.ok(elapsed < 3000, `abort must not wait for the upstream; took ${elapsed}ms`);
 });
+
+test('D2: lib runProgram listTools() includes compact TS signatures from outputSchema and inferred JSON text', { timeout: 120000 }, async () => {
+  const TYPED_MOCK = resolve('test/fixtures/typed-mcp-server.mjs');
+  const CACHE_MOCK = resolve('test/fixtures/cache-mock-mcp-server.mjs');
+  const { envelope } = await runProgram({
+    code: [
+      'await tools.mcp.cache.read_item({ id: 3 });',
+      'const items = await listTools();',
+      'return Object.fromEntries(items.map((t) => [t.name, t.signature]));',
+    ].join('\n'),
+    config: {
+      mcpServers: {
+        typed: { command: process.execPath, args: [TYPED_MOCK] },
+        cache: { command: process.execPath, args: [CACHE_MOCK] },
+      },
+    },
+  });
+  assert.equal(envelope.ok, true);
+  assert.equal(
+    envelope.result['mcp.typed.typed_echo'],
+    'mcp.typed.typed_echo(id: integer (required), tag: a|b|c (optional)): { echoed: number; tag: string }',
+  );
+  assert.equal(
+    envelope.result['mcp.cache.read_item'],
+    'mcp.cache.read_item(id: integer (required)): { tool: string; args: { id: number }; seq: number } [inferred]',
+  );
+});

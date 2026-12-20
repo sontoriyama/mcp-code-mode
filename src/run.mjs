@@ -22,6 +22,7 @@ import { setupMcpEntries, SetupUsageError } from './setup.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool } from './policy.mjs';
+import { formatEntrySignature } from './ts-types.mjs';
 import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import {
   DEFAULT_SANDBOX_MEMORY_MB,
@@ -165,6 +166,7 @@ export function parseCliArgs(argv, env = process.env) {
     allowRemote: false,
     includeStack: parseIncludeStackEnv(env.CODEMODE_INCLUDE_STACK),
     listFilter: null,
+    rawSchemas: false,
     skillTarget: 'default',
     skillPath: null,
     dir: null,
@@ -412,6 +414,8 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--list-tools=')) {
       opts.mode = 'list-tools';
       opts.listFilter = arg.slice('--list-tools='.length) || null;
+    } else if (arg === '--raw-schemas') {
+      opts.rawSchemas = true;
     } else if (arg === '--print-skill') {
       opts.mode = 'print-skill';
       opts.skillTarget = (i + 1 < argv.length && !argv[i + 1].startsWith('-')) ? argv[++i] : 'default';
@@ -536,6 +540,9 @@ export function parseCliArgs(argv, env = process.env) {
 
   if (opts.slim && opts.mode !== 'print-skill') {
     throw new Error('--slim requires --print-skill');
+  }
+  if (opts.rawSchemas && opts.mode !== 'list-tools') {
+    throw new Error('--raw-schemas requires --list-tools');
   }
   if (opts.mode === 'print-skill') {
     if (positional.length > 0) {
@@ -703,7 +710,8 @@ function usageText() {
     '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
     '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
     '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
+    '  mcp-code-mode --list-tools [filter] [--raw-schemas] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
+    '      Omits raw upstream outputSchema by default in favor of compact TypeScript signature; pass --raw-schemas to include raw outputSchema.',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
     '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.8k static schema tokens, 0 upstream spawns until first use).',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
@@ -1132,7 +1140,13 @@ async function main() {
         : { tools: [], unavailable: [], unavailableReasons: {}, queriedCount: 0 };
       const visible = [...staticTools, ...mcpResult.tools]
         .filter((entry) => isAllowed(entry.name))
-        .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
+        .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')))
+        .map((entry) => {
+          const signature = formatEntrySignature(entry, { getInferredType: mcpBridge?.getInferredType });
+          if (opts.rawSchemas) return { ...entry, signature };
+          const { outputSchema: _outputSchema, ...rest } = entry;
+          return { ...rest, signature };
+        });
       const hasSources = opts.plugins.length > 0 || Boolean(opts.manifestPath) || Boolean(mcpBridge);
       const helpers = opts.sandbox === 'quickjs'
         ? [
@@ -1321,7 +1335,12 @@ async function main() {
     return [...staticTools, ...mcpResult.tools]
       .filter((entry) => isAllowed(entry.name))
       .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')))
-      .map((entry) => ({ name: entry.name, description: entry.description, params: entry.params }));
+      .map((entry) => ({
+        name: entry.name,
+        description: entry.description,
+        params: entry.params,
+        signature: formatEntrySignature(entry, { getInferredType: mcpBridge?.getInferredType }),
+      }));
   };
   const cliCallTool = async (name, input, callOpts) => {
     const toolName = String(name);

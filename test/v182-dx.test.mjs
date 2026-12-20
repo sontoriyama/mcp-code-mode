@@ -510,3 +510,61 @@ test('D2: describe_tool reflects B1 return type inferred from content[0].text af
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('D2: CLI --list-tools omits raw outputSchema with compact signature by default, --raw-schemas restores it, and cliListTools includes signature', async () => {
+  const TYPED_MOCK = resolve('test/fixtures/typed-mcp-server.mjs');
+  const SEARCH_CATALOG = resolve('test/fixtures/search-catalog-mcp-server.mjs');
+
+  // 1. Default --list-tools on 200 typed tools omits raw outputSchema, includes compact signature, and shrinks dramatically.
+  const searchSpec = `search="${process.execPath}" "${SEARCH_CATALOG}" 200 --typed`;
+  const compactRes = await runCli(['--mcp', searchSpec, '--list-tools']);
+  assert.equal(compactRes.code, 0, compactRes.stderr);
+  const compactPayload = JSON.parse(compactRes.stdout);
+  assert.equal(compactPayload.tools.length, 200);
+  assert.equal('outputSchema' in compactPayload.tools[0], false, 'default --list-tools must omit raw outputSchema');
+  assert.match(compactPayload.tools[0].signature, /^mcp\.search\.\w+\(.*\): /);
+
+  // 2. --raw-schemas preserves raw outputSchema alongside signature.
+  const rawRes = await runCli(['--mcp', searchSpec, '--list-tools', '--raw-schemas']);
+  assert.equal(rawRes.code, 0, rawRes.stderr);
+  const rawPayload = JSON.parse(rawRes.stdout);
+  assert.equal(rawPayload.tools.length, 200);
+  assert.equal(typeof rawPayload.tools[0].outputSchema, 'object');
+  assert.equal(rawPayload.tools[0].signature, compactPayload.tools[0].signature);
+  assert.ok(
+    compactRes.stdout.length < rawRes.stdout.length * 0.55,
+    `expected default --list-tools (${compactRes.stdout.length} B) to be much smaller than --raw-schemas (${rawRes.stdout.length} B)`,
+  );
+
+  // 3. --raw-schemas without --list-tools is a usage error (exit 2), and --help documents it.
+  const badFlag = await runCli(['--raw-schemas', '-e', 'return 1;']);
+  assert.equal(badFlag.code, 2);
+  assert.match(badFlag.stderr, /--raw-schemas requires --list-tools/);
+
+  const help = await runCli(['--help']);
+  assert.equal(help.code, 0);
+  assert.match(`${help.stdout}\n${help.stderr}`, /--raw-schemas/);
+
+  // 4. In-program CLI listTools() (cliListTools) includes signature from outputSchema and B1 inferred JSON text.
+  const typedSpec = `typed="${process.execPath}" "${TYPED_MOCK}"`;
+  const cacheSpec = `cache="${process.execPath}" "${CACHE_MOCK}"`;
+  const ran = await runCli([
+    '--mcp', typedSpec,
+    '--mcp', cacheSpec,
+    '-e', [
+      'await tools.mcp.cache.read_item({ id: 5 });',
+      'const all = await listTools();',
+      'return Object.fromEntries(all.map((t) => [t.name, t.signature]));',
+    ].join('\n'),
+  ]);
+  assert.equal(ran.code, 0, ran.stderr);
+  const env = JSON.parse(ran.stdout);
+  assert.equal(
+    env.result['mcp.typed.typed_echo'],
+    'mcp.typed.typed_echo(id: integer (required), tag: a|b|c (optional)): { echoed: number; tag: string }',
+  );
+  assert.equal(
+    env.result['mcp.cache.read_item'],
+    'mcp.cache.read_item(id: integer (required)): { tool: string; args: { id: number }; seq: number } [inferred]',
+  );
+});

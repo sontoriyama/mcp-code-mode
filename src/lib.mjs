@@ -26,6 +26,7 @@ import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
 import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import { createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool } from './policy.mjs';
+import { formatEntrySignature } from './ts-types.mjs';
 import { VERSION } from './version.mjs';
 
 export const DEFAULT_LIBRARY_TIMEOUT_MS = 120000;
@@ -192,7 +193,12 @@ export async function runProgram(options = {}) {
     return [...staticTools, ...mcpResult.tools]
       .filter((entry) => isAllowed(entry.name))
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-      .map((entry) => ({ name: entry.name, description: entry.description, params: entry.params }));
+      .map((entry) => ({
+        name: entry.name,
+        description: entry.description,
+        params: entry.params,
+        signature: formatEntrySignature(entry, { getInferredType: mcpBridge?.getInferredType }),
+      }));
   };
 
   const callTool = async (name, input, callOpts) => {

@@ -25,6 +25,8 @@ const LEGACY_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 const SUPPORTED_VERSIONS = [MODERN_VERSION, ...LEGACY_VERSIONS];
 export const DEFAULT_CATALOG_LIMIT_CHARS = 6000;
 export const MAX_CATALOG_LIMIT_CHARS = 1_000_000;
+export const DEFAULT_LIST_TOOLS_LIMIT = 50;
+const DEFAULT_LIST_TOOLS_MAX_CHARS = 16_000;
 export const DEFAULT_CATALOG_TIMEOUT_MS = 15000;
 const FAILURE_BACKOFF_MS = 10000;
 export const DEFAULT_RUN_TIMEOUT_MS = 120000;
@@ -126,7 +128,11 @@ function schemaListSpills() {
 function schemaListTools() {
   return {
     type: 'object',
-    properties: { filter: { type: 'string', description: 'Case-insensitive substring filter.' } },
+    properties: {
+      filter: { type: 'string', description: 'Case-insensitive substring filter on tool name or description.' },
+      limit: { type: 'integer', minimum: 1, description: `Maximum tools to return per page (default ${DEFAULT_LIST_TOOLS_LIMIT} when filter is omitted).` },
+      offset: { type: 'integer', minimum: 0, description: 'Zero-based start offset for pagination (default 0).' },
+    },
     additionalProperties: false,
   };
 }
@@ -223,6 +229,11 @@ function schemaListToolsOutput() {
           additionalProperties: true,
         },
       },
+      total: { type: 'integer', description: 'Total matching tools before pagination.' },
+      offset: { type: 'integer', description: 'Zero-based start offset applied to this page.' },
+      truncated: { type: 'boolean', description: 'True when more tools remain past this page.' },
+      nextOffset: { type: 'integer', description: 'Offset for the next page when truncated is true.' },
+      hint: { type: 'string', description: 'Guidance for narrowing or paging when truncated is true.' },
       unavailable: { type: 'array', description: 'Upstream aliases that failed or timed out during discovery.' },
       unavailableReasons: { type: 'object', description: 'Failure reason per unavailable alias.' },
     },
@@ -522,7 +533,7 @@ export function createDispatcher({
   function toolPolicyAndReadOnlyFlags(name) {
     const annotations = annotationsFor(name);
     const policyFlags = policyFlagsFor(annotations, { allowDestructive });
-    const readOnly = annotations && typeof annotations === 'object' && annotations.readOnlyHint === true
+    const readOnly = !policyFlags && annotations && typeof annotations === 'object' && annotations.readOnlyHint === true
       ? { readOnly: true }
       : null;
     return { ...(policyFlags ?? {}), ...(readOnly ?? {}) };
@@ -616,7 +627,7 @@ export function createDispatcher({
         {
           name: 'list_tools',
           title: 'List callable tools',
-          description: 'List callable tools with compact parameter hints. Use this (or listTools() inside run_code) to discover upstream tools on demand.',
+          description: `Paginated catalog listing (prefer search_tools -> describe_tool for large catalogs). Accepts optional filter, limit (default ${DEFAULT_LIST_TOOLS_LIMIT} without filter), and offset.`,
           inputSchema: schemaListTools(),
         },
         ...discoveryTools(),
@@ -634,9 +645,9 @@ export function createDispatcher({
 
     const entries = await ensureCatalog();
     const catalog = catalogText(entries);
-    const notice = '\n… catalog truncated; call list_tools for the full list.';
+    const notice = '\n… catalog truncated; prefer search_tools -> describe_tool (or list_tools with filter/offset).';
     const header = '\nTool catalog (hint, not a limit — listTools()/callTool() work for anything reachable):\n';
-    const partialHeader = '\nTool catalog (partial — call list_tools for the rest):\n';
+    const partialHeader = '\nTool catalog (partial — prefer search_tools or list_tools for the rest):\n';
     const unavailable = getUnavailableAliases();
     const failureNote = unavailable.length > 0
       ? `\nUnavailable upstreams: ${unavailable.join(', ')} (retried with backoff).`
@@ -654,7 +665,7 @@ export function createDispatcher({
       const budget = Math.max(0, available - partialHeader.length - notice.length);
       tail = budget > 0
         ? `${partialHeader}${clip(catalog, budget)}${notice}`
-        : '\nCatalog omitted (exceeds --catalog-limit); call list_tools for the full list.';
+        : '\nCatalog omitted (exceeds --catalog-limit); prefer search_tools -> describe_tool (or list_tools with filter/offset).';
     }
     const runCodeDescription = base + tail + failureNote;
 
@@ -676,7 +687,7 @@ export function createDispatcher({
       tools.push({
         name: 'list_tools',
         title: 'List callable tools',
-        description: 'List callable tools with compact parameter hints. The catalog was too large to embed in run_code, so use this once.',
+        description: `Paginated catalog listing (prefer search_tools -> describe_tool for large catalogs). Accepts optional filter, limit (default ${DEFAULT_LIST_TOOLS_LIMIT} without filter), and offset.`,
         inputSchema: schemaListTools(),
       });
       tools.push(...discoveryTools());
@@ -955,7 +966,7 @@ export function createDispatcher({
         throw new Error('search_tools: query must be a non-empty string');
       }
       const limit = args?.limit;
-      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
         throw new Error('search_tools: limit must be a positive integer');
       }
       const entries = await ensureCatalog();
@@ -1058,12 +1069,44 @@ export function createDispatcher({
       }
     }
     if (name === 'list_tools') {
+      const rawLimit = args?.limit;
+      if (rawLimit !== undefined && (!Number.isSafeInteger(rawLimit) || rawLimit < 1)) {
+        return toolError(id, 'list_tools: limit must be a positive integer');
+      }
+      const rawOffset = args?.offset;
+      if (rawOffset !== undefined && (!Number.isSafeInteger(rawOffset) || rawOffset < 0)) {
+        return toolError(id, 'list_tools: offset must be a non-negative integer');
+      }
       const entries = await ensureCatalog();
       const needle = args?.filter ? String(args.filter).toLowerCase() : null;
       const filtered = needle
         ? entries.filter((entry) => entry.name.toLowerCase().includes(needle)
           || String(entry.description ?? '').toLowerCase().includes(needle))
         : entries;
+      const offset = rawOffset ?? 0;
+      const explicitLimit = rawLimit !== undefined;
+      const itemCap = explicitLimit
+        ? rawLimit
+        : (!needle ? DEFAULT_LIST_TOOLS_LIMIT : filtered.length);
+      const remaining = Math.max(0, filtered.length - offset);
+      const end = offset + Math.min(remaining, itemCap);
+      const page = [];
+      let usedChars = 0;
+      for (let i = offset; i < end; i += 1) {
+        const entry = filtered[i];
+        const { outputSchema: _outputSchema, ...rest } = entry;
+        // Same lookup the gate uses: list_tools never promises a policy the gate skips.
+        const flags = policyFlagsFor(annotationsFor(entry.name), { allowDestructive });
+        const formatted = { ...rest, signature: entrySignature(entry), ...(flags ?? {}) };
+        if (!explicitLimit) {
+          const itemChars = JSON.stringify(formatted).length + 1;
+          if (page.length > 0 && usedChars + itemChars > DEFAULT_LIST_TOOLS_MAX_CHARS) break;
+          usedChars += itemChars;
+        }
+        page.push(formatted);
+      }
+      const total = filtered.length;
+      const truncated = offset + page.length < total;
       const unavailable = getRelevantUnavailableAliases(needle);
       const unavailableReasons = Object.create(null);
       for (const alias of unavailable) {
@@ -1071,12 +1114,14 @@ export function createDispatcher({
         if (failure?.reason) unavailableReasons[alias] = failure.reason;
       }
       return toolStructured(id, {
-        tools: filtered.map((entry) => {
-          const { outputSchema: _outputSchema, ...rest } = entry;
-          // Same lookup the gate uses: list_tools never promises a policy the gate skips.
-          const flags = policyFlagsFor(annotationsFor(entry.name), { allowDestructive });
-          return { ...rest, signature: entrySignature(entry), ...(flags ?? {}) };
-        }),
+        tools: page,
+        total,
+        offset,
+        truncated,
+        ...(truncated ? {
+          nextOffset: offset + page.length,
+          hint: 'Use search_tools(query) or pass filter/offset to narrow.',
+        } : {}),
         ...(unavailable.length > 0 ? {
           unavailable,
           ...(Object.keys(unavailableReasons).length > 0 ? { unavailableReasons } : {}),
