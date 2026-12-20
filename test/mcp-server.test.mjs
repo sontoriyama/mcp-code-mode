@@ -1694,3 +1694,123 @@ test('D2: list_tools({}) stays under 20 KB even on a 200-tool typed catalog and 
   }
 });
 
+function assertAllArraysHaveItems(schema, path) {
+  if (!schema || typeof schema !== 'object') return;
+  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+  if (types.includes('array')) {
+    assert.ok(
+      schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items),
+      `${path}: array schema must declare a valid items object`,
+    );
+    assert.equal(
+      typeof schema.items.type,
+      'string',
+      `${path}.items: items schema must declare a concrete type`,
+    );
+  }
+  if (schema.items && typeof schema.items === 'object') {
+    assertAllArraysHaveItems(schema.items, `${path}.items`);
+  }
+  if (schema.properties && typeof schema.properties === 'object') {
+    for (const [prop, sub] of Object.entries(schema.properties)) {
+      assertAllArraysHaveItems(sub, `${path}.properties.${prop}`);
+    }
+  }
+  if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
+    assertAllArraysHaveItems(schema.additionalProperties, `${path}.additionalProperties`);
+  }
+  for (const branchKey of ['anyOf', 'oneOf', 'allOf']) {
+    if (Array.isArray(schema[branchKey])) {
+      schema[branchKey].forEach((sub, idx) => assertAllArraysHaveItems(sub, `${path}.${branchKey}[${idx}]`));
+    }
+  }
+}
+
+test('D3: tools/list declares standard MCP annotations on all 6 own tools and reflects --allow-destructive', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-d3-annotations-'));
+  const expectedReadOnly = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  };
+  const srvLazy = startServer(
+    ['--catalog-limit', '0', '--spill-index', '--mcp', mockSpec()],
+    { CODEMODE_OUT_DIR: join(dir, 'out-lazy') },
+  );
+  const srvAllowDestructive = startServer(
+    ['--allow-destructive', '--mcp', mockSpec()],
+    { CODEMODE_OUT_DIR: join(dir, 'out-destructive') },
+  );
+  try {
+    const listedModern = await srvLazy.call('tools/list', { _meta: meta() }).promise;
+    const byName = Object.fromEntries(listedModern.result.tools.map((t) => [t.name, t]));
+    assert.deepEqual(Object.keys(byName), ['run_code', 'read_spill', 'list_tools', 'search_tools', 'describe_tool', 'list_spills']);
+    assert.deepEqual(byName.run_code.annotations, {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    });
+    for (const roName of ['read_spill', 'list_tools', 'search_tools', 'describe_tool', 'list_spills']) {
+      assert.deepEqual(byName[roName].annotations, expectedReadOnly, `${roName} annotations`);
+    }
+
+    // Legacy initialize path emits identical annotations.
+    await srvLazy.call('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'legacy', version: '0.0.0' },
+    }).promise;
+    const listedLegacy = await srvLazy.call('tools/list', {}).promise;
+    assert.deepEqual(listedLegacy.result.tools, listedModern.result.tools);
+
+    // Embedded default catalog + --allow-destructive flips run_code.annotations.destructiveHint to true.
+    const listedDestructive = await srvAllowDestructive.call('tools/list', { _meta: meta() }).promise;
+    const destByName = Object.fromEntries(listedDestructive.result.tools.map((t) => [t.name, t]));
+    assert.deepEqual(destByName.run_code.annotations, {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    });
+    assert.deepEqual(destByName.read_spill.annotations, expectedReadOnly);
+  } finally {
+    await Promise.allSettled([srvLazy.close(), srvAllowDestructive.close()]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D3: every array in own inputSchema/outputSchema declares valid items and tools/list shrinks below baseline', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-d3-schemas-'));
+  const srv5 = startServer(['--catalog-limit', '0', '--mcp', mockSpec()], { CODEMODE_OUT_DIR: join(dir, 'out-5') });
+  const srv6 = startServer(['--catalog-limit', '0', '--spill-index', '--mcp', mockSpec()], { CODEMODE_OUT_DIR: join(dir, 'out-6') });
+  try {
+    const listed5 = await srv5.call('tools/list', { _meta: meta() }).promise;
+    const listed6 = await srv6.call('tools/list', { _meta: meta() }).promise;
+    const byName = Object.fromEntries(listed6.result.tools.map((t) => [t.name, t]));
+
+    for (const tool of listed6.result.tools) {
+      assertAllArraysHaveItems(tool.inputSchema, `${tool.name}.inputSchema`);
+      assertAllArraysHaveItems(tool.outputSchema, `${tool.name}.outputSchema`);
+    }
+
+    assert.equal(byName.run_code.outputSchema.properties.logs.items.type, 'string');
+    assert.equal(byName.read_spill.outputSchema.properties.matches.items.type, 'object');
+    assert.equal(byName.list_tools.outputSchema.properties.tools.items.type, 'object');
+    assert.equal(byName.list_tools.outputSchema.properties.unavailable.items.type, 'string');
+    assert.equal(byName.search_tools.outputSchema.properties.tools.items.type, 'object');
+    assert.equal(byName.list_spills.outputSchema.properties.spills.items.type, 'object');
+
+    // Baseline on 73557a4 before D3: 9056 B (5 tools) and 9727 B (6 tools).
+    // Even after adding annotations and array items, compacting outputSchema descriptions saves >1 KB net.
+    const bytes5 = Buffer.byteLength(JSON.stringify(listed5.result), 'utf8');
+    const bytes6 = Buffer.byteLength(JSON.stringify(listed6.result), 'utf8');
+    assert.ok(bytes5 < 8000, `expected 5-tool tools/list < 8000 B (baseline 9056 B), got ${bytes5} B`);
+    assert.ok(bytes6 < 8600, `expected 6-tool tools/list < 8600 B (baseline 9727 B), got ${bytes6} B`);
+  } finally {
+    await Promise.allSettled([srv5.close(), srv6.close()]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

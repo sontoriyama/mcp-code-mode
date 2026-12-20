@@ -167,25 +167,30 @@ function schemaDescribeTool() {
 // client that validates against the declared shape.
 const JSON_SCHEMA_2020_12 = 'https://json-schema.org/draft/2020-12/schema';
 
+const READONLY_TOOL_ANNOTATIONS = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+});
+
 function schemaRunCodeOutput() {
   return {
     $schema: JSON_SCHEMA_2020_12,
     type: 'object',
-    description: 'Run envelope: the same JSON returned in content[0].text.',
     required: ['ok'],
     properties: {
-      ok: { type: 'boolean', description: 'Whether the program finished without throwing.' },
-      result: { description: 'Value returned by the program (any JSON value).' },
-      logs: { type: 'array', description: 'Captured console output.' },
-      error: { type: 'object', description: 'Error summary when ok is false.' },
+      ok: { type: 'boolean' },
+      result: { description: 'Program return value.' },
+      logs: { type: 'array', items: { type: 'string' } },
+      error: { type: 'object' },
       spill: {
         type: 'object',
-        description: 'Spill file holding the full output.',
         required: ['path'],
         properties: { path: { type: 'string' } },
       },
-      stats: { type: 'object', description: 'Call, token and context statistics for this run.' },
-      truncated: { type: 'boolean', description: 'True when the envelope was bounded; page the spill file for the rest.' },
+      stats: { type: 'object' },
+      truncated: { type: 'boolean' },
     },
     additionalProperties: true,
   };
@@ -195,14 +200,13 @@ function schemaReadSpillOutput() {
   return {
     $schema: JSON_SCHEMA_2020_12,
     type: 'object',
-    description: 'One spill page ({ text, totalChars, offset, truncated, nextOffset }) or the matches of a regex query.',
     properties: {
       text: { type: 'string' },
       totalChars: { type: 'integer' },
       offset: { type: 'integer' },
       truncated: { type: 'boolean' },
       nextOffset: { type: 'integer' },
-      matches: { type: 'array' },
+      matches: { type: 'array', items: { type: 'object' } },
       returned: { type: 'integer' },
     },
     additionalProperties: true,
@@ -217,25 +221,24 @@ function schemaListToolsOutput() {
     properties: {
       tools: {
         type: 'array',
-        description: 'Callable tools with their compact TypeScript signature and optional destructive policy flags.',
         items: {
           type: 'object',
           properties: {
             name: { type: 'string' },
             signature: { type: 'string' },
-            destructive: { type: 'boolean', description: 'Present and true when upstream annotations.destructiveHint is true.' },
-            policy: { type: 'string', enum: ['blocked', 'allowed'], description: 'Present on destructive tools to report whether run_code blocks or allows them.' },
+            destructive: { type: 'boolean' },
+            policy: { type: 'string', enum: ['blocked', 'allowed'] },
           },
           additionalProperties: true,
         },
       },
-      total: { type: 'integer', description: 'Total matching tools before pagination.' },
-      offset: { type: 'integer', description: 'Zero-based start offset applied to this page.' },
-      truncated: { type: 'boolean', description: 'True when more tools remain past this page.' },
-      nextOffset: { type: 'integer', description: 'Offset for the next page when truncated is true.' },
-      hint: { type: 'string', description: 'Guidance for narrowing or paging when truncated is true.' },
-      unavailable: { type: 'array', description: 'Upstream aliases that failed or timed out during discovery.' },
-      unavailableReasons: { type: 'object', description: 'Failure reason per unavailable alias.' },
+      total: { type: 'integer' },
+      offset: { type: 'integer' },
+      truncated: { type: 'boolean' },
+      nextOffset: { type: 'integer' },
+      hint: { type: 'string' },
+      unavailable: { type: 'array', items: { type: 'string' } },
+      unavailableReasons: { type: 'object' },
     },
     additionalProperties: true,
   };
@@ -248,20 +251,19 @@ function schemaSearchToolsOutput() {
     required: ['query', 'total', 'tools'],
     properties: {
       query: { type: 'string' },
-      total: { type: 'integer', description: 'Total matches before the limit, or the full catalog when smallCatalog is true.' },
+      total: { type: 'integer' },
       smallCatalog: { type: 'boolean' },
       tools: {
         type: 'array',
-        description: 'Ranked matches with name, signature, description, and optional policy/readOnly flags.',
         items: {
           type: 'object',
           properties: {
             name: { type: 'string' },
             signature: { type: 'string' },
             description: { type: 'string' },
-            destructive: { type: 'boolean', description: 'Present and true when upstream annotations.destructiveHint is true.' },
-            policy: { type: 'string', enum: ['blocked', 'allowed'], description: 'Present on destructive tools to report whether run_code blocks or allows them.' },
-            readOnly: { type: 'boolean', description: 'Present and true when annotations.readOnlyHint is true.' },
+            destructive: { type: 'boolean' },
+            policy: { type: 'string', enum: ['blocked', 'allowed'] },
+            readOnly: { type: 'boolean' },
           },
           additionalProperties: true,
         },
@@ -278,11 +280,11 @@ function schemaDescribeToolOutput() {
     required: ['name', 'signature'],
     properties: {
       name: { type: 'string' },
-      signature: { type: 'string', description: 'Compact TypeScript declaration: parameters plus return type.' },
-      description: { type: 'string', description: 'Short summary of the tool.' },
-      destructive: { type: 'boolean', description: 'Present and true when upstream annotations.destructiveHint is true.' },
-      policy: { type: 'string', enum: ['blocked', 'allowed'], description: 'Present on destructive tools to report whether run_code blocks or allows them.' },
-      readOnly: { type: 'boolean', description: 'Present and true when annotations.readOnlyHint is true.' },
+      signature: { type: 'string' },
+      description: { type: 'string' },
+      destructive: { type: 'boolean' },
+      policy: { type: 'string', enum: ['blocked', 'allowed'] },
+      readOnly: { type: 'boolean' },
     },
     additionalProperties: true,
   };
@@ -294,7 +296,7 @@ function schemaListSpillsOutput() {
     type: 'object',
     required: ['spills'],
     properties: {
-      spills: { type: 'array', description: 'Spill files ordered newest-first.' },
+      spills: { type: 'array', items: { type: 'object' } },
     },
     additionalProperties: true,
   };
@@ -574,7 +576,7 @@ export function createDispatcher({
     ];
   }
 
-  // MCP 2026-07-28: every tool we own declares the shape of its structured output.
+  // MCP 2026-07-28: every tool we own declares standard annotations and structured outputSchema.
   const TOOL_OUTPUT_SCHEMAS = {
     run_code: schemaRunCodeOutput,
     read_spill: schemaReadSpillOutput,
@@ -583,11 +585,30 @@ export function createDispatcher({
     describe_tool: schemaDescribeToolOutput,
     list_spills: schemaListSpillsOutput,
   };
+  function toolAnnotationsFor(name) {
+    if (name === 'run_code') {
+      return {
+        readOnlyHint: false,
+        destructiveHint: Boolean(allowDestructive),
+        idempotentHint: false,
+        openWorldHint: true,
+      };
+    }
+    if (Object.hasOwn(TOOL_OUTPUT_SCHEMAS, name)) {
+      return { ...READONLY_TOOL_ANNOTATIONS };
+    }
+    return null;
+  }
   function withOutputSchemas(tools) {
     return tools.map((tool) => {
-      const schemaFor = TOOL_OUTPUT_SCHEMAS[tool.name];
+      const schemaFor = Object.hasOwn(TOOL_OUTPUT_SCHEMAS, tool.name) ? TOOL_OUTPUT_SCHEMAS[tool.name] : null;
+      const annotations = toolAnnotationsFor(tool.name);
       // An unmapped tool must never break tools/list for the whole server.
-      return schemaFor ? { ...tool, outputSchema: schemaFor() } : tool;
+      return {
+        ...tool,
+        ...(annotations ? { annotations } : {}),
+        ...(schemaFor ? { outputSchema: schemaFor() } : {}),
+      };
     });
   }
 
@@ -678,8 +699,8 @@ export function createDispatcher({
       },
       {
         name: 'read_spill',
-        title: 'Read or search spilled output',
-        description: 'Read a spilled envelope in chunks, or pass `query` (a regex) to get matching excerpts with absolute offsets without loading the whole file. Returns { text, totalChars, offset, truncated, nextOffset } for a page, or { matches, returned, truncated, totalChars } for a query.',
+        title: 'Page spilled output',
+        description: 'Read or regex-search (query, optional all: true across every spill in the project) a spilled envelope without re-running tools. Prefer returning summaries from run_code.',
         inputSchema: schemaReadSpill(),
       },
     ];
