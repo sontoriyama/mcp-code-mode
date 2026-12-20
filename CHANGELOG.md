@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-20
+
+### Added
+
+- **Disable nested call trace (`--call-trace-limit 0`):** `--call-trace-limit 0` (and `callTraceLimit: 0` in `runProgram`) now disables call-trace recording and omits `stats.calls` and `stats.callsSummary` across CLI, `--serve-mcp`, `--http`, and `mcp-code-mode/lib` (`src/call-trace.mjs`, `src/run.mjs`, `src/lib.mjs`, `src/executor.mjs`). Negative values, empty `--call-trace-limit=`, non-integers, and integers outside `Number.isSafeInteger` fail fast with exit `2` / `RangeError` before touching upstreams.
+
+### Changed
+
+- **Self-correcting DX hints & contract docs (`src/executor.mjs`, `src/tools.mjs`, `src/mcp-server.mjs`, `src/run.mjs`, `types.d.ts`, `README.md`):** Calling `tools.<alias>.<tool>()` or `callTool("<alias>.<tool>")` for a registered MCP server now suggests `tools.mcp.<alias>.<tool>` (`did you mean mcp.<alias>.<tool>?`); `SyntaxError` on TypeScript type annotations now explains that `run_code` executes plain JavaScript (without false positives on object literals, destructuring, or ESM `import`/`export`), and the single-line `-e` truncation hint also matches Bun/JSC's `Unexpected end of script`. Updated `--help`, `SERVER_INSTRUCTIONS`, `wireTools()`, `schemaRunCode()`, `types.d.ts`, and `README.md` to document `tools.mcp.<alias>.<tool>` and the 3-argument `mapBounded(items, limit, (item, i, signal) => ...)` signature.
+- Bumped version to `2.0.1` in `package.json`, `server.json`, and `README.md`.
+
+### Fixed
+
+- **QuickJS `ToolCallError` subclass parity & hardening (`src/sandbox/quickjs-runner.mjs`, `src/sandbox/quickjs-bootstrap.mjs`):** Preserved `name`, `code` (`DESTRUCTIVE_TOOL_BLOCKED`, `DESTRUCTIVE_POLICY_UNVERIFIED`), and `toolName` across both in-process and worker-pool QuickJS execution, hardened with a per-run random nonce (`randomBytes(16)`), private `WeakMap` tracking, `defineDataProp`, and null-prototype `makeSandboxEscapeError` against `ToolCallError`/`ExecutionTimeoutError` spoofing, `Symbol.hasInstance` tampering, and `Object.prototype` getter/setter poisoning.
+- **Actionable `opts.signal` validation (`src/core.mjs`, `src/tools.mjs`, `src/executor.mjs`, `src/sandbox/quickjs-bootstrap.mjs`):** Host and QuickJS dispatch now validate `opts.signal` before incrementing `toolCalls`/`directExecCalls` or emitting audit receipts, throwing a `TypeError` naming `AbortSignal` and `mapBounded(items, concurrency, (item, index, signal) => ...)`.
+
 ## [2.0.0] - 2026-12-20
 
 ### Breaking Changes
