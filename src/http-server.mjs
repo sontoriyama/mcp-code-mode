@@ -135,13 +135,13 @@ export async function startHttpServer({
     const now = Date.now();
     for (const [id, s] of sessions) {
       if (now - s.lastSeen > SESSION_IDLE_MS) {
-        s.dispatcher.abortAll('session expired');
+        s.dispatcher.close('session expired');
         sessions.delete(id);
       }
     }
     while (sessions.size >= MAX_SESSIONS) {
       const [oldestId, oldest] = sessions.entries().next().value;
-      oldest.dispatcher.abortAll('session evicted');
+      oldest.dispatcher.close('session evicted');
       sessions.delete(oldestId);
     }
   }
@@ -164,7 +164,7 @@ export async function startHttpServer({
     const sessionHeader = req.headers['mcp-session-id'];
     if (req.method === 'DELETE') {
       if (typeof sessionHeader === 'string' && sessions.has(sessionHeader)) {
-        sessions.get(sessionHeader).dispatcher.abortAll('session closed by client');
+        sessions.get(sessionHeader).dispatcher.close('session closed by client');
         sessions.delete(sessionHeader);
         return sendEmpty(res, 204);
       }
@@ -199,6 +199,7 @@ export async function startHttpServer({
       && msg.id !== undefined && msg.id !== null;
     let dispatcher;
     let newSessionId = null;
+    let isStateless = false;
     if (isInitialize) {
       sweepSessions();
       newSessionId = randomUUID();
@@ -214,6 +215,7 @@ export async function startHttpServer({
     } else {
       // Stateless era: every request carries its own _meta. Fresh dispatcher per request;
       // closing the connection cancels the run.
+      isStateless = true;
       dispatcher = createDispatcher(dispatcherOptions);
     }
 
@@ -224,20 +226,27 @@ export async function startHttpServer({
       if (!responded && isRequest) dispatcher.cancel(reqId);
     });
 
-    const payload = await dispatcher.handleMessage(msg);
-    responded = true;
-    if (payload === undefined) return sendEmpty(res, 202);
-    const headers = {};
-    if (newSessionId && payload.result) {
-      sessions.set(newSessionId, { dispatcher, lastSeen: Date.now() });
-      headers['Mcp-Session-Id'] = newSessionId;
+    let payload;
+    try {
+      payload = await dispatcher.handleMessage(msg);
+      responded = true;
+      if (payload === undefined) return sendEmpty(res, 202);
+      const headers = {};
+      if (newSessionId && payload.result) {
+        sessions.set(newSessionId, { dispatcher, lastSeen: Date.now() });
+        headers['Mcp-Session-Id'] = newSessionId;
+      }
+      if (wantsSse(req.headers.accept)) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', ...headers });
+        res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+        return undefined;
+      }
+      return sendJson(res, 200, payload, headers);
+    } finally {
+      if (isStateless || (newSessionId && !sessions.has(newSessionId))) {
+        dispatcher.close('request finished');
+      }
     }
-    if (wantsSse(req.headers.accept)) {
-      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', ...headers });
-      res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
-      return undefined;
-    }
-    return sendJson(res, 200, payload, headers);
   }
 
   const server = createServer((req, res) => {
@@ -273,7 +282,7 @@ export async function startHttpServer({
     url: `http://${displayHost}:${boundPort}${MCP_PATH}`,
     sessionStats,
     async close() {
-      for (const s of sessions.values()) s.dispatcher.abortAll('server shutting down');
+      for (const s of sessions.values()) s.dispatcher.close('server shutting down');
       sessions.clear();
       try { await ownedWorkerPool?.close(); } catch {}
       await new Promise((resolve) => {

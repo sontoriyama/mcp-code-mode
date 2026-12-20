@@ -8,7 +8,8 @@ import test from 'node:test';
 import { tokenEstimate } from '../src/core.mjs';
 import { createMcpBridge } from '../src/mcp-client.mjs';
 
-import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from '../src/mcp-server.mjs';
+import { createDispatcher, DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from '../src/mcp-server.mjs';
+import { createRegistry } from '../src/tools.mjs';
 
 const RUNNER = resolve('src/run.mjs');
 const MOCK = resolve('test/fixtures/mock-mcp-server.mjs');
@@ -16,6 +17,11 @@ const MODERN_MOCK = resolve('test/fixtures/modern-only-mcp-server.mjs');
 const BIG_CATALOG = resolve('test/fixtures/big-catalog-mcp-server.mjs');
 const SEARCH_CATALOG = resolve('test/fixtures/search-catalog-mcp-server.mjs');
 const TYPED_MOCK = resolve('test/fixtures/typed-mcp-server.mjs');
+const DYNAMIC_MOCK = resolve('test/fixtures/dynamic-catalog-mcp-server.mjs');
+
+function dynamicSpec(alias = 'dyn') {
+  return `${alias}="${process.execPath}" "${DYNAMIC_MOCK}"`;
+}
 
 function searchSpec(count) {
   return `search="${process.execPath}" "${SEARCH_CATALOG}"${count === undefined ? '' : ` "${count}"`}`;
@@ -44,6 +50,7 @@ function startServer(extraArgs = [], env = {}) {
   const pending = new Map();
   const stderrChunks = [];
   const stdoutLines = [];
+  const serverNotifications = [];
   let nextId = 1;
   let closed = false;
 
@@ -55,6 +62,10 @@ function startServer(extraArgs = [], env = {}) {
     try {
       msg = JSON.parse(line);
     } catch {
+      return;
+    }
+    if (typeof msg.method === 'string' && (msg.id === undefined || msg.id === null)) {
+      serverNotifications.push(msg);
       return;
     }
     const entry = pending.get(msg.id);
@@ -111,6 +122,7 @@ function startServer(extraArgs = [], env = {}) {
     },
     stderr: () => stderrChunks.join(''),
     stdout: () => stdoutLines.join('\n'),
+    notifications: () => [...serverNotifications],
     async close() {
       if (closed) return 0;
       child.stdin.end();
@@ -1810,6 +1822,159 @@ test('D3: every array in own inputSchema/outputSchema declares valid items and t
     assert.ok(bytes6 < 8600, `expected 6-tool tools/list < 8600 B (baseline 9727 B), got ${bytes6} B`);
   } finally {
     await Promise.allSettled([srv5.close(), srv6.close()]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D3: notifications/tools/list_changed refreshes search_tools/list_tools/describe_tool in --catalog-limit 0 without emitting downstream list_changed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-d3-list-changed-lazy-'));
+  const srv = startServer(
+    ['--catalog-limit', '0', '--mcp', dynamicSpec('dyn'), '--mcp', mockSpec()],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  const callTool = async (name, args) => {
+    const res = await srv.call('tools/call', { _meta: meta(), name, arguments: args }).promise;
+    return res.result;
+  };
+  try {
+    const discover = await srv.call('server/discover', { _meta: meta() }).promise;
+    assert.equal(discover.result.capabilities.tools?.listChanged, undefined, '--catalog-limit 0 keeps static capabilities');
+
+    const beforeList = JSON.parse((await callTool('list_tools', { filter: 'dyn' })).content[0].text);
+    assert.deepEqual(beforeList.tools.map((t) => t.name), ['mcp.dyn.mutate_catalog', 'mcp.dyn.ping_item']);
+
+    // Repeat discovery hits the cached aliasTools without re-querying upstream tools/list.
+    await callTool('search_tools', { query: 'beta' });
+    await callTool('list_tools', { filter: 'dyn' });
+    const countBefore = JSON.parse((await callTool('run_code', {
+      code: 'return await tools.mcp.dyn.ping_item({});',
+    })).content[0].text);
+    assert.equal(countBefore.ok, true);
+    assert.equal(countBefore.result.listCount, 1, 'cached aliasTools avoids redundant upstream tools/list');
+
+    // Upstream adds beta_search and emits notifications/tools/list_changed before responding.
+    const mutated = JSON.parse((await callTool('run_code', {
+      code: 'return await tools.mcp.dyn.mutate_catalog({ action: "add_beta" });',
+    })).content[0].text);
+    assert.equal(mutated.ok, true);
+    assert.equal(mutated.result.hasBeta, true);
+
+    assert.equal(
+      srv.notifications().filter((n) => n.method === 'notifications/tools/list_changed').length,
+      0,
+      '--catalog-limit 0 must not emit downstream list_changed because tools/list is static',
+    );
+
+    // Next search_tools, list_tools, and describe_tool immediately see the new tool without restarting.
+    const searched = JSON.parse((await callTool('search_tools', { query: 'beta' })).content[0].text);
+    assert.ok(searched.tools.some((t) => t.name === 'mcp.dyn.beta_search'), 'search_tools sees newly added tool');
+
+    const afterList = JSON.parse((await callTool('list_tools', { filter: 'beta' })).content[0].text);
+    assert.deepEqual(afterList.tools.map((t) => t.name), ['mcp.dyn.beta_search']);
+
+    const described = JSON.parse((await callTool('describe_tool', { name: 'beta_search' })).content[0].text);
+    assert.equal(described.name, 'mcp.dyn.beta_search');
+    assert.equal(described.readOnly, true);
+
+    const calledBeta = JSON.parse((await callTool('run_code', {
+      code: 'return await tools.mcp.dyn.beta_search({ query: "hello" });',
+    })).content[0].text);
+    assert.equal(calledBeta.ok, true);
+    assert.deepEqual(calledBeta.result, { beta: true, query: 'hello' });
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D3: notifications/tools/list_changed emits downstream stdio notification when catalog is embedded and updates tools/list', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-d3-list-changed-embed-'));
+  const srv = startServer(
+    ['--mcp', dynamicSpec('dyn')],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  try {
+    const discover = await srv.call('server/discover', { _meta: meta() }).promise;
+    assert.equal(discover.result.capabilities.tools?.listChanged, true);
+
+    const listedBefore = await srv.call('tools/list', { _meta: meta() }).promise;
+    const descBefore = listedBefore.result.tools.find((t) => t.name === 'run_code').description;
+    assert.match(descBefore, /mcp\.dyn\.ping_item/);
+    assert.doesNotMatch(descBefore, /mcp\.dyn\.beta_search/);
+
+    const mutatedRes = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return await tools.mcp.dyn.mutate_catalog({ action: "add_beta" });' },
+    }).promise;
+    assert.equal(JSON.parse(mutatedRes.result.content[0].text).ok, true);
+
+    const listChangedNotices = srv.notifications().filter((n) => n.method === 'notifications/tools/list_changed');
+    assert.equal(listChangedNotices.length, 1, 'stdio server must emit notifications/tools/list_changed when catalog was embedded');
+    assert.deepEqual(listChangedNotices[0], { jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+
+    const listedAfter = await srv.call('tools/list', { _meta: meta() }).promise;
+    const descAfter = listedAfter.result.tools.find((t) => t.name === 'run_code').description;
+    assert.match(descAfter, /mcp\.dyn\.beta_search/, 'refreshed tools/list embeds the newly added tool');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D3: notifications/tools/list_changed invalidates knownAnnotations so newly destructive tools are blocked on next run_code', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-d3-list-changed-policy-'));
+  const srv = startServer(
+    ['--catalog-limit', '0', '--mcp', dynamicSpec('dyn')],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  const runCode = async (code) => {
+    const res = await srv.call('tools/call', { _meta: meta(), name: 'run_code', arguments: { code } }).promise;
+    return JSON.parse(res.result.content[0].text);
+  };
+  try {
+    const okBefore = await runCode('return await tools.mcp.dyn.ping_item({});');
+    assert.equal(okBefore.ok, true);
+    assert.equal(okBefore.result.ok, true);
+
+    const flipped = await runCode('return await tools.mcp.dyn.mutate_catalog({ action: "make_ping_destructive" });');
+    assert.equal(flipped.ok, true);
+    assert.equal(flipped.result.pingDestructive, true);
+
+    // Without calling list_tools first, run_code must re-fetch annotations and block ping_item.
+    const blockedAfter = await runCode('return await tools.mcp.dyn.ping_item({});');
+    assert.equal(blockedAfter.ok, false);
+    assert.equal(blockedAfter.error.code, 'DESTRUCTIVE_TOOL_BLOCKED');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D3: createDispatcher.close() unsubscribes from mcpBridge notifications/tools/list_changed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-d3-dispatcher-close-'));
+  const bridge = createMcpBridge({ dyn: { command: process.execPath, args: [DYNAMIC_MOCK] } });
+  const registry = createRegistry({ mcpBridge: bridge });
+  let notifyCount = 0;
+  const dispatcher = createDispatcher({
+    version: '2.0.1-test',
+    registry,
+    mcpBridge: bridge,
+    outDir: dir,
+    stderrWrite: () => {},
+    notifyToolsListChanged: () => { notifyCount += 1; },
+  });
+  try {
+    await dispatcher.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: meta() } });
+    await bridge.namespace.dyn.mutate_catalog({ action: 'add_beta' });
+    assert.equal(notifyCount, 1);
+
+    dispatcher.close('test done');
+    await bridge.namespace.dyn.mutate_catalog({ action: 'remove_beta' });
+    assert.equal(notifyCount, 1, 'closed dispatcher must not receive further list_changed notifications');
+  } finally {
+    dispatcher.close?.('cleanup');
+    await bridge.closeAll();
     rmSync(dir, { recursive: true, force: true });
   }
 });

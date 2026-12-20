@@ -327,11 +327,18 @@ export function createDispatcher({
   auditor = null,
   quotas = null,
   sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false },
+  notifyToolsListChanged = null,
   stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
   const quotaLimits = normalizeQuotaLimits(quotas);
   const serverInstructions = sandbox === 'quickjs' ? SERVER_INSTRUCTIONS_SANDBOX : SERVER_INSTRUCTIONS;
   const isAllowed = makeAllowMatcher(allowTools);
+  const effectiveCatalogLimit = Number.isInteger(catalogLimit) && catalogLimit >= 0
+    ? Math.min(catalogLimit, MAX_CATALOG_LIMIT_CHARS)
+    : DEFAULT_CATALOG_LIMIT_CHARS;
+  const canEmitListChanged = effectiveCatalogLimit > 0
+    && typeof notifyToolsListChanged === 'function'
+    && Boolean(mcpBridge && Array.isArray(mcpBridge.aliases) && mcpBridge.aliases.length > 0);
   // B6: static catalog annotations (built plugins/manifest) plus the bridge's last-seen
   // upstream annotations. undefined means "never listed" and triggers one lazy listing.
   let staticAnnotations = null;
@@ -348,14 +355,32 @@ export function createDispatcher({
   const spill = createSpillHelper(outDir);
   const aliasTools = new Map();
   const aliasFailures = new Map();
+  const aliasCatalogGen = new Map();
   const inflight = new Map();
   // Readline can emit several buffered lines in one tick, so a
   // notifications/cancelled can arrive before the request it targets has
   // registered its controller. Remember those ids and honour them on start.
   const cancelledEarly = new Set();
   let catalogInFlight = null;
+  let catalogInvalidationSeq = 0;
+  let embeddedCatalogServed = false;
   let legacyInitialized = false;
   let queueTail = Promise.resolve();
+
+  let unsubscribeListChanged = mcpBridge && typeof mcpBridge.onToolsListChanged === 'function'
+    ? mcpBridge.onToolsListChanged((alias) => {
+      catalogInvalidationSeq += 1;
+      aliasCatalogGen.set(alias, (aliasCatalogGen.get(alias) ?? 0) + 1);
+      aliasTools.delete(alias);
+      aliasFailures.delete(alias);
+      if (embeddedCatalogServed && typeof notifyToolsListChanged === 'function') {
+        try {
+          const out = notifyToolsListChanged();
+          if (out && typeof out.catch === 'function') out.catch(() => {});
+        } catch {}
+      }
+    })
+    : null;
 
   const ok = (id, result) => ({ jsonrpc: '2.0', id, result });
   const fail = (id, code, message, data) => ({
@@ -450,7 +475,7 @@ export function createDispatcher({
     return {
       resultType: 'complete',
       supportedVersions: SUPPORTED_VERSIONS,
-      capabilities: { tools: {} },
+      capabilities: { tools: canEmitListChanged ? { listChanged: true } : {} },
       _meta: {
         'io.modelcontextprotocol/serverInfo': { name: SERVER_NAME, version },
       },
@@ -465,7 +490,7 @@ export function createDispatcher({
     return {
       resultType: 'complete',
       protocolVersion: LEGACY_VERSIONS.includes(requested) ? requested : LEGACY_VERSIONS[0],
-      capabilities: { tools: {} },
+      capabilities: { tools: canEmitListChanged ? { listChanged: true } : {} },
       serverInfo: { name: SERVER_NAME, version },
       instructions: serverInstructions,
     };
@@ -483,17 +508,22 @@ export function createDispatcher({
     const catalogTimeoutMs = parseCatalogTimeoutMs();
     const pending = [];
     for (const alias of aliases) {
+      if (aliasTools.has(alias)) continue;
       const failure = aliasFailures.get(alias);
       if (failure !== undefined && now - failure.at < FAILURE_BACKOFF_MS) continue;
+      const gen = aliasCatalogGen.get(alias) ?? 0;
       pending.push((async () => {
         const client = mcpBridge.getClient(alias);
         try {
           const tools = typeof mcpBridge.listTools === 'function'
             ? await mcpBridge.listTools(alias, { timeout: catalogTimeoutMs })
             : await client.listTools({ timeout: catalogTimeoutMs });
-          aliasTools.set(alias, tools);
-          aliasFailures.delete(alias);
+          if ((aliasCatalogGen.get(alias) ?? 0) === gen) {
+            aliasTools.set(alias, tools);
+            aliasFailures.delete(alias);
+          }
         } catch (err) {
+          if ((aliasCatalogGen.get(alias) ?? 0) !== gen) return;
           const msg = err instanceof Error ? err.message : String(err);
           const isTimedOut = /timed out/i.test(msg);
           if (isTimedOut) client.recycleIfNotReady?.();
@@ -510,7 +540,12 @@ export function createDispatcher({
   async function ensureCatalog() {
     if (catalogInFlight) return catalogInFlight;
     catalogInFlight = (async () => {
-      await refreshCatalog();
+      // Bounded retry (at most 1 re-refresh) if notifications/tools/list_changed arrived mid-flight.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const seqBefore = catalogInvalidationSeq;
+        await refreshCatalog();
+        if (catalogInvalidationSeq === seqBefore) break;
+      }
       const staticEntries = typeof registry.describe === 'function' ? registry.describe() : [];
       const upstreamEntries = [];
       for (const alias of mcpBridge ? mcpBridge.aliases : []) {
@@ -627,11 +662,8 @@ export function createDispatcher({
         'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n');
 
-    const effectiveLimit = Number.isInteger(catalogLimit) && catalogLimit >= 0
-      ? Math.min(catalogLimit, MAX_CATALOG_LIMIT_CHARS)
-      : DEFAULT_CATALOG_LIMIT_CHARS;
-
-    if (effectiveLimit === 0) {
+    if (effectiveCatalogLimit === 0) {
+      embeddedCatalogServed = false;
       const zeroTools = [
         {
           name: 'run_code',
@@ -673,9 +705,10 @@ export function createDispatcher({
     const failureNote = unavailable.length > 0
       ? `\nUnavailable upstreams: ${unavailable.join(', ')} (retried with backoff).`
       : '';
-    const available = effectiveLimit - base.length - failureNote.length;
+    const available = effectiveCatalogLimit - base.length - failureNote.length;
     const embedded = entries.length === 0 || catalog.length + header.length <= available;
     let tail;
+    let embeddedInWireTools = embedded;
     if (entries.length === 0) {
       tail = sandbox === 'quickjs'
         ? '\nNo tools beyond run_code are exposed; use args or ask the host to add --mcp upstreams.'
@@ -684,10 +717,12 @@ export function createDispatcher({
       tail = header + catalog;
     } else {
       const budget = Math.max(0, available - partialHeader.length - notice.length);
+      embeddedInWireTools = budget > 0;
       tail = budget > 0
         ? `${partialHeader}${clip(catalog, budget)}${notice}`
         : '\nCatalog omitted (exceeds --catalog-limit); prefer search_tools -> describe_tool (or list_tools with filter/offset).';
     }
+    embeddedCatalogServed = embeddedInWireTools;
     const runCodeDescription = base + tail + failureNote;
 
     const tools = [
@@ -792,10 +827,13 @@ export function createDispatcher({
           const callTrace = createCallTrace({ limit: callTraceLimit });
           const policy = createPolicyState({ allowDestructive });
           // Per-run catalog cache: a failed listing fails closed for this run without a re-list
-          // storm, while a later run_code can recover once refreshCatalog()'s backoff expires.
+          // storm, while notifications/tools/list_changed invalidates it immediately and a later
+          // run_code can recover once refreshCatalog()'s backoff expires.
           let policyCatalog = null;
+          let policyCatalogSeq = -1;
           const ensureAnnotations = () => {
-            if (!policyCatalog) {
+            if (!policyCatalog || policyCatalogSeq !== catalogInvalidationSeq) {
+              policyCatalogSeq = catalogInvalidationSeq;
               policyCatalog = ensureCatalog()
                 .then(() => new Set(aliasFailures.keys()))
                 .catch(() => new Set(mcpBridge ? mcpBridge.aliases : []));
@@ -1240,10 +1278,19 @@ export function createDispatcher({
     }
   }
 
+  function close(reason = 'server shutting down') {
+    if (unsubscribeListChanged) {
+      unsubscribeListChanged();
+      unsubscribeListChanged = null;
+    }
+    abortAll(reason);
+  }
+
   return {
     handleLine,
     handleMessage,
     abortAll,
+    close,
     cancel: cancelRequest,
     get initialized() { return legacyInitialized; },
   };
@@ -1367,9 +1414,6 @@ export async function runMcpServer({
     ownedWorkerPool = createQuickJSWorkerPool();
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
-  const dispatcher = createDispatcher({
-    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, redact, includeStack, allowTools, allowDestructive, callTraceLimit, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, stderrWrite,
-  });
   let shuttingDown = false;
   let writeChain = Promise.resolve();
   let readline = null;
@@ -1384,6 +1428,31 @@ export async function runMcpServer({
       .catch(() => {});
     return writeChain;
   }
+
+  const dispatcher = createDispatcher({
+    version,
+    registry,
+    mcpBridge,
+    outDir,
+    alwaysSpill,
+    noSpill,
+    redact,
+    includeStack,
+    allowTools,
+    allowDestructive,
+    callTraceLimit,
+    timeoutMs,
+    catalogLimit,
+    spillIndex,
+    sandbox,
+    sandboxOptions: effectiveSandboxOptions,
+    ensureCacheableTools,
+    getCacheStats,
+    auditor,
+    quotas: quotaLimits,
+    notifyToolsListChanged: () => { void send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }); },
+    stderrWrite,
+  });
 
   async function dispatch(line) {
     const payload = await dispatcher.handleLine(line);
@@ -1419,7 +1488,7 @@ export async function runMcpServer({
     if (shuttingDown) return;
     shuttingDown = true;
     try { readline?.close(); } catch {}
-    dispatcher.abortAll('server shutting down');
+    dispatcher.close('server shutting down');
     if (flushTimeoutMs > 0) {
       try { await flushWritesBounded(flushTimeoutMs); } catch {}
     }

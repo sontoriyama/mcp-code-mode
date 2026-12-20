@@ -1001,20 +1001,34 @@ async function main() {
   }
 
   let cacheableLoadedPromise = null;
+  let cacheableGen = 0;
+  if (cache && mcpBridge && typeof mcpBridge.onToolsListChanged === 'function') {
+    mcpBridge.onToolsListChanged((alias) => {
+      cacheableGen += 1;
+      const prefix = `mcp.${alias}.`;
+      for (const name of [...cacheableTools]) {
+        if (name.startsWith(prefix)) cacheableTools.delete(name);
+      }
+      cacheableLoaded = false;
+    });
+  }
   const loadCacheableTools = async (signal) => {
     if (!cache || !mcpBridge || cacheableLoaded) return cacheableTools;
     if (cacheableLoadedPromise) return cacheableLoadedPromise;
+    const gen = cacheableGen;
     cacheableLoadedPromise = (async () => {
       try {
         const listed = await mcpBridge.listAllWithStatus(undefined, {
           timeout: parseCatalogTimeoutMs(),
           ...(signal ? { signal } : {}),
         });
-        for (const entry of listed.tools) {
-          if (entry?.annotations?.readOnlyHint === true) cacheableTools.add(entry.name);
-        }
-        if (listed.unavailable.length === 0) {
-          cacheableLoaded = true;
+        if (cacheableGen === gen) {
+          for (const entry of listed.tools) {
+            if (entry?.annotations?.readOnlyHint === true) cacheableTools.add(entry.name);
+          }
+          if (listed.unavailable.length === 0) {
+            cacheableLoaded = true;
+          }
         }
       } catch {
         // An unreadable catalog means nothing is provably read-only: cache nothing.
