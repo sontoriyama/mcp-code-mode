@@ -38,6 +38,8 @@ export interface RunProgramConfig {
   manifestPath?: string;
   /** Allow-list; `null`/absent allows everything, `[]` allows nothing (`--allow-tools`). */
   allowTools?: string[] | null;
+  /** Deny-list (exact, `prefix*`, `*suffix`, `*substr*`); always overrides `allowTools` (`--deny-tools`). */
+  denyTools?: string[] | null;
   /** Wall-clock budget for the whole program. Default 120000. */
   timeoutMs?: number;
   /** Opt-in quota: max tool sub-calls per run (positive integer >= 1). Off when omitted. */
@@ -177,7 +179,7 @@ export interface ToolCallTraceSummary {
 export interface EnvelopeError {
   kind: string;
   name?: string;
-  /** Stable code when the error carries one (quota codes, `DESTRUCTIVE_TOOL_BLOCKED`, sandbox codes). */
+  /** Stable code when the error carries one (quota codes, `TOOL_DENIED`, `DESTRUCTIVE_TOOL_BLOCKED`, sandbox codes). */
   code?: string;
   /** Tool name for `kind: "tool-call"` errors. */
   toolName?: string;

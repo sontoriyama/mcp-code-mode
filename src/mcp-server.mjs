@@ -14,11 +14,11 @@ import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgr
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools } from './tool-search.mjs';
-import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
+import { createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, policyFlagsFor } from './policy.mjs';
 
-export { createScopedTools, makeAllowMatcher };
+export { createScopedTools, makeAllowMatcher, makeDenyMatcher };
 
 const MODERN_VERSION = '2026-07-28';
 const LEGACY_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -315,6 +315,7 @@ export function createDispatcher({
   redact = true,
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
+  denyTools = null,
   allowDestructive = false,
   callTraceLimit = DEFAULT_CALL_TRACE_LIMIT,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
@@ -333,6 +334,8 @@ export function createDispatcher({
   const quotaLimits = normalizeQuotaLimits(quotas);
   const serverInstructions = sandbox === 'quickjs' ? SERVER_INSTRUCTIONS_SANDBOX : SERVER_INSTRUCTIONS;
   const isAllowed = makeAllowMatcher(allowTools);
+  const isDenied = makeDenyMatcher(denyTools);
+  const isPermitted = (name) => !isDenied(name) && isAllowed(name);
   const effectiveCatalogLimit = Number.isInteger(catalogLimit) && catalogLimit >= 0
     ? Math.min(catalogLimit, MAX_CATALOG_LIMIT_CHARS)
     : DEFAULT_CATALOG_LIMIT_CHARS;
@@ -553,7 +556,7 @@ export function createDispatcher({
         if (Array.isArray(tools)) upstreamEntries.push(...tools);
       }
       return [...staticEntries, ...upstreamEntries]
-        .filter((entry) => isAllowed(entry.name))
+        .filter((entry) => isPermitted(entry.name))
         .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
     })();
     try {
@@ -849,6 +852,7 @@ export function createDispatcher({
           const scopeTools = createScopedTools(registry, {
             signal: controller.signal,
             isAllowed,
+            isDenied,
             dispatch,
             policy,
             annotationsFor,
@@ -938,6 +942,10 @@ export function createDispatcher({
             },
             callTool: async (name, input, opts) => {
               const toolName = String(name);
+              if (isDenied(toolName)) {
+                dispatch?.denied(toolName, input);
+                throw new ToolDeniedError(toolName);
+              }
               if (!isAllowed(toolName)) {
                 dispatch?.denied(toolName, input);
                 throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
@@ -1380,6 +1388,7 @@ export async function runMcpServer({
   redact = true,
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
+  denyTools = null,
   allowDestructive = false,
   callTraceLimit = DEFAULT_CALL_TRACE_LIMIT,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
@@ -1435,6 +1444,7 @@ export async function runMcpServer({
     redact,
     includeStack,
     allowTools,
+    denyTools,
     allowDestructive,
     callTraceLimit,
     timeoutMs,

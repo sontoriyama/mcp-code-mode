@@ -263,6 +263,16 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
   return deepFreeze(registry);
 }
 
+export const TOOL_DENIED = 'TOOL_DENIED';
+
+export class ToolDeniedError extends ToolCallError {
+  constructor(toolName, message = `tool denied by --deny-tools: ${toolName}`) {
+    super(toolName, message);
+    this.name = 'ToolDeniedError';
+    this.code = TOOL_DENIED;
+  }
+}
+
 export function makeAllowMatcher(allowTools) {
   if (allowTools === null || allowTools === undefined) return () => true;
   const entries = Array.isArray(allowTools) ? allowTools.map((e) => String(e).trim()).filter(Boolean) : [];
@@ -278,9 +288,51 @@ export function makeAllowMatcher(allowTools) {
   return (name) => exact.has(name) || prefixes.some((prefix) => name.startsWith(prefix));
 }
 
+function matchGlobParts(name, parts) {
+  let cursor = 0;
+  const head = parts[0];
+  if (head) {
+    if (!name.startsWith(head)) return false;
+    cursor = head.length;
+  }
+  const tail = parts[parts.length - 1];
+  let endLimit = name.length;
+  if (tail) {
+    if (!name.endsWith(tail) || name.length - tail.length < cursor) return false;
+    endLimit = name.length - tail.length;
+  }
+  for (let i = 1; i < parts.length - 1; i += 1) {
+    const seg = parts[i];
+    if (!seg) continue;
+    const idx = name.indexOf(seg, cursor);
+    if (idx === -1 || idx + seg.length > endLimit) return false;
+    cursor = idx + seg.length;
+  }
+  return true;
+}
+
+export function makeDenyMatcher(denyTools) {
+  if (denyTools === null || denyTools === undefined) return () => false;
+  const entries = Array.isArray(denyTools) ? denyTools.map((e) => String(e).trim()).filter(Boolean) : [];
+  if (entries.length === 0) return () => false;
+  const exact = new Set();
+  const globs = [];
+  for (const entry of entries) {
+    const normalized = entry.replace(/\*+/g, '*');
+    if (normalized === '*') return () => true;
+    if (!normalized.includes('*')) exact.add(normalized);
+    else globs.push(normalized.split('*'));
+  }
+  return (name) => {
+    const str = String(name);
+    return exact.has(str) || globs.some((parts) => matchGlobParts(str, parts));
+  };
+}
+
 export function createScopedTools(registry, {
   signal,
   isAllowed = () => true,
+  isDenied = () => false,
   onToolCall,
   onToolResult,
   dispatch = null,
@@ -288,7 +340,16 @@ export function createScopedTools(registry, {
   annotationsFor = null,
   ensureAnnotations = null,
 } = {}) {
-  const denied = (name) => new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
+  const checkAccess = (name, input, countable = true) => {
+    if (isDenied(name)) {
+      if (countable && dispatch) dispatch.denied(name, input);
+      throw new ToolDeniedError(name);
+    }
+    if (!isAllowed(name)) {
+      if (countable && dispatch) dispatch.denied(name, input);
+      throw new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
+    }
+  };
   // B6: the destructive policy gates every call before it reaches dispatch, so a
   // blocked tool leaves no audit receipt and no upstream request. Annotations for
   // upstream MCP tools are resolved lazily (one catalog listing on first use)
@@ -329,10 +390,7 @@ export function createScopedTools(registry, {
     return next;
   };
   const bind = (name, fn, { countable = true } = {}) => (input = {}, opts) => {
-    if (!isAllowed(name)) {
-      if (countable && dispatch) dispatch.denied(name, input);
-      throw denied(name);
-    }
+    checkAccess(name, input, countable);
     return gate(name, () => {
       const nextOpts = withSignal(opts);
       if (countable && track) track(name, input);
@@ -356,16 +414,13 @@ export function createScopedTools(registry, {
         const name = prefix ? `${prefix}.${prop}` : prop;
         if (typeof value === 'function') {
           if (prop === 'describe' && prefix === '') {
-            return (filter) => value(filter).filter((entry) => isAllowed(entry.name));
+            return (filter) => value(filter).filter((entry) => !isDenied(entry.name) && isAllowed(entry.name));
           }
           if (prop === 'call' && (prefix === '' || prefix.startsWith('mcp.'))) {
             return (toolName, input, opts) => {
               const raw = String(toolName);
               const full = prefix ? `${prefix}.${raw}` : raw;
-              if (!isAllowed(full)) {
-                if (dispatch) dispatch.denied(full, input);
-                throw denied(full);
-              }
+              checkAccess(full, input, true);
               return gate(full, () => {
                 const nextOpts = withSignal(opts);
                 if (track) track(full, input);

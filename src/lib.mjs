@@ -23,7 +23,7 @@ import { createMcpBridge, loadMcpConfig } from './mcp-client.mjs';
 import { parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
-import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
+import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool } from './policy.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
@@ -124,6 +124,8 @@ export async function runProgram(options = {}) {
   }
 
   const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
+  const isDenied = makeDenyMatcher(cfg.denyTools ?? null);
+  const isPermitted = (name) => !isDenied(name) && isAllowed(name);
   // B5/B6: call trace and destructive policy, both host-owned (never run_code arguments).
   const callTrace = createCallTrace({ limit: callTraceLimit });
   const policy = createPolicyState({ allowDestructive: cfg.allowDestructive === true });
@@ -170,6 +172,7 @@ export async function runProgram(options = {}) {
   const scopedRegistry = createScopedTools(registry, {
     signal,
     isAllowed,
+    isDenied,
     dispatch,
     policy,
     annotationsFor,
@@ -191,7 +194,7 @@ export async function runProgram(options = {}) {
       : { tools: [], unavailable: [] };
     for (const alias of mcpResult.unavailable) runUnavailable.add(alias);
     return [...staticTools, ...mcpResult.tools]
-      .filter((entry) => isAllowed(entry.name))
+      .filter((entry) => isPermitted(entry.name))
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       .map((entry) => ({
         name: entry.name,
@@ -203,6 +206,10 @@ export async function runProgram(options = {}) {
 
   const callTool = async (name, input, callOpts) => {
     const toolName = String(name);
+    if (isDenied(toolName)) {
+      dispatch?.denied(toolName, input);
+      throw new ToolDeniedError(toolName, `tool denied by denyTools: ${toolName}`);
+    }
     if (!isAllowed(toolName)) {
       dispatch?.denied(toolName, input);
       throw new ToolCallError(toolName, `tool not allowed by allowTools: ${toolName}`);

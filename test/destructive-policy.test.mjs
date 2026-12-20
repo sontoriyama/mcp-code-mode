@@ -5,11 +5,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { startHttpServer } from '../src/http-server.mjs';
 import { runProgram } from '../src/lib.mjs';
 import { createMcpBridge } from '../src/mcp-client.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
 import { loadQuickJSModule } from '../src/sandbox/index.mjs';
-import { createRegistry } from '../src/tools.mjs';
+import { createRegistry, makeDenyMatcher, TOOL_DENIED } from '../src/tools.mjs';
 
 let realQuickJS = null;
 try {
@@ -379,6 +380,226 @@ test('B6: --sandbox quickjs preserves DestructiveToolBlockedError and Destructiv
       code: 'DESTRUCTIVE_POLICY_UNVERIFIED',
       toolName: 'mcp.broken.wipe',
     });
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('D4: makeDenyMatcher supports exact, prefix*, *suffix, *substr*, and empty/null', () => {
+  assert.equal(makeDenyMatcher(null)('mcp.cat.delete'), false);
+  assert.equal(makeDenyMatcher(undefined)('mcp.cat.delete'), false);
+  assert.equal(makeDenyMatcher([])('mcp.cat.delete'), false);
+  assert.equal(makeDenyMatcher(['  ', ''])('mcp.cat.delete'), false);
+
+  const isDenied = makeDenyMatcher(['gh.prStatus', 'mcp.cat.write_*', '*_danger', '*delete*', 'mcp.*.drop_*']);
+  assert.equal(isDenied('gh.prStatus'), true);
+  assert.equal(isDenied('gh.issueStatus'), false);
+  assert.equal(isDenied('mcp.cat.write_item'), true);
+  assert.equal(isDenied('mcp.cat.read_item'), false);
+  assert.equal(isDenied('mcp.ops.run_danger'), true);
+  assert.equal(isDenied('mcp.ops.run_danger_not'), false);
+  assert.equal(isDenied('mcp.gh.delete_issue'), true);
+  assert.equal(isDenied('mcp.db.drop_table'), true);
+  assert.equal(isDenied('mcp.drop_table'), false);
+});
+
+test('D4: --deny-tools beats --allow-tools, hides denied tools in CLI discovery, and blocks with TOOL_DENIED', { timeout: 120000 }, async () => {
+  const s = scratch();
+  try {
+    const listed = runCli([
+      '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`,
+      '--allow-tools', 'mcp.cache.*',
+      '--deny-tools', '*delete*,mcp.cache.write_*',
+      '--list-tools',
+    ], { CACHE_MOCK_COUNT_FILE: s.counter });
+    assert.equal(listed.code, 0, listed.stderr);
+    const listedNames = listed.envelope.tools.map((t) => t.name);
+    assert.deepEqual(listedNames, ['mcp.cache.read_item']);
+
+    const ran = runCli(
+      mcpArgs(`
+        const discovered = (await listTools()).map((t) => t.name);
+        const okRead = await tools.mcp.cache.read_item({ id: 7 });
+        const attempts = [];
+        for (const fn of [
+          () => tools.mcp.cache.write_item({ id: 1 }),
+          () => tools.call('mcp.cache.write_item', { id: 1 }),
+          () => tools.mcp.cache.call('write_item', { id: 1 }),
+          () => callTool('mcp.cache.write_item', { id: 1 }),
+        ]) {
+          try { await fn(); } catch (e) { attempts.push({ code: e.code, toolName: e.toolName }); }
+        }
+        return { discovered, seq: okRead.seq, attempts };
+      `, ['--allow-tools', 'mcp.cache.*', '--deny-tools', '*write*,*delete*', '--allow-destructive']),
+      { CACHE_MOCK_COUNT_FILE: s.counter },
+    );
+    assert.equal(ran.code, 0, ran.stderr);
+    assert.deepEqual(ran.envelope.result.discovered, ['mcp.cache.read_item']);
+    assert.equal(ran.envelope.result.seq, 1);
+    assert.deepEqual(ran.envelope.result.attempts, [
+      { code: TOOL_DENIED, toolName: DESTRUCTIVE_TOOL },
+      { code: TOOL_DENIED, toolName: DESTRUCTIVE_TOOL },
+      { code: TOOL_DENIED, toolName: DESTRUCTIVE_TOOL },
+      { code: TOOL_DENIED, toolName: DESTRUCTIVE_TOOL },
+    ]);
+    assert.deepEqual(counts(s.counter), { read: 1, write: 0 }, 'denied tool must never reach upstream');
+
+    const uncaught = runCli(
+      mcpArgs(WRITE, ['--allow-tools', 'mcp.cache.*', '--deny-tools', '*_item', '--allow-destructive']),
+      { CACHE_MOCK_COUNT_FILE: s.counter },
+    );
+    assert.equal(uncaught.code, 1);
+    assert.equal(uncaught.envelope.ok, false);
+    assert.equal(uncaught.envelope.error.kind, 'tool-call');
+    assert.equal(uncaught.envelope.error.code, 'TOOL_DENIED');
+    assert.equal(uncaught.envelope.error.toolName, DESTRUCTIVE_TOOL);
+
+    const missingVal = runCli(['--deny-tools']);
+    assert.equal(missingVal.code, 2);
+    assert.match(missingVal.stderr, /--deny-tools/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('D4: --serve-mcp --deny-tools hides tools across list_tools, search_tools, describe_tool, embedded catalog, and blocks with TOOL_DENIED', { timeout: 120000 }, async () => {
+  const s = scratch();
+  try {
+    await withServer(
+      [
+        '--catalog-limit', '0',
+        '--allow-tools', 'mcp.cache.*',
+        '--deny-tools', 'mcp.cache.write_*',
+        '--allow-destructive',
+        '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`,
+      ],
+      { CACHE_MOCK_COUNT_FILE: s.counter },
+      async (rpc) => {
+        const listed = JSON.parse((await rpc(2, 'tools/call', { name: 'list_tools', arguments: {} })).result.content[0].text);
+        assert.deepEqual(listed.tools.map((t) => t.name), ['mcp.cache.read_item']);
+
+        const searched = JSON.parse((await rpc(3, 'tools/call', { name: 'search_tools', arguments: { query: 'write item' } })).result.content[0].text);
+        assert.deepEqual(searched.tools.map((t) => t.name), ['mcp.cache.read_item']);
+
+        const described = await rpc(4, 'tools/call', { name: 'describe_tool', arguments: { name: 'write_item' } });
+        assert.equal(described.result.isError, true);
+        assert.match(described.result.content[0].text, /unknown tool/);
+
+        const ran = JSON.parse((await rpc(5, 'tools/call', { name: 'run_code', arguments: { code: WRITE } })).result.content[0].text);
+        assert.equal(ran.ok, false);
+        assert.equal(ran.error.code, 'TOOL_DENIED');
+        assert.equal(ran.error.toolName, DESTRUCTIVE_TOOL);
+        assert.deepEqual(counts(s.counter), { read: 0, write: 0 });
+      },
+    );
+
+    // Embedded catalog mode must also omit denied tools from run_code.description.
+    await withServer(
+      [
+        '--allow-tools', 'mcp.cache.*',
+        '--deny-tools', '*write*',
+        '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`,
+      ],
+      { CACHE_MOCK_COUNT_FILE: s.counter },
+      async (rpc) => {
+        const defs = await rpc(2, 'tools/list', {});
+        const desc = defs.result.tools.find((t) => t.name === 'run_code').description;
+        assert.match(desc, /mcp\.cache\.read_item/);
+        assert.doesNotMatch(desc, /mcp\.cache\.write_item/);
+      },
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('D4: --http and library runProgram enforce denyTools over allowTools with TOOL_DENIED', { timeout: 120000 }, async () => {
+  const s = scratch();
+  const bridge = createMcpBridge({
+    cache: { command: process.execPath, args: [CACHE_MOCK], env: { CACHE_MOCK_COUNT_FILE: s.counter } },
+  });
+  const registry = createRegistry({ mcpBridge: bridge });
+  const srv = await startHttpServer({
+    port: 0,
+    version: '2.1.0-test',
+    registry,
+    mcpBridge: bridge,
+    outDir: s.dir,
+    catalogLimit: 0,
+    allowTools: ['mcp.cache.*'],
+    denyTools: ['mcp.cache.write_*'],
+    allowDestructive: true,
+    stderrWrite: () => {},
+  });
+  try {
+    const meta = {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': {},
+    };
+    const post = async (id, name, args) => {
+      const res = await fetch(srv.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { _meta: meta, name, arguments: args } }),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    const listed = await post(1, 'list_tools', {});
+    assert.deepEqual(listed.result.structuredContent.tools.map((t) => t.name), ['mcp.cache.read_item']);
+
+    const blockedHttp = await post(2, 'run_code', { code: WRITE });
+    const httpEnv = JSON.parse(blockedHttp.result.content[0].text);
+    assert.equal(httpEnv.ok, false);
+    assert.equal(httpEnv.error.code, 'TOOL_DENIED');
+
+    // Library runProgram
+    const libRes = await runProgram({
+      code: `
+        const listed = (await listTools()).map((t) => t.name);
+        let directCode = null;
+        let callToolCode = null;
+        try { await tools.mcp.cache.write_item({ id: 1 }); } catch (e) { directCode = e.code; }
+        try { await callTool('mcp.cache.write_item', { id: 1 }); } catch (e) { callToolCode = e.code; }
+        const okRead = await tools.mcp.cache.read_item({ id: 2 });
+        return { listed, directCode, callToolCode, seq: okRead.seq };
+      `,
+      config: {
+        mcpServers: { cache: { command: process.execPath, args: [CACHE_MOCK], env: { CACHE_MOCK_COUNT_FILE: s.counter } } },
+        allowTools: ['mcp.cache.*'],
+        denyTools: ['*write*'],
+        allowDestructive: true,
+      },
+    });
+    assert.equal(libRes.envelope.ok, true);
+    assert.deepEqual(libRes.envelope.result, {
+      listed: ['mcp.cache.read_item'],
+      directCode: 'TOOL_DENIED',
+      callToolCode: 'TOOL_DENIED',
+      seq: 1,
+    });
+    assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
+  } finally {
+    await srv.close();
+    await bridge.closeAll();
+    s.cleanup();
+  }
+});
+
+test('D4: --sandbox quickjs preserves TOOL_DENIED code for --deny-tools', quickjsOpts, async () => {
+  const s = scratch();
+  try {
+    const res = runCli(
+      mcpArgs(WRITE, ['--sandbox', 'quickjs', '--allow-tools', 'mcp.cache.*', '--deny-tools', '*write*', '--allow-destructive']),
+      { CACHE_MOCK_COUNT_FILE: s.counter },
+    );
+    assert.equal(res.code, 1);
+    assert.equal(res.envelope.ok, false);
+    assert.equal(res.envelope.sandbox, 'quickjs');
+    assert.equal(res.envelope.error.kind, 'tool-call');
+    assert.equal(res.envelope.error.code, 'TOOL_DENIED');
+    assert.equal(res.envelope.error.toolName, DESTRUCTIVE_TOOL);
+    assert.deepEqual(counts(s.counter), { read: 0, write: 0 });
   } finally {
     s.cleanup();
   }
