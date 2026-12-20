@@ -1877,6 +1877,7 @@ export async function executeProgram({
   listTools,
   callTool,
   dispatch = null,
+  policy = null,
   getUnavailable,
   getToolCallCount,
   getUpstreamChars,
@@ -1933,9 +1934,12 @@ export async function executeProgram({
     withRunSignal(opts),
   );
   const scopedDirectExec = async (run, toolName, cmd, cmdArgs, opts) => {
+    const name = typeof toolName === 'string' && toolName.trim() ? toolName : 'execTool';
+    // D4: direct CLI execution has no readOnlyHint annotation, so --policy readonly rejects
+    // it before dispatch or counter updates. In default mode this check is a no-op.
+    policy?.check(name, null);
     const baseOpts = withRunSignal(opts);
     directExecCalls += 1;
-    const name = typeof toolName === 'string' && toolName.trim() ? toolName : 'execTool';
     // Direct CLI helpers are dispatched through the same host boundary as registry tools,
     // so an audited run cannot execute a subprocess without a receipt.
     const invoke = (snapshot, extraSignal, budget) => {

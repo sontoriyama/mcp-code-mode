@@ -16,7 +16,7 @@ import { formatEntrySignature } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools } from './tool-search.mjs';
 import { createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
-import { createPolicyState, gateUpstreamTool, policyFlagsFor } from './policy.mjs';
+import { createPolicyState, gateUpstreamTool, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
 
 export { createScopedTools, makeAllowMatcher, makeDenyMatcher };
 
@@ -316,6 +316,7 @@ export function createDispatcher({
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
   denyTools = null,
+  policy = 'default',
   allowDestructive = false,
   callTraceLimit = DEFAULT_CALL_TRACE_LIMIT,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
@@ -332,7 +333,11 @@ export function createDispatcher({
   stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
   const quotaLimits = normalizeQuotaLimits(quotas);
-  const serverInstructions = sandbox === 'quickjs' ? SERVER_INSTRUCTIONS_SANDBOX : SERVER_INSTRUCTIONS;
+  const policyMode = validatePolicyConfig({ policy, allowDestructive });
+  const baseInstructions = sandbox === 'quickjs' ? SERVER_INSTRUCTIONS_SANDBOX : SERVER_INSTRUCTIONS;
+  const serverInstructions = policyMode === 'readonly'
+    ? `${baseInstructions} Policy mode is readonly (--policy readonly): only tools declaring annotations.readOnlyHint: true may run; all other calls fail before dispatch with READONLY_POLICY_BLOCKED.`
+    : baseInstructions;
   const isAllowed = makeAllowMatcher(allowTools);
   const isDenied = makeDenyMatcher(denyTools);
   const isPermitted = (name) => !isDenied(name) && isAllowed(name);
@@ -572,7 +577,7 @@ export function createDispatcher({
 
   function toolPolicyAndReadOnlyFlags(name) {
     const annotations = annotationsFor(name);
-    const policyFlags = policyFlagsFor(annotations, { allowDestructive });
+    const policyFlags = policyFlagsFor(annotations, { allowDestructive, policy: policyMode });
     const readOnly = !policyFlags && annotations && typeof annotations === 'object' && annotations.readOnlyHint === true
       ? { readOnly: true }
       : null;
@@ -626,8 +631,8 @@ export function createDispatcher({
   function toolAnnotationsFor(name) {
     if (name === 'run_code') {
       return {
-        readOnlyHint: false,
-        destructiveHint: Boolean(allowDestructive),
+        readOnlyHint: policyMode === 'readonly',
+        destructiveHint: policyMode === 'readonly' ? false : Boolean(allowDestructive),
         idempotentHint: false,
         openWorldHint: true,
       };
@@ -824,7 +829,7 @@ export function createDispatcher({
           let runToolCalls = 0;
           let runUpstreamChars = 0;
           const callTrace = createCallTrace({ limit: callTraceLimit });
-          const policy = createPolicyState({ allowDestructive });
+          const runPolicy = createPolicyState({ allowDestructive, policy: policyMode });
           // Per-run catalog cache: a failed listing fails closed for this run without a re-list
           // storm, while notifications/tools/list_changed invalidates it immediately and a later
           // run_code can recover once refreshCatalog()'s backoff expires.
@@ -854,7 +859,7 @@ export function createDispatcher({
             isAllowed,
             isDenied,
             dispatch,
-            policy,
+            policy: runPolicy,
             annotationsFor,
             ensureAnnotations,
             onToolCall: (name, input) => { runToolCalls += 1; callTrace.begin(name, input); },
@@ -888,13 +893,14 @@ export function createDispatcher({
             sandbox,
             sandboxOptions,
             dispatch,
+            policy: runPolicy,
             getUnavailable: () => [...runUnavailable],
             getToolCallCount: () => runToolCalls,
             getUpstreamChars: () => runUpstreamChars,
             getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
             getCacheStats: typeof getCacheStats === 'function' ? () => getCacheStats() : undefined,
             getCallTrace: () => callTrace.snapshot(),
-            getPolicyStats: () => policy.stats(),
+            getPolicyStats: () => runPolicy.stats(),
             // Projected inside the run's fixed point (pure, repeatable) and committed once after
             // it: committing on every pass would double count, and a session block appended after
             // the loop would change the envelope its own numbers claim to describe.
@@ -950,7 +956,7 @@ export function createDispatcher({
                 dispatch?.denied(toolName, input);
                 throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
               }
-              await gateUpstreamTool({ policy, name: toolName, annotationsFor, ensureAnnotations });
+              await gateUpstreamTool({ policy: runPolicy, name: toolName, annotationsFor, ensureAnnotations });
               const callSignal = mergeSignals(controller.signal, opts?.signal);
               runToolCalls += 1;
               callTrace.begin(toolName, input);
@@ -1161,7 +1167,7 @@ export function createDispatcher({
         const entry = filtered[i];
         const { outputSchema: _outputSchema, ...rest } = entry;
         // Same lookup the gate uses: list_tools never promises a policy the gate skips.
-        const flags = policyFlagsFor(annotationsFor(entry.name), { allowDestructive });
+        const flags = policyFlagsFor(annotationsFor(entry.name), { allowDestructive, policy: policyMode });
         const formatted = { ...rest, signature: entrySignature(entry), ...(flags ?? {}) };
         if (!explicitLimit) {
           const itemChars = JSON.stringify(formatted).length + 1;
@@ -1389,6 +1395,7 @@ export async function runMcpServer({
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
   denyTools = null,
+  policy = 'default',
   allowDestructive = false,
   callTraceLimit = DEFAULT_CALL_TRACE_LIMIT,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
@@ -1401,11 +1408,12 @@ export async function runMcpServer({
   auditor = null,
   quotas = null,
 }) {
+  // Normalized before diverting stdio or creating the owned worker pool: invalid
+  // limits or policy from a direct caller fail without leaving stdout diverted or leaking a pool.
+  const quotaLimits = normalizeQuotaLimits(quotas);
+  const policyMode = validatePolicyConfig({ policy, allowDestructive });
   const stderrWrite = process.stderr.write.bind(process.stderr);
   const restoreStdio = guardStdout();
-  // Normalized before the owned worker pool exists: invalid limits from a direct
-  // caller fail without leaking the pool created below.
-  const quotaLimits = normalizeQuotaLimits(quotas);
   let ownedWorkerPool = null;
   let effectiveSandboxOptions = sandboxOptions;
   if (
@@ -1445,6 +1453,7 @@ export async function runMcpServer({
     includeStack,
     allowTools,
     denyTools,
+    policy: policyMode,
     allowDestructive,
     callTraceLimit,
     timeoutMs,

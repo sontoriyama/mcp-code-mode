@@ -11,6 +11,7 @@ export interface McpServerConfig {
 }
 
 export type SandboxMode = 'none' | 'quickjs';
+export type PolicyMode = 'default' | 'readonly';
 
 export interface SandboxOptions {
   /** QuickJS heap memory limit in MiB (8..1024). Default 64. */
@@ -62,6 +63,8 @@ export interface RunProgramConfig {
   redact?: boolean;
   /** Rows kept in `stats.calls` (top-N by duration; default 20, `0` disables `stats.calls`/`stats.callsSummary`, `--call-trace-limit`). Host-owned: never a `run_code` argument. */
   callTraceLimit?: number;
+  /** Execution policy (`--policy`): `'default'` blocks `destructiveHint: true` unless `allowDestructive` is true; `'readonly'` allows only tools declaring `annotations.readOnlyHint: true` (incompatible with `allowDestructive: true`). Host-owned. */
+  policy?: PolicyMode;
   /** Allow tools declaring `annotations.destructiveHint: true` inside programs (`--allow-destructive`; default blocked). Host-owned: never a `run_code` argument. */
   allowDestructive?: boolean;
   /** Include stack traces in the envelope error (`--include-stack`). */
@@ -143,12 +146,13 @@ export interface EnvelopeStats {
   callsSummary?: ToolCallTraceSummary;
   /** Present only when secret redaction scrubbed at least one match (`--redact`, on by default). */
   redaction?: { count: number };
-  /** Present only when a destructive tool was blocked or called under the policy. */
+  /** Present only when a tool was blocked or allowed under the active policy. */
   policy?: {
+    mode?: PolicyMode;
     allowDestructive: boolean;
     destructiveCalls?: number;
     blocked?: string[];
-    /** Calls rejected because the upstream catalog was unreadable (`DESTRUCTIVE_POLICY_UNVERIFIED`). */
+    /** Calls rejected because the upstream catalog was unreadable (`DESTRUCTIVE_POLICY_UNVERIFIED` or `READONLY_POLICY_BLOCKED`). */
     unverified?: string[];
   };
 }
@@ -179,7 +183,7 @@ export interface ToolCallTraceSummary {
 export interface EnvelopeError {
   kind: string;
   name?: string;
-  /** Stable code when the error carries one (quota codes, `TOOL_DENIED`, `DESTRUCTIVE_TOOL_BLOCKED`, sandbox codes). */
+  /** Stable code when the error carries one (quota codes, `TOOL_DENIED`, `DESTRUCTIVE_TOOL_BLOCKED`, `READONLY_POLICY_BLOCKED`, sandbox codes). */
   code?: string;
   /** Tool name for `kind: "tool-call"` errors. */
   toolName?: string;

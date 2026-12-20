@@ -1,10 +1,41 @@
-// B6: destructive tool policy ("lo destructivo no va en código"): a tool whose
-// upstream catalog declares annotations.destructiveHint: true is rejected before
-// dispatch with a stable code unless the host opted in with --allow-destructive.
+// B6/D4: host tool policies ("lo destructivo no va en código" + strict readonly):
+// - default: blocks tools whose upstream catalog declares annotations.destructiveHint: true
+//   with DESTRUCTIVE_TOOL_BLOCKED (or DESTRUCTIVE_POLICY_UNVERIFIED when tools/list fails)
+//   unless the host opted in with --allow-destructive.
+// - readonly (--policy readonly): allows ONLY tools declaring annotations.readOnlyHint: true
+//   (and not destructiveHint: true); every other call fails before dispatch with
+//   READONLY_POLICY_BLOCKED. Incompatible with --allow-destructive.
 import { ToolCallError } from './core.mjs';
 
+export const VALID_POLICIES = Object.freeze(['default', 'readonly']);
 export const DESTRUCTIVE_TOOL_BLOCKED = 'DESTRUCTIVE_TOOL_BLOCKED';
 export const DESTRUCTIVE_POLICY_UNVERIFIED = 'DESTRUCTIVE_POLICY_UNVERIFIED';
+export const READONLY_POLICY_BLOCKED = 'READONLY_POLICY_BLOCKED';
+
+export function parsePolicyMode(raw, source = '--policy') {
+  if (raw === undefined || raw === null) return 'default';
+  if (typeof raw !== 'string') {
+    throw new Error(`${source} requires one of: ${VALID_POLICIES.join(', ')}`);
+  }
+  const norm = raw.trim();
+  if (!VALID_POLICIES.includes(norm)) {
+    throw new Error(`invalid ${source} value: ${raw} (expected: ${VALID_POLICIES.join(', ')})`);
+  }
+  return norm;
+}
+
+export function validatePolicyConfig({
+  policy = 'default',
+  allowDestructive = false,
+  policySource = '--policy',
+  allowDestructiveSource = '--allow-destructive',
+} = {}) {
+  const mode = parsePolicyMode(policy, policySource);
+  if (mode === 'readonly' && allowDestructive === true) {
+    throw new Error(`${policySource} readonly cannot be combined with ${allowDestructiveSource}`);
+  }
+  return mode;
+}
 
 export class DestructiveToolBlockedError extends ToolCallError {
   constructor(toolName) {
@@ -30,21 +61,48 @@ export class DestructivePolicyUnverifiedError extends ToolCallError {
   }
 }
 
+export class ReadOnlyPolicyBlockedError extends ToolCallError {
+  constructor(toolName, message) {
+    super(
+      toolName,
+      message ?? `tool "${toolName}" is blocked under --policy readonly because it does not declare annotations.readOnlyHint: true; invoke it outside readonly mode or as a native MCP tool`,
+    );
+    this.name = 'ReadOnlyPolicyBlockedError';
+    this.code = READONLY_POLICY_BLOCKED;
+  }
+}
+
 export function isDestructiveAnnotations(annotations) {
   return Boolean(annotations && typeof annotations === 'object' && annotations.destructiveHint === true);
 }
 
+export function isReadOnlyAnnotations(annotations) {
+  return Boolean(
+    annotations
+    && typeof annotations === 'object'
+    && annotations.readOnlyHint === true
+    && annotations.destructiveHint !== true,
+  );
+}
+
 // Per-run state shared by the scoped tools and the callTool helper: it gates the
-// call, records what happened and feeds `stats.policy` (absent when no
-// destructive tool was attempted, so other envelopes stay unchanged).
-export function createPolicyState({ allowDestructive = false } = {}) {
+// call, records what happened and feeds `stats.policy` (absent when no gated
+// event occurred, so other envelopes stay unchanged).
+export function createPolicyState({ allowDestructive = false, policy = 'default' } = {}) {
+  const mode = validatePolicyConfig({ policy, allowDestructive });
   const blocked = [];
   const unverified = [];
   let destructiveCalls = 0;
-  const allowed = Boolean(allowDestructive);
+  const allowed = mode === 'default' && Boolean(allowDestructive);
   return {
+    mode,
     allowDestructive: allowed,
     check(toolName, annotations) {
+      if (mode === 'readonly') {
+        if (isReadOnlyAnnotations(annotations)) return;
+        blocked.push(toolName);
+        throw new ReadOnlyPolicyBlockedError(toolName);
+      }
       if (!isDestructiveAnnotations(annotations)) return;
       if (!allowed) {
         blocked.push(toolName);
@@ -53,6 +111,13 @@ export function createPolicyState({ allowDestructive = false } = {}) {
       destructiveCalls += 1;
     },
     unverified(toolName) {
+      if (mode === 'readonly') {
+        unverified.push(toolName);
+        throw new ReadOnlyPolicyBlockedError(
+          toolName,
+          `tool "${toolName}" is blocked under --policy readonly because its upstream catalog (tools/list) is unavailable and annotations.readOnlyHint: true cannot be verified`,
+        );
+      }
       if (allowed) return;
       unverified.push(toolName);
       throw new DestructivePolicyUnverifiedError(toolName);
@@ -60,6 +125,7 @@ export function createPolicyState({ allowDestructive = false } = {}) {
     stats() {
       if (blocked.length === 0 && unverified.length === 0 && destructiveCalls === 0) return null;
       return {
+        ...(mode !== 'default' ? { mode } : {}),
         allowDestructive: allowed,
         ...(destructiveCalls > 0 ? { destructiveCalls } : {}),
         ...(blocked.length > 0 ? { blocked: [...blocked] } : {}),
@@ -95,8 +161,14 @@ export async function gateUpstreamTool({ policy, name, annotationsFor, ensureAnn
   policy.check(name, annotations ?? null);
 }
 
-// Per-tool flag exposed by list_tools for tools the policy cares about.
-export function policyFlagsFor(annotations, { allowDestructive = false } = {}) {
-  if (!isDestructiveAnnotations(annotations)) return null;
-  return { destructive: true, policy: allowDestructive ? 'allowed' : 'blocked' };
+// Per-tool flag exposed by list_tools/search_tools/describe_tool for tools the policy cares about.
+export function policyFlagsFor(annotations, { allowDestructive = false, policy = 'default' } = {}) {
+  const mode = parsePolicyMode(policy);
+  if (isDestructiveAnnotations(annotations)) {
+    return { destructive: true, policy: (mode === 'readonly' || !allowDestructive) ? 'blocked' : 'allowed' };
+  }
+  if (mode === 'readonly' && !isReadOnlyAnnotations(annotations)) {
+    return { policy: 'blocked' };
+  }
+  return null;
 }

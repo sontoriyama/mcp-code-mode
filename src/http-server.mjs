@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { createDispatcher, DEFAULT_RUN_TIMEOUT_MS } from './mcp-server.mjs';
+import { validatePolicyConfig } from './policy.mjs';
 import { normalizeQuotaLimits } from './quota.mjs';
 
 // Streamable HTTP transport (server side) for the same dispatcher used by stdio.
@@ -90,6 +91,7 @@ export async function startHttpServer({
   includeStack,
   allowTools = null,
   denyTools = null,
+  policy = 'default',
   allowDestructive = false,
   callTraceLimit,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
@@ -108,8 +110,9 @@ export async function startHttpServer({
   }
   const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false };
   // Normalized before any resource exists (the owned worker pool): an invalid quota
-  // limit from a direct API caller fails here instead of leaking a spawned pool.
+  // limit or policy from a direct API caller fails here instead of leaking a spawned pool.
   const quotaLimits = normalizeQuotaLimits(quotas);
+  const policyMode = validatePolicyConfig({ policy, allowDestructive });
   let ownedWorkerPool = null;
   let effectiveSandboxOptions = sandboxOptions;
   if (
@@ -124,7 +127,7 @@ export async function startHttpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcherOptions = {
-    version, registry, mcpBridge, alwaysSpill, noSpill, redact, allowTools, denyTools, allowDestructive, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
+    version, registry, mcpBridge, alwaysSpill, noSpill, redact, allowTools, denyTools, policy: policyMode, allowDestructive, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
     ...(callTraceLimit !== undefined ? { callTraceLimit } : {}),
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),

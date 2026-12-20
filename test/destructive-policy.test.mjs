@@ -9,6 +9,7 @@ import { startHttpServer } from '../src/http-server.mjs';
 import { runProgram } from '../src/lib.mjs';
 import { createMcpBridge } from '../src/mcp-client.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
+import { READONLY_POLICY_BLOCKED } from '../src/policy.mjs';
 import { loadQuickJSModule } from '../src/sandbox/index.mjs';
 import { createRegistry, makeDenyMatcher, TOOL_DENIED } from '../src/tools.mjs';
 
@@ -599,6 +600,198 @@ test('D4: --sandbox quickjs preserves TOOL_DENIED code for --deny-tools', quickj
     assert.equal(res.envelope.error.kind, 'tool-call');
     assert.equal(res.envelope.error.code, 'TOOL_DENIED');
     assert.equal(res.envelope.error.toolName, DESTRUCTIVE_TOOL);
+    assert.deepEqual(counts(s.counter), { read: 0, write: 0 });
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('D4: --policy validates values and rejects --policy readonly --allow-destructive with exit 2', () => {
+  const bad = runCli(['--policy', 'strict', '-e', 'return 1;']);
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /--policy/);
+
+  const conflict1 = runCli(['--policy', 'readonly', '--allow-destructive', '-e', 'return 1;']);
+  assert.equal(conflict1.code, 2);
+  assert.match(conflict1.stderr, /--policy readonly.*--allow-destructive/);
+
+  const conflict2 = runCli(['--allow-destructive', '--policy=readonly', '-e', 'return 1;']);
+  assert.equal(conflict2.code, 2);
+  assert.match(conflict2.stderr, /--policy readonly.*--allow-destructive/);
+
+  const help = runCli(['--help']);
+  assert.match(`${help.stdout}${help.stderr}`, /--policy <default\|readonly>/);
+});
+
+test('D4: --policy readonly allows readOnlyHint tools, blocks non-readonly/unannotated/execTool/unverified with READONLY_POLICY_BLOCKED', { timeout: 120000 }, async () => {
+  const s = scratch();
+  const mockPath = resolve('test/fixtures/mock-mcp-server.mjs');
+  try {
+    // read_item (readOnlyHint: true) passes; write_item (destructive), mock.echo_item (no annotations),
+    // and direct execTool all fail before dispatch with READONLY_POLICY_BLOCKED.
+    const res = runCli([
+      '-e',
+      `
+        const okRead = await tools.mcp.cache.read_item({ id: 3 });
+        const blocked = [];
+        for (const fn of [
+          () => tools.mcp.cache.write_item({ id: 1 }),
+          () => callTool('mcp.cache.write_item', { id: 1 }),
+          () => tools.mcp.plain.echo_item({ id: 1 }),
+          () => execTool('node.ver', process.execPath, ['-v']),
+        ]) {
+          try { await fn(); } catch (e) { blocked.push({ name: e.name, code: e.code, toolName: e.toolName }); }
+        }
+        return { seq: okRead.seq, blocked };
+      `,
+      '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`,
+      '--mcp', `plain=${process.execPath} "${mockPath}"`,
+      '--policy', 'readonly',
+    ], { CACHE_MOCK_COUNT_FILE: s.counter });
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.envelope.result.seq, 1);
+    assert.deepEqual(res.envelope.result.blocked, [
+      { name: 'ReadOnlyPolicyBlockedError', code: READONLY_POLICY_BLOCKED, toolName: 'mcp.cache.write_item' },
+      { name: 'ReadOnlyPolicyBlockedError', code: READONLY_POLICY_BLOCKED, toolName: 'mcp.cache.write_item' },
+      { name: 'ReadOnlyPolicyBlockedError', code: READONLY_POLICY_BLOCKED, toolName: 'mcp.plain.echo_item' },
+      { name: 'ReadOnlyPolicyBlockedError', code: READONLY_POLICY_BLOCKED, toolName: 'node.ver' },
+    ]);
+    assert.equal(res.envelope.stats.policy.mode, 'readonly');
+    assert.equal(res.envelope.stats.policy.allowDestructive, false);
+    assert.equal(res.envelope.stats.policy.blocked.length, 4);
+    assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
+
+    // Unreadable upstream catalog also fails closed with READONLY_POLICY_BLOCKED.
+    const unverified = runCli([
+      '-e', 'return await tools.mcp.broken.read_item({ id: 1 });',
+      '--mcp', `broken=${process.execPath} "${BROKEN_CATALOG}"`,
+      '--policy', 'readonly',
+    ], { BROKEN_CATALOG_LOG: s.catalogs });
+    assert.equal(unverified.code, 1);
+    assert.equal(unverified.envelope.error.code, 'READONLY_POLICY_BLOCKED');
+    assert.doesNotMatch(unverified.envelope.error.message, /--allow-destructive/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('D4: --serve-mcp --policy readonly advertises run_code readOnlyHint: true, flags non-readonly tools, and blocks dispatch', { timeout: 120000 }, async () => {
+  const s = scratch();
+  const mockPath = resolve('test/fixtures/mock-mcp-server.mjs');
+  try {
+    await withServer(
+      [
+        '--catalog-limit', '0',
+        '--policy', 'readonly',
+        '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`,
+        '--mcp', `plain=${process.execPath} "${mockPath}"`,
+      ],
+      { CACHE_MOCK_COUNT_FILE: s.counter },
+      async (rpc, init) => {
+        assert.match(init.result.instructions, /--policy readonly/);
+        const defs = await rpc(2, 'tools/list', {});
+        const runDef = defs.result.tools.find((t) => t.name === 'run_code');
+        assert.deepEqual(runDef.annotations, {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: true,
+        });
+
+        const listed = JSON.parse((await rpc(3, 'tools/call', { name: 'list_tools', arguments: {} })).result.content[0].text);
+        const byName = Object.fromEntries(listed.tools.map((t) => [t.name, t]));
+        assert.equal(byName['mcp.cache.read_item'].policy, undefined);
+        assert.equal(byName['mcp.cache.write_item'].policy, 'blocked');
+        assert.equal(byName['mcp.cache.write_item'].destructive, true);
+        assert.equal(byName['mcp.plain.echo_item'].policy, 'blocked');
+
+        const describedEcho = JSON.parse((await rpc(4, 'tools/call', { name: 'describe_tool', arguments: { name: 'echo_item' } })).result.content[0].text);
+        assert.equal(describedEcho.policy, 'blocked');
+
+        const ran = JSON.parse((await rpc(5, 'tools/call', {
+          name: 'run_code',
+          arguments: { code: 'const r = await tools.mcp.cache.read_item({ id: 5 }); let err; try { await tools.mcp.plain.echo_item({ id: 1 }); } catch (e) { err = e.code; } return { seq: r.seq, err };' },
+        })).result.content[0].text);
+        assert.equal(ran.ok, true);
+        assert.deepEqual(ran.result, { seq: 1, err: 'READONLY_POLICY_BLOCKED' });
+      },
+    );
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('D4: --http, lib.mjs, and QuickJS enforce policy readonly and reject readonly + allowDestructive', { timeout: 120000 }, async () => {
+  const s = scratch();
+  await assert.rejects(
+    () => runProgram({ code: 'return 1;', config: { policy: 'readonly', allowDestructive: true } }),
+    /config\.policy readonly cannot be combined with config\.allowDestructive/,
+  );
+  await assert.rejects(
+    () => runProgram({ code: 'return 1;', config: { policy: 'bogus' } }),
+    /config\.policy/,
+  );
+  await assert.rejects(
+    () => startHttpServer({ port: 0, version: '2.1.0-test', registry: createRegistry(), policy: 'readonly', allowDestructive: true, stderrWrite: () => {} }),
+    /readonly cannot be combined/,
+  );
+
+  // Contradictory upstream annotations (readOnlyHint: true + destructiveHint: true) stay blocked in readonly.
+  const contradictoryBridge = {
+    aliases: ['c'],
+    listTools: async () => [{ name: 'mcp.c.bad', description: 'contradictory', params: {}, annotations: { readOnlyHint: true, destructiveHint: true } }],
+    annotationsFor: (n) => (n === 'mcp.c.bad' ? { readOnlyHint: true, destructiveHint: true } : undefined),
+    namespace: { c: { bad: async () => ({ ran: true }), call: async () => ({ ran: true }) } },
+  };
+  const disp = createDispatcher({
+    version: '2.1.0-test',
+    registry: createRegistry({ mcpBridge: contradictoryBridge }),
+    mcpBridge: contradictoryBridge,
+    outDir: s.dir,
+    policy: 'readonly',
+    stderrWrite: () => {},
+  });
+  try {
+    const meta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} };
+    const badRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { _meta: meta, name: 'run_code', arguments: { code: 'return await tools.mcp.c.bad({});' } },
+    });
+    const badEnv = JSON.parse(badRes.result.content[0].text);
+    assert.equal(badEnv.ok, false);
+    assert.equal(badEnv.error.code, 'READONLY_POLICY_BLOCKED');
+
+    // Library runProgram readonly enforcement
+    const libRes = await runProgram({
+      code: 'const r = await tools.mcp.cache.read_item({ id: 9 }); let w; try { await tools.mcp.cache.write_item({ id: 1 }); } catch (e) { w = e.code; } return { seq: r.seq, w };',
+      config: {
+        mcpServers: { cache: { command: process.execPath, args: [CACHE_MOCK], env: { CACHE_MOCK_COUNT_FILE: s.counter } } },
+        policy: 'readonly',
+      },
+    });
+    assert.equal(libRes.envelope.ok, true);
+    assert.deepEqual(libRes.envelope.result, { seq: 1, w: 'READONLY_POLICY_BLOCKED' });
+    assert.deepEqual(counts(s.counter), { read: 1, write: 0 });
+  } finally {
+    disp.close('cleanup');
+    s.cleanup();
+  }
+});
+
+test('D4: --sandbox quickjs preserves ReadOnlyPolicyBlockedError name and code', quickjsOpts, async () => {
+  const s = scratch();
+  try {
+    const res = runCli(
+      mcpArgs(WRITE, ['--sandbox', 'quickjs', '--policy', 'readonly']),
+      { CACHE_MOCK_COUNT_FILE: s.counter },
+    );
+    assert.equal(res.code, 1);
+    assert.equal(res.envelope.ok, false);
+    assert.equal(res.envelope.error.kind, 'tool-call');
+    assert.equal(res.envelope.error.name, 'ReadOnlyPolicyBlockedError');
+    assert.equal(res.envelope.error.code, 'READONLY_POLICY_BLOCKED');
     assert.deepEqual(counts(s.counter), { read: 0, write: 0 });
   } finally {
     s.cleanup();

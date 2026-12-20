@@ -389,9 +389,9 @@ export function createScopedTools(registry, {
     if (budget !== null && budget !== undefined) next = { ...(next ?? {}), [QUOTA_BUDGET]: budget };
     return next;
   };
-  const bind = (name, fn, { countable = true } = {}) => (input = {}, opts) => {
+  const bind = (name, fn, { countable = true, readOnlyControl = false } = {}) => (input = {}, opts) => {
     checkAccess(name, input, countable);
-    return gate(name, () => {
+    const run = () => {
       const nextOpts = withSignal(opts);
       if (countable && track) track(name, input);
       const invoke = (inp, extraSignal, budget) => {
@@ -400,7 +400,8 @@ export function createScopedTools(registry, {
       };
       const res = countable && dispatch ? dispatch.call(name, input, invoke, signal) : invoke(input);
       return countable ? withResult(name, res) : res;
-    });
+    };
+    return readOnlyControl ? run() : gate(name, run);
   };
   // Wrap over a fresh, extensible target: the real registry is frozen, and a
   // Proxy over non-configurable properties must return the exact same value.
@@ -435,7 +436,10 @@ export function createScopedTools(registry, {
           }
           const isMcpControl = (prefix === 'mcp' || prefix.startsWith('mcp.'))
             && (prop === 'list' || prop === 'close' || prop === 'describe');
-          return bind(name, value, { countable: !isMcpControl });
+          return bind(name, value, {
+            countable: !isMcpControl,
+            readOnlyControl: isMcpControl && (prop === 'list' || prop === 'describe'),
+          });
         }
         if (value && typeof value === 'object') return walk(value, name);
         return value;

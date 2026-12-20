@@ -25,7 +25,7 @@ import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
 import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { createCallTrace } from './call-trace.mjs';
-import { createPolicyState, gateUpstreamTool } from './policy.mjs';
+import { createPolicyState, gateUpstreamTool, validatePolicyConfig } from './policy.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { VERSION } from './version.mjs';
 
@@ -57,6 +57,12 @@ export async function runProgram(options = {}) {
   const { code, file, args = {}, config = {} } = options ?? {};
   const { hasCode, hasFile } = requireProgram(options ?? {});
   const cfg = config ?? {};
+  const policyMode = validatePolicyConfig({
+    policy: cfg.policy,
+    allowDestructive: cfg.allowDestructive === true,
+    policySource: 'config.policy',
+    allowDestructiveSource: 'config.allowDestructive',
+  });
   const sandbox = parseSandboxMode(cfg.sandbox, 'config.sandbox');
   const plugins = Array.isArray(cfg.plugins) ? cfg.plugins : [];
   if (sandbox === 'quickjs' && plugins.length > 0 && cfg.allowCliPlugins !== true) {
@@ -128,7 +134,7 @@ export async function runProgram(options = {}) {
   const isPermitted = (name) => !isDenied(name) && isAllowed(name);
   // B5/B6: call trace and destructive policy, both host-owned (never run_code arguments).
   const callTrace = createCallTrace({ limit: callTraceLimit });
-  const policy = createPolicyState({ allowDestructive: cfg.allowDestructive === true });
+  const policy = createPolicyState({ allowDestructive: cfg.allowDestructive === true, policy: policyMode });
   const staticAnnotations = new Map();
   for (const entry of registry.describe()) staticAnnotations.set(entry.name, entry?.annotations ?? null);
   const annotationsFor = (name) => (staticAnnotations.has(name)
@@ -270,6 +276,7 @@ export async function runProgram(options = {}) {
       listTools,
       callTool,
       dispatch,
+      policy,
       getUnavailable: () => [...runUnavailable],
       getToolCallCount: () => toolCalls,
       getUpstreamChars: () => upstreamChars,
