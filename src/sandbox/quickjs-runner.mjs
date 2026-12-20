@@ -8,6 +8,7 @@ import {
   applySessionStateRpc,
   createSessionState,
   DEFAULT_MAX_STATE_BYTES,
+  MAX_STATE_KEY_CHARS,
   SessionStateLimitError,
 } from '../session-state.mjs';
 import { ToolCallError } from '../tools.mjs';
@@ -458,12 +459,21 @@ export async function executeInQuickJSInProcess({
     vm.setProp(vm.global, '__host_spill', spillFnHandle);
 
     const effectiveState = typeof stateRpc === 'function' ? null : (sessionState ?? createSessionState());
-    const maxStateRpcBytes = Math.max(maxBridgeBytes, DEFAULT_MAX_STATE_BYTES + 4096);
+    const maxStateRpcBytes = DEFAULT_MAX_STATE_BYTES + MAX_STATE_KEY_CHARS + 1024;
     const stateFnHandle = trackHandle(vm.newFunction('__host_state', (opHandle, keyHandle, valueJsonHandle) => {
       const op = vm.getString(opHandle);
       const key = keyHandle ? vm.getString(keyHandle) : '';
       const valueJson = valueJsonHandle ? vm.getString(valueJsonHandle) : '';
       try {
+        if (disposed || interrupted || signal?.aborted || (interruptFlag && Atomics.load(interruptFlag, 0) !== 0)) {
+          throw new Error('aborted');
+        }
+        if (key.length > MAX_STATE_KEY_CHARS) {
+          throw new SessionStateLimitError(`state.${op}: key length exceeds ${MAX_STATE_KEY_CHARS} chars`);
+        }
+        if (op !== 'set' && valueJson.length > 0) {
+          throw new TypeError(`state.${op}: unexpected value payload`);
+        }
         if (Buffer.byteLength(key, 'utf8') + Buffer.byteLength(valueJson, 'utf8') > maxStateRpcBytes) {
           throw new SessionStateLimitError(`state.${op}: maxTotalBytes limit (${DEFAULT_MAX_STATE_BYTES} bytes) exceeded`);
         }

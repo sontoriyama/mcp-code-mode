@@ -135,6 +135,11 @@ function runOnWorker(worker, {
 
       if (msg.type === 'state') {
         if (settled || !stateHostPort || !stateSyncFlag) return;
+        if (softCancelled) {
+          Atomics.store(stateSyncFlag, 0, 2);
+          Atomics.notify(stateSyncFlag, 0, 1);
+          return;
+        }
         let reply;
         try {
           const value = applySessionStateRpc(sessionState, {
@@ -283,7 +288,6 @@ function runOnWorker(worker, {
     try {
       const transferList = stateWorkerPort ? [stateWorkerPort] : [];
       const workerPortToSend = stateWorkerPort;
-      stateWorkerPort = null;
       worker.postMessage({
         type: 'run',
         runId,
@@ -300,6 +304,7 @@ function runOnWorker(worker, {
           statePort: workerPortToSend,
         },
       }, transferList);
+      stateWorkerPort = null;
     } catch (err) {
       try { stateWorkerPort?.close(); } catch {}
       stateWorkerPort = null;
@@ -399,7 +404,6 @@ export function createQuickJSWorkerPool({
       if (idle.length > 0 || active.size > 0) return Promise.resolve(true);
       if (warmPromise) return warmPromise;
       const worker = spawnWorker();
-      worker.unref();
       warming.add(worker);
       warmPromise = new Promise((resolve) => {
         let done = false;
@@ -437,6 +441,9 @@ export function createQuickJSWorkerPool({
         worker.on('exit', onFail);
         try {
           worker.postMessage({ type: 'warm' });
+          // Unref AFTER attaching 'message' (which starts and re-refs Node's worker MessagePort)
+          // so a fire-and-forget warm() never keeps the host event loop alive while booting.
+          if (!done && warming.has(worker)) worker.unref();
         } catch {
           finish(false);
         }

@@ -4,7 +4,7 @@
 // frozen capability-checked bindings: tools (Proxy), callTool, listTools, spill,
 // mapBounded, args, console, ToolCallError.
 
-import { DEFAULT_MAX_STATE_BYTES, STATE_LIMIT_EXCEEDED } from '../session-state.mjs';
+import { DEFAULT_MAX_STATE_BYTES, MAX_STATE_KEY_CHARS, STATE_LIMIT_EXCEEDED } from '../session-state.mjs';
 import { SANDBOX_BLOCKED_GLOBALS, SANDBOX_ESCAPE_BLOCKED } from './index.mjs';
 
 export function buildGuestBootstrapSource({
@@ -15,7 +15,7 @@ export function buildGuestBootstrapSource({
   const safeBridgeLimit = Number.isInteger(maxBridgeBytes) && maxBridgeBytes > 0
     ? maxBridgeBytes
     : 10 * 1024 * 1024;
-  const safeStateRpcLimit = Math.max(safeBridgeLimit, DEFAULT_MAX_STATE_BYTES + 4096);
+  const safeStateRpcLimit = DEFAULT_MAX_STATE_BYTES + MAX_STATE_KEY_CHARS + 1024;
   const safeLogLimit = Number.isInteger(maxLogChars) && maxLogChars > 0
     ? maxLogChars
     : 16384;
@@ -25,6 +25,7 @@ export function buildGuestBootstrapSource({
   'use strict';
 
   const MAX_BRIDGE_BYTES = ${safeBridgeLimit};
+  const MAX_STATE_KEY_CHARS = ${MAX_STATE_KEY_CHARS};
   const MAX_STATE_RPC_BYTES = ${safeStateRpcLimit};
   const MAX_LOG_CHARS = ${safeLogLimit};
   const _TOOL_ERR_NONCE = ${JSON.stringify(safeToolErrNonce)};
@@ -434,18 +435,23 @@ export function buildGuestBootstrapSource({
     return raw === undefined || raw === null ? '' : String(raw);
   }
 
+  function assertStateKey(op, key) {
+    if (typeof key !== 'string' || key.length === 0) {
+      throw new _TypeError('state.' + op + ': key must be a non-empty string');
+    }
+    if (key.length > MAX_STATE_KEY_CHARS) {
+      throw makeStateLimitError('state.' + op + ': key length exceeds ' + MAX_STATE_KEY_CHARS + ' chars');
+    }
+  }
+
   const state = _objectFreeze({
     get(key) {
-      if (typeof key !== 'string' || key.length === 0) {
-        throw new _TypeError('state.get: key must be a non-empty string');
-      }
+      assertStateKey('get', key);
       const raw = invokeState('get', key, '');
       return raw === '' ? undefined : _jsonParse(raw);
     },
     set(key, value) {
-      if (typeof key !== 'string' || key.length === 0) {
-        throw new _TypeError('state.set: key must be a non-empty string');
-      }
+      assertStateKey('set', key);
       let valueJson;
       try {
         valueJson = _jsonStringify(value);
@@ -461,9 +467,7 @@ export function buildGuestBootstrapSource({
       invokeState('set', key, valueJson);
     },
     delete(key) {
-      if (typeof key !== 'string' || key.length === 0) {
-        throw new _TypeError('state.delete: key must be a non-empty string');
-      }
+      assertStateKey('delete', key);
       return invokeState('delete', key, '') === 'true';
     },
     keys() {

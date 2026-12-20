@@ -1224,6 +1224,9 @@ test('real QuickJS-WASM: mapBounded({ settle: true }) settles per-item errors wh
 test('QuickJS worker pool: warm() preloads 1 unrefd idle worker, deduplicates concurrent calls, hands off to run(), and closes cleanly', realOpts, async (t) => {
   const { createQuickJSWorkerPool } = await import('../src/sandbox/quickjs-worker-host.mjs');
   const pool = createQuickJSWorkerPool({ maxWorkers: 2, maxRunsPerWorker: 10 });
+  // Because warm() unrefs its worker, keep node:test's loop alive while awaiting warm() directly.
+  const loopHold = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(loopHold));
   t.after(() => pool.close());
 
   // Concurrent warm() calls coalesce into 1 worker.
@@ -1268,19 +1271,28 @@ test('QuickJS worker pool: warm() preloads 1 unrefd idle worker, deduplicates co
   assert.equal(poolClose.stats().idle, 0);
   assert.equal(poolClose.stats().warming, 0);
 
-  // Unref guarantee: once warmed, an idle worker never keeps the event loop alive without close().
+  // Unref guarantee: both an in-flight fire-and-forget warm() and an already-warmed idle worker
+  // never keep the event loop alive without close().
   const execFileAsync = promisify(execFile);
   const hostModUrl = new URL('../src/sandbox/quickjs-worker-host.mjs', import.meta.url).href;
   const scriptDir = mkdtempSync(join(tmpdir(), 'codemode-qjs-unref-'));
   const scriptPath = join(scriptDir, 'unref-warm.mjs');
+  const fireAndForgetPath = join(scriptDir, 'unref-inflight.mjs');
   writeFileSync(
     scriptPath,
     `import { createQuickJSWorkerPool } from ${JSON.stringify(hostModUrl)};\nconst p = createQuickJSWorkerPool();\nconst hold = setInterval(() => {}, 1000);\nconst ok = await p.warm();\nclearInterval(hold);\nconsole.log(JSON.stringify({ ok, idle: p.stats().idle }));\n`,
     'utf8',
   );
+  writeFileSync(
+    fireAndForgetPath,
+    `import { createQuickJSWorkerPool } from ${JSON.stringify(hostModUrl)};\nconst p = createQuickJSWorkerPool();\nvoid p.warm();\nconsole.log(JSON.stringify({ warming: p.stats().warming }));\n`,
+    'utf8',
+  );
   try {
     const unrefRes = await execFileAsync(process.execPath, [scriptPath], { timeout: 10000, windowsHide: true });
     assert.deepEqual(JSON.parse(unrefRes.stdout.trim()), { ok: true, idle: 1 });
+    const inflightRes = await execFileAsync(process.execPath, [fireAndForgetPath], { timeout: 10000, windowsHide: true });
+    assert.deepEqual(JSON.parse(inflightRes.stdout.trim()), { warming: 1 });
   } finally {
     rmSync(scriptDir, { recursive: true, force: true });
   }

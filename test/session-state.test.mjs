@@ -444,7 +444,51 @@ test('QuickJS-WASM: session state works across inProcess and worker modes via bo
     });
     assert.equal(rUndef.ok, false);
     assert.equal(rUndef.envelope.error.name, 'TypeError');
+
+    // Oversized keys on get/delete/set and oversized payloads fail deterministically with STATE_LIMIT_EXCEEDED.
+    for (const src of [
+      'return state.get("k".repeat(300));',
+      'return state.delete("k".repeat(300));',
+      'state.set("k".repeat(300), 1);',
+      'state.set("big", "a".repeat(3 * 1024 * 1024));',
+    ]) {
+      const rOver = await executeProgram({
+        mode: 'code',
+        source: src,
+        sessionState,
+        version: '2.1.0',
+        sandbox: 'quickjs',
+        sandboxOptions: { inProcess },
+      });
+      assert.equal(rOver.ok, false, `oversized inProcess=${inProcess}: ${src}`);
+      assert.equal(rOver.envelope.error.code, STATE_LIMIT_EXCEEDED, `code inProcess=${inProcess}: ${src}`);
+    }
   }
+
+  // Cancelled worker run must not mutate sessionState after cancellation is triggered.
+  const cancelState = createSessionState();
+  cancelState.set('keep', 'initial');
+  const ac = new AbortController();
+  const rCancel = await executeProgram({
+    mode: 'code',
+    source: `
+      await tools.mcp.cat.wait({});
+      state.set('keep', 'mutated-after-cancel');
+      return 'done';
+    `,
+    callTool: async (_name, _input, opts) => new Promise((res) => {
+      const t = setTimeout(() => res('late'), 50);
+      opts?.signal?.addEventListener('abort', () => { clearTimeout(t); res('aborted-ignored'); }, { once: true });
+      setTimeout(() => ac.abort(new Error('cancel-now')), 10);
+    }),
+    signal: ac.signal,
+    sessionState: cancelState,
+    version: '2.1.0',
+    sandbox: 'quickjs',
+    sandboxOptions: { inProcess: false },
+  });
+  assert.equal(rCancel.ok, false);
+  assert.equal(cancelState.get('keep'), 'initial');
 });
 
 test('QuickJS-WASM: stdio --serve-mcp persists state across turns and HTTP --serve-mcp isolates sessions', quickjsOpts, async () => {
