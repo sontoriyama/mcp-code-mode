@@ -18,6 +18,7 @@ import { createInferredTypeCache, formatEntrySignature, recordInferredType } fro
 const execFileAsync = promisify(execFile);
 const MOCK_SERVER = resolve('test/fixtures/mock-mcp-server.mjs');
 const CACHE_MOCK = resolve('test/fixtures/cache-mock-mcp-server.mjs');
+const DYNAMIC_MOCK = resolve('test/fixtures/dynamic-catalog-mcp-server.mjs');
 const RUNNER = resolve('src/run.mjs');
 
 test('parseMcpInlineSpec preserves empty quoted args and compactInputSchema handles union types', () => {
@@ -262,6 +263,55 @@ test('D2: B1 return-type inference records parsed JSON object/array from content
       formatEntrySignature(readEntry, { getInferredType: bridge.getInferredType }),
       'mcp.cache.read_item(id: integer (required)): { tool: string; args: { id: number }; seq: number } [inferred]',
     );
+  } finally {
+    await bridge.closeAll();
+  }
+});
+
+test('D3: McpStdioClient and createMcpBridge handle notifications/tools/list_changed and invalidate knownAnnotations per alias', async () => {
+  const seenFromOpt = [];
+  const seenFromSub = [];
+  const bridge = createMcpBridge(
+    {
+      dyn: { command: process.execPath, args: [DYNAMIC_MOCK] },
+      other: { command: process.execPath, args: [MOCK_SERVER] },
+    },
+    { onToolsListChanged: (alias) => seenFromOpt.push(alias) },
+  );
+  // A throwing listener must not break subsequent listeners or pending JSON-RPC responses.
+  const unsubThrowing = bridge.onToolsListChanged(() => {
+    throw new Error('listener boom');
+  });
+  const unsubSub = bridge.onToolsListChanged((alias) => seenFromSub.push(alias));
+  try {
+    await bridge.listTools('dyn');
+    await bridge.listTools('other');
+    assert.deepEqual(bridge.annotationsFor('mcp.dyn.ping_item'), { readOnlyHint: true });
+    assert.equal(bridge.annotationsFor('mcp.other.echo_item'), null);
+
+    const added = await bridge.namespace.dyn.mutate_catalog({ action: 'add_beta' });
+    assert.equal(added.ok, true);
+    assert.equal(added.hasBeta, true);
+    assert.deepEqual(seenFromOpt, ['dyn']);
+    assert.deepEqual(seenFromSub, ['dyn']);
+    // Only the affected alias's annotations are cleared; sibling aliases stay intact.
+    assert.equal(bridge.annotationsFor('mcp.dyn.ping_item'), undefined);
+    assert.equal(bridge.annotationsFor('mcp.other.echo_item'), null);
+
+    const refreshed = await bridge.listTools('dyn');
+    assert.equal(refreshed.some((t) => t.name === 'mcp.dyn.beta_search'), true);
+    assert.deepEqual(bridge.annotationsFor('mcp.dyn.beta_search'), { readOnlyHint: true });
+
+    // Removing a tool and re-listing must not leave stale annotations behind.
+    unsubThrowing();
+    unsubSub();
+    await bridge.namespace.dyn.mutate_catalog({ action: 'remove_beta' });
+    assert.deepEqual(seenFromSub, ['dyn'], 'unsubscribed listener is not called again');
+    assert.deepEqual(seenFromOpt, ['dyn', 'dyn']);
+    assert.equal(bridge.annotationsFor('mcp.dyn.beta_search'), undefined);
+    const afterRemove = await bridge.listTools('dyn');
+    assert.equal(afterRemove.some((t) => t.name === 'mcp.dyn.beta_search'), false);
+    assert.equal(bridge.annotationsFor('mcp.dyn.beta_search'), undefined);
   } finally {
     await bridge.closeAll();
   }

@@ -448,6 +448,7 @@ export class McpStdioClient {
     this.instructions = undefined;
     this.timeoutStreak = 0;
     this.inferredTypes = opts?.inferredTypes ?? null;
+    this.onToolsListChanged = typeof opts?.onToolsListChanged === 'function' ? opts.onToolsListChanged : null;
   }
 
   _modernMeta(protocolVersion = this.protocolVersion ?? MODERN_PROTOCOL_VERSION) {
@@ -542,6 +543,11 @@ export class McpStdioClient {
               error: { code: -32601, message: `Method not found: ${msg.method}` },
             });
           }
+        } catch {}
+      } else if (msg.method === 'notifications/tools/list_changed' && !this.closed && this.onToolsListChanged) {
+        try {
+          const out = this.onToolsListChanged(this.alias);
+          if (out && typeof out.catch === 'function') out.catch(() => {});
         } catch {}
       }
       return;
@@ -959,6 +965,42 @@ export function createMcpBridge(servers = {}, opts) {
   // (never persisted). Shared by every upstream client of this bridge.
   const inferredTypes = createInferredTypeCache();
 
+  // B6: last-seen catalog annotations per full tool name, so a runtime can gate synchronously.
+  const knownAnnotations = new Map();
+  const aliasListGen = new Map();
+  const listChangedListeners = new Set();
+
+  function clearAliasAnnotations(alias) {
+    const prefix = `mcp.${alias}.`;
+    for (const key of [...knownAnnotations.keys()]) {
+      if (key.startsWith(prefix)) knownAnnotations.delete(key);
+    }
+  }
+
+  function invokeListChangedListener(fn, alias) {
+    try {
+      const out = fn(alias);
+      if (out && typeof out.catch === 'function') out.catch(() => {});
+    } catch {}
+  }
+
+  function handleToolsListChanged(alias) {
+    aliasListGen.set(alias, (aliasListGen.get(alias) ?? 0) + 1);
+    clearAliasAnnotations(alias);
+    if (typeof opts?.onToolsListChanged === 'function') {
+      invokeListChangedListener(opts.onToolsListChanged, alias);
+    }
+    for (const listener of [...listChangedListeners]) {
+      invokeListChangedListener(listener, alias);
+    }
+  }
+
+  function onToolsListChanged(listener) {
+    if (typeof listener !== 'function') return () => {};
+    listChangedListeners.add(listener);
+    return () => { listChangedListeners.delete(listener); };
+  }
+
   function getClient(alias) {
     if (!Object.prototype.hasOwnProperty.call(configs, alias)) {
       throw new ToolCallError(`mcp.${alias}`, `unknown MCP server: ${alias}`);
@@ -973,7 +1015,11 @@ export function createMcpBridge(servers = {}, opts) {
           inferredTypes,
         }));
       } else {
-        clients.set(alias, new McpStdioClient(alias, cfg, { ...opts, inferredTypes }));
+        clients.set(alias, new McpStdioClient(alias, cfg, {
+          ...opts,
+          inferredTypes,
+          onToolsListChanged: handleToolsListChanged,
+        }));
       }
     }
     return clients.get(alias);
@@ -981,9 +1027,8 @@ export function createMcpBridge(servers = {}, opts) {
 
   const serverProxies = Object.create(null);
 
-  // B6: last-seen catalog annotations per full tool name, so a runtime can gate synchronously.
-  const knownAnnotations = new Map();
   function recordAnnotations(alias, tools) {
+    clearAliasAnnotations(alias);
     for (const entry of tools) {
       if (!entry || typeof entry.name !== 'string') continue;
       const full = entry.name.startsWith('mcp.') ? entry.name : `mcp.${alias}.${entry.name}`;
@@ -991,8 +1036,12 @@ export function createMcpBridge(servers = {}, opts) {
     }
   }
   async function listTools(alias, callOpts) {
+    const gen = aliasListGen.get(alias) ?? 0;
     const listed = await getClient(alias).listTools(callOpts);
-    recordAnnotations(alias, listed);
+    // Avoid overwriting fresh invalidation with an in-flight pre-notification listing.
+    if ((aliasListGen.get(alias) ?? 0) === gen) {
+      recordAnnotations(alias, listed);
+    }
     return listed;
   }
 
@@ -1089,6 +1138,7 @@ export function createMcpBridge(servers = {}, opts) {
   }
 
   async function closeAll() {
+    listChangedListeners.clear();
     await Promise.all([...clients.values()].map((c) => c.close()));
   }
 
@@ -1100,6 +1150,7 @@ export function createMcpBridge(servers = {}, opts) {
     listAll,
     listAllWithStatus,
     closeAll,
+    onToolsListChanged,
     getInferredType: (alias, tool) => inferredTypes.get(alias, tool),
     // null = known tool without annotations; undefined = never listed (unknown).
     annotationsFor: (fullName) => (knownAnnotations.has(fullName) ? (knownAnnotations.get(fullName) ?? null) : undefined),
