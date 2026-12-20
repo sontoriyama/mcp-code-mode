@@ -30,7 +30,7 @@ const byDuration = (a, b) => b.durationMs - a.durationMs
   || (a.tool < b.tool ? -1 : a.tool > b.tool ? 1 : 0);
 
 export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
-  const maxRows = Number.isInteger(limit) && limit >= 0 ? limit : DEFAULT_CALL_TRACE_LIMIT;
+  const maxRows = Number.isSafeInteger(limit) && limit >= 0 ? limit : DEFAULT_CALL_TRACE_LIMIT;
   const now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
   const pending = new Map();
   let rows = [];

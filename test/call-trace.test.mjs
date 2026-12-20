@@ -7,7 +7,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { startHttpServer } from '../src/http-server.mjs';
 import { runProgram } from '../src/lib.mjs';
+import { createMcpBridge } from '../src/mcp-client.mjs';
+import { createRegistry } from '../src/tools.mjs';
 
 const RUNNER = resolve('src/run.mjs');
 const CACHE_MOCK = resolve('test/fixtures/cache-mock-mcp-server.mjs');
@@ -162,28 +165,88 @@ test('B5: --call-trace-limit 0 disables stats.calls and stats.callsSummary acros
     });
     await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
     const ran = await rpc(2, 'tools/call', { name: 'run_code', arguments: { code: READ3, callTraceLimit: 5 } });
+    assert.notEqual(ran.result.isError, true);
     const env = JSON.parse(ran.result.content[0].text);
     assert.equal(env.ok, true);
     assert.equal(env.stats.toolCalls, 3);
     assert.equal(Object.hasOwn(env.stats, 'calls'), false);
     assert.equal(Object.hasOwn(env.stats, 'callsSummary'), false);
+
+    // Invalid opts.signal on callTool fails before counting or tracing in MCP --serve-mcp.
+    const badMcp = await rpc(3, 'tools/call', {
+      name: 'run_code',
+      arguments: { code: 'return await callTool("mcp.cache.read_item", { id: 1 }, { signal: 0 });' },
+    });
+    const badMcpEnv = JSON.parse(badMcp.result.content[0].text);
+    assert.equal(badMcpEnv.ok, false);
+    assert.equal(badMcpEnv.error.name, 'TypeError');
+    assert.equal(badMcpEnv.stats.toolCalls, 0);
+    assert.equal(Object.hasOwn(badMcpEnv.stats, 'calls'), false);
+
+    // HTTP transport (--http) with callTraceLimit: 0 also omits stats.calls/stats.callsSummary.
+    const bridge = createMcpBridge({
+      cache: { command: process.execPath, args: [CACHE_MOCK], env: { CACHE_MOCK_COUNT_FILE: s.counter } },
+    });
+    const registry = createRegistry({ mcpBridge: bridge });
+    const httpHandle = await startHttpServer({
+      host: '127.0.0.1',
+      port: 0,
+      version: '2.1.0-test',
+      registry,
+      mcpBridge: bridge,
+      callTraceLimit: 0,
+      stderrWrite: () => {},
+    });
+    try {
+      const httpResp = await fetch(httpHandle.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'run_code',
+            arguments: { code: READ3 },
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+            },
+          },
+        }),
+      });
+      assert.equal(httpResp.status, 200);
+      const httpPayload = await httpResp.json();
+      assert.notEqual(httpPayload.result.isError, true);
+      const httpEnv = JSON.parse(httpPayload.result.content[0].text);
+      assert.equal(httpEnv.ok, true);
+      assert.equal(httpEnv.stats.toolCalls, 3);
+      assert.equal(Object.hasOwn(httpEnv.stats, 'calls'), false);
+      assert.equal(Object.hasOwn(httpEnv.stats, 'callsSummary'), false);
+    } finally {
+      await httpHandle.close();
+      await bridge.closeAll();
+    }
   } finally {
     if (child && !child.killed) child.kill();
     s.cleanup();
   }
 });
 
-test('B5: --call-trace-limit rejects negative or non-integer values before touching upstreams', { timeout: 120000 }, async () => {
+test('B5: --call-trace-limit rejects negative, empty, non-integer, or unsafe integer values before touching upstreams', { timeout: 120000 }, async () => {
   const s = scratch();
   try {
-    for (const bad of ['-1', '1.5', 'abc']) {
+    for (const bad of ['-1', '1.5', 'abc', '9007199254740992']) {
       const res = await runCli(mcpArgs(READ3, ['--call-trace-limit', bad]), { CACHE_MOCK_COUNT_FILE: s.counter });
       assert.equal(res.code, 2, `expected exit 2 for ${bad}`);
       assert.match(res.stderr, /--call-trace-limit requires a non-negative integer/);
     }
+    const emptyEq = await runCli(mcpArgs(READ3, ['--call-trace-limit=']), { CACHE_MOCK_COUNT_FILE: s.counter });
+    assert.equal(emptyEq.code, 2, 'expected exit 2 for empty --call-trace-limit=');
+    assert.match(emptyEq.stderr, /--call-trace-limit requires a non-negative integer/);
     assert.equal(existsSync(s.counter), false, 'a rejected flag must reach no upstream');
 
-    for (const bad of [-1, 1.5, '2']) {
+    for (const bad of [-1, 1.5, '2', Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
       await assert.rejects(
         () => runProgram({
           code: READ3,
@@ -198,6 +261,30 @@ test('B5: --call-trace-limit rejects negative or non-integer values before touch
       );
     }
     assert.equal(existsSync(s.counter), false, 'invalid config.callTraceLimit must reach no upstream');
+
+    // Invalid opts.signal on callTool rejects before incrementing toolCalls or leaving a trace entry.
+    const badCli = await runCli(
+      mcpArgs('return await callTool("mcp.cache.read_item", { id: 1 }, { signal: 0 });'),
+      { CACHE_MOCK_COUNT_FILE: s.counter },
+    );
+    assert.equal(badCli.code, 1);
+    assert.equal(badCli.envelope.error.name, 'TypeError');
+    assert.equal(badCli.envelope.stats.toolCalls, 0);
+    assert.equal(Object.hasOwn(badCli.envelope.stats, 'calls'), false);
+
+    const badLib = await runProgram({
+      code: 'return await callTool("mcp.cache.read_item", { id: 1 }, { signal: 0 });',
+      config: {
+        mcpServers: {
+          cache: { command: process.execPath, args: [CACHE_MOCK], env: { CACHE_MOCK_COUNT_FILE: s.counter } },
+        },
+      },
+    });
+    assert.equal(badLib.envelope.ok, false);
+    assert.equal(badLib.envelope.error.name, 'TypeError');
+    assert.equal(badLib.envelope.stats.toolCalls, 0);
+    assert.equal(Object.hasOwn(badLib.envelope.stats, 'calls'), false);
+    assert.equal(existsSync(s.counter), false, 'invalid opts.signal on callTool must reach no upstream');
   } finally {
     s.cleanup();
   }
