@@ -58,7 +58,7 @@ export interface RunProgramConfig {
   alwaysSpill?: boolean;
   /** Scrub secrets from spills and bounded previews (`--redact=off` disables; default on). */
   redact?: boolean;
-  /** Rows kept in `stats.calls` (top-N by duration; default 20, `--call-trace-limit`). Host-owned: never a `run_code` argument. */
+  /** Rows kept in `stats.calls` (top-N by duration; default 20, `0` disables `stats.calls`/`stats.callsSummary`, `--call-trace-limit`). Host-owned: never a `run_code` argument. */
   callTraceLimit?: number;
   /** Allow tools declaring `annotations.destructiveHint: true` inside programs (`--allow-destructive`; default blocked). Host-owned: never a `run_code` argument. */
   allowDestructive?: boolean;

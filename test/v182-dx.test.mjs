@@ -6,9 +6,20 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { createSpillHelper } from '../src/executor.mjs';
+import { createDispatcher } from '../src/mcp-server.mjs';
+import { loadQuickJSModule } from '../src/sandbox/index.mjs';
+import { createRegistry } from '../src/tools.mjs';
 
 const execFileAsync = promisify(execFile);
 const RUNNER = resolve('src/run.mjs');
+const CACHE_MOCK = resolve('test/fixtures/cache-mock-mcp-server.mjs');
+
+let realQuickJS = null;
+try {
+  realQuickJS = await loadQuickJSModule();
+} catch {
+  realQuickJS = null;
+}
 
 async function runCli(args, env = {}) {
   try {
@@ -125,4 +136,119 @@ test('-e SyntaxError with Unexpected end of input includes stdin / --body-file h
   assert.equal(env.error.name, 'SyntaxError');
   assert.ok(env.error.message.includes('--body-file'));
   assert.ok(env.error.message.includes('stdin'));
+  assert.ok(!env.error.message.includes('TypeScript'), 'non-TS syntax error must not get TS hint');
+});
+
+test('opts.signal validation rejects mapBounded 2-arg (item, signal) mistake with actionable TypeError', async () => {
+  const res = await runCli([
+    '-e',
+    'return await mapBounded([1, 2], 2, (x, signal) => tools.mcp.cache.read_item({ id: x }, { signal }));',
+    '--mcp',
+    `cache=${process.execPath} "${CACHE_MOCK}"`,
+  ]);
+  assert.equal(res.code, 1);
+  const env = JSON.parse(res.stdout);
+  assert.equal(env.ok, false);
+  assert.equal(env.error.name, 'TypeError');
+  assert.match(env.error.message, /AbortSignal/);
+  assert.match(env.error.message, /\(item, index, signal\)/);
+  assert.equal(env.stats.toolCalls, 0, 'invalid opts.signal must fail before counting or dispatching');
+
+  const outer = await runCli([
+    '-e',
+    'return await mapBounded([1], 2, (x) => x, { signal: 0 });',
+  ]);
+  assert.equal(outer.code, 1);
+  const outerEnv = JSON.parse(outer.stdout);
+  assert.equal(outerEnv.error.name, 'TypeError');
+  assert.match(outerEnv.error.message, /AbortSignal/);
+  assert.match(outerEnv.error.message, /\(item, index, signal\)/);
+});
+
+test('tools.<alias>.<tool> and callTool("<alias>.<tool>") suggest tools.mcp.<alias>.<tool> in host and QuickJS', async () => {
+  const mcpFlag = `cache=${process.execPath} "${CACHE_MOCK}"`;
+  const hostDirect = await runCli(['-e', 'return await tools.cache.read_item({ id: 1 });', '--mcp', mcpFlag]);
+  assert.equal(hostDirect.code, 1);
+  const hostDirectEnv = JSON.parse(hostDirect.stdout);
+  assert.match(hostDirectEnv.error.message, /tools\.mcp\.cache\.read_item/);
+
+  const hostCall = await runCli(['-e', 'return await callTool("cache.read_item", { id: 1 });', '--mcp', mcpFlag]);
+  assert.equal(hostCall.code, 1);
+  const hostCallEnv = JSON.parse(hostCall.stdout);
+  assert.match(hostCallEnv.error.message, /tools\.mcp\.cache\.read_item/);
+  assert.match(hostCallEnv.error.message, /did you mean mcp\.cache\.read_item\?/);
+
+  if (realQuickJS) {
+    const qjsDirect = await runCli(['--sandbox', 'quickjs', '-e', 'return await tools.cache.read_item({ id: 1 });', '--mcp', mcpFlag]);
+    assert.equal(qjsDirect.code, 1);
+    const qjsDirectEnv = JSON.parse(qjsDirect.stdout);
+    assert.match(qjsDirectEnv.error.message, /tools\.mcp\.cache\.read_item/);
+    assert.match(qjsDirectEnv.error.message, /did you mean mcp\.cache\.read_item\?/);
+  }
+});
+
+test('TypeScript syntax annotations produce actionable plain-JavaScript SyntaxError hint', async () => {
+  const tsSamples = [
+    'const x: number = 1; return x;',
+    'interface Item { id: number } return 1;',
+    'const x = args as Record<string, unknown>; return x;',
+    'function f(a: string) { return a; } return f("ok");',
+  ];
+  for (const code of tsSamples) {
+    const res = await runCli(['-e', code]);
+    assert.equal(res.code, 1, `expected failure for ${code}`);
+    const env = JSON.parse(res.stdout);
+    assert.equal(env.error.name, 'SyntaxError', code);
+    assert.match(env.error.message, /plain JavaScript, not TypeScript/i, code);
+
+    const validated = await runCli(['--validate', '-e', code]);
+    assert.equal(validated.code, 1, `--validate ${code}`);
+    const valEnv = JSON.parse(validated.stdout);
+    assert.match(valEnv.error.message, /plain JavaScript, not TypeScript/i, `--validate ${code}`);
+  }
+
+  if (realQuickJS) {
+    const qjs = await runCli(['--sandbox', 'quickjs', '-e', 'const x: number = 1; return x;']);
+    assert.equal(qjs.code, 1);
+    const qjsEnv = JSON.parse(qjs.stdout);
+    assert.equal(qjsEnv.error.name, 'SyntaxError');
+    assert.match(qjsEnv.error.message, /plain JavaScript, not TypeScript/i);
+  }
+
+  const plainSyntax = await runCli(['-e', 'const x = ;']);
+  assert.equal(plainSyntax.code, 1);
+  const plainEnv = JSON.parse(plainSyntax.stdout);
+  assert.equal(plainEnv.error.name, 'SyntaxError');
+  assert.doesNotMatch(plainEnv.error.message, /TypeScript/);
+});
+
+test('--help, MCP initialize instructions, and run_code schema clarify tools.mcp.<alias>, mapBounded 3 args, and plain JS', async () => {
+  const help = await runCli(['--help']);
+  assert.equal(help.code, 0);
+  const helpText = `${help.stdout}\n${help.stderr}`;
+  assert.match(helpText, /tools\.mcp\.<alias>\.<tool>/);
+  assert.match(helpText, /mapBounded\(items, limit, \(item, i, signal\) => \.\.\.\)/);
+  assert.match(helpText, /plain JavaScript/i);
+  assert.match(helpText, /0 disables/);
+
+  const registry = createRegistry({ plugins: [] });
+  for (const sandbox of ['none', 'quickjs']) {
+    const dispatcher = createDispatcher({ version: '2.1.0-test', registry, sandbox });
+    const init = await dispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25' },
+    });
+    assert.match(init.result.instructions, /tools\.mcp\.<alias>\.<tool>/, sandbox);
+    assert.match(init.result.instructions, /mapBounded\(items, limit, \(item, i, signal\) => \.\.\.\)/, sandbox);
+    assert.match(init.result.instructions, /no TypeScript annotations/i, sandbox);
+
+    const listed = await dispatcher.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    const runCode = listed.result.tools.find((t) => t.name === 'run_code');
+    assert.match(runCode.description, /tools\.mcp\.<alias>\.<tool>/, sandbox);
+    assert.match(runCode.description, /mapBounded\(items, limit, \(item, i, signal\) => \.\.\.\)/, sandbox);
+    assert.match(runCode.description, /no TypeScript annotations/i, sandbox);
+    assert.match(runCode.inputSchema.properties.code.description, /no TypeScript annotations/i, sandbox);
+  }
 });

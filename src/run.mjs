@@ -127,7 +127,9 @@ function parsePortFlag(raw) {
 
 export function parseCallTraceLimit(raw) {
   const text = String(raw).trim();
-  if (!/^\d+$/.test(text) || Number(text) < 1) throw new Error('--call-trace-limit requires a positive integer');
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) {
+    throw new Error('--call-trace-limit requires a non-negative integer (0 disables trace)');
+  }
   return Number(text);
 }
 
@@ -365,7 +367,7 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--allow-destructive') {
       opts.allowDestructive = true;
     } else if (arg === '--call-trace-limit') {
-      if (i + 1 >= argv.length) throw new Error('--call-trace-limit requires a positive integer');
+      if (i + 1 >= argv.length) throw new Error('--call-trace-limit requires a non-negative integer (0 disables trace)');
       opts.callTraceLimit = parseCallTraceLimit(argv[++i]);
     } else if (arg.startsWith('--call-trace-limit=')) {
       opts.callTraceLimit = parseCallTraceLimit(arg.slice('--call-trace-limit='.length));
@@ -723,11 +725,11 @@ function usageText() {
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. --no-cache also bypasses the cache per run.',
     'quota: opt-in per-run host limits (default off, nothing changes without them): --max-tool-calls <n>, --max-upstream-bytes <n>, --max-inflight <n>, --subcall-timeout-ms <n>. An exceeded limit rejects that sub-call before dispatch with a stable code (QUOTA_TOOL_CALLS, QUOTA_UPSTREAM_BYTES, QUOTA_INFLIGHT) or aborts just that sub-call (SUBCALL_TIMEOUT); run_code arguments cannot set these limits.',
     'policy: tools whose upstream catalog declares annotations.destructiveHint: true are rejected before dispatch with the stable code DESTRUCTIVE_TOOL_BLOCKED (nothing reaches the upstream and no audit receipt is written); invoke them as native MCP tools, or pass --allow-destructive to compose them in code. list_tools flags each destructive tool (destructive: true, policy: blocked|allowed) and stats.policy reports what happened in the run.',
-    'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20).',
+    'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
     'redaction: on by default for spills and bounded envelope previews; scrubs known prefixes (sk-, ghp_, AKIA), PEM private keys, URL user:pass@ and high-entropy long tokens to [redacted], counted in stats.redaction.count. Pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
-    'runtime: inside -e / - (stdin) / --body-file async bodies, helpers are globals: await tools.<ns>.<tool>(input), args, await mapBounded(items, n, fn), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON), signal (AbortSignal), spill.read(name?) (returns parsed envelope object) / spill.read({ name?, path?, offset?, maxChars? }), spill.grep({ pattern, name?, path?, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input).',
+    'runtime: inside -e / - (stdin) / --body-file plain JavaScript async bodies (no TypeScript annotations), helpers are globals: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON), signal (AbortSignal), spill.read(name?) (returns parsed envelope object) / spill.read({ name?, path?, offset?, maxChars? }), spill.grep({ pattern, name?, path?, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input, opts?).',
     '         in <program.mjs> ESM modules, helpers arrive as arguments: export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal }) { ... }.',
     '         under --sandbox quickjs, execTool, execJson, and global signal are omitted (use mapBounded\'s callback signal).',
     '         for multiline -e scripts (especially via Windows .cmd shims), prefer stdin (-), --body-file <file>, or direct node invocation (and --direct-node in --setup).',
@@ -1329,9 +1331,9 @@ async function main() {
     }
     // callTool dispatches on the unscoped registry, so this is the only policy check on this path.
     await gateUpstreamTool({ policy: cliPolicy, name: toolName, annotationsFor: cliAnnotationsFor, ensureAnnotations });
+    const callSignal = mergeSignals(cliController.signal, callOpts?.signal);
     cliToolCalls += 1;
     cliTrace.begin(toolName, input);
-    const callSignal = mergeSignals(cliController.signal, callOpts?.signal);
     const invoke = (inp, extraSignal, budget) => {
       const merged = { ...(callOpts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
       if (budget !== null && budget !== undefined) merged[QUOTA_BUDGET] = budget;

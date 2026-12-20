@@ -30,7 +30,7 @@ const byDuration = (a, b) => b.durationMs - a.durationMs
   || (a.tool < b.tool ? -1 : a.tool > b.tool ? 1 : 0);
 
 export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
-  const maxRows = Number.isInteger(limit) && limit > 0 ? limit : DEFAULT_CALL_TRACE_LIMIT;
+  const maxRows = Number.isInteger(limit) && limit >= 0 ? limit : DEFAULT_CALL_TRACE_LIMIT;
   const now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
   const pending = new Map();
   let rows = [];
@@ -43,6 +43,7 @@ export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
   // Queues per tool name: concurrent calls of the same tool complete in any order
   // and each result pairs with the oldest open call of that name.
   function begin(name, input) {
+    if (maxRows === 0) return;
     const key = String(name);
     const entry = { start: now(), bytesIn: payloadBytes(input) };
     const queue = pending.get(key);
@@ -53,6 +54,7 @@ export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
   // Only completed calls are traced: a call that throws leaves no row, so the
   // aggregate never claims a payload size it never saw.
   function end(name, value) {
+    if (maxRows === 0) return;
     const key = String(name);
     const queue = pending.get(key);
     if (!queue || queue.length === 0) return;
@@ -74,6 +76,7 @@ export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
   }
 
   function snapshot() {
+    if (maxRows === 0) return { calls: [], summary: null };
     const calls = rows.slice().sort(byDuration);
     return {
       calls,

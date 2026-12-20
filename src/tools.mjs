@@ -210,6 +210,15 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
     const rawName = String(toolName);
     const dot = rawName.indexOf('.');
     const prefix = dot > 0 ? rawName.slice(0, dot) : rawName;
+    if (dot > 0 && prefix !== 'mcp' && mcpBridge && Object.hasOwn(mcpBridge.namespace, prefix)) {
+      const rest = rawName.slice(dot + 1);
+      const seg = (s) => (/^[A-Za-z_$][\w$]*$/.test(s) ? `.${s}` : `[${JSON.stringify(s)}]`);
+      const suggestedPath = `tools.mcp${seg(prefix)}${seg(rest)}`;
+      throw new ToolCallError(
+        rawName,
+        `unknown tool: ${rawName} (MCP server "${prefix}" lives under ${suggestedPath}; did you mean mcp.${prefix}.${rest}?)`,
+      );
+    }
     if (Object.hasOwn(BUILTIN_PLUGINS, prefix) && !Object.hasOwn(registry, prefix)) {
       throw new ToolCallError(
         rawName,
@@ -325,8 +334,8 @@ export function createScopedTools(registry, {
       throw denied(name);
     }
     return gate(name, () => {
-      if (countable && track) track(name, input);
       const nextOpts = withSignal(opts);
+      if (countable && track) track(name, input);
       const invoke = (inp, extraSignal, budget) => {
         const merged = withDispatchArgs(nextOpts, extraSignal, budget);
         return merged === undefined ? fn(inp) : fn(inp, merged);
@@ -358,8 +367,8 @@ export function createScopedTools(registry, {
                 throw denied(full);
               }
               return gate(full, () => {
-                if (track) track(full, input);
                 const nextOpts = withSignal(opts);
+                if (track) track(full, input);
                 const invoke = (inp, extraSignal, budget) => {
                   const merged = withDispatchArgs(nextOpts, extraSignal, budget);
                   return merged === undefined ? value(raw, inp) : value(raw, inp, merged);

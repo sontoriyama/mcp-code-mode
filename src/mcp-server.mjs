@@ -41,24 +41,24 @@ export function parseCatalogTimeoutMs(raw = process.env.CODEMODE_CATALOG_TIMEOUT
 
 const SERVER_NAME = 'mcp-code-mode';
 const SERVER_INSTRUCTIONS = [
-  'Code-mode runner: call run_code with { code, args? } to execute JavaScript in a local Node process',
-  '(not a sandbox). Inside the program use await tools.<ns>.<tool>(input, opts), args, await mapBounded(items, n, fn),',
+  'Code-mode runner: call run_code with { code, args? } to execute plain JavaScript (no TypeScript annotations) in a local Node process',
+  '(not a sandbox). Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...),',
   'await execTool, await execJson, await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep() on a spill.path.',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
-  'The envelope stats report the slowest nested tool calls in stats.calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) plus aggregates in stats.callsSummary; the row cap is the --call-trace-limit startup flag (never a run_code argument).',
+  'The envelope stats report the slowest nested tool calls in stats.calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) plus aggregates in stats.callsSummary; the row cap is the --call-trace-limit startup flag (0 disables; never a run_code argument).',
   'Tools whose upstream catalog declares annotations.destructiveHint: true are rejected inside run_code with DESTRUCTIVE_TOOL_BLOCKED, and an unreadable upstream catalog (tools/list) fails closed with DESTRUCTIVE_POLICY_UNVERIFIED; invoke them as native MCP tools instead (--allow-destructive is a startup flag, never a run_code argument).',
 ].join(' ');
 
 const SERVER_INSTRUCTIONS_SANDBOX = [
-  'Code-mode runner (QuickJS-WASM sandbox): call run_code with { code, args? } to execute JavaScript inside an isolated',
-  'QuickJS-WASM sandbox (no fs/child_process/network). Inside the program use await tools.<ns>.<tool>(input, opts), args,',
-  'await mapBounded(items, n, fn), spill.read()/spill.grep(), await listTools(filter) and await callTool(name, args).',
+  'Code-mode runner (QuickJS-WASM sandbox): call run_code with { code, args? } to execute plain JavaScript (no TypeScript annotations) inside an isolated',
+  'QuickJS-WASM sandbox (no fs/child_process/network). Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args,',
+  'await mapBounded(items, limit, (item, i, signal) => ...), spill.read()/spill.grep(), await listTools(filter) and await callTool(name, args).',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
-  'The envelope stats report the slowest nested tool calls in stats.calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) plus aggregates in stats.callsSummary; the row cap is the --call-trace-limit startup flag (never a run_code argument).',
+  'The envelope stats report the slowest nested tool calls in stats.calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) plus aggregates in stats.callsSummary; the row cap is the --call-trace-limit startup flag (0 disables; never a run_code argument).',
   'Tools whose upstream catalog declares annotations.destructiveHint: true are rejected inside run_code with DESTRUCTIVE_TOOL_BLOCKED, and an unreadable upstream catalog (tools/list) fails closed with DESTRUCTIVE_POLICY_UNVERIFIED; invoke them as native MCP tools instead (--allow-destructive is a startup flag, never a run_code argument).',
 ].join(' ');
 
@@ -81,7 +81,7 @@ function schemaRunCode() {
     properties: {
       code: {
         type: 'string',
-        description: 'JavaScript body. May return a value; `return` works at top level.',
+        description: 'Plain JavaScript body (no TypeScript annotations). May return a value; `return` works at top level.',
       },
       args: { type: 'object', description: 'Value exposed as `args` inside the program.' },
       timeoutMs: { type: 'integer', minimum: 1, description: 'Hard timeout for this execution.' },
@@ -565,15 +565,15 @@ export function createDispatcher({
   async function wireTools() {
     const base = sandbox === 'quickjs'
       ? [
-        'Run a JavaScript program inside an isolated QuickJS-WASM sandbox (no fs/child_process/network) and get one bounded envelope back.',
+        'Run a plain JavaScript program (no TypeScript annotations) inside an isolated QuickJS-WASM sandbox (no fs/child_process/network) and get one bounded envelope back.',
         'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
-        'Inside: await tools.<ns>.<tool>(input, opts), args, await mapBounded(items, limit, fn), spill.read()/grep()/list(), await listTools(filter), await callTool(name, args, opts).',
+        'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...), spill.read()/grep()/list(), await listTools(filter), await callTool(name, args, opts).',
         'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n')
       : [
-        'Run a JavaScript program in a local Node process (NOT a sandbox) and get one bounded envelope back.',
+        'Run a plain JavaScript program (no TypeScript annotations) in a local Node process (NOT a sandbox) and get one bounded envelope back.',
         'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
-        'Inside: await tools.<ns>.<tool>(input, opts), args, await mapBounded(items, limit, fn), await execTool, await execJson, spill.read()/grep(), await listTools(filter), await callTool(name, args, opts).',
+        'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...), await execTool, await execJson, spill.read()/grep(), await listTools(filter), await callTool(name, args, opts).',
         'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n');
 
@@ -859,9 +859,9 @@ export function createDispatcher({
                 throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
               }
               await gateUpstreamTool({ policy, name: toolName, annotationsFor, ensureAnnotations });
+              const callSignal = mergeSignals(controller.signal, opts?.signal);
               runToolCalls += 1;
               callTrace.begin(toolName, input);
-              const callSignal = mergeSignals(controller.signal, opts?.signal);
               const invoke = (inp, extraSignal, budget) => {
                 const merged = { ...(opts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
                 if (budget !== null && budget !== undefined) merged[QUOTA_BUDGET] = budget;

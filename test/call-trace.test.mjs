@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { runProgram } from '../src/lib.mjs';
 
 const RUNNER = resolve('src/run.mjs');
 const CACHE_MOCK = resolve('test/fixtures/cache-mock-mcp-server.mjs');
@@ -104,13 +105,99 @@ test('B5: --call-trace-limit caps stats.calls and still aggregates every call', 
   }
 });
 
-test('B5: --call-trace-limit rejects a non-positive value before touching upstreams', { timeout: 120000 }, async () => {
+test('B5: --call-trace-limit 0 disables stats.calls and stats.callsSummary across CLI, MCP and lib', { timeout: 120000 }, async () => {
+  const s = scratch();
+  let child;
+  try {
+    // CLI
+    const cli = await runCli(mcpArgs(READ3, ['--call-trace-limit', '0']), { CACHE_MOCK_COUNT_FILE: s.counter });
+    assert.equal(cli.code, 0, cli.stderr);
+    assert.equal(cli.envelope.ok, true);
+    assert.equal(cli.envelope.stats.toolCalls, 3);
+    assert.equal(Object.hasOwn(cli.envelope.stats, 'calls'), false);
+    assert.equal(Object.hasOwn(cli.envelope.stats, 'callsSummary'), false);
+    assert.deepEqual(counts(s.counter), { read: 3, write: 0 });
+
+    // Library
+    const lib = await runProgram({
+      code: READ3,
+      config: {
+        callTraceLimit: 0,
+        mcpServers: {
+          cache: {
+            command: process.execPath,
+            args: [CACHE_MOCK],
+            env: { CACHE_MOCK_COUNT_FILE: s.counter },
+          },
+        },
+      },
+    });
+    assert.equal(lib.envelope.ok, true);
+    assert.equal(lib.envelope.stats.toolCalls, 3);
+    assert.equal(Object.hasOwn(lib.envelope.stats, 'calls'), false);
+    assert.equal(Object.hasOwn(lib.envelope.stats, 'callsSummary'), false);
+
+    // MCP --serve-mcp
+    child = spawn(
+      process.execPath,
+      [RUNNER, '--serve-mcp', '--call-trace-limit', '0', '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`],
+      { env: { ...process.env, CACHE_MOCK_COUNT_FILE: s.counter }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+    );
+    const pending = new Map();
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const resolver = pending.get(msg.id);
+        if (resolver) { pending.delete(msg.id); resolver(msg); }
+      }
+    });
+    const rpc = (id, method, params) => new Promise((res) => {
+      pending.set(id, res);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+    await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    const ran = await rpc(2, 'tools/call', { name: 'run_code', arguments: { code: READ3, callTraceLimit: 5 } });
+    const env = JSON.parse(ran.result.content[0].text);
+    assert.equal(env.ok, true);
+    assert.equal(env.stats.toolCalls, 3);
+    assert.equal(Object.hasOwn(env.stats, 'calls'), false);
+    assert.equal(Object.hasOwn(env.stats, 'callsSummary'), false);
+  } finally {
+    if (child && !child.killed) child.kill();
+    s.cleanup();
+  }
+});
+
+test('B5: --call-trace-limit rejects negative or non-integer values before touching upstreams', { timeout: 120000 }, async () => {
   const s = scratch();
   try {
-    const res = await runCli(mcpArgs(READ3, ['--call-trace-limit', '0']), { CACHE_MOCK_COUNT_FILE: s.counter });
-    assert.equal(res.code, 2);
-    assert.match(res.stderr, /--call-trace-limit requires a positive integer/);
+    for (const bad of ['-1', '1.5', 'abc']) {
+      const res = await runCli(mcpArgs(READ3, ['--call-trace-limit', bad]), { CACHE_MOCK_COUNT_FILE: s.counter });
+      assert.equal(res.code, 2, `expected exit 2 for ${bad}`);
+      assert.match(res.stderr, /--call-trace-limit requires a non-negative integer/);
+    }
     assert.equal(existsSync(s.counter), false, 'a rejected flag must reach no upstream');
+
+    for (const bad of [-1, 1.5, '2']) {
+      await assert.rejects(
+        () => runProgram({
+          code: READ3,
+          config: {
+            callTraceLimit: bad,
+            mcpServers: {
+              cache: { command: process.execPath, args: [CACHE_MOCK], env: { CACHE_MOCK_COUNT_FILE: s.counter } },
+            },
+          },
+        }),
+        RangeError,
+      );
+    }
+    assert.equal(existsSync(s.counter), false, 'invalid config.callTraceLimit must reach no upstream');
   } finally {
     s.cleanup();
   }

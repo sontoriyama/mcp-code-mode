@@ -75,6 +75,13 @@ export async function runProgram(options = {}) {
     maxInflight: cfg.maxInflight,
     subcallTimeoutMs: cfg.subcallTimeoutMs,
   });
+  let callTraceLimit;
+  if (cfg.callTraceLimit !== undefined && cfg.callTraceLimit !== null) {
+    if (!Number.isSafeInteger(cfg.callTraceLimit) || cfg.callTraceLimit < 0) {
+      throw new RangeError('config.callTraceLimit must be a non-negative integer (0 disables trace)');
+    }
+    callTraceLimit = cfg.callTraceLimit;
+  }
   const programPath = hasFile ? resolve(file) : undefined;
   const source = hasCode
     ? code
@@ -117,7 +124,7 @@ export async function runProgram(options = {}) {
 
   const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
   // B5/B6: call trace and destructive policy, both host-owned (never run_code arguments).
-  const callTrace = createCallTrace({ limit: cfg.callTraceLimit ?? undefined });
+  const callTrace = createCallTrace({ limit: callTraceLimit });
   const policy = createPolicyState({ allowDestructive: cfg.allowDestructive === true });
   const staticAnnotations = new Map();
   for (const entry of registry.describe()) staticAnnotations.set(entry.name, entry?.annotations ?? null);
@@ -196,9 +203,9 @@ export async function runProgram(options = {}) {
     }
     // callTool dispatches on the unscoped registry, so this is the only policy check on this path.
     await gateUpstreamTool({ policy, name: toolName, annotationsFor, ensureAnnotations });
+    const callSignal = mergeSignals(signal, callOpts?.signal);
     toolCalls += 1;
     callTrace.begin(toolName, input);
-    const callSignal = mergeSignals(signal, callOpts?.signal);
     const invoke = (inp, extraSignal, budget) => {
       const opts = { ...(callOpts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
       if (budget !== null && budget !== undefined) opts[QUOTA_BUDGET] = budget;

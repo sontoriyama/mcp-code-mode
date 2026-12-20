@@ -16,20 +16,48 @@ export class ToolCallError extends Error {
   }
 }
 
+const SIGNAL_HINT = 'opts.signal must be an AbortSignal (note: mapBounded passes 3 arguments: (item, index, signal) => ...)';
+
+function isAbortSignal(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (typeof AbortSignal === 'function' && value instanceof AbortSignal) return true;
+  return typeof value.aborted === 'boolean' && typeof value.addEventListener === 'function';
+}
+
+export function assertValidSignal(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!isAbortSignal(value)) {
+    const detail = typeof value === 'number'
+      ? `got number (${value})`
+      : `got ${typeof value}`;
+    throw new TypeError(`${SIGNAL_HINT}; ${detail}`);
+  }
+  return value;
+}
+
 // A per-call signal (e.g. mapBounded's item signal) must not shadow the run's
 // signal, or a timeout would stop cancelling that call.
 export function mergeSignals(primary, secondary) {
-  if (!primary) return secondary;
-  if (!secondary || primary === secondary) return primary;
-  if (typeof AbortSignal.any === 'function') return AbortSignal.any([primary, secondary]);
+  const a = assertValidSignal(primary);
+  const b = assertValidSignal(secondary);
+  if (!a) return b;
+  if (!b || a === b) return a;
+  if (
+    typeof AbortSignal === 'function'
+    && typeof AbortSignal.any === 'function'
+    && a instanceof AbortSignal
+    && b instanceof AbortSignal
+  ) {
+    return AbortSignal.any([a, b]);
+  }
   const controller = new AbortController();
-  const abort = () => controller.abort(primary.aborted ? primary.reason : secondary.reason);
-  if (primary.aborted || secondary.aborted) {
+  const abort = () => controller.abort(a.aborted ? a.reason : b.reason);
+  if (a.aborted || b.aborted) {
     abort();
     return controller.signal;
   }
-  primary.addEventListener('abort', abort, { once: true });
-  secondary.addEventListener('abort', abort, { once: true });
+  a.addEventListener('abort', abort, { once: true });
+  b.addEventListener('abort', abort, { once: true });
   return controller.signal;
 }
 
@@ -123,7 +151,8 @@ export async function execTool(toolName, cmd, args, opts) {
       'expected signature: execTool(toolName, cmd, args: string[], opts?) — e.g. execJson("gh.repo", "gh", ["api", "repos/owner/name"], { signal })',
     );
   }
-  const { timeout = 180000, signal } = opts ?? {};
+  const { timeout = 180000 } = opts ?? {};
+  const signal = assertValidSignal(opts?.signal);
   // The audit HMAC key is host-only: never hand it to a spawned CLI (any casing).
   const env = stripInheritedAuditKey({ ...process.env });
   try {
@@ -167,7 +196,7 @@ export async function mapBounded(items, concurrency, fn, opts) {
   const limit = clampConcurrency(concurrency, 4);
   const results = new Array(items.length);
   const controller = new AbortController();
-  const parentSignal = opts?.signal;
+  const parentSignal = assertValidSignal(opts?.signal);
   const onParentAbort = () => {
     if (!controller.signal.aborted) {
       controller.abort(parentSignal.reason ?? new Error('aborted'));

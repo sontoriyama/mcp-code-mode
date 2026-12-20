@@ -852,6 +852,22 @@ const FILE_MODE_HELPERS = new Set([
   'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'listTools', 'callTool', 'signal',
 ]);
 
+const TS_VAR_ANNOT_RE = /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*(?:[A-Za-z_$][\w$]*(?:<[^>]+>|\[\])*|\{[^}]*\})\s*(?:[;=]|$)/m;
+const TS_PARAM_ANNOT_RE = /[(,]\s*(?:\.\.\.)?[A-Za-z_$][\w$]*\s*\??\s*:\s*(?:[A-Za-z_$][\w$]*(?:<[^>]+>|\[\])*|\{[^}]*\})\s*(?:[,)=]|$)/;
+const TS_RETURN_ANNOT_RE = /\b(?:function(?:\s+[A-Za-z_$][\w$]*)?|async\s+function(?:\s+[A-Za-z_$][\w$]*)?)\s*\([^)]*\)\s*:\s*[A-Za-z_$][\w$]/;
+const TS_AS_ASSERT_RE = /(?:[A-Za-z0-9_$]+|[)\]])\s+as\s+(?:const|any|unknown|never|string|number|boolean|object|bigint|symbol|void|[A-Z][A-Za-z0-9_$]*)(?:<[^>]+>|\[\])*(?=\s*[;,)\].\n\r]|$)/;
+const TS_DECL_RE = /(?:^|[;\n\r{}])\s*(?:export\s+)?(?:interface\s+[A-Za-z_$][\w$]*(?:<[^>]+>)?\s*(?:extends\s+[^{]+)?\{|type\s+[A-Za-z_$][\w$]*(?:<[^>]+>)?\s*=)/;
+
+function looksLikeTypeScriptSyntax(source) {
+  if (typeof source !== 'string' || source.length === 0) return false;
+  const { masked } = maskJsSourceForModuleScan(source);
+  return TS_VAR_ANNOT_RE.test(masked)
+    || TS_PARAM_ANNOT_RE.test(masked)
+    || TS_RETURN_ANNOT_RE.test(masked)
+    || TS_AS_ASSERT_RE.test(masked)
+    || TS_DECL_RE.test(masked);
+}
+
 function appendHint(normalized, hint) {
   return {
     ...normalized,
@@ -865,6 +881,12 @@ function enrichExecutionError(err, normalized, { mode, source, registry, isModul
       ? 'file programs are ESM modules; export "export default async function run({ tools, args }) { ... }" (top-level return is only valid in -e / stdin body mode)'
       : 'ESM modules cannot use top-level return; export "export default async function run({ tools, args }) { ... }" (or remove import/export to use async body mode)';
     return appendHint(normalized, hint);
+  }
+  if (err instanceof SyntaxError && typeof source === 'string' && looksLikeTypeScriptSyntax(source)) {
+    return appendHint(
+      normalized,
+      'run_code executes plain JavaScript, not TypeScript — remove type annotations',
+    );
   }
   if (err instanceof SyntaxError && mode === 'code' && !isModuleSyntax && typeof source === 'string' && !source.includes('\n') && /Unexpected end of input|Unexpected EOF|Unterminated|Invalid or unexpected token/i.test(err.message)) {
     return appendHint(
@@ -909,6 +931,15 @@ function enrichExecutionError(err, normalized, { mode, source, registry, isModul
   }
   if (matchesDirectNamespaceRead(source, 'mcp', escapedProp) && !('mcp' in registry)) {
     hints.push('no MCP upstreams configured; pass --mcp-config or --mcp');
+  }
+  if ('mcp' in registry && registry.mcp && typeof registry.mcp === 'object') {
+    for (const alias of Object.keys(registry.mcp)) {
+      if (alias in registry) continue;
+      const escapedAlias = escapeRegex(alias);
+      if (matchesDirectNamespaceRead(source, escapedAlias, escapedProp)) {
+        hints.push(`MCP server "${alias}" lives under ${toolPath('mcp', alias, prop)}`);
+      }
+    }
   }
   if (hints.length === 0) return normalized;
   return appendHint(normalized, hints.join('; '));
@@ -1553,11 +1584,13 @@ export function validateProgram({
   sandbox = null,
 } = {}) {
   let isModuleSyntax = mode === 'file';
+  let validatedSource = source;
   try {
     if (sourceError) throw sourceError;
     if (sandbox === 'quickjs' && mode === 'file') {
       const resolvedPath = resolve(programPath);
       const fileSource = readFileSync(resolvedPath, 'utf8');
+      validatedSource = fileSource;
       const quickjsSource = prepareQuickJSSingleFileModule(fileSource);
       new AsyncFunction('tools', 'args', 'mapBounded', 'spill', 'listTools', 'callTool', 'console', `"use strict";\n${quickjsSource}`);
       return { ok: true, valid: true, syntax: 'module' };
@@ -1565,6 +1598,7 @@ export function validateProgram({
     if (mode === 'file') {
       const resolvedPath = resolve(programPath);
       const fileSource = readFileSync(resolvedPath, 'utf8');
+      validatedSource = fileSource;
       checkModuleSyntaxWithRuntime(['--check', resolvedPath], fileSource, resolvedPath);
       return { ok: true, valid: true, syntax: 'module' };
     }
@@ -1603,7 +1637,7 @@ export function validateProgram({
     return {
       ok: false,
       valid: false,
-      error: enrichExecutionError(err, baseError, { mode, source, isModuleSyntax }),
+      error: enrichExecutionError(err, baseError, { mode, source: validatedSource, isModuleSyntax }),
     };
   }
 }
@@ -2089,10 +2123,10 @@ export async function executeProgram({
     ...(cacheStats ? { cache: cacheStats } : {}),
     ...(sessionSnapshot ? { session: sessionSnapshot } : {}),
   };
-  // B5: nested call trace (absent when the program made no traced call, so
-  // envelopes without nested calls stay byte-identical).
+  // B5: nested call trace (absent when disabled with limit 0 or when no traced
+  // call completed, so envelopes without nested calls stay byte-identical).
   const callTrace = typeof getCallTrace === 'function' ? getCallTrace() : null;
-  if (callTrace && callTrace.calls.length > 0) {
+  if (callTrace && callTrace.summary && callTrace.calls.length > 0) {
     stats.calls = callTrace.calls;
     stats.callsSummary = callTrace.summary;
   }
