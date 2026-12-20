@@ -218,7 +218,7 @@ test('lib config: enforced end-to-end, additive envelope quota field, absent whe
     const program = 'await tools.mcp.cm.write_item({ id: 1 }); await tools.mcp.cm.write_item({ id: 2 }); await tools.mcp.cm.write_item({ id: 3 }); return "done";';
     const { envelope } = await runProgram({
       code: program,
-      config: { mcpServers: SERVERS, maxToolCalls: 2 },
+      config: { mcpServers: SERVERS, maxToolCalls: 2, allowDestructive: true },
     });
     assert.equal(calls().length, 2, 'third call never reached upstream');
     assert.equal(envelope.ok, false);
@@ -230,7 +230,7 @@ test('lib config: enforced end-to-end, additive envelope quota field, absent whe
     writeFileSync(process.env.CACHE_MOCK_COUNT_FILE, '');
     const { envelope: plain } = await runProgram({
       code: program,
-      config: { mcpServers: SERVERS },
+      config: { mcpServers: SERVERS, allowDestructive: true },
     });
     assert.equal(plain.ok, true);
     assert.equal(calls().length, 3);
@@ -254,14 +254,14 @@ test('serve-mcp: run_code arguments cannot configure quotas; host-configured lim
       },
     });
     try {
-      const off = createDispatcher({ version: '1.10.0-test', registry, mcpBridge: bridge, outDir: dir, stderrWrite: () => {} });
+      const off = createDispatcher({ version: '1.10.0-test', registry, mcpBridge: bridge, outDir: dir, allowDestructive: true, stderrWrite: () => {} });
       const resOff = await runCode(off, 1, { code: program, maxToolCalls: 1 });
       const envOff = JSON.parse(resOff.result.content[0].text);
       assert.equal(envOff.ok, true, 'run_code arg maxToolCalls is ignored');
       assert.equal(Object.hasOwn(envOff, 'quota'), false);
 
       const on = createDispatcher({
-        version: '1.10.0-test', registry, mcpBridge: bridge, outDir: dir, quotas: { maxToolCalls: 1 }, stderrWrite: () => {},
+        version: '1.10.0-test', registry, mcpBridge: bridge, outDir: dir, allowDestructive: true, quotas: { maxToolCalls: 1 }, stderrWrite: () => {},
       });
       const resOn = await runCode(on, 2, { code: program, maxToolCalls: 5 });
       const envOn = JSON.parse(resOn.result.content[0].text);

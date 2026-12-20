@@ -19,7 +19,7 @@ const { envelope } = await runProgram({
   `TypeError`.
 - `config` uses the same names and defaults as the CLI flags: `mcpConfigPath`,
   `mcpServers`, `plugins`, `manifestPath`, `allowTools`, `timeoutMs`, `maxChars`,
-  `callTraceLimit`,
+  `callTraceLimit`, `allowDestructive`,
   `outDir`/`spillDir`, `alwaysSpill`, `redact` (default `true`; `false` disables
   secret scrubbing in spills and previews), `includeStack`, `label`, `signal`,
   `sandbox`/`sandboxOptions`/`allowCliPlugins` for the optional QuickJS-WASM sandbox,

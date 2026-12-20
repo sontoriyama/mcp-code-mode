@@ -923,7 +923,9 @@ export function normalizeError(err, { includeStack = false } = {}) {
     })()
     : {};
   if (err instanceof ToolCallError) {
-    return { kind: 'tool-call', name: safeErrorName(err, 'ToolCallError'), toolName: err.toolName, message: err.message, ...stackField };
+    // Policy errors (B6) travel with their stable code so a host can branch on it.
+    const codeField = typeof err.code === 'string' && err.code ? { code: err.code } : {};
+    return { kind: 'tool-call', name: safeErrorName(err, 'ToolCallError'), toolName: err.toolName, ...codeField, message: err.message, ...stackField };
   }
   if (err instanceof ProcessExitBlockedError) {
     return { kind: 'process-exit', name: safeErrorName(err, 'ProcessExitBlockedError'), exitCode: err.exitCode, message: err.message, ...stackField };
@@ -1828,6 +1830,7 @@ export async function executeProgram({
   getCacheStats,
   getQuotaStats,
   getCallTrace,
+  getPolicyStats,
   isolateProcess = false,
   sandbox = 'none',
   sandboxOptions = {},
@@ -2090,6 +2093,9 @@ export async function executeProgram({
     stats.calls = callTrace.calls;
     stats.callsSummary = callTrace.summary;
   }
+  // B6: policy outcome, only when a destructive tool was blocked or allowed.
+  const policyStats = typeof getPolicyStats === 'function' ? getPolicyStats() : null;
+  if (policyStats) stats.policy = policyStats;
   const stamp = startedAt.replace(/[:.]/g, '-');
   const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const outConfig = normalizeOutConfig(outDir);

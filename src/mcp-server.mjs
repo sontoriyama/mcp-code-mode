@@ -16,6 +16,7 @@ import { compactJsonSchemaType } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools } from './tool-search.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
+import { createPolicyState, gateUpstreamTool, policyFlagsFor } from './policy.mjs';
 
 export { createScopedTools, makeAllowMatcher };
 
@@ -47,6 +48,7 @@ const SERVER_INSTRUCTIONS = [
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
   'The envelope stats report the slowest nested tool calls in stats.calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) plus aggregates in stats.callsSummary; the row cap is the --call-trace-limit startup flag (never a run_code argument).',
+  'Tools whose upstream catalog declares annotations.destructiveHint: true are rejected inside run_code with DESTRUCTIVE_TOOL_BLOCKED, and an unreadable upstream catalog (tools/list) fails closed with DESTRUCTIVE_POLICY_UNVERIFIED; invoke them as native MCP tools instead (--allow-destructive is a startup flag, never a run_code argument).',
 ].join(' ');
 
 const SERVER_INSTRUCTIONS_SANDBOX = [
@@ -57,6 +59,7 @@ const SERVER_INSTRUCTIONS_SANDBOX = [
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
   'The envelope stats report the slowest nested tool calls in stats.calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) plus aggregates in stats.callsSummary; the row cap is the --call-trace-limit startup flag (never a run_code argument).',
+  'Tools whose upstream catalog declares annotations.destructiveHint: true are rejected inside run_code with DESTRUCTIVE_TOOL_BLOCKED, and an unreadable upstream catalog (tools/list) fails closed with DESTRUCTIVE_POLICY_UNVERIFIED; invoke them as native MCP tools instead (--allow-destructive is a startup flag, never a run_code argument).',
 ].join(' ');
 
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
@@ -204,7 +207,20 @@ function schemaListToolsOutput() {
     type: 'object',
     required: ['tools'],
     properties: {
-      tools: { type: 'array', description: 'Callable tools with their compact TypeScript signature.' },
+      tools: {
+        type: 'array',
+        description: 'Callable tools with their compact TypeScript signature and optional destructive policy flags.',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            signature: { type: 'string' },
+            destructive: { type: 'boolean', description: 'Present and true when upstream annotations.destructiveHint is true.' },
+            policy: { type: 'string', enum: ['blocked', 'allowed'], description: 'Present on destructive tools to report whether run_code blocks or allows them.' },
+          },
+          additionalProperties: true,
+        },
+      },
       unavailable: { type: 'array', description: 'Upstream aliases that failed or timed out during discovery.' },
       unavailableReasons: { type: 'object', description: 'Failure reason per unavailable alias.' },
     },
@@ -265,6 +281,7 @@ export function createDispatcher({
   redact = true,
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
+  allowDestructive = false,
   callTraceLimit = DEFAULT_CALL_TRACE_LIMIT,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
@@ -281,6 +298,19 @@ export function createDispatcher({
   const quotaLimits = normalizeQuotaLimits(quotas);
   const serverInstructions = sandbox === 'quickjs' ? SERVER_INSTRUCTIONS_SANDBOX : SERVER_INSTRUCTIONS;
   const isAllowed = makeAllowMatcher(allowTools);
+  // B6: static catalog annotations (built plugins/manifest) plus the bridge's last-seen
+  // upstream annotations. undefined means "never listed" and triggers one lazy listing.
+  let staticAnnotations = null;
+  function annotationsFor(name) {
+    if (!staticAnnotations) {
+      staticAnnotations = new Map();
+      for (const entry of typeof registry.describe === 'function' ? registry.describe() : []) {
+        staticAnnotations.set(entry.name, entry?.annotations ?? null);
+      }
+    }
+    if (staticAnnotations.has(name)) return staticAnnotations.get(name);
+    return mcpBridge && typeof mcpBridge.annotationsFor === 'function' ? mcpBridge.annotationsFor(name) : undefined;
+  }
   const spill = createSpillHelper(outDir);
   const aliasTools = new Map();
   const aliasFailures = new Map();
@@ -424,7 +454,9 @@ export function createDispatcher({
       pending.push((async () => {
         const client = mcpBridge.getClient(alias);
         try {
-          const tools = await client.listTools({ timeout: catalogTimeoutMs });
+          const tools = typeof mcpBridge.listTools === 'function'
+            ? await mcpBridge.listTools(alias, { timeout: catalogTimeoutMs })
+            : await client.listTools({ timeout: catalogTimeoutMs });
           aliasTools.set(alias, tools);
           aliasFailures.delete(alias);
         } catch (err) {
@@ -708,6 +740,18 @@ export function createDispatcher({
           let runToolCalls = 0;
           let runUpstreamChars = 0;
           const callTrace = createCallTrace({ limit: callTraceLimit });
+          const policy = createPolicyState({ allowDestructive });
+          // Per-run catalog cache: a failed listing fails closed for this run without a re-list
+          // storm, while a later run_code can recover once refreshCatalog()'s backoff expires.
+          let policyCatalog = null;
+          const ensureAnnotations = () => {
+            if (!policyCatalog) {
+              policyCatalog = ensureCatalog()
+                .then(() => new Set(aliasFailures.keys()))
+                .catch(() => new Set(mcpBridge ? mcpBridge.aliases : []));
+            }
+            return policyCatalog;
+          };
           // Host-generated runId; _meta is only an untrusted correlation tag. All per-run state
           // lives in this closure, never in module globals.
           const dispatch = createRunDispatch({
@@ -722,6 +766,9 @@ export function createDispatcher({
             signal: controller.signal,
             isAllowed,
             dispatch,
+            policy,
+            annotationsFor,
+            ensureAnnotations,
             onToolCall: (name, input) => { runToolCalls += 1; callTrace.begin(name, input); },
             onToolResult: (name, val) => {
               runUpstreamChars += measurePayloadChars(val);
@@ -759,6 +806,7 @@ export function createDispatcher({
             getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
             getCacheStats: typeof getCacheStats === 'function' ? () => getCacheStats() : undefined,
             getCallTrace: () => callTrace.snapshot(),
+            getPolicyStats: () => policy.stats(),
             // Projected inside the run's fixed point (pure, repeatable) and committed once after
             // it: committing on every pass would double count, and a session block appended after
             // the loop would change the envelope its own numbers claim to describe.
@@ -810,6 +858,7 @@ export function createDispatcher({
                 dispatch?.denied(toolName, input);
                 throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
               }
+              await gateUpstreamTool({ policy, name: toolName, annotationsFor, ensureAnnotations });
               runToolCalls += 1;
               callTrace.begin(toolName, input);
               const callSignal = mergeSignals(controller.signal, opts?.signal);
@@ -979,7 +1028,9 @@ export function createDispatcher({
       return toolStructured(id, {
         tools: filtered.map((entry) => {
           const { outputSchema: _outputSchema, ...rest } = entry;
-          return { ...rest, signature: entrySignature(entry) };
+          // Same lookup the gate uses: list_tools never promises a policy the gate skips.
+          const flags = policyFlagsFor(annotationsFor(entry.name), { allowDestructive });
+          return { ...rest, signature: entrySignature(entry), ...(flags ?? {}) };
         }),
         ...(unavailable.length > 0 ? {
           unavailable,
@@ -1173,6 +1224,7 @@ export async function runMcpServer({
   redact = true,
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
+  allowDestructive = false,
   callTraceLimit = DEFAULT_CALL_TRACE_LIMIT,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
@@ -1203,7 +1255,7 @@ export async function runMcpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcher = createDispatcher({
-    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, redact, includeStack, allowTools, callTraceLimit, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, stderrWrite,
+    version, registry, mcpBridge, outDir, alwaysSpill, noSpill, redact, includeStack, allowTools, allowDestructive, callTraceLimit, timeoutMs, catalogLimit, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, stderrWrite,
   });
   let shuttingDown = false;
   let writeChain = Promise.resolve();

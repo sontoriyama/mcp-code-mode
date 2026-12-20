@@ -170,6 +170,7 @@ test('M5: a mutating tool call is never served from cache', { timeout: 120000 },
       '-e', WRITE_PROGRAM,
       '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`,
       '--cache', s.cacheDir,
+      '--allow-destructive',
     ];
     const first = await runCli(args, env);
     assert.equal(first.code, 0, first.stderr);
@@ -226,7 +227,7 @@ test('M5: --serve-mcp stdio honours --cache and reports per-run stats.cache', { 
   try {
     child = spawn(
       process.execPath,
-      [RUNNER, '--serve-mcp', '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`, '--cache', s.cacheDir],
+      [RUNNER, '--serve-mcp', '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`, '--cache', s.cacheDir, '--allow-destructive'],
       { env: { ...process.env, CACHE_MOCK_COUNT_FILE: s.counter }, stdio: ['pipe', 'pipe', 'pipe'] },
     );
     const pending = new Map();

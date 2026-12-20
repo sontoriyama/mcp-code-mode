@@ -1,6 +1,7 @@
 // Tool registry and public exports for mcp-code-mode.
 // Built-in plugins (gh, engram) are decoupled into src/plugins/ and can be
 // selectively enabled or replaced via declarative CLI manifests.
+import { gateUpstreamTool } from './policy.mjs';
 import {
   assertFields,
   assertPositiveInt,
@@ -268,8 +269,30 @@ export function makeAllowMatcher(allowTools) {
   return (name) => exact.has(name) || prefixes.some((prefix) => name.startsWith(prefix));
 }
 
-export function createScopedTools(registry, { signal, isAllowed = () => true, onToolCall, onToolResult, dispatch = null } = {}) {
+export function createScopedTools(registry, {
+  signal,
+  isAllowed = () => true,
+  onToolCall,
+  onToolResult,
+  dispatch = null,
+  policy = null,
+  annotationsFor = null,
+  ensureAnnotations = null,
+} = {}) {
   const denied = (name) => new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
+  // B6: the destructive policy gates every call before it reaches dispatch, so a
+  // blocked tool leaves no audit receipt and no upstream request. Annotations for
+  // upstream MCP tools are resolved lazily (one catalog listing on first use)
+  // because the lookup is async only when the tool was never listed.
+  const gate = (name, run) => {
+    if (!policy) return run();
+    const annotations = typeof annotationsFor === 'function' ? annotationsFor(name) : undefined;
+    if (annotations !== undefined || !name.startsWith('mcp.') || typeof ensureAnnotations !== 'function') {
+      policy.check(name, annotations ?? null);
+      return run();
+    }
+    return gateUpstreamTool({ policy, name, annotationsFor, ensureAnnotations }).then(run);
+  };
   const track = typeof onToolCall === 'function' ? onToolCall : null;
   const trackResult = typeof onToolResult === 'function' ? onToolResult : null;
   const withResult = (name, res) => {
@@ -301,14 +324,16 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
       if (countable && dispatch) dispatch.denied(name, input);
       throw denied(name);
     }
-    if (countable && track) track(name, input);
-    const nextOpts = withSignal(opts);
-    const invoke = (inp, extraSignal, budget) => {
-      const merged = withDispatchArgs(nextOpts, extraSignal, budget);
-      return merged === undefined ? fn(inp) : fn(inp, merged);
-    };
-    const res = countable && dispatch ? dispatch.call(name, input, invoke, signal) : invoke(input);
-    return countable ? withResult(name, res) : res;
+    return gate(name, () => {
+      if (countable && track) track(name, input);
+      const nextOpts = withSignal(opts);
+      const invoke = (inp, extraSignal, budget) => {
+        const merged = withDispatchArgs(nextOpts, extraSignal, budget);
+        return merged === undefined ? fn(inp) : fn(inp, merged);
+      };
+      const res = countable && dispatch ? dispatch.call(name, input, invoke, signal) : invoke(input);
+      return countable ? withResult(name, res) : res;
+    });
   };
   // Wrap over a fresh, extensible target: the real registry is frozen, and a
   // Proxy over non-configurable properties must return the exact same value.
@@ -332,14 +357,16 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
                 if (dispatch) dispatch.denied(full, input);
                 throw denied(full);
               }
-              if (track) track(full, input);
-              const nextOpts = withSignal(opts);
-              const invoke = (inp, extraSignal, budget) => {
-                const merged = withDispatchArgs(nextOpts, extraSignal, budget);
-                return merged === undefined ? value(raw, inp) : value(raw, inp, merged);
-              };
-              const res = dispatch ? dispatch.call(full, input, invoke, signal) : invoke(input);
-              return withResult(full, res);
+              return gate(full, () => {
+                if (track) track(full, input);
+                const nextOpts = withSignal(opts);
+                const invoke = (inp, extraSignal, budget) => {
+                  const merged = withDispatchArgs(nextOpts, extraSignal, budget);
+                  return merged === undefined ? value(raw, inp) : value(raw, inp, merged);
+                };
+                const res = dispatch ? dispatch.call(full, input, invoke, signal) : invoke(input);
+                return withResult(full, res);
+              });
             };
           }
           const isMcpControl = (prefix === 'mcp' || prefix.startsWith('mcp.'))

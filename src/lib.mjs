@@ -25,6 +25,7 @@ import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
 import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import { createCallTrace } from './call-trace.mjs';
+import { createPolicyState, gateUpstreamTool } from './policy.mjs';
 import { VERSION } from './version.mjs';
 
 export const DEFAULT_LIBRARY_TIMEOUT_MS = 120000;
@@ -115,8 +116,29 @@ export async function runProgram(options = {}) {
   }
 
   const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
-  // B5: bounded nested call trace (host-owned observation, never program-controlled).
+  // B5/B6: call trace and destructive policy, both host-owned (never run_code arguments).
   const callTrace = createCallTrace({ limit: cfg.callTraceLimit ?? undefined });
+  const policy = createPolicyState({ allowDestructive: cfg.allowDestructive === true });
+  const staticAnnotations = new Map();
+  for (const entry of registry.describe()) staticAnnotations.set(entry.name, entry?.annotations ?? null);
+  const annotationsFor = (name) => (staticAnnotations.has(name)
+    ? staticAnnotations.get(name)
+    : (mcpBridge && typeof mcpBridge.annotationsFor === 'function' ? mcpBridge.annotationsFor(name) : undefined));
+  // One lazy catalog listing on the first upstream call (nothing at startup);
+  // resolves to the aliases whose catalog failed, so the gate fails closed.
+  let policyCatalog = null;
+  const ensureAnnotations = () => {
+    if (!policyCatalog) {
+      policyCatalog = (mcpBridge
+        ? mcpBridge.listAllWithStatus(undefined, { timeout: parseCatalogTimeoutMs(), signal })
+          .then((listed) => new Set(listed.unavailable ?? []))
+        : Promise.resolve(new Set())
+      // A failed listing is cached for the rest of the run: the call fails closed for
+      // that alias instead of re-listing on every attempt (no catalog storm).
+      ).catch(() => new Set(mcpBridge ? mcpBridge.aliases : []));
+    }
+    return policyCatalog;
+  };
   const outConfig = resolveOutDirConfig(process.env, process.cwd(), cfg.spillDir ?? cfg.outDir);
   let auditor;
   try {
@@ -141,6 +163,9 @@ export async function runProgram(options = {}) {
     signal,
     isAllowed,
     dispatch,
+    policy,
+    annotationsFor,
+    ensureAnnotations,
     onToolCall: (name, input) => { toolCalls += 1; callTrace.begin(name, input); },
     onToolResult: (name, value) => {
       upstreamChars += measurePayloadChars(value);
@@ -169,6 +194,8 @@ export async function runProgram(options = {}) {
       dispatch?.denied(toolName, input);
       throw new ToolCallError(toolName, `tool not allowed by allowTools: ${toolName}`);
     }
+    // callTool dispatches on the unscoped registry, so this is the only policy check on this path.
+    await gateUpstreamTool({ policy, name: toolName, annotationsFor, ensureAnnotations });
     toolCalls += 1;
     callTrace.begin(toolName, input);
     const callSignal = mergeSignals(signal, callOpts?.signal);
@@ -228,6 +255,7 @@ export async function runProgram(options = {}) {
       getUpstreamChars: () => upstreamChars,
       getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
       getCallTrace: () => callTrace.snapshot(),
+      getPolicyStats: () => policy.stats(),
       getCacheStats: cache
         ? () => ({
           ...cache.stats(),

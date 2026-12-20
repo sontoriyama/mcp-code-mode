@@ -60,6 +60,8 @@ export interface RunProgramConfig {
   redact?: boolean;
   /** Rows kept in `stats.calls` (top-N by duration; default 20, `--call-trace-limit`). Host-owned: never a `run_code` argument. */
   callTraceLimit?: number;
+  /** Allow tools declaring `annotations.destructiveHint: true` inside programs (`--allow-destructive`; default blocked). Host-owned: never a `run_code` argument. */
+  allowDestructive?: boolean;
   /** Include stack traces in the envelope error (`--include-stack`). */
   includeStack?: boolean;
   /** Program label in the envelope; defaults to `inline` or the file's basename. */
@@ -137,6 +139,14 @@ export interface EnvelopeStats {
   calls?: ToolCallTraceRow[];
   /** Aggregates over every completed nested call, including the omitted ones. */
   callsSummary?: ToolCallTraceSummary;
+  /** Present only when a destructive tool was blocked or called under the policy. */
+  policy?: {
+    allowDestructive: boolean;
+    destructiveCalls?: number;
+    blocked?: string[];
+    /** Calls rejected because the upstream catalog was unreadable (`DESTRUCTIVE_POLICY_UNVERIFIED`). */
+    unverified?: string[];
+  };
 }
 
 export interface ToolCallTraceRow {
@@ -165,6 +175,10 @@ export interface ToolCallTraceSummary {
 export interface EnvelopeError {
   kind: string;
   name?: string;
+  /** Stable code when the error carries one (quota codes, `DESTRUCTIVE_TOOL_BLOCKED`, sandbox codes). */
+  code?: string;
+  /** Tool name for `kind: "tool-call"` errors. */
+  toolName?: string;
   message: string;
   stack?: string;
 }

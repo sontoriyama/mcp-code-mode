@@ -980,6 +980,21 @@ export function createMcpBridge(servers = {}, opts) {
 
   const serverProxies = Object.create(null);
 
+  // B6: last-seen catalog annotations per full tool name, so a runtime can gate synchronously.
+  const knownAnnotations = new Map();
+  function recordAnnotations(alias, tools) {
+    for (const entry of tools) {
+      if (!entry || typeof entry.name !== 'string') continue;
+      const full = entry.name.startsWith('mcp.') ? entry.name : `mcp.${alias}.${entry.name}`;
+      knownAnnotations.set(full, entry.annotations ?? null);
+    }
+  }
+  async function listTools(alias, callOpts) {
+    const listed = await getClient(alias).listTools(callOpts);
+    recordAnnotations(alias, listed);
+    return listed;
+  }
+
   const invokeTool = async (alias, toolName, args = {}, callOpts) => {
     if (!callCache || typeof callCache.isCacheable !== 'function' || !callCache.isCacheable(`mcp.${alias}.${toolName}`)) {
       return getClient(alias).callTool(toolName, args, callOpts);
@@ -993,7 +1008,7 @@ export function createMcpBridge(servers = {}, opts) {
   };
   for (const alias of Object.keys(configs)) {
     const base = Object.create(null);
-    base.list = (callOpts) => getClient(alias).listTools(callOpts);
+    base.list = (callOpts) => listTools(alias, callOpts);
     base.call = (toolName, args = {}, callOpts) => invokeTool(alias, toolName, args, callOpts);
     base.close = () => (clients.has(alias) ? clients.get(alias).close() : Promise.resolve());
 
@@ -1026,7 +1041,7 @@ export function createMcpBridge(servers = {}, opts) {
     const aliasesToQuery = matchingPrefix.length > 0 ? matchingPrefix : allAliases;
 
     const settled = await Promise.allSettled(
-      aliasesToQuery.map((alias) => getClient(alias).listTools(callOpts)),
+      aliasesToQuery.map((alias) => listTools(alias, callOpts)),
     );
     const results = [];
     const unavailableSet = new Set();
@@ -1080,9 +1095,12 @@ export function createMcpBridge(servers = {}, opts) {
     aliases: Object.keys(configs),
     namespace,
     getClient,
+    listTools,
     listAll,
     listAllWithStatus,
     closeAll,
     getInferredType: (alias, tool) => inferredTypes.get(alias, tool),
+    // null = known tool without annotations; undefined = never listed (unknown).
+    annotationsFor: (fullName) => (knownAnnotations.has(fullName) ? (knownAnnotations.get(fullName) ?? null) : undefined),
   };
 }
