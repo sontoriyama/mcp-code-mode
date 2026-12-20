@@ -282,12 +282,19 @@ test('D4: redactText preserves Windows/POSIX paths, UUIDs, and 40/64-char hex SH
   const safeValues = [
     'C:\\Users\\goku\\AppData\\Local\\Temp\\mcp-code-mode\\run_code-2026-12-20T18-56-15-000Z-12345-a1b2c3d4.json',
     'C:/Users/goku/AppData/Local/mcp-code-mode/spills/run_code-2026-12-20T18-56-15-000Z-12345-a1b2c3d4.json',
+    'C:/Users/goku/.gemini/antigravity-cli/packages/sandbox/quickjs-worker-host.mjs',
     'C:/very-long-windows-root-directory-name/projects/agent-maxicodemode/src/run.mjs',
     '/home/alice/projects/agent-maxicodemode/src/sandbox/quickjs-worker-host.mjs',
+    '/home/alice/.local/share/mcp-code-mode/packages/sandbox/quickjs-worker-host.mjs',
+    '/very-long-posix-root-directory-name/projects/agent-maxicodemode/src/sandbox/quickjs-worker-host.mjs',
+    'https://github.com/owner/my.repo/blob/main/packages/sandbox/quickjs-worker-host.mjs',
     'b95f9885-b58f-41b0-8d06-af5ea099a331',
     'B95F9885-b58f-41B0-8d06-AF5ea099A331',
+    'request_id=b95f9885-b58f-41b0-8d06-af5ea099a331',
+    'https://api.example.com/v1/runs?request_id=b95f9885-b58f-41b0-8d06-af5ea099a331',
     '8f3ff75a9b1c2d3e4f5061728394a5b6c7d8e9f0',
     'A1b2C3d4E5f60718293a4B5c6D7e8F9012345678',
+    'commit=A1b2C3d4E5f60718293a4B5c6D7e8F9012345678',
     'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
     'A1b2C3d4E5f60718293a4B5c6D7e8F901234567890abcdefABCDEF1234567890',
     'https://github.com/owner/repo/commit/A1b2C3d4E5f60718293a4B5c6D7e8F9012345678',
@@ -295,6 +302,15 @@ test('D4: redactText preserves Windows/POSIX paths, UUIDs, and 40/64-char hex SH
   for (const text of safeValues) {
     assert.deepEqual(redactText(text), { text, count: 0 }, `must not redact safe value: ${text}`);
   }
+  // Slash-prefixed AWS secret keys must still be redacted (not mistaken for POSIX root paths).
+  assert.deepEqual(
+    redactText('secret: /K7MDENGbPxRfiCY/wJalrXUtnFEMIEXAMPLEKEY'),
+    { text: 'secret: [redacted]', count: 1 },
+  );
+  assert.deepEqual(
+    redactText('secret: /aK7MDENGbPxRfiCY/wJalrXUtnFEMIEXAMPLEKEY'),
+    { text: 'secret: [redacted]', count: 1 },
+  );
 });
 
 test('D4: handleRunCode outer catch redacts e.message when redact is true and preserves when false', async () => {

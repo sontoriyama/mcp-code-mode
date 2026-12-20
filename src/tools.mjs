@@ -313,7 +313,10 @@ function matchGlobParts(name, parts) {
 
 export function makeDenyMatcher(denyTools) {
   if (denyTools === null || denyTools === undefined) return () => false;
-  const entries = Array.isArray(denyTools) ? denyTools.map((e) => String(e).trim()).filter(Boolean) : [];
+  if (!Array.isArray(denyTools)) {
+    throw new TypeError('denyTools must be an array of pattern strings or null');
+  }
+  const entries = denyTools.map((e) => String(e).trim()).filter(Boolean);
   if (entries.length === 0) return () => false;
   const exact = new Set();
   const globs = [];
@@ -389,7 +392,7 @@ export function createScopedTools(registry, {
     if (budget !== null && budget !== undefined) next = { ...(next ?? {}), [QUOTA_BUDGET]: budget };
     return next;
   };
-  const bind = (name, fn, { countable = true, readOnlyControl = false } = {}) => (input = {}, opts) => {
+  const bind = (name, fn, { countable = true, localControl = null } = {}) => (input = {}, opts) => {
     checkAccess(name, input, countable);
     const run = () => {
       const nextOpts = withSignal(opts);
@@ -401,7 +404,14 @@ export function createScopedTools(registry, {
       const res = countable && dispatch ? dispatch.call(name, input, invoke, signal) : invoke(input);
       return countable ? withResult(name, res) : res;
     };
-    return readOnlyControl ? run() : gate(name, run);
+    if (localControl === 'readonly') return run();
+    if (localControl === 'mutating') {
+      // Local control method (e.g. tools.mcp.<alias>.close()): gate directly without
+      // consulting upstream tool annotations or spawning a lazy tools/list.
+      policy?.check(name, null);
+      return run();
+    }
+    return gate(name, run);
   };
   // Wrap over a fresh, extensible target: the real registry is frozen, and a
   // Proxy over non-configurable properties must return the exact same value.
@@ -436,9 +446,22 @@ export function createScopedTools(registry, {
           }
           const isMcpControl = (prefix === 'mcp' || prefix.startsWith('mcp.'))
             && (prop === 'list' || prop === 'close' || prop === 'describe');
+          if (isMcpControl && prop === 'list' && prefix.startsWith('mcp.')) {
+            return (callOpts) => {
+              checkAccess(name, callOpts, false);
+              const nextOpts = withSignal(callOpts);
+              const out = nextOpts === undefined ? value() : value(nextOpts);
+              const filterEntries = (list) => (Array.isArray(list)
+                ? list.filter((entry) => entry && !isDenied(entry.name) && isAllowed(entry.name))
+                : list);
+              return out && typeof out.then === 'function' ? out.then(filterEntries) : filterEntries(out);
+            };
+          }
           return bind(name, value, {
             countable: !isMcpControl,
-            readOnlyControl: isMcpControl && (prop === 'list' || prop === 'describe'),
+            localControl: isMcpControl
+              ? (prop === 'close' ? 'mutating' : 'readonly')
+              : null,
           });
         }
         if (value && typeof value === 'object') return walk(value, name);

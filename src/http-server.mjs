@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { createDispatcher, DEFAULT_RUN_TIMEOUT_MS } from './mcp-server.mjs';
+import { createDispatcher, DEFAULT_RUN_TIMEOUT_MS, makeDenyMatcher } from './mcp-server.mjs';
 import { validatePolicyConfig } from './policy.mjs';
 import { normalizeQuotaLimits } from './quota.mjs';
 
@@ -110,9 +110,10 @@ export async function startHttpServer({
   }
   const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false };
   // Normalized before any resource exists (the owned worker pool): an invalid quota
-  // limit or policy from a direct API caller fails here instead of leaking a spawned pool.
+  // limit, denyTools, or policy from a direct API caller fails here instead of leaking a spawned pool.
   const quotaLimits = normalizeQuotaLimits(quotas);
   const policyMode = validatePolicyConfig({ policy, allowDestructive });
+  makeDenyMatcher(denyTools);
   let ownedWorkerPool = null;
   let effectiveSandboxOptions = sandboxOptions;
   if (

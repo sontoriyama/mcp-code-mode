@@ -374,7 +374,7 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--allow-tools=')) {
       opts.allowTools = arg.slice('--allow-tools='.length).split(',').map((s) => s.trim()).filter(Boolean);
     } else if (arg === '--deny-tools') {
-      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--deny-tools requires a comma-separated list');
       }
       applyDenyToolsFlag(argv[++i]);
@@ -383,7 +383,7 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--allow-destructive') {
       opts.allowDestructive = true;
     } else if (arg === '--policy') {
-      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--policy requires one of: default, readonly');
       }
       opts.policy = parsePolicyMode(argv[++i], '--policy');

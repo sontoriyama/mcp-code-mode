@@ -1411,9 +1411,10 @@ export async function runMcpServer({
   quotas = null,
 }) {
   // Normalized before diverting stdio or creating the owned worker pool: invalid
-  // limits or policy from a direct caller fail without leaving stdout diverted or leaking a pool.
+  // limits, denyTools, or policy from a direct caller fail without leaving stdout diverted or leaking a pool.
   const quotaLimits = normalizeQuotaLimits(quotas);
   const policyMode = validatePolicyConfig({ policy, allowDestructive });
+  makeDenyMatcher(denyTools);
   const stderrWrite = process.stderr.write.bind(process.stderr);
   const restoreStdio = guardStdout();
   let ownedWorkerPool = null;

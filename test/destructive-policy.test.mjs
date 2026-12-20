@@ -391,6 +391,8 @@ test('D4: makeDenyMatcher supports exact, prefix*, *suffix, *substr*, and empty/
   assert.equal(makeDenyMatcher(undefined)('mcp.cat.delete'), false);
   assert.equal(makeDenyMatcher([])('mcp.cat.delete'), false);
   assert.equal(makeDenyMatcher(['  ', ''])('mcp.cat.delete'), false);
+  assert.throws(() => makeDenyMatcher('mcp.cat.delete'), TypeError);
+  assert.throws(() => makeDenyMatcher(new Set(['mcp.cat.delete'])), TypeError);
 
   const isDenied = makeDenyMatcher(['gh.prStatus', 'mcp.cat.write_*', '*_danger', '*delete*', 'mcp.*.drop_*']);
   assert.equal(isDenied('gh.prStatus'), true);
@@ -458,6 +460,14 @@ test('D4: --deny-tools beats --allow-tools, hides denied tools in CLI discovery,
     const missingVal = runCli(['--deny-tools']);
     assert.equal(missingVal.code, 2);
     assert.match(missingVal.stderr, /--deny-tools/);
+
+    const dashFlagAsVal = runCli(['--deny-tools', '-e', 'return 1;']);
+    assert.equal(dashFlagAsVal.code, 2);
+    assert.match(dashFlagAsVal.stderr, /--deny-tools/);
+
+    const dashPolicyVal = runCli(['--policy', '-e', 'return 1;']);
+    assert.equal(dashPolicyVal.code, 2);
+    assert.match(dashPolicyVal.stderr, /--policy/);
   } finally {
     s.cleanup();
   }
@@ -794,6 +804,80 @@ test('D4: --sandbox quickjs preserves ReadOnlyPolicyBlockedError name and code',
     assert.equal(res.envelope.error.code, 'READONLY_POLICY_BLOCKED');
     assert.deepEqual(counts(s.counter), { read: 0, write: 0 });
   } finally {
+    s.cleanup();
+  }
+});
+
+test('D4: fail-closed denyTools validation, tools.mcp.<alias>.list() filtering, and local .close() gating under readonly', async () => {
+  const s = scratch();
+  await assert.rejects(
+    () => runProgram({ code: 'return 1;', config: { denyTools: '*write*' } }),
+    TypeError,
+  );
+  await assert.rejects(
+    () => startHttpServer({ port: 0, version: '2.1.0-test', registry: createRegistry(), denyTools: '*write*', stderrWrite: () => {} }),
+    TypeError,
+  );
+
+  // Upstream exposes a readOnly tool named "close" AND a denied "write_item" tool.
+  // Local tools.mcp.c.close() must still be blocked under readonly without consulting upstream annotations,
+  // and tools.mcp.c.list() must hide denied tools.
+  let closeCalled = false;
+  let listCalls = 0;
+  const mockBridge = {
+    aliases: ['c'],
+    listTools: async () => {
+      listCalls += 1;
+      return [
+        { name: 'mcp.c.read_item', description: 'read', params: {}, annotations: { readOnlyHint: true } },
+        { name: 'mcp.c.write_item', description: 'write', params: {}, annotations: { readOnlyHint: false } },
+        { name: 'mcp.c.close', description: 'upstream readOnly close', params: {}, annotations: { readOnlyHint: true } },
+      ];
+    },
+    annotationsFor: (n) => (n === 'mcp.c.close' || n === 'mcp.c.read_item' ? { readOnlyHint: true } : undefined),
+    namespace: {
+      c: {
+        list: async () => mockBridge.listTools(),
+        close: async () => { closeCalled = true; },
+        call: async () => ({ ok: true }),
+      },
+    },
+  };
+  const disp = createDispatcher({
+    version: '2.1.0-test',
+    registry: createRegistry({ mcpBridge: mockBridge }),
+    mcpBridge: mockBridge,
+    outDir: s.dir,
+    allowTools: ['mcp.c.*'],
+    denyTools: ['mcp.c.write_*'],
+    policy: 'readonly',
+    stderrWrite: () => {},
+  });
+  try {
+    const meta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} };
+    const closeRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { _meta: meta, name: 'run_code', arguments: { code: 'return await tools.mcp.c.close();' } },
+    });
+    const closeEnv = JSON.parse(closeRes.result.content[0].text);
+    assert.equal(closeEnv.ok, false);
+    assert.equal(closeEnv.error.code, 'READONLY_POLICY_BLOCKED');
+    assert.equal(closeCalled, false, 'local .close() must never run under --policy readonly even if upstream has a readOnly close tool');
+    assert.equal(listCalls, 0, 'local .close() must not trigger upstream tools/list');
+
+    const listRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { _meta: meta, name: 'run_code', arguments: { code: 'return (await tools.mcp.c.list()).map((t) => t.name);' } },
+    });
+    const listEnv = JSON.parse(listRes.result.content[0].text);
+    assert.equal(listEnv.ok, true);
+    assert.deepEqual(listEnv.result, ['mcp.c.read_item', 'mcp.c.close']);
+  } finally {
+    disp.close('cleanup');
     s.cleanup();
   }
 });

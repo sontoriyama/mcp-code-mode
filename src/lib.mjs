@@ -63,6 +63,9 @@ export async function runProgram(options = {}) {
     policySource: 'config.policy',
     allowDestructiveSource: 'config.allowDestructive',
   });
+  const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
+  const isDenied = makeDenyMatcher(cfg.denyTools ?? null);
+  const isPermitted = (name) => !isDenied(name) && isAllowed(name);
   const sandbox = parseSandboxMode(cfg.sandbox, 'config.sandbox');
   const plugins = Array.isArray(cfg.plugins) ? cfg.plugins : [];
   if (sandbox === 'quickjs' && plugins.length > 0 && cfg.allowCliPlugins !== true) {
@@ -129,9 +132,6 @@ export async function runProgram(options = {}) {
     for (const name of registry[CACHEABLE_TOOLS_SYM] ?? []) cacheableTools.add(name);
   }
 
-  const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
-  const isDenied = makeDenyMatcher(cfg.denyTools ?? null);
-  const isPermitted = (name) => !isDenied(name) && isAllowed(name);
   // B5/B6: call trace and destructive policy, both host-owned (never run_code arguments).
   const callTrace = createCallTrace({ limit: callTraceLimit });
   const policy = createPolicyState({ allowDestructive: cfg.allowDestructive === true, policy: policyMode });

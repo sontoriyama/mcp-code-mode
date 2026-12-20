@@ -27,27 +27,35 @@ const KNOWN_PREFIX_RES = [
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
 ];
 const LONG_TOKEN_RE = /[A-Za-z0-9+/=_-]{32,}/g;
-const POSIX_ROOT_PATH_RE = /^\/[A-Za-z0-9._-]{1,20}\//;
+const POSIX_ROOT_PATH_RE = /^\/(?:[a-z][a-z0-9._-]*|Users|Volumes|System|Library|Applications|Network|Developer)\//;
+const URL_OR_WIN_PATH_PREFIX_RE = /(?:^|[\s"'`=(,;[{])(?:[a-z][a-z0-9+.-]*:\/\/|@|[A-Za-z]:\/)[^\s"'`=(,;[{]*$/i;
+const POSIX_PATH_PREFIX_RE = /(?:^|[\s"'`=(,;[{])\/(?:[a-z][a-z0-9._-]*|Users|Volumes|System|Library|Applications|Network|Developer)\/[^\s"'`=(,;[{]*$/;
 const WINDOWS_DRIVE_PREFIX_RE = /(?:^|[\s"'`=(,;[{])[A-Za-z]:$/;
-const URL_HOST_PREFIX_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|@)[A-Za-z0-9._:-]+$/i;
+const KEY_PREFIX_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_SHA_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
 
 function isSafeNonSecretToken(token) {
-  return UUID_RE.test(token) || HEX_SHA_RE.test(token);
+  if (UUID_RE.test(token) || HEX_SHA_RE.test(token)) return true;
+  const eq = token.indexOf('=');
+  if (eq > 0 && eq < token.length - 1 && KEY_PREFIX_RE.test(token.slice(0, eq))) {
+    const rhs = token.slice(eq + 1);
+    if (UUID_RE.test(rhs) || HEX_SHA_RE.test(rhs)) return true;
+  }
+  return false;
 }
 
 // Absolute POSIX paths (`/var/folders/...`), forward-slash Windows paths (`C:/...`),
-// and URL path tails immediately after `scheme://host.` or `@host.` contain `/`
-// without `+`/`=`. Inspect each `/`-separated segment for those so paths/URLs stay
-// readable while standalone base64/compound secrets containing `/` are still
-// scrubbed as whole tokens.
+// and URL path tails (including tails split after `.` such as `/.gemini/...` or
+// `/my.repo/...`) contain `/` without `+`/`=`. Inspect each `/`-separated segment
+// for those so paths/URLs stay readable while standalone base64/compound secrets
+// containing `/` (including slash-prefixed AWS secret keys) are still scrubbed.
 function isPathLikeSlashToken(match, offset, fullText) {
   if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
   if (POSIX_ROOT_PATH_RE.test(match)) return true;
   const prefix = fullText.slice(Math.max(0, offset - 256), offset);
   if (WINDOWS_DRIVE_PREFIX_RE.test(prefix)) return true;
-  return URL_HOST_PREFIX_RE.test(prefix);
+  return URL_OR_WIN_PATH_PREFIX_RE.test(prefix) || POSIX_PATH_PREFIX_RE.test(prefix);
 }
 
 export function shannonEntropy(token) {
