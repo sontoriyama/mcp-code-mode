@@ -7,28 +7,46 @@ export const ENTROPY_THRESHOLD = 4.2;
 
 // Order matters: composed secrets are redacted before their parts so a single
 // credential is counted once (PEM block before its base64 body, URL userinfo
-// before generic long tokens, known prefixes before generic entropy scan).
+// and Authorization headers before JWTs/prefixes, and known prefixes before
+// generic entropy scan).
 const PEM_BLOCK_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
 const PEM_HEADER_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
 const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/]+):([^\s@/]+)@/gi;
+const AUTH_HEADER_RE = /\b(Authorization[ \t]*:[ \t]*(?:Bearer|Basic)[ \t]+)([^\s"'`<>\\,;()[\]{}]+)/gi;
+const JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/g;
 const KNOWN_PREFIX_RES = [
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bglpat-[A-Za-z0-9_-]{16,}/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{16,}/g,
+  /\bAIza[0-9A-Za-z_-]{30,}/g,
+  /\bnpm_[A-Za-z0-9]{20,}/g,
+  /\bpypi-[A-Za-z0-9_-]{20,}/g,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g,
   /\bsk-[A-Za-z0-9_-]{8,}/g,
-  /\bghp_[A-Za-z0-9]{20,}/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
 ];
 const LONG_TOKEN_RE = /[A-Za-z0-9+/=_-]{32,}/g;
 const POSIX_ROOT_PATH_RE = /^\/[A-Za-z0-9._-]{1,20}\//;
+const WINDOWS_DRIVE_PREFIX_RE = /(?:^|[\s"'`=(,;[{])[A-Za-z]:$/;
 const URL_HOST_PREFIX_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|@)[A-Za-z0-9._:-]+$/i;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX_SHA_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
 
-// Absolute POSIX paths (`/var/folders/...`) and URL path tails immediately after
-// `scheme://host.` or `@host.` contain `/` without `+`/`=`. Inspect each `/`-
-// separated segment for those so paths/URLs stay readable while standalone
-// base64/compound secrets containing `/` (with or without `-`/`_`) are still
+function isSafeNonSecretToken(token) {
+  return UUID_RE.test(token) || HEX_SHA_RE.test(token);
+}
+
+// Absolute POSIX paths (`/var/folders/...`), forward-slash Windows paths (`C:/...`),
+// and URL path tails immediately after `scheme://host.` or `@host.` contain `/`
+// without `+`/`=`. Inspect each `/`-separated segment for those so paths/URLs stay
+// readable while standalone base64/compound secrets containing `/` are still
 // scrubbed as whole tokens.
 function isPathLikeSlashToken(match, offset, fullText) {
   if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
   if (POSIX_ROOT_PATH_RE.test(match)) return true;
   const prefix = fullText.slice(Math.max(0, offset - 256), offset);
+  if (WINDOWS_DRIVE_PREFIX_RE.test(prefix)) return true;
   return URL_HOST_PREFIX_RE.test(prefix);
 }
 
@@ -59,19 +77,21 @@ export function redactText(input) {
   replaceAll(PEM_BLOCK_RE, () => REDACTED);
   replaceAll(PEM_HEADER_RE, () => REDACTED);
   replaceAll(URL_USERINFO_RE, (_match, scheme) => `${scheme}${REDACTED}@`);
+  replaceAll(AUTH_HEADER_RE, (_match, prefix) => `${prefix}${REDACTED}`);
+  replaceAll(JWT_RE, () => REDACTED);
   for (const re of KNOWN_PREFIX_RES) replaceAll(re, () => REDACTED);
   text = text.replace(LONG_TOKEN_RE, (match, offset, fullText) => {
     if (isPathLikeSlashToken(match, offset, fullText)) {
       return match
         .split('/')
         .map((seg) => {
-          if (seg.length < 32 || shannonEntropy(seg) < ENTROPY_THRESHOLD) return seg;
+          if (seg.length < 32 || isSafeNonSecretToken(seg) || shannonEntropy(seg) < ENTROPY_THRESHOLD) return seg;
           count += 1;
           return REDACTED;
         })
         .join('/');
     }
-    if (shannonEntropy(match) < ENTROPY_THRESHOLD) return match;
+    if (isSafeNonSecretToken(match) || shannonEntropy(match) < ENTROPY_THRESHOLD) return match;
     count += 1;
     return REDACTED;
   });

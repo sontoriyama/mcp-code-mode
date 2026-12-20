@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { createDispatcher } from '../src/mcp-server.mjs';
 import { parseCliArgs } from '../src/run.mjs';
 import { redactText } from '../src/redact.mjs';
 import { SECRETS } from './fixtures/secret-output-fixture.mjs';
@@ -215,4 +216,125 @@ test('redactText preserves POSIX/macOS paths and clean URLs while redacting embe
 
   const compoundSlashSecret = 'cred: aB3kL9mN2pQ7rS4t_uV6wX8yZ1cD/hJ2kL4mN6pQ8rS0t-vW3xY5zA7bC9dE';
   assert.deepEqual(redactText(compoundSlashSecret), { text: 'cred: [redacted]', count: 1 });
+});
+
+test('D4: redactText scrubs Authorization Bearer/Basic preserving scheme and is idempotent', () => {
+  assert.deepEqual(redactText('Authorization: Bearer short123'), {
+    text: 'Authorization: Bearer [redacted]',
+    count: 1,
+  });
+  assert.deepEqual(redactText('Authorization: Basic dXNlcjpwYXNz'), {
+    text: 'Authorization: Basic [redacted]',
+    count: 1,
+  });
+  assert.deepEqual(redactText('authorization: bearer my_tok_99; next=ok'), {
+    text: 'authorization: bearer [redacted]; next=ok',
+    count: 1,
+  });
+  // Idempotent on already-redacted header
+  assert.deepEqual(redactText('Authorization: Bearer [redacted]'), {
+    text: 'Authorization: Bearer [redacted]',
+    count: 0,
+  });
+  // Does not bleed across newline or closing JSON quotes
+  assert.deepEqual(redactText('{"h":"Authorization: Bearer tok42"}'), {
+    text: '{"h":"Authorization: Bearer [redacted]"}',
+    count: 1,
+  });
+  // Bearer carrying a JWT counts once, not twice
+  const bearerJwt = 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+  assert.deepEqual(redactText(bearerJwt), {
+    text: 'Authorization: Bearer [redacted]',
+    count: 1,
+  });
+});
+
+test('D4: redactText scrubs JWT as 1 redaction and all modern credential prefixes', () => {
+  // Short-header/payload JWT (including trailing hyphen in signature) -> exactly 1 redaction
+  const jwt = 'token=eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjMifQ.sig12345-';
+  assert.deepEqual(redactText(jwt), { text: 'token=[redacted]', count: 1 });
+
+  const longJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+  assert.deepEqual(redactText(longJwt), { text: '[redacted]', count: 1 });
+
+  const prefixCases = [
+    ['github_pat', 'github_pat_11ABCDEFGH0123456789_0123456789abcdef'],
+    ['gho', 'gho_1234567890abcdefABCDEF1234567890'],
+    ['ghu', 'ghu_1234567890abcdefABCDEF1234567890'],
+    ['ghs', 'ghs_1234567890abcdefABCDEF1234567890'],
+    ['ghr', 'ghr_1234567890abcdefABCDEF1234567890'],
+    ['glpat', 'glpat-a1b2c3d4e5f6g7h8i9j0'],
+    ['xoxb', 'xoxb-1234567890-1234567890-abcdef1234'],
+    ['xoxp', 'xoxp-1234567890-1234567890-abcdef1234'],
+    ['AIza', 'AIzaSyA1234567890abcdefghij1234567890'],
+    ['npm', 'npm_1234567890abcdefABCDEF1234567890'],
+    ['pypi', 'pypi-AgEIcHlwaS5vcmcCJGYwMTIzNDU2Nzg5MA'],
+    ['sk_live', 'sk_live_1234567890abcdef1234'],
+    ['rk_test', 'rk_test_1234567890abcdef1234'],
+    ['ASIA', 'ASIAIOSFODNN7EXAMPLE'],
+  ];
+  for (const [label, secret] of prefixCases) {
+    assert.deepEqual(redactText(`val=${secret}`), { text: 'val=[redacted]', count: 1 }, `expected ${label} prefix to redact`);
+  }
+});
+
+test('D4: redactText preserves Windows/POSIX paths, UUIDs, and 40/64-char hex SHAs', () => {
+  const safeValues = [
+    'C:\\Users\\goku\\AppData\\Local\\Temp\\mcp-code-mode\\run_code-2026-12-20T18-56-15-000Z-12345-a1b2c3d4.json',
+    'C:/Users/goku/AppData/Local/mcp-code-mode/spills/run_code-2026-12-20T18-56-15-000Z-12345-a1b2c3d4.json',
+    'C:/very-long-windows-root-directory-name/projects/agent-maxicodemode/src/run.mjs',
+    '/home/alice/projects/agent-maxicodemode/src/sandbox/quickjs-worker-host.mjs',
+    'b95f9885-b58f-41b0-8d06-af5ea099a331',
+    'B95F9885-b58f-41B0-8d06-AF5ea099A331',
+    '8f3ff75a9b1c2d3e4f5061728394a5b6c7d8e9f0',
+    'A1b2C3d4E5f60718293a4B5c6D7e8F9012345678',
+    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    'A1b2C3d4E5f60718293a4B5c6D7e8F901234567890abcdefABCDEF1234567890',
+    'https://github.com/owner/repo/commit/A1b2C3d4E5f60718293a4B5c6D7e8F9012345678',
+  ];
+  for (const text of safeValues) {
+    assert.deepEqual(redactText(text), { text, count: 0 }, `must not redact safe value: ${text}`);
+  }
+});
+
+test('D4: handleRunCode outer catch redacts e.message when redact is true and preserves when false', async () => {
+  const secretErr = () => {
+    throw new Error('upstream auth failed: Authorization: Bearer topsecret99 and gho_1234567890abcdefABCDEF1234567890');
+  };
+  const redactedDisp = createDispatcher({
+    version: '2.1.0-test',
+    registry: { describe: () => [] },
+    redact: true,
+    ensureCacheableTools: secretErr,
+    stderrWrite: () => {},
+  });
+  const rawDisp = createDispatcher({
+    version: '2.1.0-test',
+    registry: { describe: () => [] },
+    redact: false,
+    ensureCacheableTools: secretErr,
+    stderrWrite: () => {},
+  });
+  try {
+    const req = {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { _meta: META, name: 'run_code', arguments: { code: 'return 1;' } },
+    };
+    const resRedacted = await redactedDisp.handleMessage(req);
+    assert.equal(resRedacted.result.isError, true);
+    assert.equal(
+      resRedacted.result.content[0].text,
+      'upstream auth failed: Authorization: Bearer [redacted] and [redacted]',
+    );
+
+    const resRaw = await rawDisp.handleMessage(req);
+    assert.equal(resRaw.result.isError, true);
+    assert.match(resRaw.result.content[0].text, /topsecret99/);
+    assert.match(resRaw.result.content[0].text, /gho_1234567890abcdefABCDEF1234567890/);
+  } finally {
+    redactedDisp.close('cleanup');
+    rawDisp.close('cleanup');
+  }
 });

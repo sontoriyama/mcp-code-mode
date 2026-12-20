@@ -8,6 +8,7 @@ import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
 import { createRunDispatch, extractMetaCorrelationId } from './audit.mjs';
+import { redactText } from './redact.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { runWithCacheStatsScope } from './cache.mjs';
 import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
@@ -983,7 +984,8 @@ export function createDispatcher({
         ...(outcome.ok ? {} : { isError: true }),
       });
     } catch (e) {
-      return toolError(id, e instanceof Error ? e.message : String(e));
+      const rawMessage = e instanceof Error ? e.message : String(e);
+      return toolError(id, redact ? redactText(rawMessage).text : rawMessage);
     } finally {
       inflight.delete(id);
     }
