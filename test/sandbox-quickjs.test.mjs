@@ -1077,3 +1077,146 @@ test('worker pool serves --serve-mcp after GC-thrash hard-kill and recycles pois
   assert.equal(env2.result, 'alive');
   assert.equal(workerPool.stats().totalCreated, 2);
 });
+
+test('real QuickJS-WASM: mapBounded({ settle: true }) settles per-item errors while preserving fail-fast default and external abort', realOpts, async () => {
+  const { DestructiveToolBlockedError } = await import('../src/policy.mjs');
+
+  for (const inProcess of [true, false]) {
+    const settledRes = await executeProgram({
+      mode: 'code',
+      source: `
+        let siblingAborted = false;
+        const out = await mapBounded([1, 2, 3, 4], 2, async (item, _idx, signal) => {
+          if (item === 2) return await tools.mcp.cat.rm({ id: 2 }, { signal });
+          if (item === 3) throw 'guest-primitive';
+          if (item === 4) {
+            const r = await tools.mcp.cat.slow({ id: 4 }, { signal });
+            siblingAborted = signal.aborted;
+            return r;
+          }
+          return await tools.mcp.cat.ok({ id: item }, { signal });
+        }, { settle: true });
+        return { out, siblingAborted };
+      `,
+      callTool: async (name, input) => {
+        if (name === 'mcp.cat.rm') throw new DestructiveToolBlockedError(name);
+        if (name === 'mcp.cat.slow') {
+          await new Promise((r) => setTimeout(r, 25));
+          return { slow: input.id };
+        }
+        return { ok: input.id };
+      },
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+
+    assert.equal(settledRes.ok, true, `inProcess=${inProcess}: ${JSON.stringify(settledRes.envelope.error)}`);
+    assert.equal(settledRes.envelope.result.siblingAborted, false, `inProcess=${inProcess}`);
+    const out = settledRes.envelope.result.out;
+    assert.deepEqual(out[0], { ok: true, value: { ok: 1 } });
+    assert.equal(out[1].ok, false);
+    assert.equal(out[1].error.name, 'DestructiveToolBlockedError');
+    assert.equal(out[1].error.code, 'DESTRUCTIVE_TOOL_BLOCKED');
+    assert.equal(out[1].error.toolName, 'mcp.cat.rm');
+    assert.match(out[1].error.message, /destructive/i);
+    assert.deepEqual(out[2], { ok: false, error: { name: 'Error', message: 'guest-primitive' } });
+    assert.equal('code' in out[2].error, false);
+    assert.equal('toolName' in out[2].error, false);
+    assert.deepEqual(out[3], { ok: true, value: { slow: 4 } });
+
+    // Default settle: false remains fail-fast and aborts sibling signal immediately.
+    const failFast = await executeProgram({
+      mode: 'code',
+      source: `
+        let sawAbort = false;
+        try {
+          await mapBounded([1, 2], 2, async (item, _idx, signal) => {
+            if (item === 2) throw new Error('stop-now');
+            signal.addEventListener('abort', () => { sawAbort = signal.aborted; });
+            await tools.mcp.cat.wait({ item }, { signal });
+          });
+          return { threw: false, sawAbort };
+        } catch (err) {
+          return { threw: true, message: err.message, sawAbort };
+        }
+      `,
+      callTool: async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        return true;
+      },
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(failFast.ok, true, JSON.stringify(failFast.envelope.error));
+    assert.equal(failFast.envelope.result.threw, true);
+    assert.equal(failFast.envelope.result.message, 'stop-now');
+    assert.equal(failFast.envelope.result.sawAbort, true);
+
+    // Outer signal abort still aborts an inner mapBounded({ settle: true, signal }) immediately.
+    const nestedAbort = await executeProgram({
+      mode: 'code',
+      source: `
+        let innerAborted = false;
+        try {
+          await mapBounded(['inner', 'fail'], 2, async (role, _idx, outerSignal) => {
+            if (role === 'fail') throw new Error('outer-boom');
+            try {
+              await mapBounded([1, 2], 1, async (_n, _j, innerSignal) => {
+                innerSignal.addEventListener('abort', () => { innerAborted = true; });
+                await tools.mcp.cat.wait({}, { signal: innerSignal });
+              }, { settle: true, signal: outerSignal });
+            } catch (e) {
+              innerAborted = innerAborted || outerSignal.aborted;
+              throw e;
+            }
+          });
+          return { threw: false, innerAborted };
+        } catch (err) {
+          return { threw: true, message: err.message, innerAborted };
+        }
+      `,
+      callTool: async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        return true;
+      },
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(nestedAbort.ok, true, JSON.stringify(nestedAbort.envelope.error));
+    assert.equal(nestedAbort.envelope.result.threw, true);
+    assert.equal(nestedAbort.envelope.result.innerAborted, true);
+
+    // Outer timeout still aborts mapBounded({ settle: true }) immediately.
+    const timedOut = await executeProgram({
+      mode: 'code',
+      source: 'return await mapBounded([1, 2], 1, (id, _i, signal) => tools.mcp.cat.hang({ id }, { signal }), { settle: true });',
+      callTool: async (_name, _input, opts) => new Promise((res, rej) => {
+        const timer = setTimeout(() => res('too-late'), 5000);
+        opts?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          rej(opts.signal.reason ?? new Error('aborted'));
+        }, { once: true });
+      }),
+      version: '2.1.0',
+      timeoutMs: 120,
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(timedOut.ok, false, `timeout inProcess=${inProcess}`);
+    assert.equal(timedOut.timedOut, true, `timedOut inProcess=${inProcess}`);
+
+    // Non-boolean settle throws TypeError.
+    const badSettle = await executeProgram({
+      mode: 'code',
+      source: 'return await mapBounded([1], 1, (x) => x, { settle: 1 });',
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(badSettle.ok, false);
+    assert.equal(badSettle.envelope.error.name, 'TypeError');
+  }
+});

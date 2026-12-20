@@ -44,7 +44,9 @@ export function buildGuestBootstrapSource({
   const _mathMax = Math.max;
   const _mathMin = Math.min;
   const _mathFloor = Math.floor;
+  const _Promise = Promise;
   const _promiseAll = Promise.all.bind(Promise);
+  const _promiseRace = Promise.race.bind(Promise);
   const _AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const _call = Function.prototype.call;
   const _arrPush = Array.prototype.push;
@@ -402,6 +404,64 @@ export function buildGuestBootstrapSource({
     list: (opts) => invokeSpill('list', opts),
   });
 
+  function serializeSettledError(err) {
+    const hostMeta = (err && (typeof err === 'object' || typeof err === 'function'))
+      ? _call.call(_weakMapGet, _hostToolErrors, err)
+      : undefined;
+    if (hostMeta) {
+      const out = {};
+      defineDataProp(out, 'name', hostMeta.name);
+      defineDataProp(out, 'message', hostMeta.message);
+      if (
+        (typeof hostMeta.code === 'string' && hostMeta.code)
+        || (typeof hostMeta.code === 'number' && _numberIsFinite(hostMeta.code))
+      ) {
+        defineDataProp(out, 'code', hostMeta.code);
+      }
+      if (typeof hostMeta.toolName === 'string' && hostMeta.toolName) {
+        defineDataProp(out, 'toolName', hostMeta.toolName);
+      }
+      return out;
+    }
+    if (err && typeof err === 'object') {
+      let name = 'Error';
+      let message = '';
+      let code;
+      let toolName;
+      try {
+        if (typeof err.name === 'string' && err.name) name = err.name;
+      } catch {}
+      try {
+        message = typeof err.message === 'string' ? err.message : String(err);
+      } catch {
+        message = 'Error';
+      }
+      try {
+        if (
+          (typeof err.code === 'string' && err.code)
+          || (typeof err.code === 'number' && _numberIsFinite(err.code))
+        ) {
+          code = err.code;
+        }
+      } catch {}
+      try {
+        if (typeof err.toolName === 'string' && err.toolName) {
+          toolName = err.toolName;
+        }
+      } catch {}
+      const out = {};
+      defineDataProp(out, 'name', name);
+      defineDataProp(out, 'message', message);
+      if (code !== undefined) defineDataProp(out, 'code', code);
+      if (toolName !== undefined) defineDataProp(out, 'toolName', toolName);
+      return out;
+    }
+    const out = {};
+    defineDataProp(out, 'name', 'Error');
+    defineDataProp(out, 'message', typeof err === 'string' ? err : String(err));
+    return out;
+  }
+
   async function mapBounded(items, concurrency, fn, opts) {
     if (items === null || items === undefined || typeof items[_SymbolIterator] !== 'function') {
       throw new _TypeError('mapBounded: items must be iterable');
@@ -409,11 +469,21 @@ export function buildGuestBootstrapSource({
     if (typeof fn !== 'function') {
       throw new _TypeError('mapBounded: fn must be a function');
     }
+    if (opts !== undefined && opts !== null && (typeof opts !== 'object' || _arrayIsArray(opts))) {
+      throw new _TypeError('mapBounded: opts must be an object');
+    }
+    if (opts && opts.settle !== undefined && typeof opts.settle !== 'boolean') {
+      throw new _TypeError('mapBounded: opts.settle must be a boolean');
+    }
+    const settle = Boolean(opts && opts.settle === true);
+    const outerSignal = assertValidSignal(opts ? opts.signal : undefined);
+    if (outerSignal && outerSignal.aborted) {
+      throw outerSignal.reason || new _Error('aborted');
+    }
     const list = _arrayFrom(items);
     if (list.length === 0) return [];
     const limit = _mathMax(1, _mathMin(32, _mathFloor(Number(concurrency) || 1)));
     const results = new Array(list.length);
-    const outerSignal = assertValidSignal(opts && typeof opts === 'object' ? opts.signal : undefined);
     let localAborted = false;
     let localReason = undefined;
     const abortListeners = [];
@@ -450,6 +520,21 @@ export function buildGuestBootstrapSource({
       }
     }
 
+    let rejectOnOuterAbort = null;
+    const canListenOuter = Boolean(outerSignal && typeof outerSignal.addEventListener === 'function');
+    const outerAbortPromise = canListenOuter
+      ? new _Promise((_resolve, reject) => { rejectOnOuterAbort = reject; })
+      : null;
+    if (outerAbortPromise) outerAbortPromise.catch(() => {});
+    const onOuterAbort = () => {
+      const reason = outerSignal.reason || new _Error('aborted');
+      abortBatch(reason);
+      if (rejectOnOuterAbort) rejectOnOuterAbort(reason);
+    };
+    if (canListenOuter) {
+      outerSignal.addEventListener('abort', onOuterAbort);
+    }
+
     let cursor = 0;
     let failed = false;
 
@@ -461,11 +546,32 @@ export function buildGuestBootstrapSource({
         const idx = cursor++;
         if (idx >= list.length) return;
         try {
-          results[idx] = await fn(list[idx], idx, batchSignal);
+          const value = await fn(list[idx], idx, batchSignal);
+          if (outerSignal && outerSignal.aborted) {
+            throw outerSignal.reason || new _Error('aborted');
+          }
+          if (settle) {
+            const entry = {};
+            defineDataProp(entry, 'ok', true);
+            defineDataProp(entry, 'value', value);
+            results[idx] = entry;
+          } else {
+            results[idx] = value;
+          }
         } catch (err) {
-          failed = true;
-          abortBatch(err);
-          throw err;
+          if (settle) {
+            if (outerSignal && outerSignal.aborted) {
+              throw outerSignal.reason || new _Error('aborted');
+            }
+            const entry = {};
+            defineDataProp(entry, 'ok', false);
+            defineDataProp(entry, 'error', serializeSettledError(err));
+            results[idx] = entry;
+          } else {
+            failed = true;
+            abortBatch(err);
+            throw err;
+          }
         }
       }
     }
@@ -476,11 +582,24 @@ export function buildGuestBootstrapSource({
       _call.call(_arrPush, workers, worker());
     }
     try {
-      await _promiseAll(workers);
+      const allDone = _promiseAll(workers);
+      if (outerAbortPromise) {
+        allDone.catch(() => {});
+        await _promiseRace([allDone, outerAbortPromise]);
+      } else {
+        await allDone;
+      }
+      if (outerSignal && outerSignal.aborted) {
+        throw outerSignal.reason || new _Error('aborted');
+      }
     } catch (err) {
       failed = true;
       abortBatch(err);
       throw err;
+    } finally {
+      if (canListenOuter && typeof outerSignal.removeEventListener === 'function') {
+        outerSignal.removeEventListener('abort', onOuterAbort);
+      }
     }
     return results;
   }
