@@ -31,6 +31,19 @@ export type MapBoundedSettledResult<T> =
   | { ok: true; value: T }
   | { ok: false; error: MapBoundedSettledError };
 
+/**
+ * Bounded in-RAM session scratchpad exposed as `state` inside code-mode programs.
+ * Memory-only (never written to disk), JSON-cloned on read/write, capped at 64 keys and 2 MiB total.
+ * Persists across `run_code` calls within a single stdio or HTTP MCP session and is isolated between HTTP sessions.
+ */
+export interface SessionState {
+  get<T = unknown>(key: string): T | undefined;
+  set(key: string, value: unknown): void;
+  delete(key: string): boolean;
+  keys(): string[];
+  clear(): void;
+}
+
 export interface SandboxOptions {
   /** QuickJS heap memory limit in MiB (8..1024). Default 64. */
   memoryMb?: number;
