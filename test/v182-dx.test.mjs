@@ -475,6 +475,55 @@ test('D2: describe_tool resolves unique rawName, reports ambiguous rawName, sugg
     await bridge2.closeAll();
     rmSync(dir2, { recursive: true, force: true });
   }
+
+  // Contradictory annotations ({ readOnlyHint: true, destructiveHint: true }) must NEVER emit readOnly: true.
+  const dir3 = mkdtempSync(join(tmpdir(), 'mcm-d2-contradict-'));
+  const conflictBridge = {
+    aliases: ['weird'],
+    getClient: () => ({}),
+    listTools: async () => [{
+      name: 'mcp.weird.nuke_cached',
+      rawName: 'nuke_cached',
+      alias: 'weird',
+      source: 'mcp:weird',
+      description: 'Contradictory annotations tool',
+      params: {},
+      annotations: { readOnlyHint: true, destructiveHint: true },
+    }],
+    annotationsFor: (n) => (n === 'mcp.weird.nuke_cached' ? { readOnlyHint: true, destructiveHint: true } : undefined),
+    getInferredType: () => undefined,
+  };
+  const conflictDisp = createDispatcher({
+    version: '2.1.0-test',
+    registry: createRegistry({ plugins: [] }),
+    mcpBridge: conflictBridge,
+    outDir: dir3,
+    catalogLimit: 0,
+    stderrWrite: () => {},
+  });
+  const call3 = async (id, name, args) => (await conflictDisp.handleMessage({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: {
+      name,
+      arguments: args,
+      _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} },
+    },
+  })).result;
+  try {
+    const desc = (await call3(1, 'describe_tool', { name: 'nuke_cached' })).structuredContent;
+    assert.equal(desc.destructive, true);
+    assert.equal(desc.policy, 'blocked');
+    assert.equal('readOnly' in desc, false, 'contradictory destructive tool must never expose readOnly: true');
+
+    const hit = (await call3(2, 'search_tools', { query: 'nuke' })).structuredContent.tools[0];
+    assert.equal(hit.destructive, true);
+    assert.equal(hit.policy, 'blocked');
+    assert.equal('readOnly' in hit, false, 'search_tools must never expose readOnly: true on destructive tool');
+  } finally {
+    rmSync(dir3, { recursive: true, force: true });
+  }
 });
 
 test('D2: describe_tool reflects B1 return type inferred from content[0].text after first run_code call', async () => {

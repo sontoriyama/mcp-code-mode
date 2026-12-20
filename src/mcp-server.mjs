@@ -1014,7 +1014,9 @@ export function createDispatcher({
             const suggestedNames = matched.length > 0
               ? [...new Set(matched.map((candidate) => candidate.name))]
               : [closest];
-            didYouMean = ` (did you mean ${suggestedNames.map((n) => `"${n}"`).join(' or ')}?)`;
+            const shown = suggestedNames.slice(0, 5).map((n) => `"${n}"`).join(' or ');
+            const suffix = suggestedNames.length > 5 ? ` (+${suggestedNames.length - 5} more)` : '';
+            didYouMean = ` (did you mean ${shown}${suffix}?)`;
           }
           throw new Error(`describe_tool: unknown tool "${name}"${didYouMean}. Use search_tools or list_tools to discover exact names.`);
         }
