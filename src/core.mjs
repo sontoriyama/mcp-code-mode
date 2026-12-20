@@ -21,7 +21,9 @@ const SIGNAL_HINT = 'opts.signal must be an AbortSignal (note: mapBounded passes
 function isAbortSignal(value) {
   if (!value || typeof value !== 'object') return false;
   if (typeof AbortSignal === 'function' && value instanceof AbortSignal) return true;
-  return typeof value.aborted === 'boolean' && typeof value.addEventListener === 'function';
+  return typeof value.aborted === 'boolean'
+    && typeof value.addEventListener === 'function'
+    && typeof value.removeEventListener === 'function';
 }
 
 export function assertValidSignal(value) {

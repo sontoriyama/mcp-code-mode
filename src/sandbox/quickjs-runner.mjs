@@ -2,6 +2,7 @@
 // Each execution creates a fresh QuickJSRuntime + QuickJSContext (never reused),
 // enforces memory/stack/timeout/AbortSignal limits, pumps microtasks via a single
 // deterministic scheduler, and disposes every handle in try/finally (zero leaks).
+import { randomBytes } from 'node:crypto';
 import { ExecutionTimeoutError, safeJsonStringify } from '../executor.mjs';
 import { ToolCallError } from '../tools.mjs';
 import {
@@ -59,7 +60,7 @@ function isModuleLoadEscape(err) {
     && /^could not load module\b/i.test(err.message);
 }
 
-function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }) {
+function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label, toolErrNonce = null }) {
   if (interrupted) {
     if (signal?.aborted) {
       return signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'aborted'));
@@ -81,8 +82,11 @@ function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }) {
       return err;
     }
     if (
-      dumped.name === 'ToolCallError'
-      || (Object.hasOwn(dumped, '__isToolCallError') && dumped.__isToolCallError === true && typeof dumped.toolName === 'string')
+      typeof toolErrNonce === 'string'
+      && toolErrNonce.length > 0
+      && Object.hasOwn(dumped, '__mcpToolErrNonce')
+      && dumped.__mcpToolErrNonce === toolErrNonce
+      && typeof dumped.toolName === 'string'
     ) {
       const err = new ToolCallError(dumped.toolName || 'unknown', dumped.message || 'Tool call failed');
       if (typeof dumped.name === 'string' && dumped.name && dumped.name !== 'ToolCallError') {
@@ -159,7 +163,7 @@ export function reviveWorkerError(payload, fallbackLabel = 'run_code') {
   if (!payload || typeof payload !== 'object') {
     return new Error(String(payload ?? 'QuickJS worker error'));
   }
-  if (payload.isTimeout || payload.name === 'ExecutionTimeoutError') {
+  if (payload.isTimeout === true) {
     const err = new ExecutionTimeoutError(payload.timeoutMs ?? 0, fallbackLabel);
     if (payload.stack) err.stack = payload.stack;
     return err;
@@ -174,7 +178,7 @@ export function reviveWorkerError(payload, fallbackLabel = 'run_code') {
     if (payload.stack) err.stack = payload.stack;
     return err;
   }
-  if (payload.isToolCallError || payload.name === 'ToolCallError') {
+  if (payload.isToolCallError === true) {
     const err = new ToolCallError(payload.toolName || 'unknown', payload.message || 'Tool call failed');
     if (typeof payload.name === 'string' && payload.name && payload.name !== 'ToolCallError') {
       err.name = payload.name;
@@ -232,6 +236,7 @@ export async function executeInQuickJSInProcess({
   const memoryLimitBytes = resolveMemoryLimitBytes(sandboxOptions);
   const maxStackSizeBytes = resolveMaxStackBytes(sandboxOptions);
   const maxBridgeBytes = resolveMaxBridgeBytes(sandboxOptions, maxChars);
+  const toolErrNonce = randomBytes(16).toString('hex');
 
   const runtime = QuickJS.newRuntime();
   let vm = null;
@@ -261,7 +266,7 @@ export async function executeInQuickJSInProcess({
         if (res && res.error) {
           const dumped = vm.dump(res.error);
           res.error.dispose();
-          onFatalGuestError?.(reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }));
+          onFatalGuestError?.(reviveGuestError(dumped, { interrupted, timeoutMs, signal, label, toolErrNonce }));
         }
       } catch (err) {
         onFatalGuestError?.(err);
@@ -444,12 +449,13 @@ export async function executeInQuickJSInProcess({
     const bootstrapSource = buildGuestBootstrapSource({
       maxBridgeBytes,
       maxLogChars: MAX_SANDBOX_LOG_CHARS,
+      toolErrNonce,
     });
     const bootRes = vm.evalCode(bootstrapSource, '<codemode-bootstrap>');
     if (bootRes.error) {
       const dumped = vm.dump(bootRes.error);
       bootRes.error.dispose();
-      throw reviveGuestError(dumped, { interrupted, timeoutMs, signal, label });
+      throw reviveGuestError(dumped, { interrupted, timeoutMs, signal, label, toolErrNonce });
     }
     bootRes.value.dispose();
 
@@ -461,7 +467,7 @@ export async function executeInQuickJSInProcess({
     if (evalRes.error) {
       const dumped = vm.dump(evalRes.error);
       evalRes.error.dispose();
-      throw reviveGuestError(dumped, { interrupted, timeoutMs, signal, label });
+      throw reviveGuestError(dumped, { interrupted, timeoutMs, signal, label, toolErrNonce });
     }
     const promiseHandle = trackHandle(evalRes.value);
 
@@ -474,7 +480,7 @@ export async function executeInQuickJSInProcess({
         if (outcome.error) {
           const dumped = vm.dump(outcome.error);
           outcome.error.dispose();
-          rejectRun(reviveGuestError(dumped, { interrupted, timeoutMs, signal, label }));
+          rejectRun(reviveGuestError(dumped, { interrupted, timeoutMs, signal, label, toolErrNonce }));
           return;
         }
         try {

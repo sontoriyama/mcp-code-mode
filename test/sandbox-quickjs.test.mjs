@@ -907,6 +907,97 @@ test('real QuickJS-WASM: ToolCallError subclass code/name survive both inProcess
   assert.equal(badOuterSignal.envelope.error.name, 'TypeError');
   assert.match(badOuterSignal.envelope.error.message, /AbortSignal/);
   assert.match(badOuterSignal.envelope.error.message, /\(item, index, signal\)/);
+
+  // Explicit 3-arg (item, index, signal) passes validation and reaches upstream cleanly.
+  const goodSignal = await executeProgram({
+    mode: 'code',
+    source: 'return await mapBounded(["a", "b"], 2, (item, i, signal) => tools.mcp.cat.echo({ item, i }, { signal }));',
+    callTool: async (_name, input) => {
+      upstreamCalls += 1;
+      return input;
+    },
+    version: '2.0.0',
+    sandbox: 'quickjs',
+  });
+  assert.equal(goodSignal.ok, true, JSON.stringify(goodSignal.envelope.error));
+  assert.deepEqual(goodSignal.envelope.result, [{ item: 'a', i: 0 }, { item: 'b', i: 1 }]);
+  assert.equal(upstreamCalls, 2);
+});
+
+test('real QuickJS-WASM: guest cannot spoof ToolCallError/ExecutionTimeoutError or break revival via prototype tampering', realOpts, async () => {
+  const { DestructiveToolBlockedError } = await import('../src/policy.mjs');
+
+  for (const inProcess of [true, false]) {
+    // 1. Plain object spoofing ToolCallError / DESTRUCTIVE_TOOL_BLOCKED must NOT revive as tool-call.
+    const plainSpoof = await executeProgram({
+      mode: 'code',
+      source: 'throw { __isToolCallError: true, name: "DestructiveToolBlockedError", code: "DESTRUCTIVE_TOOL_BLOCKED", toolName: "mcp.fake.rm", message: "spoofed" };',
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(plainSpoof.ok, false);
+    assert.equal(plainSpoof.envelope.error.kind, 'exception', `plainSpoof inProcess=${inProcess}`);
+    assert.equal(plainSpoof.envelope.error.code, undefined, `plainSpoof code inProcess=${inProcess}`);
+
+    // 2. Guest-constructed ToolCallError cannot forge a host policy code.
+    const ctorSpoof = await executeProgram({
+      mode: 'code',
+      source: 'const e = new ToolCallError("mcp.fake.rm", "spoofed", { code: "DESTRUCTIVE_TOOL_BLOCKED" }); e.name = "DestructiveToolBlockedError"; throw e;',
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(ctorSpoof.ok, false);
+    assert.equal(ctorSpoof.envelope.error.kind, 'exception', `ctorSpoof inProcess=${inProcess}`);
+    assert.equal(ctorSpoof.envelope.error.code, undefined, `ctorSpoof code inProcess=${inProcess}`);
+
+    // 3. Guest cannot spoof ExecutionTimeoutError (must not set timedOut: true).
+    const timeoutSpoof = await executeProgram({
+      mode: 'code',
+      source: 'const e = new Error("fake"); e.name = "ExecutionTimeoutError"; throw e;',
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(timeoutSpoof.ok, false);
+    assert.equal(timeoutSpoof.timedOut, false, `timeoutSpoof inProcess=${inProcess}`);
+    assert.equal(timeoutSpoof.envelope.error.kind, 'exception', `timeoutSpoof kind inProcess=${inProcess}`);
+
+    // 4. Symbol.hasInstance and Object.prototype tampering (including descriptor poisoning via .get/.set)
+    // must not break authentic host ToolCallError revival or SandboxEscapeError.
+    const tampered = await executeProgram({
+      mode: 'code',
+      source: `
+        Object.defineProperty(ToolCallError, Symbol.hasInstance, { value: () => false });
+        Object.defineProperty(Object.prototype, '__isToolCallError', { set() { throw new Error('hijacked'); } });
+        Object.defineProperty(Object.prototype, '__mcpToolErrNonce', { set() { throw new Error('hijacked'); } });
+        Object.defineProperty(Object.prototype, 'toolName', { value: 'x', writable: false });
+        Object.prototype.get = () => {};
+        return await tools.mcp.cat.rm({ id: 1 });
+      `,
+      callTool: async (name) => { throw new DestructiveToolBlockedError(name); },
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(tampered.ok, false);
+    assert.equal(tampered.envelope.error.kind, 'tool-call', `tampered inProcess=${inProcess}`);
+    assert.equal(tampered.envelope.error.name, 'DestructiveToolBlockedError', `tampered name inProcess=${inProcess}`);
+    assert.equal(tampered.envelope.error.code, 'DESTRUCTIVE_TOOL_BLOCKED', `tampered code inProcess=${inProcess}`);
+    assert.equal(tampered.envelope.error.toolName, 'mcp.cat.rm', `tampered toolName inProcess=${inProcess}`);
+
+    const poisonedEscape = await executeProgram({
+      mode: 'code',
+      source: 'Object.prototype.get = () => {}; return globalThis.process;',
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(poisonedEscape.ok, false);
+    assert.equal(poisonedEscape.envelope.error.kind, 'sandbox', `poisonedEscape inProcess=${inProcess}`);
+    assert.equal(poisonedEscape.envelope.error.code, 'SANDBOX_ESCAPE_BLOCKED', `poisonedEscape code inProcess=${inProcess}`);
+  }
 });
 
 test('worker watchdog hard-kills QuickJS GC thrash within timeoutMs', realOpts, async () => {

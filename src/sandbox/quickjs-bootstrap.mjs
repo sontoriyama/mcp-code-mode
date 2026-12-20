@@ -9,6 +9,7 @@ import { SANDBOX_BLOCKED_GLOBALS, SANDBOX_ESCAPE_BLOCKED } from './index.mjs';
 export function buildGuestBootstrapSource({
   maxBridgeBytes = 10 * 1024 * 1024,
   maxLogChars = 16384,
+  toolErrNonce = '',
 } = {}) {
   const safeBridgeLimit = Number.isInteger(maxBridgeBytes) && maxBridgeBytes > 0
     ? maxBridgeBytes
@@ -16,12 +17,14 @@ export function buildGuestBootstrapSource({
   const safeLogLimit = Number.isInteger(maxLogChars) && maxLogChars > 0
     ? maxLogChars
     : 16384;
+  const safeToolErrNonce = typeof toolErrNonce === 'string' ? toolErrNonce : '';
 
   return `(function __codemodeBootstrap() {
   'use strict';
 
   const MAX_BRIDGE_BYTES = ${safeBridgeLimit};
   const MAX_LOG_CHARS = ${safeLogLimit};
+  const _TOOL_ERR_NONCE = ${JSON.stringify(safeToolErrNonce)};
 
   // Capture tamper-resistant references to built-in intrinsics before user code runs.
   const _jsonStringify = JSON.stringify;
@@ -31,6 +34,10 @@ export function buildGuestBootstrapSource({
   const _objectIsFrozen = Object.isFrozen;
   const _objectCreate = Object.create;
   const _objectDefineProperty = Object.defineProperty;
+  const _WeakMap = WeakMap;
+  const _weakMapGet = WeakMap.prototype.get;
+  const _weakMapSet = WeakMap.prototype.set;
+  const _hostToolErrors = new _WeakMap();
   const _arrayIsArray = Array.isArray;
   const _arrayFrom = Array.from;
   const _numberIsFinite = Number.isFinite;
@@ -70,12 +77,14 @@ export function buildGuestBootstrapSource({
   function makeSandboxEscapeError(surface) {
     const err = new _Error('Sandbox escape blocked: "' + surface + '" is not available inside --sandbox quickjs');
     _objectDefineProperty(err, 'name', {
+      __proto__: null,
       value: 'SandboxEscapeError',
       writable: false,
       enumerable: true,
       configurable: false,
     });
     _objectDefineProperty(err, 'code', {
+      __proto__: null,
       value: ${JSON.stringify(SANDBOX_ESCAPE_BLOCKED)},
       writable: false,
       enumerable: true,
@@ -192,16 +201,26 @@ export function buildGuestBootstrapSource({
     return _objectFreeze(obj);
   }
 
+  function defineDataProp(obj, key, value) {
+    _objectDefineProperty(obj, key, {
+      __proto__: null,
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
   class ToolCallError extends _Error {
     constructor(toolName, message, meta) {
       super(message);
-      this.name = 'ToolCallError';
-      this.toolName = toolName;
+      defineDataProp(this, 'name', 'ToolCallError');
+      defineDataProp(this, 'toolName', toolName);
       if (meta && typeof meta === 'object') {
-        if (meta.server !== undefined) this.server = meta.server;
-        if (meta.code !== undefined) this.code = meta.code;
-        if (meta.isRetryable !== undefined) this.isRetryable = meta.isRetryable;
-        if (meta.exitCode !== undefined) this.exitCode = meta.exitCode;
+        if (meta.server !== undefined) defineDataProp(this, 'server', meta.server);
+        if (meta.code !== undefined) defineDataProp(this, 'code', meta.code);
+        if (meta.isRetryable !== undefined) defineDataProp(this, 'isRetryable', meta.isRetryable);
+        if (meta.exitCode !== undefined) defineDataProp(this, 'exitCode', meta.exitCode);
       }
     }
   }
@@ -211,15 +230,25 @@ export function buildGuestBootstrapSource({
       const parsed = _jsonParse(str);
       if (parsed && typeof parsed === 'object' && parsed.__mcpErr === true) {
         if (parsed.isToolCallError === true || parsed.name === 'ToolCallError') {
-          const err = new ToolCallError(parsed.toolName || 'unknown', parsed.message || 'Tool call failed', parsed);
-          if (typeof parsed.name === 'string' && parsed.name && parsed.name !== 'ToolCallError') {
-            err.name = parsed.name;
+          const errName = typeof parsed.name === 'string' && parsed.name ? parsed.name : 'ToolCallError';
+          const errToolName = parsed.toolName || 'unknown';
+          const errMessage = parsed.message || 'Tool call failed';
+          const err = new ToolCallError(errToolName, errMessage, parsed);
+          if (errName !== 'ToolCallError') {
+            defineDataProp(err, 'name', errName);
           }
+          _call.call(_weakMapSet, _hostToolErrors, err, {
+            name: errName,
+            toolName: errToolName,
+            message: errMessage,
+            ...(parsed.code !== undefined ? { code: parsed.code } : {}),
+            ...(parsed.exitCode !== undefined ? { exitCode: parsed.exitCode } : {}),
+          });
           return err;
         }
         const err = new _Error(parsed.message || 'Host error');
-        if (typeof parsed.name === 'string' && parsed.name) err.name = parsed.name;
-        if (parsed.code !== undefined) err.code = parsed.code;
+        if (typeof parsed.name === 'string' && parsed.name) defineDataProp(err, 'name', parsed.name);
+        if (parsed.code !== undefined) defineDataProp(err, 'code', parsed.code);
         return err;
       }
     } catch {
@@ -498,16 +527,20 @@ export function buildGuestBootstrapSource({
         const value = await userFn(tools, args, spill, listTools, callTool, mapBounded, sandboxConsole);
         return safeJsonStringify(value, MAX_BRIDGE_BYTES);
       } catch (err) {
-        if (err instanceof ToolCallError) {
+        const hostMeta = (err && (typeof err === 'object' || typeof err === 'function'))
+          ? _call.call(_weakMapGet, _hostToolErrors, err)
+          : undefined;
+        if (hostMeta && _TOOL_ERR_NONCE) {
+          const carrier = new _Error(hostMeta.message);
+          defineDataProp(carrier, 'name', hostMeta.name);
+          defineDataProp(carrier, 'toolName', hostMeta.toolName);
+          defineDataProp(carrier, '__mcpToolErrNonce', _TOOL_ERR_NONCE);
+          if (hostMeta.code !== undefined) defineDataProp(carrier, 'code', hostMeta.code);
+          if (hostMeta.exitCode !== undefined) defineDataProp(carrier, 'exitCode', hostMeta.exitCode);
           try {
-            err.__isToolCallError = true;
-          } catch {
-            const copy = new ToolCallError(err.toolName || 'unknown', err.message || 'Tool call failed', err);
-            if (typeof err.name === 'string' && err.name) copy.name = err.name;
-            if (typeof err.stack === 'string' && err.stack) copy.stack = err.stack;
-            copy.__isToolCallError = true;
-            throw copy;
-          }
+            if (typeof err.stack === 'string' && err.stack) defineDataProp(carrier, 'stack', err.stack);
+          } catch {}
+          throw carrier;
         }
         throw err;
       }

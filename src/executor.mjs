@@ -853,19 +853,37 @@ const FILE_MODE_HELPERS = new Set([
 ]);
 
 const TS_VAR_ANNOT_RE = /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*(?:[A-Za-z_$][\w$]*(?:<[^>]+>|\[\])*|\{[^}]*\})\s*(?:[;=]|$)/m;
-const TS_PARAM_ANNOT_RE = /[(,]\s*(?:\.\.\.)?[A-Za-z_$][\w$]*\s*\??\s*:\s*(?:[A-Za-z_$][\w$]*(?:<[^>]+>|\[\])*|\{[^}]*\})\s*(?:[,)=]|$)/;
-const TS_RETURN_ANNOT_RE = /\b(?:function(?:\s+[A-Za-z_$][\w$]*)?|async\s+function(?:\s+[A-Za-z_$][\w$]*)?)\s*\([^)]*\)\s*:\s*[A-Za-z_$][\w$]/;
-const TS_AS_ASSERT_RE = /(?:[A-Za-z0-9_$]+|[)\]])\s+as\s+(?:const|any|unknown|never|string|number|boolean|object|bigint|symbol|void|[A-Z][A-Za-z0-9_$]*)(?:<[^>]+>|\[\])*(?=\s*[;,)\].\n\r]|$)/;
+const TS_FN_RETURN_ANNOT_RE = /\b(?:async\s+)?function(?:\s*\*)?(?:\s+[A-Za-z_$][\w$]*)?\s*\([^)]*\)\s*:\s*[A-Za-z_$][\w$]/;
 const TS_DECL_RE = /(?:^|[;\n\r{}])\s*(?:export\s+)?(?:interface\s+[A-Za-z_$][\w$]*(?:<[^>]+>)?\s*(?:extends\s+[^{]+)?\{|type\s+[A-Za-z_$][\w$]*(?:<[^>]+>)?\s*=)/;
+const TS_PARAM_LIST_ITEM_RE = /(?:^|,)\s*(?:\.\.\.)?[A-Za-z_$][\w$]*\s*\??\s*:\s*[A-Za-z_$][\w$]/;
+const TS_AS_ASSERT_RE = /(?:[A-Za-z0-9_$]+|[)\]])\s+as\s+(?:const|any|unknown|never|string|number|boolean|object|bigint|symbol|void|[A-Z][A-Za-z0-9_$]*)(?:<[^>]+>|\[\])*(?=\s*[;,)\].\n\r]|$)/;
+const ESM_CLAUSE_RE = /\b(?:import|export)\s+(?:type\s+)?(?:[A-Za-z_$][\w$]*\s*,\s*)?(?:\*\s+as\s+[A-Za-z_$][\w$]*|\{[^}]*\})/g;
+
+function hasTypedFunctionParams(masked) {
+  const fnRe = /\b(?:async\s+)?function(?:\s*\*)?(?:\s+[A-Za-z_$][\w$]*)?\s*\(([^(){}]*)\)/g;
+  for (const m of masked.matchAll(fnRe)) {
+    if (TS_PARAM_LIST_ITEM_RE.test(m[1])) return true;
+  }
+  const arrowRe = /\(([^(){}]*)\)\s*(?::\s*[A-Za-z_$][\w$]*(?:<[^>]+>|\[\])*\s*)?=>/g;
+  for (const m of masked.matchAll(arrowRe)) {
+    if (TS_PARAM_LIST_ITEM_RE.test(m[1])) return true;
+  }
+  return false;
+}
 
 function looksLikeTypeScriptSyntax(source) {
   if (typeof source !== 'string' || source.length === 0) return false;
   const { masked } = maskJsSourceForModuleScan(source);
-  return TS_VAR_ANNOT_RE.test(masked)
-    || TS_PARAM_ANNOT_RE.test(masked)
-    || TS_RETURN_ANNOT_RE.test(masked)
-    || TS_AS_ASSERT_RE.test(masked)
-    || TS_DECL_RE.test(masked);
+  if (
+    TS_VAR_ANNOT_RE.test(masked)
+    || TS_FN_RETURN_ANNOT_RE.test(masked)
+    || TS_DECL_RE.test(masked)
+    || hasTypedFunctionParams(masked)
+  ) {
+    return true;
+  }
+  const withoutEsmClauses = masked.replace(ESM_CLAUSE_RE, ' ');
+  return TS_AS_ASSERT_RE.test(withoutEsmClauses);
 }
 
 function appendHint(normalized, hint) {
@@ -1915,12 +1933,13 @@ export async function executeProgram({
     withRunSignal(opts),
   );
   const scopedDirectExec = async (run, toolName, cmd, cmdArgs, opts) => {
+    const baseOpts = withRunSignal(opts);
     directExecCalls += 1;
     const name = typeof toolName === 'string' && toolName.trim() ? toolName : 'execTool';
     // Direct CLI helpers are dispatched through the same host boundary as registry tools,
     // so an audited run cannot execute a subprocess without a receipt.
     const invoke = (snapshot, extraSignal, budget) => {
-      let callOpts = withRunSignal(opts);
+      let callOpts = baseOpts;
       if (extraSignal) {
         const isObject = callOpts !== undefined && callOpts !== null && typeof callOpts === 'object' && !Array.isArray(callOpts);
         const baseSignal = isObject ? callOpts.signal : runSignal;

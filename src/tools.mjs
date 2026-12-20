@@ -210,7 +210,7 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
     const rawName = String(toolName);
     const dot = rawName.indexOf('.');
     const prefix = dot > 0 ? rawName.slice(0, dot) : rawName;
-    if (dot > 0 && prefix !== 'mcp' && mcpBridge && Object.hasOwn(mcpBridge.namespace, prefix)) {
+    if (dot > 0 && dot < rawName.length - 1 && prefix !== 'mcp' && mcpBridge && Object.hasOwn(mcpBridge.namespace, prefix)) {
       const rest = rawName.slice(dot + 1);
       const seg = (s) => (/^[A-Za-z_$][\w$]*$/.test(s) ? `.${s}` : `[${JSON.stringify(s)}]`);
       const suggestedPath = `tools.mcp${seg(prefix)}${seg(rest)}`;

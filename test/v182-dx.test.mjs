@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { mapBounded } from '../src/core.mjs';
 import { createSpillHelper } from '../src/executor.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
 import { loadQuickJSModule } from '../src/sandbox/index.mjs';
@@ -163,6 +164,24 @@ test('opts.signal validation rejects mapBounded 2-arg (item, signal) mistake wit
   assert.equal(outerEnv.error.name, 'TypeError');
   assert.match(outerEnv.error.message, /AbortSignal/);
   assert.match(outerEnv.error.message, /\(item, index, signal\)/);
+
+  // Direct execTool also validates opts.signal before counting or dispatching.
+  const execBad = await runCli([
+    '-e',
+    'return await mapBounded([1, 2], 2, (x, signal) => execTool("node.ver", args.bin, ["-v"], { signal }));',
+    JSON.stringify({ bin: process.execPath }),
+  ]);
+  assert.equal(execBad.code, 1);
+  const execBadEnv = JSON.parse(execBad.stdout);
+  assert.equal(execBadEnv.error.name, 'TypeError');
+  assert.match(execBadEnv.error.message, /AbortSignal/);
+  assert.equal(execBadEnv.stats.toolCalls, 0, 'invalid opts.signal on execTool must not count as a call');
+
+  // Duck-typed signal missing removeEventListener is rejected cleanly (no finally TypeError).
+  await assert.rejects(
+    () => mapBounded([1], 1, (x) => x, { signal: { aborted: false, addEventListener() {} } }),
+    (err) => err instanceof TypeError && /AbortSignal/.test(err.message),
+  );
 });
 
 test('tools.<alias>.<tool> and callTool("<alias>.<tool>") suggest tools.mcp.<alias>.<tool> in host and QuickJS', async () => {
@@ -177,6 +196,11 @@ test('tools.<alias>.<tool> and callTool("<alias>.<tool>") suggest tools.mcp.<ali
   const hostCallEnv = JSON.parse(hostCall.stdout);
   assert.match(hostCallEnv.error.message, /tools\.mcp\.cache\.read_item/);
   assert.match(hostCallEnv.error.message, /did you mean mcp\.cache\.read_item\?/);
+
+  const trailingDot = await runCli(['-e', 'return await callTool("cache.", {});', '--mcp', mcpFlag]);
+  assert.equal(trailingDot.code, 1);
+  const trailingDotEnv = JSON.parse(trailingDot.stdout);
+  assert.doesNotMatch(trailingDotEnv.error.message, /did you mean mcp\.cache\.\?/);
 
   if (realQuickJS) {
     const qjsDirect = await runCli(['--sandbox', 'quickjs', '-e', 'return await tools.cache.read_item({ id: 1 });', '--mcp', mcpFlag]);
@@ -193,6 +217,7 @@ test('TypeScript syntax annotations produce actionable plain-JavaScript SyntaxEr
     'interface Item { id: number } return 1;',
     'const x = args as Record<string, unknown>; return x;',
     'function f(a: string) { return a; } return f("ok");',
+    'const f = (x: number) => x; return f(1);',
   ];
   for (const code of tsSamples) {
     const res = await runCli(['-e', code]);
@@ -215,11 +240,30 @@ test('TypeScript syntax annotations produce actionable plain-JavaScript SyntaxEr
     assert.match(qjsEnv.error.message, /plain JavaScript, not TypeScript/i);
   }
 
-  const plainSyntax = await runCli(['-e', 'const x = ;']);
-  assert.equal(plainSyntax.code, 1);
-  const plainEnv = JSON.parse(plainSyntax.stdout);
-  assert.equal(plainEnv.error.name, 'SyntaxError');
-  assert.doesNotMatch(plainEnv.error.message, /TypeScript/);
+  // Plain JS syntax errors (including truncated object literals, destructuring, and ESM import/export)
+  // must NOT falsely trigger the TypeScript hint or shadow the -e truncation hint.
+  const nonTsSamples = [
+    'const x = ;',
+    'const x = { a: 1, b: args, c: 2 }; const y = ;',
+    'const { a, b: alias, c } = args; const y = ;',
+    'const { a, b: alias = 1 } = args; const y = ;',
+    'import { readFile as ReadFile } from "node:fs"; const y = ;',
+    'import def, { readFile as ReadFile } from "node:fs"; const y = ;',
+  ];
+  for (const code of nonTsSamples) {
+    const plain = await runCli(['-e', code]);
+    assert.equal(plain.code, 1, code);
+    const plainEnv = JSON.parse(plain.stdout);
+    assert.equal(plainEnv.error.name, 'SyntaxError', code);
+    assert.doesNotMatch(plainEnv.error.message, /TypeScript/, `false positive TS hint on: ${code}`);
+  }
+
+  const truncatedObj = await runCli(['-e', "spill.grep({ pattern: 'NEEDLE', all: true, offsetsOnly: true"]);
+  assert.equal(truncatedObj.code, 1);
+  const truncatedObjEnv = JSON.parse(truncatedObj.stdout);
+  assert.equal(truncatedObjEnv.error.name, 'SyntaxError');
+  assert.doesNotMatch(truncatedObjEnv.error.message, /TypeScript/);
+  assert.match(truncatedObjEnv.error.message, /--body-file/);
 });
 
 test('--help, MCP initialize instructions, and run_code schema clarify tools.mcp.<alias>, mapBounded 3 args, and plain JS', async () => {
