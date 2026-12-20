@@ -363,7 +363,6 @@ export function createDispatcher({
   const cancelledEarly = new Set();
   let catalogInFlight = null;
   let catalogInvalidationSeq = 0;
-  let embeddedCatalogServed = false;
   let legacyInitialized = false;
   let queueTail = Promise.resolve();
 
@@ -373,7 +372,7 @@ export function createDispatcher({
       aliasCatalogGen.set(alias, (aliasCatalogGen.get(alias) ?? 0) + 1);
       aliasTools.delete(alias);
       aliasFailures.delete(alias);
-      if (embeddedCatalogServed && typeof notifyToolsListChanged === 'function') {
+      if (canEmitListChanged) {
         try {
           const out = notifyToolsListChanged();
           if (out && typeof out.catch === 'function') out.catch(() => {});
@@ -513,8 +512,9 @@ export function createDispatcher({
       if (failure !== undefined && now - failure.at < FAILURE_BACKOFF_MS) continue;
       const gen = aliasCatalogGen.get(alias) ?? 0;
       pending.push((async () => {
-        const client = mcpBridge.getClient(alias);
+        let client = null;
         try {
+          client = typeof mcpBridge.getClient === 'function' ? mcpBridge.getClient(alias) : null;
           const tools = typeof mcpBridge.listTools === 'function'
             ? await mcpBridge.listTools(alias, { timeout: catalogTimeoutMs })
             : await client.listTools({ timeout: catalogTimeoutMs });
@@ -526,7 +526,7 @@ export function createDispatcher({
           if ((aliasCatalogGen.get(alias) ?? 0) !== gen) return;
           const msg = err instanceof Error ? err.message : String(err);
           const isTimedOut = /timed out/i.test(msg);
-          if (isTimedOut) client.recycleIfNotReady?.();
+          if (isTimedOut) client?.recycleIfNotReady?.();
           const hint = isTimedOut ? ' (adjust with CODEMODE_CATALOG_TIMEOUT_MS)' : '';
           const reason = `${msg}${hint}`;
           aliasFailures.set(alias, { at: Date.now(), reason });
@@ -663,7 +663,6 @@ export function createDispatcher({
       ].join('\n');
 
     if (effectiveCatalogLimit === 0) {
-      embeddedCatalogServed = false;
       const zeroTools = [
         {
           name: 'run_code',
@@ -708,7 +707,6 @@ export function createDispatcher({
     const available = effectiveCatalogLimit - base.length - failureNote.length;
     const embedded = entries.length === 0 || catalog.length + header.length <= available;
     let tail;
-    let embeddedInWireTools = embedded;
     if (entries.length === 0) {
       tail = sandbox === 'quickjs'
         ? '\nNo tools beyond run_code are exposed; use args or ask the host to add --mcp upstreams.'
@@ -717,12 +715,10 @@ export function createDispatcher({
       tail = header + catalog;
     } else {
       const budget = Math.max(0, available - partialHeader.length - notice.length);
-      embeddedInWireTools = budget > 0;
       tail = budget > 0
         ? `${partialHeader}${clip(catalog, budget)}${notice}`
         : '\nCatalog omitted (exceeds --catalog-limit); prefer search_tools -> describe_tool (or list_tools with filter/offset).';
     }
-    embeddedCatalogServed = embeddedInWireTools;
     const runCodeDescription = base + tail + failureNote;
 
     const tools = [

@@ -1922,6 +1922,66 @@ test('D3: notifications/tools/list_changed emits downstream stdio notification w
   }
 });
 
+test('D3: tiny non-zero --catalog-limit (budget === 0) stays consistent with capabilities.tools.listChanged: true', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-d3-list-changed-tiny-'));
+  const srv = startServer(
+    ['--catalog-limit', '100', '--mcp', dynamicSpec('dyn')],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  try {
+    const discover = await srv.call('server/discover', { _meta: meta() }).promise;
+    assert.equal(discover.result.capabilities.tools?.listChanged, true);
+
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    assert.match(listed.result.tools.find((t) => t.name === 'run_code').description, /Catalog omitted/);
+
+    const mutated = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return await tools.mcp.dyn.mutate_catalog({ action: "add_beta" });' },
+    }).promise;
+    assert.equal(JSON.parse(mutated.result.content[0].text).ok, true);
+
+    const notices = srv.notifications().filter((n) => n.method === 'notifications/tools/list_changed');
+    assert.equal(notices.length, 1, 'tiny non-zero --catalog-limit must emit list_changed consistently with advertised capability');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D3: refreshCatalog records alias failure safely when getClient returns null on timeout', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-d3-null-client-'));
+  const fakeBridge = {
+    aliases: ['ghost'],
+    getClient: () => null,
+    listTools: async () => { throw new Error('MCP request timed out'); },
+    annotationsFor: () => undefined,
+  };
+  const dispatcher = createDispatcher({
+    version: '2.0.1-test',
+    registry: { describe: () => [] },
+    mcpBridge: fakeBridge,
+    outDir: dir,
+    catalogLimit: 0,
+    stderrWrite: () => {},
+  });
+  try {
+    const res = await dispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { _meta: meta(), name: 'list_tools', arguments: {} },
+    });
+    const payload = res.result.structuredContent;
+    assert.deepEqual(payload.unavailable, ['ghost']);
+    assert.match(payload.unavailableReasons.ghost, /timed out/);
+  } finally {
+    dispatcher.close('cleanup');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('D3: notifications/tools/list_changed invalidates knownAnnotations so newly destructive tools are blocked on next run_code', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-d3-list-changed-policy-'));
   const srv = startServer(
