@@ -906,7 +906,7 @@ function enrichExecutionError(err, normalized, { mode, source, registry, isModul
       'run_code executes plain JavaScript, not TypeScript — remove type annotations',
     );
   }
-  if (err instanceof SyntaxError && mode === 'code' && !isModuleSyntax && typeof source === 'string' && !source.includes('\n') && /Unexpected end of input|Unexpected EOF|Unterminated|Invalid or unexpected token/i.test(err.message)) {
+  if (err instanceof SyntaxError && mode === 'code' && !isModuleSyntax && typeof source === 'string' && !source.includes('\n') && /Unexpected end of (?:input|script)|Unexpected EOF|Unterminated|Invalid or unexpected token/i.test(err.message)) {
     return appendHint(
       normalized,
       'if passing multiline code to -e (especially via Windows .cmd shims, which truncate at the first newline), use --body-file <file> or pipe via stdin (-)',

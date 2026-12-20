@@ -254,8 +254,17 @@ test('TypeScript syntax annotations produce actionable plain-JavaScript SyntaxEr
     const plain = await runCli(['-e', code]);
     assert.equal(plain.code, 1, code);
     const plainEnv = JSON.parse(plain.stdout);
-    assert.equal(plainEnv.error.name, 'SyntaxError', code);
+    // Bun's import(dataUrl) reports ESM syntax failures as BuildMessage instead of SyntaxError.
+    assert.ok(
+      plainEnv.error.name === 'SyntaxError' || plainEnv.error.name === 'BuildMessage',
+      `expected SyntaxError/BuildMessage for ${code}, got ${plainEnv.error.name}`,
+    );
     assert.doesNotMatch(plainEnv.error.message, /TypeScript/, `false positive TS hint on: ${code}`);
+
+    const validated = await runCli(['--validate', '-e', code]);
+    assert.equal(validated.code, 1, `--validate ${code}`);
+    const valEnv = JSON.parse(validated.stdout);
+    assert.doesNotMatch(valEnv.error.message, /TypeScript/, `false positive --validate TS hint on: ${code}`);
   }
 
   const truncatedObj = await runCli(['-e', "spill.grep({ pattern: 'NEEDLE', all: true, offsetsOnly: true"]);
