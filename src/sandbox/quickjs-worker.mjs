@@ -1,7 +1,7 @@
 // Worker thread entrypoint for QuickJS-WASM sandbox execution.
 // Isolates synchronous C/WASM execution (including GC thrashing) off the main
 // Node.js event loop so the host watchdog can always hard-kill via worker.terminate().
-import { parentPort } from 'node:worker_threads';
+import { parentPort, receiveMessageOnPort } from 'node:worker_threads';
 import { createSpillHelper } from '../executor.mjs';
 import {
   executeInQuickJSInProcess,
@@ -79,6 +79,8 @@ parentPort.on('message', async (msg) => {
     sandboxOptions = {},
     spillConfig = null,
     interruptBuffer = null,
+    stateSyncBuffer = null,
+    statePort = null,
   } = payload;
 
   const controller = new AbortController();
@@ -86,9 +88,53 @@ parentPort.on('message', async (msg) => {
   activeRuns.set(runId, { controller, pendingRpcs, label });
 
   const interruptFlag = interruptBuffer ? new Int32Array(interruptBuffer) : null;
+  const stateSyncFlag = stateSyncBuffer ? new Int32Array(stateSyncBuffer) : null;
   let lastImplicitSpillRead = null;
   let explicitSpillCleared = false;
   let disposeClean = true;
+
+  const stateRpc = stateSyncFlag && statePort
+    ? (req) => {
+      if (controller.signal.aborted || (interruptFlag && Atomics.load(interruptFlag, 0) !== 0)) {
+        throw new Error('aborted');
+      }
+      const reqId = nextReqId++;
+      Atomics.store(stateSyncFlag, 0, 0);
+      parentPort.postMessage({
+        type: 'state',
+        runId,
+        reqId,
+        op: req.op,
+        key: req.key,
+        valueJson: req.valueJson,
+      });
+      while (Atomics.load(stateSyncFlag, 0) === 0) {
+        if (controller.signal.aborted || (interruptFlag && Atomics.load(interruptFlag, 0) !== 0)) {
+          throw new Error('aborted');
+        }
+        Atomics.wait(stateSyncFlag, 0, 0, 25);
+      }
+      if (Atomics.load(stateSyncFlag, 0) !== 1 || (interruptFlag && Atomics.load(interruptFlag, 0) !== 0)) {
+        throw new Error('aborted');
+      }
+      let received = receiveMessageOnPort(statePort);
+      for (let spin = 0; received === undefined && spin < 20; spin += 1) {
+        if (interruptFlag && Atomics.load(interruptFlag, 0) !== 0) {
+          throw new Error('aborted');
+        }
+        Atomics.wait(stateSyncFlag, 0, 1, 5);
+        received = receiveMessageOnPort(statePort);
+      }
+      const reply = received?.message;
+      if (!reply || reply.reqId !== reqId) {
+        throw new Error('QuickJS state RPC protocol error');
+      }
+      if (!reply.ok) {
+        throw reviveWorkerError(reply.error, label);
+      }
+      return reply.value;
+    }
+    : null;
 
   const runSpill = spillConfig
     ? createSpillHelper(spillConfig, {
@@ -118,6 +164,7 @@ parentPort.on('message', async (msg) => {
       callTool,
       listTools,
       spill: runSpill,
+      stateRpc,
       logs,
       timeoutMs,
       signal: controller.signal,
@@ -152,6 +199,7 @@ parentPort.on('message', async (msg) => {
       clean: disposeClean,
     });
   } finally {
+    try { statePort?.close(); } catch {}
     for (const pending of pendingRpcs.values()) {
       pending.reject(new Error('QuickJS worker run finished'));
     }

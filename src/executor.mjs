@@ -2011,6 +2011,7 @@ export async function executeProgram({
         listTools,
         spill: runSpill,
         spillConfig: trackedSpillConfig,
+        sessionState: runState,
         onImplicitSpillRead: (info) => { lastImplicitSpillRead = info; },
         onExplicitRead: () => { lastImplicitSpillRead = null; },
         logs,

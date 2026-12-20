@@ -4,6 +4,12 @@
 // deterministic scheduler, and disposes every handle in try/finally (zero leaks).
 import { randomBytes } from 'node:crypto';
 import { ExecutionTimeoutError, safeJsonStringify } from '../executor.mjs';
+import {
+  applySessionStateRpc,
+  createSessionState,
+  DEFAULT_MAX_STATE_BYTES,
+  SessionStateLimitError,
+} from '../session-state.mjs';
 import { ToolCallError } from '../tools.mjs';
 import {
   DEFAULT_SANDBOX_MAX_BRIDGE_BYTES,
@@ -101,9 +107,11 @@ function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label, toolE
       ? new SyntaxError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
       : dumped.name === 'TypeError'
         ? new TypeError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
-        : dumped.name === 'RangeError'
-          ? new RangeError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
-          : new Error(typeof dumped.message === 'string' ? dumped.message : String(dumped));
+        : dumped.name === 'SessionStateLimitError'
+          ? new SessionStateLimitError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
+          : dumped.name === 'RangeError'
+            ? new RangeError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
+            : new Error(typeof dumped.message === 'string' ? dumped.message : String(dumped));
     if (typeof dumped.name === 'string' && dumped.name) err.name = dumped.name;
     if (typeof dumped.stack === 'string' && dumped.stack) err.stack = dumped.stack;
     if (dumped.code !== undefined) err.code = dumped.code;
@@ -197,6 +205,8 @@ export function reviveWorkerError(payload, fallbackLabel = 'run_code') {
     err = new SandboxUnavailableError(payload.message || 'Sandbox unavailable');
   } else if (payload.name === 'SyntaxError') {
     err = new SyntaxError(payload.message || 'Syntax error');
+  } else if (payload.name === 'SessionStateLimitError') {
+    err = new SessionStateLimitError(payload.message || 'Session state limit exceeded');
   } else if (payload.name === 'RangeError') {
     err = new RangeError(payload.message || 'Range error');
   } else if (payload.name === 'TypeError') {
@@ -217,6 +227,8 @@ export async function executeInQuickJSInProcess({
   callTool,
   listTools,
   spill,
+  sessionState = null,
+  stateRpc = null,
   logs,
   timeoutMs,
   signal,
@@ -444,6 +456,36 @@ export async function executeInQuickJSInProcess({
       }
     }));
     vm.setProp(vm.global, '__host_spill', spillFnHandle);
+
+    const effectiveState = typeof stateRpc === 'function' ? null : (sessionState ?? createSessionState());
+    const maxStateRpcBytes = Math.max(maxBridgeBytes, DEFAULT_MAX_STATE_BYTES + 4096);
+    const stateFnHandle = trackHandle(vm.newFunction('__host_state', (opHandle, keyHandle, valueJsonHandle) => {
+      const op = vm.getString(opHandle);
+      const key = keyHandle ? vm.getString(keyHandle) : '';
+      const valueJson = valueJsonHandle ? vm.getString(valueJsonHandle) : '';
+      try {
+        if (Buffer.byteLength(key, 'utf8') + Buffer.byteLength(valueJson, 'utf8') > maxStateRpcBytes) {
+          throw new SessionStateLimitError(`state.${op}: maxTotalBytes limit (${DEFAULT_MAX_STATE_BYTES} bytes) exceeded`);
+        }
+        const req = { op, key, valueJson };
+        const res = typeof stateRpc === 'function'
+          ? stateRpc(req)
+          : applySessionStateRpc(effectiveState, req);
+        if (op === 'get') {
+          return vm.newString(res && res.found ? String(res.valueJson) : '');
+        }
+        if (op === 'delete') {
+          return vm.newString(res && res.deleted ? 'true' : 'false');
+        }
+        if (op === 'keys') {
+          return vm.newString(JSON.stringify(Array.isArray(res?.keys) ? res.keys : []));
+        }
+        return vm.newString('');
+      } catch (err) {
+        throw new Error(serializeHostError(err));
+      }
+    }));
+    vm.setProp(vm.global, '__host_state', stateFnHandle);
 
     // Evaluate guest bootstrap (captures host fns, deletes them from globalThis, defines frozen API).
     const bootstrapSource = buildGuestBootstrapSource({

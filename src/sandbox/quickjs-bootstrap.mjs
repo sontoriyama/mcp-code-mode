@@ -4,6 +4,7 @@
 // frozen capability-checked bindings: tools (Proxy), callTool, listTools, spill,
 // mapBounded, args, console, ToolCallError.
 
+import { DEFAULT_MAX_STATE_BYTES, STATE_LIMIT_EXCEEDED } from '../session-state.mjs';
 import { SANDBOX_BLOCKED_GLOBALS, SANDBOX_ESCAPE_BLOCKED } from './index.mjs';
 
 export function buildGuestBootstrapSource({
@@ -14,6 +15,7 @@ export function buildGuestBootstrapSource({
   const safeBridgeLimit = Number.isInteger(maxBridgeBytes) && maxBridgeBytes > 0
     ? maxBridgeBytes
     : 10 * 1024 * 1024;
+  const safeStateRpcLimit = Math.max(safeBridgeLimit, DEFAULT_MAX_STATE_BYTES + 4096);
   const safeLogLimit = Number.isInteger(maxLogChars) && maxLogChars > 0
     ? maxLogChars
     : 16384;
@@ -23,6 +25,7 @@ export function buildGuestBootstrapSource({
   'use strict';
 
   const MAX_BRIDGE_BYTES = ${safeBridgeLimit};
+  const MAX_STATE_RPC_BYTES = ${safeStateRpcLimit};
   const MAX_LOG_CHARS = ${safeLogLimit};
   const _TOOL_ERR_NONCE = ${JSON.stringify(safeToolErrNonce)};
 
@@ -65,6 +68,7 @@ export function buildGuestBootstrapSource({
   const _callTool = globalThis.__host_callTool;
   const _listTools = globalThis.__host_listTools;
   const _spill = globalThis.__host_spill;
+  const _state = globalThis.__host_state;
   const _log = globalThis.__host_log;
   const _argsJson = globalThis.__host_argsJson;
   const _userSource = globalThis.__host_userSource;
@@ -72,6 +76,7 @@ export function buildGuestBootstrapSource({
   delete globalThis.__host_callTool;
   delete globalThis.__host_listTools;
   delete globalThis.__host_spill;
+  delete globalThis.__host_state;
   delete globalThis.__host_log;
   delete globalThis.__host_argsJson;
   delete globalThis.__host_userSource;
@@ -248,7 +253,12 @@ export function buildGuestBootstrapSource({
           });
           return err;
         }
-        const err = new _Error(parsed.message || 'Host error');
+        const errMsg = parsed.message || 'Host error';
+        const err = parsed.name === 'TypeError'
+          ? new _TypeError(errMsg)
+          : (parsed.name === 'RangeError' || parsed.name === 'SessionStateLimitError')
+            ? new _RangeError(errMsg)
+            : new _Error(errMsg);
         if (typeof parsed.name === 'string' && parsed.name) defineDataProp(err, 'name', parsed.name);
         if (parsed.code !== undefined) defineDataProp(err, 'code', parsed.code);
         return err;
@@ -402,6 +412,67 @@ export function buildGuestBootstrapSource({
     read: (nameOrPathOrOpts) => invokeSpill('read', nameOrPathOrOpts),
     grep: (opts) => invokeSpill('grep', opts),
     list: (opts) => invokeSpill('list', opts),
+  });
+
+  function makeStateLimitError(message) {
+    const err = new _RangeError(message);
+    defineDataProp(err, 'name', 'SessionStateLimitError');
+    defineDataProp(err, 'code', ${JSON.stringify(STATE_LIMIT_EXCEEDED)});
+    return err;
+  }
+
+  function invokeState(op, key, valueJson) {
+    if (typeof _state !== 'function') {
+      throw new _TypeError('state is not available in this execution');
+    }
+    let raw;
+    try {
+      raw = _state(op, key, valueJson);
+    } catch (err) {
+      throw reviveHostError(err);
+    }
+    return raw === undefined || raw === null ? '' : String(raw);
+  }
+
+  const state = _objectFreeze({
+    get(key) {
+      if (typeof key !== 'string' || key.length === 0) {
+        throw new _TypeError('state.get: key must be a non-empty string');
+      }
+      const raw = invokeState('get', key, '');
+      return raw === '' ? undefined : _jsonParse(raw);
+    },
+    set(key, value) {
+      if (typeof key !== 'string' || key.length === 0) {
+        throw new _TypeError('state.set: key must be a non-empty string');
+      }
+      let valueJson;
+      try {
+        valueJson = _jsonStringify(value);
+      } catch (err) {
+        throw new _TypeError('state.set: value must be JSON-serializable: ' + (err && err.message ? err.message : String(err)));
+      }
+      if (valueJson === undefined) {
+        throw new _TypeError('state.set: value must be JSON-serializable (use state.delete(key) to remove a key)');
+      }
+      if (key.length + valueJson.length > MAX_STATE_RPC_BYTES) {
+        throw makeStateLimitError('state.set: maxTotalBytes limit (${DEFAULT_MAX_STATE_BYTES} bytes) exceeded');
+      }
+      invokeState('set', key, valueJson);
+    },
+    delete(key) {
+      if (typeof key !== 'string' || key.length === 0) {
+        throw new _TypeError('state.delete: key must be a non-empty string');
+      }
+      return invokeState('delete', key, '') === 'true';
+    },
+    keys() {
+      const raw = invokeState('keys', '', '');
+      return raw === '' ? [] : _jsonParse(raw);
+    },
+    clear() {
+      invokeState('clear', '', '');
+    },
   });
 
   function serializeSettledError(err) {
@@ -610,6 +681,7 @@ export function buildGuestBootstrapSource({
     tools,
     args,
     spill,
+    state,
     listTools,
     callTool,
     mapBounded,
@@ -636,6 +708,7 @@ export function buildGuestBootstrapSource({
         'tools',
         'args',
         'spill',
+        'state',
         'listTools',
         'callTool',
         'mapBounded',
@@ -643,7 +716,7 @@ export function buildGuestBootstrapSource({
         "'use strict';\\n" + _userSource,
       );
       try {
-        const value = await userFn(tools, args, spill, listTools, callTool, mapBounded, sandboxConsole);
+        const value = await userFn(tools, args, spill, state, listTools, callTool, mapBounded, sandboxConsole);
         return safeJsonStringify(value, MAX_BRIDGE_BYTES);
       } catch (err) {
         const hostMeta = (err && (typeof err === 'object' || typeof err === 'function'))

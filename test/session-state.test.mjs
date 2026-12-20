@@ -4,7 +4,9 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { executeProgram } from '../src/executor.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
+import { probeQuickJSSandbox } from '../src/sandbox/index.mjs';
 import {
   applySessionStateRpc,
   createSessionState,
@@ -16,6 +18,8 @@ import {
 import { createRegistry } from '../src/tools.mjs';
 
 const RUNNER = resolve('src/run.mjs');
+const HAS_QUICKJS = probeQuickJSSandbox().quickjs.status === 'available';
+const quickjsOpts = HAS_QUICKJS ? {} : { skip: 'optional QuickJS-WASM peer packages not installed' };
 
 function startStdioMcp(extraArgs = []) {
   const spillDir = mkdtempSync(join(tmpdir(), 'mcm-state-stdio-'));
@@ -354,4 +358,148 @@ test('dispatcher.close() clears session state from RAM', async () => {
   dispatcher.close('done');
   assert.deepEqual(sessionState.keys(), []);
   assert.equal(sessionState.get('k'), undefined);
+});
+
+test('QuickJS-WASM: session state works across inProcess and worker modes via bounded RPC', quickjsOpts, async () => {
+  for (const inProcess of [true, false]) {
+    const sessionState = createSessionState({ maxKeys: 3, maxTotalBytes: 256 });
+
+    const r1 = await executeProgram({
+      mode: 'code',
+      source: `
+        const hookDeleted = typeof globalThis.__host_state === 'undefined';
+        const frozen = Object.isFrozen(state);
+        state.set('ids', [1, 2]);
+        state.set('__proto__', { ok: true });
+        return { hookDeleted, frozen, keys: state.keys() };
+      `,
+      sessionState,
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(r1.ok, true, `r1 inProcess=${inProcess}: ${JSON.stringify(r1.envelope.error)}`);
+    assert.deepEqual(r1.envelope.result, { hookDeleted: true, frozen: true, keys: ['ids', '__proto__'] });
+
+    const r2 = await executeProgram({
+      mode: 'code',
+      source: `
+        const ids = state.get('ids');
+        ids.push(99);
+        const fresh = state.get('ids');
+        const protoVal = state.get('__proto__');
+        const del = state.delete('__proto__');
+        return { fresh, protoVal, del, missing: state.get('nope') === undefined, keys: state.keys() };
+      `,
+      sessionState,
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(r2.ok, true, `r2 inProcess=${inProcess}: ${JSON.stringify(r2.envelope.error)}`);
+    assert.deepEqual(r2.envelope.result, {
+      fresh: [1, 2],
+      protoVal: { ok: true },
+      del: true,
+      missing: true,
+      keys: ['ids'],
+    });
+
+    // Limit errors propagate with deterministic STATE_LIMIT_EXCEEDED code.
+    const rLimit = await executeProgram({
+      mode: 'code',
+      source: `
+        state.set('k2', 2);
+        state.set('k3', 3);
+        state.set('k4', 4);
+      `,
+      sessionState,
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(rLimit.ok, false, `rLimit inProcess=${inProcess}`);
+    assert.equal(rLimit.envelope.error.code, STATE_LIMIT_EXCEEDED, `inProcess=${inProcess}`);
+    assert.match(rLimit.envelope.error.message, /maxKeys/);
+
+    // Invalid keys and undefined values reject with TypeError.
+    const rBadKey = await executeProgram({
+      mode: 'code',
+      source: 'return state.get(123);',
+      sessionState,
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(rBadKey.ok, false);
+    assert.equal(rBadKey.envelope.error.name, 'TypeError');
+
+    const rUndef = await executeProgram({
+      mode: 'code',
+      source: 'state.set("u", undefined);',
+      sessionState,
+      version: '2.1.0',
+      sandbox: 'quickjs',
+      sandboxOptions: { inProcess },
+    });
+    assert.equal(rUndef.ok, false);
+    assert.equal(rUndef.envelope.error.name, 'TypeError');
+  }
+});
+
+test('QuickJS-WASM: stdio --serve-mcp persists state across turns and HTTP --serve-mcp isolates sessions', quickjsOpts, async () => {
+  const stdio = startStdioMcp(['--sandbox', 'quickjs']);
+  try {
+    await stdio.call('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'qjs-state', version: '1.0' },
+    });
+    const t1 = await stdio.call('tools/call', {
+      name: 'run_code',
+      arguments: { code: 'state.set("ids", [1, 2]); return state.keys();' },
+    });
+    assert.deepEqual(JSON.parse(t1.result.content[0].text).result, ['ids']);
+
+    const t2 = await stdio.call('tools/call', {
+      name: 'run_code',
+      arguments: { code: 'const ids = state.get("ids"); state.clear(); return { ids, after: state.keys() };' },
+    });
+    assert.deepEqual(JSON.parse(t2.result.content[0].text).result, { ids: [1, 2], after: [] });
+    assert.deepEqual(readdirSync(stdio.spillDir), []);
+  } finally {
+    await stdio.stop();
+  }
+
+  const http = startHttpMcp(['--sandbox', 'quickjs']);
+  try {
+    const { url } = await http.ready;
+    const sidA = await initHttpSession(url);
+    const sidB = await initHttpSession(url);
+
+    await postJson(url, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'run_code', arguments: { code: 'state.set("tag", "qjs-A"); return true;' } },
+    }, { 'Mcp-Session-Id': sidA });
+
+    const bRes = await postJson(url, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'run_code', arguments: { code: 'const saw = state.get("tag") ?? null; state.set("tag", "qjs-B"); return saw;' } },
+    }, { 'Mcp-Session-Id': sidB });
+    assert.equal(JSON.parse(bRes.json.result.content[0].text).result, null);
+
+    const aRes = await postJson(url, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'run_code', arguments: { code: 'return state.get("tag");' } },
+    }, { 'Mcp-Session-Id': sidA });
+    assert.equal(JSON.parse(aRes.json.result.content[0].text).result, 'qjs-A');
+  } finally {
+    await http.stop();
+  }
 });

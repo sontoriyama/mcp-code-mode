@@ -2,9 +2,10 @@
 // Layer 1 (soft-cancel): SharedArrayBuffer Int32Array polled by QuickJS interruptHandler (<1ms).
 // Layer 2 (hard-kill): worker.terminate() after a short grace period if WASM is stuck in
 // synchronous C/GC thrashing and cannot reach a JS bytecode boundary.
-import { Worker } from 'node:worker_threads';
+import { MessageChannel, Worker } from 'node:worker_threads';
 import { mergeSignals } from '../core.mjs';
 import { ExecutionTimeoutError } from '../executor.mjs';
+import { applySessionStateRpc } from '../session-state.mjs';
 import { reviveWorkerError, serializeWorkerError } from './quickjs-runner.mjs';
 
 const WORKER_URL = new URL('./quickjs-worker.mjs', import.meta.url);
@@ -24,6 +25,7 @@ function runOnWorker(worker, {
   maxChars,
   sandboxOptions = {},
   spillConfig = null,
+  sessionState = null,
   onImplicitSpillRead,
   onExplicitRead,
 }) {
@@ -31,6 +33,20 @@ function runOnWorker(worker, {
   const interruptBuffer = new SharedArrayBuffer(4);
   const interruptFlag = new Int32Array(interruptBuffer);
   Atomics.store(interruptFlag, 0, 0);
+
+  let stateSyncBuffer = null;
+  let stateSyncFlag = null;
+  let stateHostPort = null;
+  let stateWorkerPort = null;
+  if (sessionState) {
+    stateSyncBuffer = new SharedArrayBuffer(4);
+    stateSyncFlag = new Int32Array(stateSyncBuffer);
+    Atomics.store(stateSyncFlag, 0, 0);
+    const channel = new MessageChannel();
+    stateHostPort = channel.port1;
+    stateWorkerPort = channel.port2;
+    stateHostPort.unref?.();
+  }
 
   const graceMs = Number.isInteger(sandboxOptions?.hardKillGraceMs) && sandboxOptions.hardKillGraceMs >= 0
     ? sandboxOptions.hardKillGraceMs
@@ -56,6 +72,14 @@ function runOnWorker(worker, {
       worker.off('message', onMessage);
       worker.off('error', onError);
       worker.off('exit', onExit);
+      if (stateSyncFlag) {
+        Atomics.store(stateSyncFlag, 0, 2);
+        Atomics.notify(stateSyncFlag, 0, 1);
+      }
+      try { stateHostPort?.close(); } catch {}
+      stateHostPort = null;
+      try { stateWorkerPort?.close(); } catch {}
+      stateWorkerPort = null;
       if (!rpcController.signal.aborted) {
         rpcController.abort(new Error('run finished'));
       }
@@ -81,6 +105,10 @@ function runOnWorker(worker, {
       softCancelled = true;
       cancelError = err;
       Atomics.store(interruptFlag, 0, 1);
+      if (stateSyncFlag) {
+        Atomics.store(stateSyncFlag, 0, 2);
+        Atomics.notify(stateSyncFlag, 0, 1);
+      }
       if (!rpcController.signal.aborted) {
         rpcController.abort(err);
       }
@@ -102,6 +130,30 @@ function runOnWorker(worker, {
 
       if (msg.type === 'log') {
         if (Array.isArray(logs)) logs.push(msg.line);
+        return;
+      }
+
+      if (msg.type === 'state') {
+        if (settled || !stateHostPort || !stateSyncFlag) return;
+        let reply;
+        try {
+          const value = applySessionStateRpc(sessionState, {
+            op: msg.op,
+            key: msg.key,
+            valueJson: msg.valueJson,
+          });
+          reply = { reqId: msg.reqId, ok: true, value };
+        } catch (err) {
+          reply = { reqId: msg.reqId, ok: false, error: serializeWorkerError(err) };
+        }
+        try {
+          stateHostPort.postMessage(reply);
+          Atomics.store(stateSyncFlag, 0, 1);
+          Atomics.notify(stateSyncFlag, 0, 1);
+        } catch {
+          Atomics.store(stateSyncFlag, 0, 2);
+          Atomics.notify(stateSyncFlag, 0, 1);
+        }
         return;
       }
 
@@ -229,6 +281,9 @@ function runOnWorker(worker, {
     };
 
     try {
+      const transferList = stateWorkerPort ? [stateWorkerPort] : [];
+      const workerPortToSend = stateWorkerPort;
+      stateWorkerPort = null;
       worker.postMessage({
         type: 'run',
         runId,
@@ -241,9 +296,13 @@ function runOnWorker(worker, {
           sandboxOptions: safeSandboxOptions,
           spillConfig,
           interruptBuffer,
+          stateSyncBuffer,
+          statePort: workerPortToSend,
         },
-      });
+      }, transferList);
     } catch (err) {
+      try { stateWorkerPort?.close(); } catch {}
+      stateWorkerPort = null;
       finishReject(err instanceof Error ? err : new Error(String(err)), { clean: true, poisoned: false });
     }
   });
