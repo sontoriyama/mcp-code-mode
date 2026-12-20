@@ -17,6 +17,20 @@ const KNOWN_PREFIX_RES = [
   /\bAKIA[0-9A-Z]{16}\b/g,
 ];
 const LONG_TOKEN_RE = /[A-Za-z0-9+/=_-]{32,}/g;
+const POSIX_ROOT_PATH_RE = /^\/[A-Za-z0-9._-]{1,20}\//;
+const URL_HOST_PREFIX_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|@)[A-Za-z0-9._:-]+$/i;
+
+// Absolute POSIX paths (`/var/folders/...`) and URL path tails immediately after
+// `scheme://host.` or `@host.` contain `/` without `+`/`=`. Inspect each `/`-
+// separated segment for those so paths/URLs stay readable while standalone
+// base64/compound secrets containing `/` (with or without `-`/`_`) are still
+// scrubbed as whole tokens.
+function isPathLikeSlashToken(match, offset, fullText) {
+  if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
+  if (POSIX_ROOT_PATH_RE.test(match)) return true;
+  const prefix = fullText.slice(Math.max(0, offset - 256), offset);
+  return URL_HOST_PREFIX_RE.test(prefix);
+}
 
 export function shannonEntropy(token) {
   if (!token) return 0;
@@ -46,7 +60,17 @@ export function redactText(input) {
   replaceAll(PEM_HEADER_RE, () => REDACTED);
   replaceAll(URL_USERINFO_RE, (_match, scheme) => `${scheme}${REDACTED}@`);
   for (const re of KNOWN_PREFIX_RES) replaceAll(re, () => REDACTED);
-  text = text.replace(LONG_TOKEN_RE, (match) => {
+  text = text.replace(LONG_TOKEN_RE, (match, offset, fullText) => {
+    if (isPathLikeSlashToken(match, offset, fullText)) {
+      return match
+        .split('/')
+        .map((seg) => {
+          if (seg.length < 32 || shannonEntropy(seg) < ENTROPY_THRESHOLD) return seg;
+          count += 1;
+          return REDACTED;
+        })
+        .join('/');
+    }
     if (shannonEntropy(match) < ENTROPY_THRESHOLD) return match;
     count += 1;
     return REDACTED;

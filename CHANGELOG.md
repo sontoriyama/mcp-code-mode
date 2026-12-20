@@ -29,6 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`src/redact.mjs`:** inspect slash-separated segments individually for path-like POSIX/URL tokens (no `+`/`=`) so macOS `/var/folders/...` paths and public URLs are not corrupted to `[redacted]`, while secrets embedded in path segments and base64 secrets with `/` remain redacted.
 - **`examples/serve-mcp-demo.mjs`:** raised `CODEMODE_MAX_OUTPUT_CHARS` from `1200` to `4200` and asserted Step 2's 5 filtered open issues return inline (preventing `stats.calls` from pushing Step 2 into a spill and printing `Returned JSON : undefined`, while keeping Step 3's lossless disk spill intact).
 - **`bench/benchmark.mjs`:** fixed negative-reduction formatting (`--57%`) and winner selection on row `1e` (`Direct MCP` now wins honestly with guarded `breakEvenTools` break-even calculation).
 

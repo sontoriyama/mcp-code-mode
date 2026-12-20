@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { parseCliArgs } from '../src/run.mjs';
+import { redactText } from '../src/redact.mjs';
 import { SECRETS } from './fixtures/secret-output-fixture.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -185,4 +186,33 @@ test('serve-mcp run_code envelope is redacted, and --redact=off is honored', asy
   for (const raw of [SECRETS.aws, SECRETS.github]) assert.equal(rawText.includes(raw), true);
   assert.equal(rawText.includes('[redacted]'), false);
   assert.equal(JSON.parse(rawText).stats.redaction, undefined);
+});
+
+test('redactText preserves POSIX/macOS paths and clean URLs while redacting embedded and base64 secrets', () => {
+  const macTmp = 'CODEMODE_OUT_DIR (/var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/codemode-spill-b-2WTyue)';
+  assert.deepEqual(redactText(macTmp), { text: macTmp, count: 0 });
+
+  const ghUrl = 'https://github.com/sontoriyama/mcp-code-mode/actions/runs/50583725531';
+  assert.deepEqual(redactText(ghUrl), { text: ghUrl, count: 0 });
+
+  const plainUrl = 'https://github.com/owner/repo/actions/runs/50583725531';
+  assert.deepEqual(redactText(plainUrl), { text: plainUrl, count: 0 });
+
+  const urlWithSecret = `https://api.example.com/v1/webhooks/${SECRETS.token}`;
+  assert.deepEqual(redactText(urlWithSecret), {
+    text: 'https://api.example.com/v1/webhooks/[redacted]',
+    count: 1,
+  });
+
+  const awsSecret = 'secret: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+  assert.deepEqual(redactText(awsSecret), { text: 'secret: [redacted]', count: 1 });
+
+  const underscoreKeySecret = 'api_secret=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+  assert.deepEqual(redactText(underscoreKeySecret), { text: '[redacted]', count: 1 });
+
+  const b64Secret = 'token=9kP2vL8x/Q4mN7bR+3wT6yZ1cF5hJ0dS8gA2eU4iK9o=';
+  assert.deepEqual(redactText(b64Secret), { text: '[redacted]', count: 1 });
+
+  const compoundSlashSecret = 'cred: aB3kL9mN2pQ7rS4t_uV6wX8yZ1cD/hJ2kL4mN6pQ8rS0t-vW3xY5zA7bC9dE';
+  assert.deepEqual(redactText(compoundSlashSecret), { text: 'cred: [redacted]', count: 1 });
 });
