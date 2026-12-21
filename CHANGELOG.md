@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-21
+
+### Added
+
+- **Dedicated Antigravity targets in `--setup` & `--doctor` (`src/setup.mjs`, `docs/setup.md`):** separated `gemini` (`Gemini CLI`, `~/.gemini/settings.json`), `antigravity` (`Antigravity`, `~/.gemini/antigravity/mcp_config.json`), and `antigravity-cli` (`Antigravity CLI`, `~/.gemini/antigravity-cli/mcp_config.json`) with independent auto-detection and config paths (22 supported agents).
+- **Deterministic server-flag passthrough in `--setup` (`src/setup.mjs`, `src/run.mjs`, `docs/setup.md`):** `--setup` now forwards `--mcp-config <file>` (resolved to an absolute path), `--catalog-limit <n>`, `--policy <default|readonly>`, `--plugins <csv>`, `--allow-tools <csv>`, `--deny-tools <csv>`, and `--call-trace-limit <n>` (combinable with `--sandbox quickjs` and `--direct-node`/`--no-direct-node`) in canonical arg order, emits coherent `fix` hints on conflicts, fails closed (`exit 2`) on invalid combinations, and is recognized without false `differs` by `describeMcpEntry` / `--doctor` across JSON, TOML, and Chatbox configs.
+- **Advisory harness hook generator (`--print-hook <claude|gemini>`):** prints minimal, auditable, advisory-only `PreToolUse` JSON recommending Code Mode for multi-step reads/fan-outs/verbose outputs, failing closed (`exit 2`) on unknown targets or incompatible flags (`src/run.mjs`, `README.md`).
+- **Zero-dependency AI SDK adapter example (`examples/ai-sdk-adapter.mjs`):** offline-runnable example exposing `runProgram` as a `tool({ description, parameters, execute })` adapter.
+
+### Changed
+
+- **Canonical skills v9 (`src/skills-source.mjs`, `SKILL.md`, `skills/*/SKILL.md`):** bumped `skill_version` to `"9"`, documenting `tools.mcp.<alias>`, `mapBounded(..., { settle })`, `state`, `--deny-tools`, `--policy readonly`, `--call-trace-limit 0`, and `~1.9k` overhead.
+
 ## [2.1.0] - 2026-12-20
 
 ### Added
