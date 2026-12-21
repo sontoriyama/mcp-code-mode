@@ -215,9 +215,11 @@ test('D6 CLI: --print-hook claude|gemini outputs valid advisory PreToolUse JSON 
     const cmd = parsed.hooks.PreToolUse[0].hooks[0].command;
     assert.match(cmd, /mcp-code-mode/i);
     assert.match(cmd, /Advisory:/i);
-    // Ensure the embedded node -e "..." command has no unescaped double quotes inside.
+    // Ensure the embedded node -e "..." command has no unescaped double quotes and executes cleanly.
     const inner = cmd.replace(/^node -e "/, '').replace(/"$/, '');
     assert.equal(inner.includes('"'), false, 'hook command must not contain unescaped double quotes');
+    const hookOut = JSON.parse(execFileSync(process.execPath, ['-e', inner], { encoding: 'utf8', timeout: 5000 }));
+    assert.ok(hookOut.hookSpecificOutput?.additionalContext || hookOut.systemMessage);
   }
 
   // Fail-closed exit 2 on unknown target, missing target, or incompatible flags.

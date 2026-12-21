@@ -89,6 +89,7 @@ export function renderHookConfig(target) {
   if (!VALID_HOOK_TARGETS.includes(target)) {
     throw new Error(`unknown --print-hook target: ${target} (supported: ${VALID_HOOK_TARGETS.join(', ')})`);
   }
+  const jsSafeAdvisory = HOOK_ADVISORY_TEXT.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r/g, '\\r').replace(/\n/g, '\\n');
   if (target === 'claude') {
     const payload = {
       hooks: {
@@ -98,7 +99,7 @@ export function renderHookConfig(target) {
             hooks: [
               {
                 type: 'command',
-                command: `node -e "process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: '${HOOK_ADVISORY_TEXT}' } }))"`,
+                command: `node -e "process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: '${jsSafeAdvisory}' } }))"`,
               },
             ],
           },
@@ -116,7 +117,7 @@ export function renderHookConfig(target) {
             {
               type: 'command',
               name: 'mcp-code-mode-advisory',
-              command: `node -e "process.stdout.write(JSON.stringify({ decision: 'allow', systemMessage: '${HOOK_ADVISORY_TEXT}' }))"`,
+              command: `node -e "process.stdout.write(JSON.stringify({ decision: 'allow', systemMessage: '${jsSafeAdvisory}' }))"`,
             },
           ],
         },
