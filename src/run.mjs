@@ -81,6 +81,51 @@ export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 const LIST_TOOLS_NARROW_HINT_THRESHOLD = 20;
 
+export const VALID_HOOK_TARGETS = Object.freeze(['claude', 'gemini']);
+
+const HOOK_ADVISORY_TEXT = 'Advisory: for multi-step reads, fan-outs, pagination, or verbose CLI/MCP outputs (> 8-16 KB), prefer mcp-code-mode (run_code + mapBounded / spill.grep) instead of chaining raw tool calls.';
+
+export function renderHookConfig(target) {
+  if (!VALID_HOOK_TARGETS.includes(target)) {
+    throw new Error(`unknown --print-hook target: ${target} (supported: ${VALID_HOOK_TARGETS.join(', ')})`);
+  }
+  if (target === 'claude') {
+    const payload = {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'Bash|mcp__.*',
+            hooks: [
+              {
+                type: 'command',
+                command: `node -e "process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: ${JSON.stringify(HOOK_ADVISORY_TEXT)} } }))"`,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    return `${JSON.stringify(payload, null, 2)}\n`;
+  }
+  const payload = {
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: 'run_shell_command|mcp_.*',
+          hooks: [
+            {
+              type: 'command',
+              name: 'mcp-code-mode-advisory',
+              command: `node -e "process.stdout.write(JSON.stringify({ decision: 'allow', systemMessage: ${JSON.stringify(HOOK_ADVISORY_TEXT)} }))"`,
+            },
+          ],
+        },
+      ],
+    },
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
 export { VERSION };
 
 export function parseQuietEnv(raw = process.env.CODEMODE_QUIET) {
@@ -168,6 +213,7 @@ export function parseCliArgs(argv, env = process.env) {
     listFilter: null,
     rawSchemas: false,
     skillTarget: 'default',
+    hookTarget: null,
     skillPath: null,
     dir: null,
     skillsPolicy: 'warn',
@@ -197,6 +243,10 @@ export function parseCliArgs(argv, env = process.env) {
     subcallTimeoutMs: undefined,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
     catalogLimit: DEFAULT_CATALOG_LIMIT_CHARS,
+    hasCliMcpConfig: false,
+    hasCliCatalogLimit: false,
+    hasCliCallTraceLimit: false,
+    hasCliPlugins: false,
     validate: false,
   };
   let hasCliCatalogLimit = false;
@@ -206,9 +256,11 @@ export function parseCliArgs(argv, env = process.env) {
     if (parsed.length === 0 || (parsed.length === 1 && parsed[0] === 'none')) {
       opts.plugins = [];
       hasCliPlugins = true;
+      opts.hasCliPlugins = true;
     } else if (!hasCliPlugins) {
       opts.plugins = parsed;
       hasCliPlugins = true;
+      opts.hasCliPlugins = true;
     } else {
       opts.plugins = [...new Set([...opts.plugins, ...parsed])];
     }
@@ -250,10 +302,18 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--manifest=')) {
       opts.manifestPath = arg.slice('--manifest='.length);
     } else if (arg === '--mcp-config') {
-      if (i + 1 >= argv.length) throw new Error('--mcp-config requires a file path');
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--mcp-config requires a non-empty file path');
+      }
       opts.mcpConfigPath = argv[++i];
+      opts.hasCliMcpConfig = true;
     } else if (arg.startsWith('--mcp-config=')) {
-      opts.mcpConfigPath = arg.slice('--mcp-config='.length);
+      const mcpConfigPath = arg.slice('--mcp-config='.length);
+      if (mcpConfigPath.trim() === '' || mcpConfigPath.startsWith('-')) {
+        throw new Error('--mcp-config requires a non-empty file path');
+      }
+      opts.mcpConfigPath = mcpConfigPath;
+      opts.hasCliMcpConfig = true;
     } else if (arg === '--mcp') {
       if (i + 1 >= argv.length) throw new Error('--mcp requires "alias=command [args...]"');
       opts.mcpSpecs.push(argv[++i]);
@@ -392,8 +452,10 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--call-trace-limit') {
       if (i + 1 >= argv.length) throw new Error('--call-trace-limit requires a non-negative integer (0 disables trace)');
       opts.callTraceLimit = parseCallTraceLimit(argv[++i]);
+      opts.hasCliCallTraceLimit = true;
     } else if (arg.startsWith('--call-trace-limit=')) {
       opts.callTraceLimit = parseCallTraceLimit(arg.slice('--call-trace-limit='.length));
+      opts.hasCliCallTraceLimit = true;
     } else if (arg === '--sandbox') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--sandbox requires a mode (none, quickjs)');
@@ -424,9 +486,11 @@ export function parseCliArgs(argv, env = process.env) {
       }
       opts.catalogLimit = parseCatalogLimit(argv[++i], '--catalog-limit');
       hasCliCatalogLimit = true;
+      opts.hasCliCatalogLimit = true;
     } else if (arg.startsWith('--catalog-limit=')) {
       opts.catalogLimit = parseCatalogLimit(arg.slice('--catalog-limit='.length), '--catalog-limit');
       hasCliCatalogLimit = true;
+      opts.hasCliCatalogLimit = true;
     } else if (arg === '--list-tools') {
       opts.mode = 'list-tools';
       if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
@@ -443,6 +507,19 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--print-skill=')) {
       opts.mode = 'print-skill';
       opts.skillTarget = arg.slice('--print-skill='.length);
+    } else if (arg === '--print-hook') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error(`--print-hook requires a target (${VALID_HOOK_TARGETS.join(', ')})`);
+      }
+      opts.mode = 'print-hook';
+      opts.hookTarget = argv[++i];
+    } else if (arg.startsWith('--print-hook=')) {
+      const hookTarget = arg.slice('--print-hook='.length);
+      if (hookTarget.trim() === '' || hookTarget.startsWith('-')) {
+        throw new Error(`--print-hook requires a target (${VALID_HOOK_TARGETS.join(', ')})`);
+      }
+      opts.mode = 'print-hook';
+      opts.hookTarget = hookTarget;
     } else if (arg === '--slim') {
       opts.slim = true;
     } else if (arg === '--doctor') {
@@ -573,6 +650,19 @@ export function parseCliArgs(argv, env = process.env) {
     }
     if (opts.skillTarget !== 'generic' && !Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
       throw new Error(`unknown --print-skill target: ${opts.skillTarget} (supported: ${Object.keys(SKILL_FILES).join(', ')}, generic)`);
+    }
+    return opts;
+  }
+
+  if (opts.mode === 'print-hook') {
+    if (positional.length > 0) {
+      throw new Error(`--print-hook takes one target (${VALID_HOOK_TARGETS.join(', ')})`);
+    }
+    if (!VALID_HOOK_TARGETS.includes(opts.hookTarget)) {
+      throw new Error(`unknown --print-hook target: ${opts.hookTarget} (supported: ${VALID_HOOK_TARGETS.join(', ')})`);
+    }
+    if (opts.validate || opts.force || opts.skillPath || opts.http || opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote) {
+      throw new Error('--print-hook cannot be combined with execution, setup, or server flags');
     }
     return opts;
   }
@@ -736,12 +826,14 @@ function usageText() {
     '  mcp-code-mode --list-tools [filter] [--raw-schemas] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>]',
     '      Omits raw upstream outputSchema by default in favor of compact TypeScript signature; pass --raw-schemas to include raw outputSchema.',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
-    '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.8k static schema tokens, 0 upstream spawns until first use).',
+    '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.9k static schema tokens, 0 upstream spawns until first use).',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
+    `  mcp-code-mode --print-hook <${VALID_HOOK_TARGETS.join('|')}>`,
+    '      Prints a minimal, advisory-only PreToolUse hook JSON snippet recommending Code Mode for fan-outs and verbose CLI/MCP outputs.',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
-    '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--direct-node | --no-direct-node] [--dry-run] [--force]',
-    '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp"] or ["--serve-mcp", "--sandbox", "quickjs"]) into the config of each known agent.',
+    '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
+    '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
     '      Without --agents it touches only agents detected on this machine; every write is atomic, backs up the previous file, and never removes an entry it did not write.',
     '  mcp-code-mode --serve-mcp --http [--host <addr>] [--port <n>] [--allow-remote] [same options as --serve-mcp]',
@@ -857,6 +949,11 @@ async function main() {
     return;
   }
 
+  if (opts.mode === 'print-hook') {
+    process.stdout.write(renderHookConfig(opts.hookTarget));
+    return;
+  }
+
   if (opts.mode === 'doctor') {
     const effectiveSkillsPolicy = opts.skillsPolicyExplicit
       ? opts.skillsPolicy
@@ -880,6 +977,13 @@ async function main() {
         agents: opts.setupAgents,
         dir: opts.dir,
         sandbox: opts.sandbox,
+        mcpConfig: opts.hasCliMcpConfig ? opts.mcpConfigPath : null,
+        catalogLimit: opts.hasCliCatalogLimit ? opts.catalogLimit : null,
+        policy: opts.policy,
+        plugins: opts.hasCliPlugins ? opts.plugins : null,
+        allowTools: opts.allowTools,
+        denyTools: opts.denyTools,
+        callTraceLimit: opts.hasCliCallTraceLimit ? opts.callTraceLimit : null,
         directNode: opts.directNode,
         force: opts.force,
         dryRun: opts.validate,

@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode-pig
-skill_version: "8"
+skill_version: "9"
 description: "Batch many read-only MCP/CLI queries into one turn on PiG. Trigger: 4+ homogeneous reads (PRs, issues, memory, files), fan-out with a concurrency cap, or filtering a huge payload before it reaches the model. Use PiG's native codemode tool when enabled; fall back to the Node runner when codemode is off or for the listed cases."
 ---
 
