@@ -1078,7 +1078,10 @@ export function createMcpBridge(servers = {}, opts) {
 
   async function listAllWithStatus(filter, callOpts) {
     const needle = filter ? String(filter).toLowerCase() : null;
-    const allAliases = Object.keys(configs);
+    const isAliasDenied = typeof opts?.isAliasDenied === 'function' ? opts.isAliasDenied : null;
+    const allAliases = isAliasDenied
+      ? Object.keys(configs).filter((alias) => !isAliasDenied(alias))
+      : Object.keys(configs);
     const matchingPrefix = needle
       ? allAliases.filter((alias) => {
         const a = alias.toLowerCase();

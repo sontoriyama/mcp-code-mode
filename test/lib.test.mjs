@@ -167,10 +167,10 @@ test('D2: lib runProgram listTools() includes compact TS signatures from outputS
   assert.equal(envelope.ok, true);
   assert.equal(
     envelope.result['mcp.typed.typed_echo'],
-    'mcp.typed.typed_echo(id: integer (required), tag: a|b|c (optional)): { echoed: number; tag: string }',
+    'mcp.typed.typed_echo(id: number, tag?: a|b|c): { echoed: number; tag: string }',
   );
   assert.equal(
     envelope.result['mcp.cache.read_item'],
-    'mcp.cache.read_item(id: integer (required)): { tool: string; args: { id: number }; seq: number } [inferred]',
+    'mcp.cache.read_item(id: number): { tool: string; args: { id: number }; seq: number } [inferred]',
   );
 });

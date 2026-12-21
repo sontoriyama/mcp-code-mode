@@ -60,6 +60,7 @@ Envelope: `ok`, `version`, `result` (or `error: { kind, name?, message, stack? }
 Exit codes: `0` ok (`ok: true`), `1` program/syntax error (`ok: false`), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.
 Catalog timeout: `CODEMODE_CATALOG_TIMEOUT_MS` defaults to `15000` ms for cold-start upstreams (in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms).
 Windows direct run: use `entrypoint.directCommand` from `mcp-code-mode --doctor` (`node <pkg>/src/run.mjs`) to skip npm shim overhead (~100 ms) and `.cmd` multiline `-e` truncation in `cmd.exe`/PowerShell 5.1.
+Reusing an existing `mcp_config.json`: pass `--deny-servers <csv>` (or `--deny-tools "mcp.<alias>.*"`) to exclude stateful or already-connected servers (such as `chrome-devtools`) so `mcp-code-mode` never spawns duplicate upstreams.
 
 ## Rules
 

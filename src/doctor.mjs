@@ -23,9 +23,9 @@ export const SKILL_FILES = Object.freeze(Object.assign(Object.create(null), {
 
 // Known harness install locations relative to os.homedir().
 export const KNOWN_SKILL_LOCATIONS = Object.freeze([
-  Object.freeze({ target: 'commandcode', relPath: join('.commandcode', 'skills', 'mcp-code-mode', 'SKILL.md') }),
-  Object.freeze({ target: 'antigravity', relPath: join('.gemini', 'skills', 'mcp-code-mode', 'SKILL.md') }),
-  Object.freeze({ target: 'pig', relPath: join('.pig', 'agent', 'skills', 'mcp-code-mode', 'SKILL.md') }),
+  Object.freeze({ target: 'commandcode', relPath: join('.commandcode', 'skills', 'mcp-code-mode', 'SKILL.md'), detectDirs: Object.freeze(['.commandcode']) }),
+  Object.freeze({ target: 'antigravity', relPath: join('.gemini', 'skills', 'mcp-code-mode', 'SKILL.md'), detectDirs: Object.freeze(['.gemini']) }),
+  Object.freeze({ target: 'pig', relPath: join('.pig', 'agent', 'skills', 'mcp-code-mode', 'SKILL.md'), detectDirs: Object.freeze(['.pig']) }),
 ]);
 
 const KNOWN_LOCATION_BY_TARGET = Object.freeze(
@@ -568,22 +568,48 @@ function writeAtomic(filePath, content) {
   }
 }
 
+function isSkillHarnessDetected(entry, homeDir) {
+  if (existsSync(join(homeDir, entry.relPath))) return true;
+  return (entry.detectDirs ?? []).some((dir) => {
+    try {
+      return statSync(join(homeDir, dir)).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function installAllSkills({
   force = false,
   homeDir = homedir(),
 } = {}) {
-  const results = KNOWN_SKILL_LOCATIONS.map(({ target }) => installSkill({
-    target,
-    force,
-    homeDir,
-  }));
+  const results = KNOWN_SKILL_LOCATIONS.map((entry) => {
+    if (!isSkillHarnessDetected(entry, homeDir)) {
+      return {
+        ok: true,
+        status: 'skipped',
+        target: entry.target,
+        path: join(homeDir, entry.relPath),
+        reason: 'agent not detected',
+      };
+    }
+    return installSkill({
+      target: entry.target,
+      force,
+      homeDir,
+    });
+  });
   const ok = results.every((r) => r.ok);
   const hasConflict = results.some((r) => r.status === 'conflict');
+  const allSkipped = results.length > 0 && results.every((r) => r.status === 'skipped');
   return {
     ok,
     target: 'all',
     results,
     ...(hasConflict ? { fix: 'mcp-code-mode --install-skill all --force' } : {}),
+    ...(allSkipped
+      ? { hint: 'no known skill harnesses detected; pass --install-skill <commandcode|antigravity|pig> or --install-skill generic --dir <dir> to install explicitly' }
+      : {}),
   };
 }
 

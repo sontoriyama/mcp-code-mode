@@ -81,6 +81,8 @@ export interface RunProgramConfig {
   allowTools?: string[] | null;
   /** Deny-list (exact, `prefix*`, `*suffix`, `*substr*`; patterns without `.` also match the short tool name after the last `.`); always overrides `allowTools` (`--deny-tools`). */
   denyTools?: string[] | null;
+  /** Exclude entire MCP server aliases (equivalent to `denyTools: ['mcp.<alias>.*']`, validated with `validateMcpAlias`); any 100%-denied MCP server is never spawned (`--deny-servers`). */
+  denyServers?: string[] | null;
   /** Wall-clock budget for the whole program. Default 120000. */
   timeoutMs?: number;
   /** Opt-in quota: max tool sub-calls per run (positive integer >= 1). Off when omitted. */

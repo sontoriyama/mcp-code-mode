@@ -254,14 +254,14 @@ test('D2: B1 return-type inference records parsed JSON object/array from content
   try {
     const listed = await bridge.listTools('cache');
     const readEntry = listed.find((t) => t.rawName === 'read_item');
-    assert.equal(formatEntrySignature(readEntry, { getInferredType: bridge.getInferredType }), 'mcp.cache.read_item(id: integer (required)): unknown');
+    assert.equal(formatEntrySignature(readEntry, { getInferredType: bridge.getInferredType }), 'mcp.cache.read_item(id: number): unknown');
 
     const res = await bridge.namespace.cache.read_item({ id: 7 });
     assert.equal(res.tool, 'read_item');
     assert.equal(bridge.getInferredType('cache', 'read_item'), '{ tool: string; args: { id: number }; seq: number }');
     assert.equal(
       formatEntrySignature(readEntry, { getInferredType: bridge.getInferredType }),
-      'mcp.cache.read_item(id: integer (required)): { tool: string; args: { id: number }; seq: number } [inferred]',
+      'mcp.cache.read_item(id: number): { tool: string; args: { id: number }; seq: number } [inferred]',
     );
   } finally {
     await bridge.closeAll();

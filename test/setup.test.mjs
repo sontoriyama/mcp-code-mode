@@ -1651,17 +1651,21 @@ test('doctor: deduplicates repeated commandWarning strings into top-level mcpWar
     try {
       process.env.PATH = binDir;
       process.env.PATHEXT = '.EXE;.CMD;.BAT;.COM';
+      // Configure two targets with the .cmd shim (--no-direct-node) so deduplication is exercised
+      // on real configured entries (missing/missing-file entries never emit shim warnings).
+      const seeded = setupMcpEntries({ agents: ['cursor', 'claude'], homeDir: home, directNode: false });
+      assert.equal(seeded.ok, true);
       const report = runDoctor({ version: 'test', homeDir: home, skillsPolicy: 'off' });
       assert.ok(report.mcpWarnings && Object.keys(report.mcpWarnings).length === 1, 'identical warnings are hoisted once');
       assert.match(report.mcpWarnings.w1, /mcp-code-mode\.cmd/i);
       const warned = report.mcpEntries.filter((e) => e.commandWarningRef);
-      assert.ok(warned.length >= 2, 'multiple writable entries share the single warning ref');
+      assert.equal(warned.length, 2, 'only configured shim entries share the single warning ref');
       for (const entry of warned) {
         assert.equal(entry.commandWarningRef, 'w1');
         assert.equal(entry.commandWarning, undefined, 'full warning text is not duplicated per entry');
       }
-      const unsupported = report.mcpEntries.filter((e) => e.status === 'unsupported');
-      for (const entry of unsupported) {
+      const unconfigured = report.mcpEntries.filter((e) => e.status === 'missing' || e.status === 'missing-file' || e.status === 'unsupported');
+      for (const entry of unconfigured) {
         assert.equal(entry.commandWarningRef, undefined);
       }
     } finally {

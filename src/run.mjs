@@ -19,11 +19,11 @@ import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-se
 import { installSkill, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
 import { renderSlimSkill } from './skills-source.mjs';
 import { setupMcpEntries, SetupUsageError } from './setup.mjs';
-import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
+import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } from './mcp-client.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, parsePolicyMode, validatePolicyConfig } from './policy.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
-import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
+import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import {
   DEFAULT_SANDBOX_MEMORY_MB,
   DEFAULT_SANDBOX_STACK_KB,
@@ -234,6 +234,7 @@ export function parseCliArgs(argv, env = process.env) {
     directNodeExplicit: false,
     allowTools: null,
     denyTools: null,
+    denyServers: null,
     policy: 'default',
     allowDestructive: false,
     callTraceLimit: DEFAULT_CALL_TRACE_LIMIT,
@@ -278,6 +279,17 @@ export function parseCliArgs(argv, env = process.env) {
   const applyDenyToolsFlag = (raw) => {
     const parsed = String(raw).split(',').map((s) => s.trim()).filter(Boolean);
     opts.denyTools = opts.denyTools ? [...opts.denyTools, ...parsed] : parsed;
+  };
+
+  const applyDenyServersFlag = (raw) => {
+    const parsed = String(raw).split(',').map((s) => s.trim()).filter(Boolean);
+    if (parsed.length === 0) {
+      throw new Error('--deny-servers requires a comma-separated list of server aliases');
+    }
+    for (const alias of parsed) validateMcpAlias(alias);
+    const expanded = parsed.map((alias) => `mcp.${alias}.*`);
+    opts.denyTools = opts.denyTools ? [...opts.denyTools, ...expanded] : expanded;
+    opts.denyServers = opts.denyServers ? [...opts.denyServers, ...parsed] : parsed;
   };
 
   const positional = [];
@@ -460,6 +472,13 @@ export function parseCliArgs(argv, env = process.env) {
       applyDenyToolsFlag(argv[++i]);
     } else if (arg.startsWith('--deny-tools=')) {
       applyDenyToolsFlag(arg.slice('--deny-tools='.length));
+    } else if (arg === '--deny-servers') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--deny-servers requires a comma-separated list of server aliases');
+      }
+      applyDenyServersFlag(argv[++i]);
+    } else if (arg.startsWith('--deny-servers=')) {
+      applyDenyServersFlag(arg.slice('--deny-servers='.length));
     } else if (arg === '--allow-destructive') {
       opts.allowDestructive = true;
     } else if (arg === '--policy') {
@@ -1022,6 +1041,7 @@ function usageText() {
     '      Prints a minimal, advisory-only PreToolUse hook JSON snippet recommending Code Mode for fan-outs and verbose CLI/MCP outputs.',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
+    '      With "all", installs/updates only detected harnesses (commandcode, antigravity, pig) without creating folders for uninstalled agents; pass an explicit target (or "generic --dir <dir>" for Claude Code, Codex, etc.) to install into a new location.',
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
@@ -1038,7 +1058,7 @@ function usageText() {
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. --no-cache also bypasses the cache per run.',
     'quota: opt-in per-run host limits (default off, nothing changes without them): --max-tool-calls <n>, --max-upstream-bytes <n>, --max-inflight <n>, --subcall-timeout-ms <n>. An exceeded limit rejects that sub-call before dispatch with a stable code (QUOTA_TOOL_CALLS, QUOTA_UPSTREAM_BYTES, QUOTA_INFLIGHT) or aborts just that sub-call (SUBCALL_TIMEOUT); run_code arguments cannot set these limits.',
     'policy: --policy <default|readonly> (default "default"; incompatible with --allow-destructive -> exit 2). In default mode, tools declaring annotations.destructiveHint: true fail before dispatch with DESTRUCTIVE_TOOL_BLOCKED unless --allow-destructive is passed; in readonly mode, ONLY tools declaring annotations.readOnlyHint: true pass (all other calls fail before dispatch with READONLY_POLICY_BLOCKED, and run_code advertises annotations.readOnlyHint: true). list_tools flags blocked tools and stats.policy reports what happened in the run.',
-    'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED.',
+    'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED. --deny-servers <csv> excludes entire MCP server aliases (equivalent to --deny-tools mcp.<alias>.*); any 100%-denied MCP server is never spawned.',
     'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
     'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, AKIA/ASIA), PEM private keys, URL user:pass@ and high-entropy long tokens to [redacted], counted in stats.redaction.count. Pass --redact=off to disable.',
@@ -1064,7 +1084,13 @@ export function buildRuntime(opts, { callCache } = {}) {
     const { alias, config } = parseMcpInlineSpec(spec);
     mcpServers[alias] = config;
   }
-  const mcpBridge = Object.keys(mcpServers).length > 0 ? createMcpBridge(mcpServers, callCache ? { callCache } : undefined) : null;
+  const isAliasDenied = Array.isArray(opts.denyTools) && opts.denyTools.length > 0
+    ? (alias) => isAliasFullyDenied(alias, opts.denyTools)
+    : undefined;
+  const bridgeOpts = (callCache || isAliasDenied)
+    ? { ...(callCache ? { callCache } : {}), ...(isAliasDenied ? { isAliasDenied } : {}) }
+    : undefined;
+  const mcpBridge = Object.keys(mcpServers).length > 0 ? createMcpBridge(mcpServers, bridgeOpts) : null;
   const registry = createRegistry({
     plugins: opts.plugins,
     manifestPath: opts.manifestPath || undefined,

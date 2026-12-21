@@ -348,6 +348,23 @@ export function makeDenyMatcher(denyTools) {
   };
 }
 
+export function isAliasFullyDenied(alias, denyTools) {
+  if (denyTools === null || denyTools === undefined) return false;
+  if (!Array.isArray(denyTools)) {
+    throw new TypeError('denyTools must be an array of pattern strings or null');
+  }
+  const aliasPrefix = `mcp.${String(alias)}.`;
+  for (const entry of denyTools) {
+    const normalized = String(entry).trim().replace(/\*+/g, '*');
+    if (!normalized) continue;
+    if (normalized === '*') return true;
+    if (!normalized.endsWith('*')) continue;
+    const parts = normalized.split('*');
+    if (matchGlobParts(aliasPrefix, parts)) return true;
+  }
+  return false;
+}
+
 export function createScopedTools(registry, {
   signal,
   isAllowed = () => true,

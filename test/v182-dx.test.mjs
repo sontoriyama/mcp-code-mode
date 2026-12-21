@@ -557,7 +557,7 @@ test('D2: describe_tool reflects B1 return type inferred from content[0].text af
     const after = await call(3, 'describe_tool', { name: 'read_item' });
     assert.equal(
       after.structuredContent.signature,
-      'mcp.cache.read_item(id: integer (required)): { tool: string; args: { id: number }; seq: number } [inferred]',
+      'mcp.cache.read_item(id: number): { tool: string; args: { id: number }; seq: number } [inferred]',
     );
   } finally {
     await bridge.closeAll();
@@ -615,10 +615,10 @@ test('D2: CLI --list-tools omits raw outputSchema with compact signature by defa
   const env = JSON.parse(ran.stdout);
   assert.equal(
     env.result['mcp.typed.typed_echo'],
-    'mcp.typed.typed_echo(id: integer (required), tag: a|b|c (optional)): { echoed: number; tag: string }',
+    'mcp.typed.typed_echo(id: number, tag?: a|b|c): { echoed: number; tag: string }',
   );
   assert.equal(
     env.result['mcp.cache.read_item'],
-    'mcp.cache.read_item(id: integer (required)): { tool: string; args: { id: number }; seq: number } [inferred]',
+    'mcp.cache.read_item(id: number): { tool: string; args: { id: number }; seq: number } [inferred]',
   );
 });

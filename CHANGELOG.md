@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-21
+
+### Added
+
+- **Exclude whole MCP servers with `--deny-servers <csv>` / `config.denyServers` (`src/run.mjs`, `src/lib.mjs`, `src/tools.mjs`, `src/mcp-client.mjs`, `types.d.ts`, `docs/lib.md`, `README.md`):** expands valid server aliases (validated fail-closed with `validateMcpAlias`, rejecting metacharacters or reserved names with `exit 2` / `Error`) to `mcp.<alias>.*`, and skips spawning any 100%-denied MCP server alias (`isAliasFullyDenied` + `isAliasDenied` in `createMcpBridge`) during discovery (`--list-tools`, `listTools()`, `--serve-mcp`) and execution. Ideal when reusing an existing `mcp_config.json` containing stateful servers like `chrome-devtools`.
+
+### Changed
+
+- **Compact TypeScript parameter signatures (`src/ts-types.mjs`):** `formatEntryParams` / `formatEntrySignature` now emit clean TypeScript signatures (`key?: number`, `tags?: number[]`, quoted unsafe keys) by stripping prose descriptions, `(required)`/`(optional)`/`(optional; ...)`/`(default: ...)` markers, and normalizing `integer`/`integer[]` to `number`/`number[]`.
+- **Detected-only `--install-skill all` (`src/doctor.mjs`, `src/run.mjs`, `README.md`):** `--install-skill all` now checks `statSync(...).isDirectory()` on each harness's home directory (`.commandcode`, `.gemini`, `.pig`) or existing skill file and skips undetected harnesses without creating orphan directories, emitting an actionable hint when none are detected (explicit targets still install into new locations).
+- **Updated Antigravity skill (`src/skills-source.mjs`, `skills/antigravity/SKILL.md`):** documents reusing an existing `mcp_config.json` with `--deny-servers <csv>` / `--deny-tools "mcp.<alias>.*"`.
+
+### Fixed
+
+- **No spurious `commandWarning` on unconfigured `--doctor` entries (`src/setup.mjs`):** `describeMcpEntry` and `describeChatboxEntry` no longer attach Windows `.cmd` shim `commandWarning` / `commandWarningRef` (`w1`) to `missing`, `missing-file`, or `unparseable` entries, keeping warnings strictly on configured entries that actually use a shim.
+
 ## [2.3.1] - 2026-12-21
 
 ### Fixed

@@ -1518,19 +1518,19 @@ function describeChatboxEntry({ spec, filePath, text, serverName, command, args,
     const warning = commandWarningFor(cmd);
     return warning ? { commandWarning: warning } : {};
   };
-  if (text === null) return { ...base, ...warn(command), status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
+  if (text === null) return { ...base, status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
   let root;
   try {
     root = JSON.parse(text);
   } catch {
-    return { ...base, ...warn(command), status: 'unparseable' };
+    return { ...base, status: 'unparseable' };
   }
-  if (!isPlainObject(root)) return { ...base, ...warn(command), status: 'unparseable' };
+  if (!isPlainObject(root)) return { ...base, status: 'unparseable' };
   const read = readChatboxServers(root, spec.arrayContainer ?? CHATBOX_MCP_PATH);
-  if (read.error) return { ...base, ...warn(command), status: 'unparseable' };
+  if (read.error) return { ...base, status: 'unparseable' };
   const existing = read.servers.find((s) => isPlainObject(s) && s.name === serverName);
   if (existing === undefined) {
-    return { ...base, ...warn(command), status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+    return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
   }
   const present = warn(entryCommandOf(existing, command));
   if (sameChatboxServer(existing, { name: serverName, command, args })) {
@@ -1600,7 +1600,7 @@ export function describeMcpEntry({
     return describeChatboxEntry({ spec, filePath, text: readText(filePath), serverName, command, args, directResolved, directSandboxResolved });
   }
   const text = readText(filePath);
-  if (text === null) return { ...base, ...warn(command), status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
+  if (text === null) return { ...base, status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
   if (spec.form === 'toml') {
     const header = tableHeaderRegExp(serverName).exec(text);
     if (!header) {
@@ -1612,7 +1612,7 @@ export function describeMcpEntry({
           message: `"${serverName}" is defined with dotted keys in ${filePath}; --setup does not rewrite that form, edit it by hand`,
         };
       }
-      return { ...base, ...warn(command), status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+      return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
     }
     const afterHeader = header.index + header[0].length;
     const end = findTableEnd(text, afterHeader);
@@ -1688,16 +1688,16 @@ export function describeMcpEntry({
     if (spec.jsonc) {
       return { ...base, status: 'unsupported', message: `${filePath} is not plain JSON (it may hold comments); add the entry by hand` };
     }
-    return { ...base, ...warn(command), status: 'unparseable' };
+    return { ...base, status: 'unparseable' };
   }
   // A config we cannot read is not an empty config: reporting `missing` would invite --setup to
   // overwrite a file it does not understand.
   if (!isPlainObject(root) || (root[container] !== undefined && !isPlainObject(root[container]))) {
-    return { ...base, ...warn(command), status: 'unparseable' };
+    return { ...base, status: 'unparseable' };
   }
   const servers = isPlainObject(root[container]) ? root[container] : {};
   if (!Object.hasOwn(servers, serverName)) {
-    return { ...base, ...warn(command), status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+    return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
   }
   // Cline's own migration rewrites an entry as `{transport: {type: 'stdio', command, args}}`, and a
   // real installation ends up holding both shapes side by side. An entry that says the same thing in

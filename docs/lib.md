@@ -20,7 +20,9 @@ const { envelope } = await runProgram({
 - `config` uses the same names and defaults as the CLI flags: `mcpConfigPath`,
   `mcpServers`, `plugins`, `manifestPath`, `allowTools`, `denyTools` (exact,
   `prefix*`, `*suffix`, `*substr*`; patterns without `.` also match the short
-  tool name after the last `.`), `policy`
+  tool name after the last `.`), `denyServers` (array of valid MCP server
+  aliases, expanded to `mcp.<alias>.*`; any 100%-denied MCP server is never
+  spawned), `policy`
   (`'default' | 'readonly'`, incompatible with `allowDestructive: true`), `timeoutMs`, `maxChars`,
   `callTraceLimit`, `allowDestructive`,
   `outDir`/`spillDir`, `alwaysSpill`, `redact` (default `true`; `false` disables

@@ -580,6 +580,10 @@ test('security and edge-case hardening: empty frontmatter, URL redaction, inline
 test('v0.10.1: --install-skill all installs, detects conflicts, and updates all known harnesses', async () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-install-all-'));
   try {
+    // Seed detected harness home directories so --install-skill all targets all 3.
+    for (const dir of ['.commandcode', '.gemini', '.pig']) {
+      mkdirSync(join(fakeHome, dir), { recursive: true });
+    }
     // 1. Fresh install
     const first = installAllSkills({ homeDir: fakeHome });
     assert.equal(first.ok, true);
@@ -615,6 +619,9 @@ test('v0.10.1: --install-skill all installs, detects conflicts, and updates all 
     // 5. CLI end-to-end --install-skill all with isolated HOME/USERPROFILE
     const cliHome = mkdtempSync(join(tmpdir(), 'codemode-install-all-cli-'));
     try {
+      for (const dir of ['.commandcode', '.gemini', '.pig']) {
+        mkdirSync(join(cliHome, dir), { recursive: true });
+      }
       const cliEnv = { HOME: cliHome, USERPROFILE: cliHome };
       const cliFirst = await runCli(['--install-skill', 'all'], cliEnv);
       assert.equal(cliFirst.code, EXIT_CODES.OK, cliFirst.stderr);

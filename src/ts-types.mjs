@@ -99,9 +99,47 @@ export function recordInferredType(cache, alias, tool, res, unwrapped) {
   }
 }
 
+function normalizeParamType(rawType) {
+  const trimmed = String(rawType ?? '').trim();
+  if (!trimmed) return 'unknown';
+  return trimmed
+    .split('|')
+    .map((part) => {
+      const p = part.trim();
+      if (p === 'integer') return 'number';
+      if (p === 'integer[]') return 'number[]';
+      return p;
+    })
+    .join('|');
+}
+
+function formatParamLabel(key, label) {
+  let raw = String(label ?? '').trim();
+  const dashIdx = raw.indexOf(' — ');
+  if (dashIdx !== -1) raw = raw.slice(0, dashIdx).trim();
+
+  let optional = false;
+  if (raw.endsWith(' (required)')) {
+    raw = raw.slice(0, -' (required)'.length).trim();
+  } else if (raw.endsWith(' (optional)')) {
+    optional = true;
+    raw = raw.slice(0, -' (optional)'.length).trim();
+  } else if (raw.endsWith(')')) {
+    const optSemiIdx = raw.lastIndexOf(' (optional; ');
+    const defIdx = raw.lastIndexOf(' (default: ');
+    const cutIdx = Math.max(optSemiIdx, defIdx);
+    if (cutIdx !== -1) {
+      optional = true;
+      raw = raw.slice(0, cutIdx).trim();
+    }
+  }
+
+  return `${safeKey(key)}${optional ? '?' : ''}: ${normalizeParamType(raw)}`;
+}
+
 export function formatEntryParams(params) {
   if (!params || typeof params !== 'object') return '';
-  return Object.entries(params).map(([key, label]) => `${key}: ${label}`).join(', ');
+  return Object.entries(params).map(([key, label]) => formatParamLabel(key, label)).join(', ');
 }
 
 export function resolveEntryReturnType(entry, { getInferredType } = {}) {

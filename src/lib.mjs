@@ -19,11 +19,11 @@ import {
   parseMaxChars,
   resolveOutDirConfig,
 } from './executor.mjs';
-import { createMcpBridge, loadMcpConfig } from './mcp-client.mjs';
+import { createMcpBridge, loadMcpConfig, validateMcpAlias } from './mcp-client.mjs';
 import { parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
-import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
+import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, validatePolicyConfig } from './policy.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
@@ -64,7 +64,19 @@ export async function runProgram(options = {}) {
     allowDestructiveSource: 'config.allowDestructive',
   });
   const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
-  const isDenied = makeDenyMatcher(cfg.denyTools ?? null);
+  let effectiveDenyTools = cfg.denyTools ?? null;
+  if (cfg.denyServers !== null && cfg.denyServers !== undefined) {
+    if (!Array.isArray(cfg.denyServers)) {
+      throw new TypeError('denyServers must be an array of server alias strings or null');
+    }
+    const parsed = cfg.denyServers.map((s) => String(s).trim()).filter(Boolean);
+    for (const alias of parsed) validateMcpAlias(alias);
+    const expanded = parsed.map((alias) => `mcp.${alias}.*`);
+    if (expanded.length > 0) {
+      effectiveDenyTools = Array.isArray(effectiveDenyTools) ? [...effectiveDenyTools, ...expanded] : expanded;
+    }
+  }
+  const isDenied = makeDenyMatcher(effectiveDenyTools);
   const isPermitted = (name) => !isDenied(name) && isAllowed(name);
   const sandbox = parseSandboxMode(cfg.sandbox, 'config.sandbox');
   const plugins = Array.isArray(cfg.plugins) ? cfg.plugins : [];
@@ -119,8 +131,14 @@ export async function runProgram(options = {}) {
   const mcpServers = Object.create(null);
   if (cfg.mcpConfigPath) Object.assign(mcpServers, loadMcpConfig(cfg.mcpConfigPath));
   if (cfg.mcpServers && typeof cfg.mcpServers === 'object') Object.assign(mcpServers, cfg.mcpServers);
+  const isAliasDenied = Array.isArray(effectiveDenyTools) && effectiveDenyTools.length > 0
+    ? (alias) => isAliasFullyDenied(alias, effectiveDenyTools)
+    : undefined;
+  const bridgeOpts = (callCacheHook || isAliasDenied)
+    ? { ...(callCacheHook ? { callCache: callCacheHook } : {}), ...(isAliasDenied ? { isAliasDenied } : {}) }
+    : undefined;
   const mcpBridge = Object.keys(mcpServers).length > 0
-    ? createMcpBridge(mcpServers, callCacheHook ? { callCache: callCacheHook } : undefined)
+    ? createMcpBridge(mcpServers, bridgeOpts)
     : null;
   const registry = createRegistry({
     plugins,

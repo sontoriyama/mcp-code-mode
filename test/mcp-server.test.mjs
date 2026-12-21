@@ -1294,7 +1294,7 @@ test('list_tools and run_code listTools expose compact TS signatures from output
     const runCode = listed.result.tools.find((t) => t.name === 'run_code');
     assert.match(
       runCode.description,
-      /mcp\.typed\.typed_echo\(id: integer \(required\), tag: a\|b\|c \(optional\)\): \{ echoed: number; tag: string \}/,
+      /mcp\.typed\.typed_echo\(id: number, tag\?: a\|b\|c\): \{ echoed: number; tag: string \}/,
     );
 
     const before = await srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: {} }).promise;
@@ -1302,12 +1302,12 @@ test('list_tools and run_code listTools expose compact TS signatures from output
     const typed = catalogBefore.tools.find((t) => t.name === 'mcp.typed.typed_echo');
     assert.equal(
       typed.signature,
-      'mcp.typed.typed_echo(id: integer (required), tag: a|b|c (optional)): { echoed: number; tag: string }',
+      'mcp.typed.typed_echo(id: number, tag?: a|b|c): { echoed: number; tag: string }',
     );
     const untypedBefore = catalogBefore.tools.find((t) => t.name === 'mcp.typed.untyped_echo');
     assert.equal(
       untypedBefore.signature,
-      'mcp.typed.untyped_echo(query: string (required)): unknown',
+      'mcp.typed.untyped_echo(query: string): unknown',
     );
 
     const ran = await srv.call('tools/call', {
@@ -1328,14 +1328,14 @@ test('list_tools and run_code listTools expose compact TS signatures from output
     const inferred = envelope.result.entries.find((t) => t.name === 'mcp.typed.untyped_echo');
     assert.equal(
       inferred.signature,
-      'mcp.typed.untyped_echo(query: string (required)): { ok: boolean; items: string[] } [inferred]',
+      'mcp.typed.untyped_echo(query: string): { ok: boolean; items: string[] } [inferred]',
     );
 
     const after = await srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: { filter: 'untyped' } }).promise;
     const catalogAfter = JSON.parse(after.result.content[0].text);
     assert.equal(
       catalogAfter.tools[0].signature,
-      'mcp.typed.untyped_echo(query: string (required)): { ok: boolean; items: string[] } [inferred]',
+      'mcp.typed.untyped_echo(query: string): { ok: boolean; items: string[] } [inferred]',
     );
   } finally {
     await srv.close();
@@ -1394,7 +1394,7 @@ test('search_tools ranks a 200-tool catalog and describe_tool returns one TS dec
     ]);
     assert.equal(names.includes('mcp.search.list_issues'), false, 'a GitHub-only weak match must not enter the top 5');
     for (const hit of payload.tools) {
-      assert.match(hit.signature, /^mcp\.search\.\w+\(repo: string \(required\)/);
+      assert.match(hit.signature, /^mcp\.search\.\w+\(repo: string/);
       assert.ok(hit.description.includes('pull request'), `unexpected description for ${hit.name}`);
     }
     const again = JSON.parse((await call('search_tools', { query: 'github pull request' })).content[0].text);
@@ -1417,7 +1417,7 @@ test('search_tools ranks a 200-tool catalog and describe_tool returns one TS dec
     assert.deepEqual(rawDesc, desc, 'unique rawName resolves identically to the full prefixed name');
     const listedTool = JSON.parse((await call('list_tools', { filter: 'get_pull_request' })).content[0].text).tools[0];
     assert.equal(desc.signature, listedTool.signature, 'describe_tool reuses the list_tools signature renderer');
-    assert.equal(desc.signature, 'mcp.search.get_pull_request(repo: string (required), number: integer (required)): unknown');
+    assert.equal(desc.signature, 'mcp.search.get_pull_request(repo: string, number: number): unknown');
 
     const unknown = await call('describe_tool', { name: 'mcp.search.nope' });
     assert.equal(unknown.isError, true);
@@ -1487,7 +1487,7 @@ test('describe_tool renders the outputSchema return type from B1 without a secon
     assert.notEqual(res.result.isError, true);
     const desc = JSON.parse(res.result.content[0].text);
     assert.equal(desc.name, 'mcp.typed.typed_echo');
-    assert.equal(desc.signature, 'mcp.typed.typed_echo(id: integer (required), tag: a|b|c (optional)): { echoed: number; tag: string }');
+    assert.equal(desc.signature, 'mcp.typed.typed_echo(id: number, tag?: a|b|c): { echoed: number; tag: string }');
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
