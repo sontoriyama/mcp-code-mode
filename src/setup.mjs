@@ -25,6 +25,226 @@ export const DEFAULT_ARGS = Object.freeze(['--serve-mcp']);
 export const SANDBOX_QUICKJS_ARGS = Object.freeze(['--serve-mcp', '--sandbox', 'quickjs']);
 export const DEFAULT_RUN_SCRIPT = resolve(fileURLToPath(new URL('./run.mjs', import.meta.url)));
 
+const SETUP_PASSTHROUGH_FLAGS = new Set([
+  '--sandbox',
+  '--mcp-config',
+  '--catalog-limit',
+  '--policy',
+  '--plugins',
+  '--allow-tools',
+  '--deny-tools',
+  '--call-trace-limit',
+]);
+
+function normalizeCsvList(value, flagName) {
+  if (value === null || value === undefined) return [];
+  const raw = Array.isArray(value) ? value : String(value).split(',');
+  const items = [...new Set(raw.map((s) => String(s).trim()).filter(Boolean))];
+  if (items.length === 0 && value !== '' && !(Array.isArray(value) && value.length === 0)) {
+    throw new SetupUsageError(`${flagName} requires a non-empty comma-separated list`);
+  }
+  return items;
+}
+
+export function buildServerArgs({
+  sandbox = 'none',
+  mcpConfig = null,
+  catalogLimit = null,
+  policy = 'default',
+  plugins = null,
+  allowTools = null,
+  denyTools = null,
+  callTraceLimit = null,
+} = {}) {
+  const args = ['--serve-mcp'];
+  if (sandbox === 'quickjs') {
+    args.push('--sandbox', 'quickjs');
+  } else if (sandbox !== 'none' && sandbox !== null && sandbox !== undefined) {
+    throw new SetupUsageError(`invalid --sandbox value: ${sandbox} (supported: none, quickjs)`);
+  }
+  if (mcpConfig !== null && mcpConfig !== undefined) {
+    const trimmed = String(mcpConfig).trim();
+    if (!trimmed) throw new SetupUsageError('--mcp-config requires a non-empty file path');
+    args.push('--mcp-config', resolve(trimmed));
+  }
+  if (catalogLimit !== null && catalogLimit !== undefined) {
+    const n = Number(catalogLimit);
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw new SetupUsageError(`--catalog-limit requires a non-negative integer, got: ${catalogLimit}`);
+    }
+    args.push('--catalog-limit', String(n));
+  }
+  if (policy !== null && policy !== undefined && policy !== 'default') {
+    if (policy !== 'readonly') {
+      throw new SetupUsageError(`invalid --policy value: ${policy} (supported: default, readonly)`);
+    }
+    args.push('--policy', 'readonly');
+  }
+  const pluginList = normalizeCsvList(plugins, '--plugins');
+  if (pluginList.length > 0) {
+    args.push('--plugins', pluginList.join(','));
+  }
+  const allowList = normalizeCsvList(allowTools, '--allow-tools');
+  if (allowList.length > 0) {
+    args.push('--allow-tools', allowList.join(','));
+  }
+  const denyList = normalizeCsvList(denyTools, '--deny-tools');
+  if (denyList.length > 0) {
+    args.push('--deny-tools', denyList.join(','));
+  }
+  if (callTraceLimit !== null && callTraceLimit !== undefined) {
+    const n = Number(callTraceLimit);
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw new SetupUsageError(`--call-trace-limit requires a non-negative integer, got: ${callTraceLimit}`);
+    }
+    args.push('--call-trace-limit', String(n));
+  }
+  return args;
+}
+
+function quoteFixArg(value) {
+  const s = String(value);
+  return /[\s"']/.test(s) ? JSON.stringify(s) : s;
+}
+
+function formatSetupFixCommand(specId, { directNode = false, serverArgs = DEFAULT_ARGS, force = false } = {}) {
+  const parts = ['mcp-code-mode', '--setup', '--agents', specId];
+  for (let i = 1; i < serverArgs.length; i++) {
+    parts.push(quoteFixArg(serverArgs[i]));
+  }
+  if (directNode) parts.push('--direct-node');
+  if (force) parts.push('--force');
+  return parts.join(' ');
+}
+
+function parsePackagedServerArgs(args) {
+  if (!Array.isArray(args) || args.length === 0 || args[0] !== '--serve-mcp') return null;
+  const seen = new Set();
+  let sandbox = null;
+  for (let i = 1; i < args.length; i++) {
+    const flag = args[i];
+    if (typeof flag !== 'string' || !SETUP_PASSTHROUGH_FLAGS.has(flag) || seen.has(flag)) return null;
+    if (i + 1 >= args.length || typeof args[i + 1] !== 'string') return null;
+    const val = args[++i];
+    seen.add(flag);
+    if (flag === '--sandbox') {
+      if (val !== 'quickjs') return null;
+      sandbox = 'quickjs';
+    } else if (flag === '--mcp-config') {
+      if (!val.trim()) return null;
+    } else if (flag === '--catalog-limit' || flag === '--call-trace-limit') {
+      if (!/^(0|[1-9]\d*)$/.test(val) || !Number.isSafeInteger(Number(val))) return null;
+    } else if (flag === '--policy') {
+      if (val !== 'default' && val !== 'readonly') return null;
+    } else if (flag === '--plugins' || flag === '--allow-tools' || flag === '--deny-tools') {
+      if (!val.trim()) return null;
+    }
+  }
+  return { sandbox };
+}
+
+function matchPackagedCommandAndArgs({ storedCommand, storedArgs, defaultCommand, directResolved }) {
+  if (typeof storedCommand !== 'string' || !Array.isArray(storedArgs)) return null;
+  if (storedCommand === defaultCommand) {
+    const parsed = parsePackagedServerArgs(storedArgs);
+    if (parsed) return { mode: null, sandbox: parsed.sandbox, command: storedCommand };
+  }
+  if (
+    directResolved
+    && storedCommand === directResolved.command
+    && storedArgs.length >= 2
+    && storedArgs[0] === directResolved.args[0]
+  ) {
+    const parsed = parsePackagedServerArgs(storedArgs.slice(1));
+    if (parsed) return { mode: 'direct-node', sandbox: parsed.sandbox, command: storedCommand };
+  }
+  return null;
+}
+
+function extractEntryCommandAndArgs(spec, stored) {
+  if (!isPlainObject(stored)) return null;
+  if (spec.argv) {
+    const keys = Object.keys(stored);
+    if (keys.some((k) => k !== 'type' && k !== 'command')) return null;
+    if (stored.type !== (spec.entryType ?? 'local')) return null;
+    if (!Array.isArray(stored.command) || stored.command.length < 2) return null;
+    return { command: stored.command[0], args: stored.command.slice(1) };
+  }
+  if (spec.nest) {
+    const inner = isPlainObject(stored[spec.nest]) ? stored[spec.nest] : stored;
+    const keys = Object.keys(inner);
+    if (keys.some((k) => k !== 'type' && k !== 'command' && k !== 'args')) return null;
+    return { command: inner.command, args: inner.args };
+  }
+  const keys = Object.keys(stored);
+  if (keys.some((k) => k !== 'type' && k !== 'command' && k !== 'args')) return null;
+  if (spec.entryType && stored.type !== undefined && stored.type !== spec.entryType) return null;
+  return { command: stored.command, args: stored.args };
+}
+
+function parseTomlStringArray(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return null;
+  const inner = trimmed.slice(1, -1).trim();
+  if (inner === '') return [];
+  const items = [];
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && /[\s,]/.test(inner[i])) i++;
+    if (i >= inner.length) break;
+    const quote = inner[i];
+    if (quote !== '"' && quote !== "'") return null;
+    i++;
+    let value = '';
+    let closed = false;
+    while (i < inner.length) {
+      const ch = inner[i++];
+      if (quote === '"' && ch === '\\') {
+        if (i >= inner.length) return null;
+        value += inner[i++];
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        break;
+      }
+      value += ch;
+    }
+    if (!closed) return null;
+    items.push(value);
+    while (i < inner.length && /\s/.test(inner[i])) i++;
+    if (i < inner.length && inner[i] !== ',') return null;
+    if (inner[i] === ',') i++;
+  }
+  return items;
+}
+
+function parseTomlTableCommandAndArgs(tableText) {
+  const lines = normalizeEol(tableText).split('\n').slice(1);
+  let command = null;
+  let args = null;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const cmdMatch = /^command\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:#.*)?$/.exec(line);
+    if (cmdMatch) {
+      if (command !== null) return null;
+      command = cmdMatch[1] === undefined ? cmdMatch[2] : cmdMatch[1].replace(/\\(["\\])/g, '$1');
+      continue;
+    }
+    const argsMatch = /^args\s*=\s*(\[.*\])\s*(?:#.*)?$/.exec(line);
+    if (argsMatch) {
+      if (args !== null) return null;
+      args = parseTomlStringArray(argsMatch[1]);
+      if (args === null) return null;
+      continue;
+    }
+    return null;
+  }
+  if (command === null || args === null) return null;
+  return { command, args };
+}
+
 export function resolveDirectNodeEntry({ args = DEFAULT_ARGS, execPath = process.execPath, scriptPath = DEFAULT_RUN_SCRIPT } = {}) {
   if (!existsSync(scriptPath)) {
     throw new SetupUsageError('--direct-node requires the npm package (src/run.mjs not found on disk); a standalone binary is already an executable image');
@@ -241,7 +461,9 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   }),
   target('codex', 'Codex CLI', ['.codex', 'config.toml'], 'toml', { detect: ['.codex'] }),
   target('cursor', 'Cursor', ['.cursor', 'mcp.json'], 'json', { detect: ['.cursor'] }),
-  target('gemini', 'Gemini CLI / Antigravity', ['.gemini', 'settings.json'], 'json', { detect: ['.gemini'] }),
+  target('gemini', 'Gemini CLI', ['.gemini', 'settings.json'], 'json', { detect: ['.gemini'] }),
+  target('antigravity', 'Antigravity', ['.gemini', 'antigravity', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity')] }),
+  target('antigravity-cli', 'Antigravity CLI', ['.gemini', 'antigravity-cli', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity-cli')] }),
   target('pi', 'Pi', ['.pi', 'agent', 'mcp.json'], 'json', { detect: ['.pi'] }),
   // VS Code calls the server map `servers`, not `mcpServers`, and its profile file is
   // `{ servers, inputs, sandbox }` where every stdio entry carries `type: 'stdio'` (read from the file
@@ -660,7 +882,7 @@ function tomlEntryCommand(text, fallback) {
   return value ? value : fallback;
 }
 
-function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRun, directNode = false, container = 'mcpServers' }) {
+function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRun, directNode = false, serverArgs = DEFAULT_ARGS, container = 'mcpServers' }) {
   let root;
   if (text === null) {
     root = {};
@@ -756,7 +978,7 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
       written: false,
       ...base,
       message: `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`,
-      fix: `mcp-code-mode --setup --agents ${spec.id}${directNode ? ' --direct-node' : ''} --force`,
+      fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
     };
   }
 
@@ -785,7 +1007,7 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
 
 // Chatbox's writer: same guarantees as the map targets (atomic write, backup, idempotent, --force for a
 // different entry, verification before writing), but over an array element at `settings.mcp.servers`.
-function setupChatboxTarget({ spec, filePath, text, serverName, command, args, force, dryRun, directNode = false }) {
+function setupChatboxTarget({ spec, filePath, text, serverName, command, args, force, dryRun, directNode = false, serverArgs = DEFAULT_ARGS }) {
   const refuse = (status, message) => ({ ok: false, status, written: false, target: spec.id, label: spec.label, path: filePath, message });
   let root;
   if (text === null) {
@@ -820,7 +1042,7 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
       written: false,
       ...base,
       message: `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`,
-      fix: `mcp-code-mode --setup --agents ${spec.id}${directNode ? ' --direct-node' : ''} --force`,
+      fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
     };
   }
 
@@ -910,7 +1132,7 @@ function removeOwnTable(text, serverName) {
   return text.slice(0, start) + text.slice(end);
 }
 
-function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRun, directNode = false }) {
+function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRun, directNode = false, serverArgs = DEFAULT_ARGS }) {
   const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
   const src = text ?? '';
   const eol = src.includes('\r\n') ? '\r\n' : '\n';
@@ -953,7 +1175,7 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
         written: false,
         ...base,
         message: `an existing [mcp_servers.${serverName}] table in ${filePath} differs from the packaged one; re-run with --force to replace it`,
-        fix: `mcp-code-mode --setup --agents ${spec.id}${directNode ? ' --direct-node' : ''} --force`,
+        fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
       };
     }
     next = src.slice(0, header.index) + block + src.slice(end);
@@ -1144,13 +1366,31 @@ export function setupMcpEntries({
   command = DEFAULT_COMMAND,
   args = DEFAULT_ARGS,
   sandbox = 'none',
+  mcpConfig = null,
+  catalogLimit = null,
+  policy = 'default',
+  plugins = null,
+  allowTools = null,
+  denyTools = null,
+  callTraceLimit = null,
   directNode = undefined,
   force = false,
   dryRun = false,
 } = {}) {
   const { targets, detected } = resolveSetupTargets({ agents, dir, homeDir });
+  const hasPassthrough = mcpConfig !== null
+    || catalogLimit !== null
+    || (policy !== null && policy !== undefined && policy !== 'default')
+    || (Array.isArray(plugins) ? plugins.length > 0 : Boolean(plugins))
+    || (Array.isArray(allowTools) ? allowTools.length > 0 : Boolean(allowTools))
+    || (Array.isArray(denyTools) ? denyTools.length > 0 : Boolean(denyTools))
+    || callTraceLimit !== null;
   const sandboxApplied = sandbox === 'quickjs' && args === DEFAULT_ARGS;
-  const baseArgs = sandboxApplied ? SANDBOX_QUICKJS_ARGS : args;
+  const baseArgs = args === DEFAULT_ARGS
+    ? (sandboxApplied || hasPassthrough
+      ? buildServerArgs({ sandbox, mcpConfig, catalogLimit, policy, plugins, allowTools, denyTools, callTraceLimit })
+      : args)
+    : args;
   const effectiveDirectNode = directNode === undefined
     ? (process.platform === 'win32' && command === DEFAULT_COMMAND && existsSync(DEFAULT_RUN_SCRIPT))
     : Boolean(directNode);
@@ -1240,7 +1480,7 @@ export function setupMcpEntries({
       };
     }
     if (spec.arrayContainer) {
-      return setupChatboxTarget({ spec, filePath, text, serverName, command: effectiveCommand, args: effectiveArgs, force, dryRun, directNode: effectiveDirectNode });
+      return setupChatboxTarget({ spec, filePath, text, serverName, command: effectiveCommand, args: effectiveArgs, force, dryRun, directNode: effectiveDirectNode, serverArgs: baseArgs });
     }
     const common = {
       spec,
@@ -1251,6 +1491,7 @@ export function setupMcpEntries({
       force,
       dryRun,
       directNode: effectiveDirectNode,
+      serverArgs: baseArgs,
       container: containerOf(spec),
     };
     return spec.form === 'toml' ? setupTomlTarget(common) : setupJsonTarget(common);
@@ -1298,6 +1539,25 @@ function describeChatboxEntry({ spec, filePath, text, serverName, command, args,
   }
   if (directSandboxResolved && sameChatboxServer(existing, { name: serverName, command: directSandboxResolved.command, args: directSandboxResolved.args })) {
     return { ...base, ...present, status: 'ok', mode: 'direct-node', sandbox: 'quickjs', entry: existing, commandResolved: commandResolves(directSandboxResolved.command) };
+  }
+  if (args === DEFAULT_ARGS && isPlainObject(existing.transport) && existing.transport.type === 'stdio') {
+    const matched = matchPackagedCommandAndArgs({
+      storedCommand: existing.transport.command,
+      storedArgs: existing.transport.args,
+      defaultCommand: command,
+      directResolved,
+    });
+    if (matched) {
+      return {
+        ...base,
+        ...present,
+        status: 'ok',
+        ...(matched.mode ? { mode: matched.mode } : {}),
+        ...(matched.sandbox ? { sandbox: matched.sandbox } : {}),
+        entry: existing,
+        commandResolved: commandResolves(matched.command),
+      };
+    }
   }
   return { ...base, ...present, status: 'differs', fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
 }
@@ -1392,6 +1652,28 @@ export function describeMcpEntry({
         return { ...base, ...recorded, status: 'ok', mode: 'direct-node', sandbox: 'quickjs', entry: directSandboxEntry, commandResolved: commandResolves(directSandboxResolved.command) };
       }
     }
+    if (args === DEFAULT_ARGS) {
+      const parsedToml = parseTomlTableCommandAndArgs(current);
+      if (parsedToml) {
+        const matched = matchPackagedCommandAndArgs({
+          storedCommand: parsedToml.command,
+          storedArgs: parsedToml.args,
+          defaultCommand: command,
+          directResolved,
+        });
+        if (matched) {
+          return {
+            ...base,
+            ...recorded,
+            status: 'ok',
+            ...(matched.mode ? { mode: matched.mode } : {}),
+            ...(matched.sandbox ? { sandbox: matched.sandbox } : {}),
+            entry: buildServerEntry({ command: parsedToml.command, args: parsedToml.args }),
+            commandResolved: commandResolves(matched.command),
+          };
+        }
+      }
+    }
     return { ...base, ...recorded, status: 'differs', entry, commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
   }
   let root;
@@ -1428,6 +1710,28 @@ export function describeMcpEntry({
   }
   if (directSandboxEntry && sameEntry(spec, servers[serverName], directSandboxEntry)) {
     return { ...base, ...present, status: 'ok', mode: 'direct-node', sandbox: 'quickjs', entry: directSandboxEntry, commandResolved: commandResolves(directSandboxResolved.command) };
+  }
+  if (args === DEFAULT_ARGS) {
+    const extracted = extractEntryCommandAndArgs(spec, servers[serverName]);
+    if (extracted) {
+      const matched = matchPackagedCommandAndArgs({
+        storedCommand: extracted.command,
+        storedArgs: extracted.args,
+        defaultCommand: command,
+        directResolved,
+      });
+      if (matched) {
+        return {
+          ...base,
+          ...present,
+          status: 'ok',
+          ...(matched.mode ? { mode: matched.mode } : {}),
+          ...(matched.sandbox ? { sandbox: matched.sandbox } : {}),
+          entry: servers[serverName],
+          commandResolved: commandResolves(matched.command),
+        };
+      }
+    }
   }
   return { ...base, ...present, status: 'differs', entry, commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
 }

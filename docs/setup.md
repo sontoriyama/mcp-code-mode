@@ -7,9 +7,12 @@ you, in the file each agent already reads, without touching anything else.
 mcp-code-mode --setup --dry-run                    # what would change, on this machine, writing nothing
 mcp-code-mode --setup                              # every agent detected here
 mcp-code-mode --setup --agents claude,pi           # only these
+mcp-code-mode --setup --agents antigravity,antigravity-cli --mcp-config ./upstreams.json --catalog-limit 0 --policy readonly --dry-run
 mcp-code-mode --setup --agents claude --no-direct-node # opt out of Windows direct-node default (write mcp-code-mode shim)
 mcp-code-mode --setup --agents all                 # every supported agent, creating files when absent
 ```
+
+You can also pass server flags directly through `--setup` (in canonical `args` order): `--sandbox quickjs`, `--mcp-config <file>` (resolved to an absolute path), `--catalog-limit <n>`, `--policy <default|readonly>`, `--plugins <csv>`, `--allow-tools <csv>`, `--deny-tools <csv>`, and `--call-trace-limit <n>`. `--doctor` recognizes valid passthrough entries as `ok` without false `differs` warnings.
 
 On macOS and Linux, the entry it writes is always the same (on Windows, `--setup` defaults to `direct-node`, writing `process.execPath` + absolute `src/run.mjs` when `src/run.mjs` is on disk; pass `--no-direct-node` to opt out):
 
@@ -39,7 +42,9 @@ VS Code writes the transport inside every stdio entry it creates, so there the e
 | `claude-desktop` | Claude Desktop | `%APPDATA%\Claude\claude_desktop_config.json`, or `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) / `~/.config/Claude/claude_desktop_config.json` (Linux; `$XDG_CONFIG_HOME` overrides `~/.config`) (`mcpServers`) | JSON |
 | `codex` | Codex CLI | `~/.codex/config.toml` (`[mcp_servers.codemode]`) | TOML |
 | `cursor` | Cursor | `~/.cursor/mcp.json` (`mcpServers`) | JSON |
-| `gemini` | Gemini CLI / Antigravity | `~/.gemini/settings.json` (`mcpServers`) | JSON |
+| `gemini` | Gemini CLI | `~/.gemini/settings.json` (`mcpServers`) | JSON |
+| `antigravity` | Antigravity | `~/.gemini/antigravity/mcp_config.json` (`mcpServers`) | JSON |
+| `antigravity-cli` | Antigravity CLI | `~/.gemini/antigravity-cli/mcp_config.json` (`mcpServers`) | JSON |
 | `pi` | Pi | `~/.pi/agent/mcp.json` (`mcpServers`) | JSON |
 | `vscode` | VS Code | `%APPDATA%\Code\User\mcp.json`, or `~/Library/Application Support/Code/User/mcp.json` (macOS) / `~/.config/Code/User/mcp.json` (Linux), key `servers` | JSON |
 | `copilot` | GitHub Copilot | `~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json` when the variable is set (`mcpServers`; entries carry `"type": "local"`) | JSON |
