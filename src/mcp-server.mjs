@@ -17,7 +17,7 @@ import { formatEntrySignature } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools } from './tool-search.mjs';
 import { createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
-import { createPolicyState, gateUpstreamTool, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
+import { createPolicyState, gateUpstreamTool, mcpAliasOf, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
 import { createSessionState } from './session-state.mjs';
 
 export { createScopedTools, makeAllowMatcher, makeDenyMatcher };
@@ -960,8 +960,9 @@ export function createDispatcher({
               if (avoidedCharsBound) sessionStats.boundLower = true;
             },
             listTools: async (filter) => {
-              const entries = await ensureCatalog();
               const needle = filter ? String(filter).toLowerCase() : null;
+              const matched = matchingAliasPrefixes(needle);
+              const entries = await ensureCatalog(matched.length > 0 ? matched : undefined);
               for (const alias of getRelevantUnavailableAliases(needle)) {
                 runUnavailable.add(alias);
               }
@@ -1093,32 +1094,47 @@ export function createDispatcher({
       if (typeof name !== 'string' || name.trim().length === 0) {
         throw new Error('describe_tool: name must be a non-empty string');
       }
-      const entries = await ensureCatalog();
-      let entry = entries.find((candidate) => candidate.name === name);
+      const staticEntries = (typeof registry.describe === 'function' ? registry.describe() : [])
+        .filter((candidate) => isPermitted(candidate.name));
+      let entry = staticEntries.find((candidate) => candidate.name === name) ?? null;
       if (!entry) {
-        const rawMatches = entries.filter((candidate) => rawNameOf(candidate) === name);
-        if (rawMatches.length === 1) {
-          entry = rawMatches[0];
-        } else if (rawMatches.length > 1) {
-          const candidates = rawMatches.map((candidate) => candidate.name).join(', ');
-          throw new Error(`describe_tool: ambiguous tool name "${name}" matches multiple tools: ${candidates}. Pass the full prefixed name.`);
-        } else {
-          const fullNames = entries.map((candidate) => candidate.name);
-          const rawNames = [...new Set(entries.map(rawNameOf).filter(Boolean))];
-          const closest = findClosestMatch(name, [...fullNames, ...rawNames]);
-          let didYouMean = '';
-          if (closest) {
-            const matched = entries.some((candidate) => candidate.name === closest)
-              ? entries.filter((candidate) => candidate.name === closest)
-              : entries.filter((candidate) => rawNameOf(candidate) === closest);
-            const suggestedNames = matched.length > 0
-              ? [...new Set(matched.map((candidate) => candidate.name))]
-              : [closest];
-            const shown = suggestedNames.slice(0, 5).map((n) => `"${n}"`).join(' or ');
-            const suffix = suggestedNames.length > 5 ? ` (+${suggestedNames.length - 5} more)` : '';
-            didYouMean = ` (did you mean ${shown}${suffix}?)`;
+        const alias = mcpAliasOf(name);
+        const scopedAliases = alias && mcpBridge && mcpBridge.aliases.includes(alias)
+          ? [alias]
+          : undefined;
+        const entries = await ensureCatalog(scopedAliases);
+        entry = entries.find((candidate) => candidate.name === name) ?? null;
+        if (!entry) {
+          if (scopedAliases && scopedAliases.length === 1 && aliasFailures.has(scopedAliases[0])) {
+            const failedAlias = scopedAliases[0];
+            const failure = aliasFailures.get(failedAlias);
+            const reason = failure?.reason ? ` (${failure.reason})` : '';
+            throw new Error(`describe_tool: upstream MCP server "${failedAlias}" is unavailable${reason}; cannot describe "${name}".`);
           }
-          throw new Error(`describe_tool: unknown tool "${name}"${didYouMean}. Use search_tools or list_tools to discover exact names.`);
+          const rawMatches = entries.filter((candidate) => rawNameOf(candidate) === name);
+          if (rawMatches.length === 1) {
+            entry = rawMatches[0];
+          } else if (rawMatches.length > 1) {
+            const candidates = rawMatches.map((candidate) => candidate.name).join(', ');
+            throw new Error(`describe_tool: ambiguous tool name "${name}" matches multiple tools: ${candidates}. Pass the full prefixed name.`);
+          } else {
+            const fullNames = entries.map((candidate) => candidate.name);
+            const rawNames = [...new Set(entries.map(rawNameOf).filter(Boolean))];
+            const closest = findClosestMatch(name, [...fullNames, ...rawNames]);
+            let didYouMean = '';
+            if (closest) {
+              const matched = entries.some((candidate) => candidate.name === closest)
+                ? entries.filter((candidate) => candidate.name === closest)
+                : entries.filter((candidate) => rawNameOf(candidate) === closest);
+              const suggestedNames = matched.length > 0
+                ? [...new Set(matched.map((candidate) => candidate.name))]
+                : [closest];
+              const shown = suggestedNames.slice(0, 5).map((n) => `"${n}"`).join(' or ');
+              const suffix = suggestedNames.length > 5 ? ` (+${suggestedNames.length - 5} more)` : '';
+              didYouMean = ` (did you mean ${shown}${suffix}?)`;
+            }
+            throw new Error(`describe_tool: unknown tool "${name}"${didYouMean}. Use search_tools or list_tools to discover exact names.`);
+          }
         }
       }
       const description = typeof entry.description === 'string' ? entry.description.trim() : '';
@@ -1133,17 +1149,19 @@ export function createDispatcher({
     }
   }
 
+  function matchingAliasPrefixes(needle) {
+    if (!needle || !mcpBridge) return [];
+    return mcpBridge.aliases.filter((alias) => {
+      const a = alias.toLowerCase();
+      return a === needle
+        || needle === `mcp.${a}`
+        || needle.startsWith(`${a}.`)
+        || needle.startsWith(`mcp.${a}.`);
+    });
+  }
+
   function getRelevantUnavailableAliases(needle) {
-    const allAliases = mcpBridge ? mcpBridge.aliases : [];
-    const matchingAliasPrefix = needle
-      ? allAliases.filter((alias) => {
-        const a = alias.toLowerCase();
-        return a === needle
-          || needle === `mcp.${a}`
-          || needle.startsWith(`${a}.`)
-          || needle.startsWith(`mcp.${a}.`);
-      })
-      : [];
+    const matchingAliasPrefix = matchingAliasPrefixes(needle);
     return matchingAliasPrefix.length > 0
       ? getUnavailableAliases().filter((alias) => matchingAliasPrefix.includes(alias))
       : getUnavailableAliases();
@@ -1179,8 +1197,9 @@ export function createDispatcher({
       if (rawOffset !== undefined && (!Number.isSafeInteger(rawOffset) || rawOffset < 0)) {
         return toolError(id, 'list_tools: offset must be a non-negative integer');
       }
-      const entries = await ensureCatalog();
       const needle = args?.filter ? String(args.filter).toLowerCase() : null;
+      const matched = matchingAliasPrefixes(needle);
+      const entries = await ensureCatalog(matched.length > 0 ? matched : undefined);
       const filtered = needle
         ? entries.filter((entry) => entry.name.toLowerCase().includes(needle)
           || String(entry.description ?? '').toLowerCase().includes(needle))

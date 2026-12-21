@@ -1,13 +1,21 @@
-// Session 1 regression tests: lazy per-alias catalog, fail-closed policy, and --cache isolation.
+// Session 1 & 2 regression tests: lazy per-alias catalog, fail-closed policy, --cache isolation,
+// selective list_tools / listTools / describe_tool, mid-flight list_changed, and backoff isolation.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { createCallCache } from '../src/cache.mjs';
 import { runProgram } from '../src/lib.mjs';
+import { createMcpBridge } from '../src/mcp-client.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
-import { DESTRUCTIVE_POLICY_UNVERIFIED, READONLY_POLICY_BLOCKED } from '../src/policy.mjs';
+import {
+  DESTRUCTIVE_POLICY_UNVERIFIED,
+  isReadOnlyAnnotations,
+  mcpAliasOf,
+  READONLY_POLICY_BLOCKED,
+} from '../src/policy.mjs';
 import { createRegistry } from '../src/tools.mjs';
 
 const RUNNER = resolve('src/run.mjs');
@@ -61,11 +69,14 @@ function runCli(args, env = {}) {
   });
 }
 
-function makeFakeBridge({ aTools, aFail = false, onList }) {
+function makeFakeBridge({ aTools, bTools = null, aFail = false, bFail = false, onList }) {
   const knownAnnotations = new Map();
   const listeners = new Set();
   const listCounts = { a: 0, b: 0 };
   const callCounts = { a: 0, b: 0 };
+  let currentATools = aTools;
+  let currentAFail = aFail;
+  let currentBFail = bFail;
 
   function clearAlias(alias) {
     const prefix = `mcp.${alias}.`;
@@ -94,21 +105,41 @@ function makeFakeBridge({ aTools, aFail = false, onList }) {
         },
       },
     },
+    setATools(nextTools) {
+      currentATools = nextTools;
+    },
+    setAFail(flag) {
+      currentAFail = flag;
+    },
+    setBFail(flag) {
+      currentBFail = flag;
+    },
     async listTools(alias) {
       listCounts[alias] = (listCounts[alias] ?? 0) + 1;
       if (typeof onList === 'function') await onList(alias, listCounts[alias]);
       if (alias === 'b') {
-        throw new Error('server b must never be queried');
+        if (currentBFail) {
+          clearAlias('b');
+          throw new Error('upstream b list failed');
+        }
+        if (bTools === null) {
+          throw new Error('server b must never be queried');
+        }
+        clearAlias('b');
+        for (const t of bTools) {
+          knownAnnotations.set(t.name, t.annotations ?? null);
+        }
+        return bTools;
       }
-      if (aFail) {
+      if (currentAFail) {
         clearAlias('a');
         throw new Error('upstream a list failed');
       }
       clearAlias('a');
-      for (const t of aTools) {
+      for (const t of currentATools) {
         knownAnnotations.set(t.name, t.annotations ?? null);
       }
-      return aTools;
+      return currentATools;
     },
     annotationsFor(fullName) {
       return knownAnnotations.has(fullName) ? (knownAnnotations.get(fullName) ?? null) : undefined;
@@ -492,4 +523,464 @@ test('Session 1: notifications/tools/list_changed invalidates and re-fetches onl
   } finally {
     disp.close();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Session 2 regression tests + Gate S1 coverage
+// ---------------------------------------------------------------------------
+
+test('Session 2: list_tools and run_code listTools filter by alias prefix (a, mcp.a, a., mcp.a.) without waking b', async () => {
+  const aTools = [
+    { name: 'mcp.a.ping', rawName: 'ping', description: 'ping a', params: [], annotations: { readOnlyHint: true } },
+    { name: 'mcp.a.search_docs', rawName: 'search_docs', description: 'search docs on a', params: [], annotations: { readOnlyHint: true } },
+  ];
+  const bTools = [
+    { name: 'mcp.b.search_issues', rawName: 'search_issues', description: 'search issues on b', params: [], annotations: { readOnlyHint: true } },
+  ];
+  const { bridge, listCounts } = makeFakeBridge({ aTools, bTools });
+  const registry = createRegistry({ plugins: [], mcpBridge: bridge });
+  const disp = createDispatcher({
+    version: '2.4.0-test',
+    registry,
+    mcpBridge: bridge,
+    catalogLimit: 0,
+    stderrWrite: () => {},
+  });
+
+  try {
+    await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+    });
+
+    for (const [idx, filter] of ['a', 'mcp.a', 'a.', 'mcp.a.'].entries()) {
+      const res = await disp.handleMessage({
+        jsonrpc: '2.0',
+        id: idx + 1,
+        method: 'tools/call',
+        params: { name: 'list_tools', arguments: { filter } },
+      });
+      const payload = res.result.structuredContent;
+      const names = payload.tools.map((t) => t.name);
+      assert.deepEqual(names, ['mcp.a.ping', 'mcp.a.search_docs'], `list_tools({ filter: ${JSON.stringify(filter)} })`);
+      assert.equal(listCounts.b, 0, `filter ${JSON.stringify(filter)} must never wake b`);
+    }
+    assert.equal(listCounts.a, 1, 'alias a should only be listed once and cached');
+
+    // Inside run_code: await listTools("mcp.a") also stays scoped to a.
+    const runRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: {
+        name: 'run_code',
+        arguments: { code: 'return (await listTools("mcp.a")).map(t => t.name);' },
+      },
+    });
+    const runEnv = JSON.parse(runRes.result.content[0].text);
+    assert.equal(runEnv.ok, true);
+    assert.deepEqual(runEnv.result, ['mcp.a.ping', 'mcp.a.search_docs']);
+    assert.equal(listCounts.b, 0, 'listTools("mcp.a") inside run_code must never wake b');
+
+    // Generic substring filter ("search") maintains global compatibility and queries b too.
+    const globalRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'list_tools', arguments: { filter: 'search' } },
+    });
+    const globalNames = globalRes.result.structuredContent.tools.map((t) => t.name);
+    assert.deepEqual(globalNames, ['mcp.a.search_docs', 'mcp.b.search_issues']);
+    assert.equal(listCounts.b, 1, 'generic substring filter must still query global catalog');
+  } finally {
+    disp.close();
+  }
+});
+
+test('Session 2: describe_tool skips MCP for static tools, scopes to alias for mcp.a.*, and falls back globally for short names', async () => {
+  const aTools = [
+    { name: 'mcp.a.ping', rawName: 'ping', description: 'ping a', params: [], annotations: { readOnlyHint: true } },
+  ];
+  const bTools = [
+    { name: 'mcp.b.ping', rawName: 'ping', description: 'ping b', params: [], annotations: { readOnlyHint: true } },
+    { name: 'mcp.b.only_on_b', rawName: 'only_on_b', description: 'exclusive b tool', params: [], annotations: { readOnlyHint: true } },
+  ];
+  const { bridge, listCounts } = makeFakeBridge({ aTools, bTools });
+  const registry = createRegistry({ plugins: ['gh'], mcpBridge: bridge });
+  const staticToolName = registry.describe()[0]?.name;
+  assert.ok(staticToolName, 'expected at least one static gh plugin tool');
+
+  const disp = createDispatcher({
+    version: '2.4.0-test',
+    registry,
+    mcpBridge: bridge,
+    catalogLimit: 0,
+    stderrWrite: () => {},
+  });
+
+  try {
+    await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+    });
+
+    // 1. Static tool: 0 spawns of a and b.
+    const staticRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'describe_tool', arguments: { name: staticToolName } },
+    });
+    assert.equal(staticRes.result.isError, undefined);
+    assert.equal(staticRes.result.structuredContent.name, staticToolName);
+    assert.equal(listCounts.a, 0, 'static describe_tool must not touch a');
+    assert.equal(listCounts.b, 0, 'static describe_tool must not touch b');
+
+    // 2. Prefixed MCP tool mcp.a.ping: lists only a, 0 spawns of b.
+    const aRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'describe_tool', arguments: { name: 'mcp.a.ping' } },
+    });
+    assert.equal(aRes.result.isError, undefined);
+    assert.equal(aRes.result.structuredContent.name, 'mcp.a.ping');
+    assert.equal(aRes.result.structuredContent.readOnly, true);
+    assert.equal(listCounts.a, 1);
+    assert.equal(listCounts.b, 0, 'describe_tool("mcp.a.ping") must never wake b');
+
+    // 3. Unknown tool on known alias mcp.a.typo: stays scoped to a (0 spawns of b) and suggests mcp.a.ping.
+    const typoRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'describe_tool', arguments: { name: 'mcp.a.pong' } },
+    });
+    assert.equal(typoRes.result.isError, true);
+    assert.match(typoRes.result.content[0].text, /mcp\.a\.ping/);
+    assert.equal(listCounts.b, 0, 'typo under known alias a must not wake b');
+
+    // 4. Short unprefixed name only_on_b: falls back globally and resolves mcp.b.only_on_b.
+    const shortRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'describe_tool', arguments: { name: 'only_on_b' } },
+    });
+    assert.equal(shortRes.result.isError, undefined);
+    assert.equal(shortRes.result.structuredContent.name, 'mcp.b.only_on_b');
+    assert.equal(listCounts.b, 1, 'short unprefixed name must fall back to global catalog');
+
+    // 5. Shared short unprefixed name ("ping" on both a and b): reports ambiguous tool name.
+    const ambigRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'describe_tool', arguments: { name: 'ping' } },
+    });
+    assert.equal(ambigRes.result.isError, true);
+    assert.match(ambigRes.result.content[0].text, /ambiguous tool name "ping"/);
+    assert.match(ambigRes.result.content[0].text, /mcp\.a\.ping/);
+    assert.match(ambigRes.result.content[0].text, /mcp\.b\.ping/);
+  } finally {
+    disp.close();
+  }
+});
+
+test('Session 2 (E2E): --serve-mcp --catalog-limit 0 list_tools(a) and describe_tool(mcp.a.*) never spawn hanging server b', { timeout: 60000 }, async () => {
+  const dir = makeTempDir();
+  try {
+    const hangServer = writeHangingMockServer(dir);
+    const hangLog = join(dir, 'hang-spawns.log');
+    const aCounter = join(dir, 'a-calls.log');
+
+    const child = spawn(
+      process.execPath,
+      [
+        RUNNER, '--serve-mcp', '--catalog-limit', '0',
+        '--mcp', `a=${process.execPath} "${CACHE_MOCK}"`,
+        '--mcp', `b=${process.execPath} "${hangServer}"`,
+      ],
+      {
+        env: { ...process.env, CACHE_MOCK_COUNT_FILE: aCounter, HANG_SPAWN_LOG: hangLog },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    );
+    try {
+      const pending = new Map();
+      let buf = '';
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          const resolver = pending.get(msg.id);
+          if (resolver) {
+            pending.delete(msg.id);
+            resolver(msg);
+          }
+        }
+      });
+      const rpc = (id, method, params) => new Promise((res) => {
+        pending.set(id, res);
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+
+      await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+
+      const listed = await rpc(2, 'tools/call', { name: 'list_tools', arguments: { filter: 'mcp.a' } });
+      const listedNames = listed.result.structuredContent.tools.map((t) => t.name);
+      assert.ok(listedNames.includes('mcp.a.read_item'));
+      assert.equal(spawnCount(hangLog), 0, 'list_tools(mcp.a) must never spawn b');
+
+      const described = await rpc(3, 'tools/call', { name: 'describe_tool', arguments: { name: 'mcp.a.read_item' } });
+      assert.equal(described.result.structuredContent.name, 'mcp.a.read_item');
+      assert.equal(spawnCount(hangLog), 0, 'describe_tool(mcp.a.read_item) must never spawn b');
+    } finally {
+      if (!child.killed) child.kill();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Session 2 (Gate S1): mid-flight notifications/tools/list_changed retries only alias a (max 1 retry) and FAILURE_BACKOFF_MS is isolated per alias', async () => {
+  // Part 1: mid-flight list_changed during attempt 1 triggers 1 bounded retry for a and picks up fresh catalog; b stays at 0.
+  const staleTools = [
+    { name: 'mcp.a.old_tool', rawName: 'old_tool', description: 'stale', params: [], annotations: { readOnlyHint: true } },
+  ];
+  const freshTools = [
+    { name: 'mcp.a.fresh_tool', rawName: 'fresh_tool', description: 'fresh', params: [], annotations: { readOnlyHint: true } },
+  ];
+  let bridgeRef = null;
+  const { bridge, listCounts } = makeFakeBridge({
+    aTools: staleTools,
+    bFail: true,
+    onList: async (alias, count) => {
+      if (alias === 'a' && count === 1) {
+        bridgeRef.setATools(freshTools);
+        bridgeRef.emitListChanged('a');
+      }
+    },
+  });
+  bridgeRef = bridge;
+
+  const registry = createRegistry({ plugins: [], mcpBridge: bridge });
+  const disp = createDispatcher({
+    version: '2.4.0-test',
+    registry,
+    mcpBridge: bridge,
+    catalogLimit: 0,
+    stderrWrite: () => {},
+  });
+
+  try {
+    await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+    });
+
+    const resA = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'list_tools', arguments: { filter: 'mcp.a' } },
+    });
+    assert.deepEqual(resA.result.structuredContent.tools.map((t) => t.name), ['mcp.a.fresh_tool']);
+    assert.equal(listCounts.a, 2, 'mid-flight list_changed should trigger exactly 1 retry for a');
+    assert.equal(listCounts.b, 0, 'mid-flight list_changed on a must never wake b');
+
+    // Part 2: b fails and enters FAILURE_BACKOFF_MS; immediate retry on b stays in backoff, while a stays unaffected.
+    const resB1 = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'list_tools', arguments: { filter: 'b' } },
+    });
+    assert.deepEqual(resB1.result.structuredContent.unavailable, ['b']);
+    assert.equal(resB1.result.structuredContent.unavailableReasons?.b, 'upstream b list failed');
+    assert.equal(listCounts.b, 1);
+
+    const resB2 = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'list_tools', arguments: { filter: 'b' } },
+    });
+    assert.deepEqual(resB2.result.structuredContent.unavailable, ['b']);
+    assert.equal(resB2.result.structuredContent.unavailableReasons?.b, 'upstream b list failed');
+    assert.equal(listCounts.b, 1, 'b must stay in FAILURE_BACKOFF_MS on immediate retry');
+
+    // describe_tool on unavailable alias b reports upstream unavailability (not unknown tool) and respects backoff.
+    const descB = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 30,
+      method: 'tools/call',
+      params: { name: 'describe_tool', arguments: { name: 'mcp.b.ping' } },
+    });
+    assert.equal(descB.result.isError, true);
+    assert.match(descB.result.content[0].text, /upstream MCP server "b" is unavailable.*upstream b list failed/);
+    assert.equal(listCounts.b, 1, 'describe_tool on backed-off alias b must not bypass FAILURE_BACKOFF_MS');
+
+    // run_code calling mcp.b.ping while b is in backoff fails closed (DESTRUCTIVE_POLICY_UNVERIFIED).
+    const runB = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 31,
+      method: 'tools/call',
+      params: { name: 'run_code', arguments: { code: 'return await tools.mcp.b.ping({});' } },
+    });
+    const runBEnv = JSON.parse(runB.result.content[0].text);
+    assert.equal(runBEnv.ok, false);
+    assert.equal(runBEnv.error?.code, 'DESTRUCTIVE_POLICY_UNVERIFIED');
+    assert.equal(listCounts.b, 1, 'run_code on backed-off alias b must stay fail-closed without re-listing');
+
+    // a is unaffected by b's backoff (no unavailable leaked into filter: "a").
+    bridge.emitListChanged('a');
+    const resA2 = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'list_tools', arguments: { filter: 'a' } },
+    });
+    assert.deepEqual(resA2.result.structuredContent.tools.map((t) => t.name), ['mcp.a.fresh_tool']);
+    assert.equal(resA2.result.structuredContent.unavailable, undefined);
+    assert.equal(listCounts.a, 3, 'a must still be able to refresh while b is in backoff');
+    assert.equal(listCounts.b, 1);
+  } finally {
+    disp.close();
+  }
+
+  // Part 3: bounded retry cap (max 1 retry = 2 total attempts) even if list_changed fires on every attempt.
+  let stormBridgeRef = null;
+  const { bridge: stormBridge, listCounts: stormCounts } = makeFakeBridge({
+    aTools: staleTools,
+    onList: async (alias) => {
+      if (alias === 'a') stormBridgeRef.emitListChanged('a');
+    },
+  });
+  stormBridgeRef = stormBridge;
+  const stormDisp = createDispatcher({
+    version: '2.4.0-test',
+    registry: createRegistry({ plugins: [], mcpBridge: stormBridge }),
+    mcpBridge: stormBridge,
+    catalogLimit: 0,
+    stderrWrite: () => {},
+  });
+  try {
+    await stormDisp.handleMessage({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+    });
+    const stormRes = await stormDisp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'list_tools', arguments: { filter: 'a' } },
+    });
+    assert.equal(stormCounts.a, 2, 'refreshAlias must cap mid-flight retries at 2 total attempts');
+    assert.equal(stormCounts.b, 0);
+    assert.deepEqual(stormRes.result.structuredContent.tools, [], 'stale tools must not be cached when every attempt is invalidated mid-flight');
+  } finally {
+    stormDisp.close();
+  }
+});
+
+test('Session 2 (Gate S1): real createMcpBridge clears knownAnnotations and disables cacheability when listTools(a) fails after a previous success', { timeout: 30000 }, async () => {
+  const dir = makeTempDir();
+  try {
+    const serverFile = join(dir, 'flaky-list-mcp-server.mjs');
+    const failFlag = join(dir, 'fail-list.flag');
+    const script = [
+      "import { existsSync } from 'node:fs';",
+      "import { createInterface } from 'node:readline';",
+      `const failFlag = ${JSON.stringify(failFlag)};`,
+      'let callSeq = 0;',
+      'const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  if (!line.trim()) return;',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.id === undefined) return;',
+      '  if (msg.method === "initialize") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "flaky", version: "1.0.0" } } }) + "\\n");',
+      '    return;',
+      '  }',
+      '  if (msg.method === "tools/list") {',
+      '    if (existsSync(failFlag)) {',
+      '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "simulated list failure" } }) + "\\n");',
+      '      return;',
+      '    }',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "read_item", description: "read", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] } }) + "\\n");',
+      '    return;',
+      '  }',
+      '  if (msg.method === "tools/call") {',
+      '    callSeq += 1;',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ seq: callSeq }) }] } }) + "\\n");',
+      '  }',
+      '});',
+    ].join('\n');
+    writeFileSync(serverFile, script, 'utf8');
+
+    const cacheDir = join(dir, 'cache');
+    const cache = createCallCache({ dir: cacheDir });
+    let bridge = null;
+    const callCache = {
+      key: (alias, tool, callArgs) => cache.key(alias, tool, callArgs),
+      get: (key, getOpts) => cache.get(key, getOpts),
+      set: (key, value) => cache.set(key, value),
+      isCacheable: (fullName) => isReadOnlyAnnotations(bridge?.annotationsFor(fullName)),
+    };
+    bridge = createMcpBridge(
+      { a: { command: process.execPath, args: [serverFile] } },
+      { callCache },
+    );
+
+    try {
+      // 1. Initial successful listing populates knownAnnotations and enables caching.
+      const listed = await bridge.listTools('a');
+      assert.equal(listed.length, 1);
+      assert.deepEqual(bridge.annotationsFor('mcp.a.read_item'), { readOnlyHint: true });
+      assert.equal(bridge.countReadOnlyTools(), 1);
+      assert.equal(callCache.isCacheable('mcp.a.read_item'), true);
+
+      const first = await bridge.namespace.a.read_item({ id: 1 });
+      const cached = await bridge.namespace.a.read_item({ id: 1 });
+      assert.deepEqual(first, { seq: 1 });
+      assert.deepEqual(cached, { seq: 1 }, 'second call should hit cache while annotations are verified');
+
+      // 2. Subsequent failed listTools('a') clears knownAnnotations and disables cacheability.
+      writeFileSync(failFlag, '1', 'utf8');
+      await assert.rejects(() => bridge.listTools('a'), /simulated list failure/);
+      assert.equal(bridge.annotationsFor('mcp.a.read_item'), undefined, 'knownAnnotations for alias a must be cleared');
+      assert.equal(bridge.countReadOnlyTools(), 0, 'countReadOnlyTools must drop to 0 after failed listing');
+      assert.equal(callCache.isCacheable('mcp.a.read_item'), false, 'isCacheable must be false after failed listing');
+
+      const uncached = await bridge.namespace.a.read_item({ id: 1 });
+      assert.deepEqual(uncached, { seq: 2 }, 'call must bypass cache once annotations are cleared');
+    } finally {
+      await bridge.closeAll();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Session 2 (Gate S1): mcpAliasOf handles valid and malformed tool names', () => {
+  assert.equal(mcpAliasOf('mcp.a.ping'), 'a');
+  assert.equal(mcpAliasOf('mcp.a.nested.tool'), 'a');
+  assert.equal(mcpAliasOf('mcp.'), null);
+  assert.equal(mcpAliasOf('mcp..foo'), null);
+  assert.equal(mcpAliasOf('mcp.foo'), 'foo');
+  assert.equal(mcpAliasOf('gh.search'), null);
+  assert.equal(mcpAliasOf(''), null);
 });
