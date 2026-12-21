@@ -144,17 +144,18 @@ export function mcpAliasOf(toolName) {
   if (!name.startsWith('mcp.')) return null;
   const rest = name.slice(4);
   const dot = rest.indexOf('.');
-  return dot > 0 ? rest.slice(0, dot) : rest;
+  const alias = dot >= 0 ? rest.slice(0, dot) : rest;
+  return alias.length > 0 ? alias : null;
 }
 
 export async function gateUpstreamTool({ policy, name, annotationsFor, ensureAnnotations }) {
   if (!policy) return;
   let annotations = typeof annotationsFor === 'function' ? annotationsFor(name) : undefined;
-  if (annotations === undefined && typeof ensureAnnotations === 'function' && name.startsWith('mcp.')) {
-    const failedAliases = await ensureAnnotations();
+  const alias = mcpAliasOf(name);
+  if (annotations === undefined && typeof ensureAnnotations === 'function' && alias !== null) {
+    const failedAliases = await ensureAnnotations(alias);
     annotations = annotationsFor(name);
-    const alias = mcpAliasOf(name);
-    if (annotations === undefined && failedAliases && alias !== null && failedAliases.has(alias)) {
+    if (annotations === undefined && failedAliases && failedAliases.has(alias)) {
       policy.unverified(name);
     }
   }

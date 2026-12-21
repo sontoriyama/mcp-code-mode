@@ -1037,12 +1037,19 @@ export function createMcpBridge(servers = {}, opts) {
   }
   async function listTools(alias, callOpts) {
     const gen = aliasListGen.get(alias) ?? 0;
-    const listed = await getClient(alias).listTools(callOpts);
-    // Avoid overwriting fresh invalidation with an in-flight pre-notification listing.
-    if ((aliasListGen.get(alias) ?? 0) === gen) {
-      recordAnnotations(alias, listed);
+    try {
+      const listed = await getClient(alias).listTools(callOpts);
+      // Avoid overwriting fresh invalidation with an in-flight pre-notification listing.
+      if ((aliasListGen.get(alias) ?? 0) === gen) {
+        recordAnnotations(alias, listed);
+      }
+      return listed;
+    } catch (err) {
+      if ((aliasListGen.get(alias) ?? 0) === gen) {
+        clearAliasAnnotations(alias);
+      }
+      throw err;
     }
-    return listed;
   }
 
   const invokeTool = async (alias, toolName, args = {}, callOpts) => {
@@ -1157,5 +1164,12 @@ export function createMcpBridge(servers = {}, opts) {
     getInferredType: (alias, tool) => inferredTypes.get(alias, tool),
     // null = known tool without annotations; undefined = never listed (unknown).
     annotationsFor: (fullName) => (knownAnnotations.has(fullName) ? (knownAnnotations.get(fullName) ?? null) : undefined),
+    countReadOnlyTools: () => {
+      let count = 0;
+      for (const ann of knownAnnotations.values()) {
+        if (ann && typeof ann === 'object' && ann.readOnlyHint === true && ann.destructiveHint !== true) count += 1;
+      }
+      return count;
+    },
   };
 }

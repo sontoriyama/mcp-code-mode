@@ -367,19 +367,17 @@ export function createDispatcher({
   const aliasTools = new Map();
   const aliasFailures = new Map();
   const aliasCatalogGen = new Map();
+  const aliasCatalogInFlight = new Map();
   const inflight = new Map();
   // Readline can emit several buffered lines in one tick, so a
   // notifications/cancelled can arrive before the request it targets has
   // registered its controller. Remember those ids and honour them on start.
   const cancelledEarly = new Set();
-  let catalogInFlight = null;
-  let catalogInvalidationSeq = 0;
   let legacyInitialized = false;
   let queueTail = Promise.resolve();
 
   let unsubscribeListChanged = mcpBridge && typeof mcpBridge.onToolsListChanged === 'function'
     ? mcpBridge.onToolsListChanged((alias) => {
-      catalogInvalidationSeq += 1;
       aliasCatalogGen.set(alias, (aliasCatalogGen.get(alias) ?? 0) + 1);
       aliasTools.delete(alias);
       aliasFailures.delete(alias);
@@ -512,17 +510,36 @@ export function createDispatcher({
       .sort(compareBinary);
   }
 
-  async function refreshCatalog() {
-    const aliases = mcpBridge ? mcpBridge.aliases : [];
-    const now = Date.now();
-    const catalogTimeoutMs = parseCatalogTimeoutMs();
-    const pending = [];
+  function resolveTargetAliases(aliases) {
+    const allAliases = mcpBridge ? mcpBridge.aliases : [];
+    if (aliases === undefined) return allAliases;
+    const known = new Set(allAliases);
+    const out = [];
+    const seen = new Set();
     for (const alias of aliases) {
-      if (aliasTools.has(alias)) continue;
-      const failure = aliasFailures.get(alias);
-      if (failure !== undefined && now - failure.at < FAILURE_BACKOFF_MS) continue;
-      const gen = aliasCatalogGen.get(alias) ?? 0;
-      pending.push((async () => {
+      if (typeof alias === 'string' && known.has(alias) && !seen.has(alias)) {
+        seen.add(alias);
+        out.push(alias);
+      }
+    }
+    return out;
+  }
+
+  function refreshAlias(alias) {
+    if (aliasTools.has(alias)) return Promise.resolve();
+    const failure = aliasFailures.get(alias);
+    if (failure !== undefined && Date.now() - failure.at < FAILURE_BACKOFF_MS) return Promise.resolve();
+    const existing = aliasCatalogInFlight.get(alias);
+    if (existing) return existing;
+
+    const task = (async () => {
+      const catalogTimeoutMs = parseCatalogTimeoutMs();
+      // Bounded retry (at most 1 re-refresh) if notifications/tools/list_changed arrived mid-flight for this alias.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (aliasTools.has(alias)) break;
+        const failEntry = aliasFailures.get(alias);
+        if (failEntry !== undefined && Date.now() - failEntry.at < FAILURE_BACKOFF_MS) break;
+        const gen = aliasCatalogGen.get(alias) ?? 0;
         let client = null;
         try {
           client = typeof mcpBridge.getClient === 'function' ? mcpBridge.getClient(alias) : null;
@@ -532,9 +549,10 @@ export function createDispatcher({
           if ((aliasCatalogGen.get(alias) ?? 0) === gen) {
             aliasTools.set(alias, tools);
             aliasFailures.delete(alias);
+            break;
           }
         } catch (err) {
-          if ((aliasCatalogGen.get(alias) ?? 0) !== gen) return;
+          if ((aliasCatalogGen.get(alias) ?? 0) !== gen) continue;
           const msg = err instanceof Error ? err.message : String(err);
           const isTimedOut = /timed out/i.test(msg);
           if (isTimedOut) client?.recycleIfNotReady?.();
@@ -542,36 +560,39 @@ export function createDispatcher({
           const reason = `${msg}${hint}`;
           aliasFailures.set(alias, { at: Date.now(), reason });
           stderrWrite(`[codemode] mcp:${alias} catalog failed: ${reason}\n`);
+          break;
         }
-      })());
-    }
-    if (pending.length > 0) await Promise.allSettled(pending);
+      }
+    })().finally(() => {
+      if (aliasCatalogInFlight.get(alias) === task) {
+        aliasCatalogInFlight.delete(alias);
+      }
+    });
+
+    aliasCatalogInFlight.set(alias, task);
+    return task;
   }
 
-  async function ensureCatalog() {
-    if (catalogInFlight) return catalogInFlight;
-    catalogInFlight = (async () => {
-      // Bounded retry (at most 1 re-refresh) if notifications/tools/list_changed arrived mid-flight.
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const seqBefore = catalogInvalidationSeq;
-        await refreshCatalog();
-        if (catalogInvalidationSeq === seqBefore) break;
-      }
-      const staticEntries = typeof registry.describe === 'function' ? registry.describe() : [];
-      const upstreamEntries = [];
-      for (const alias of mcpBridge ? mcpBridge.aliases : []) {
-        const tools = aliasTools.get(alias);
-        if (Array.isArray(tools)) upstreamEntries.push(...tools);
-      }
-      return [...staticEntries, ...upstreamEntries]
-        .filter((entry) => isPermitted(entry.name))
-        .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
-    })();
-    try {
-      return await catalogInFlight;
-    } finally {
-      catalogInFlight = null;
+  async function refreshCatalog(aliases) {
+    const targets = resolveTargetAliases(aliases);
+    if (targets.length === 0) return;
+    await Promise.allSettled(targets.map((alias) => refreshAlias(alias)));
+  }
+
+  async function ensureCatalog(aliases) {
+    const targets = resolveTargetAliases(aliases);
+    if (targets.length > 0) {
+      await refreshCatalog(targets);
     }
+    const staticEntries = typeof registry.describe === 'function' ? registry.describe() : [];
+    const upstreamEntries = [];
+    for (const alias of targets) {
+      const tools = aliasTools.get(alias);
+      if (Array.isArray(tools)) upstreamEntries.push(...tools);
+    }
+    return [...staticEntries, ...upstreamEntries]
+      .filter((entry) => isPermitted(entry.name))
+      .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
   }
 
   function entrySignature(entry) {
@@ -833,19 +854,24 @@ export function createDispatcher({
           let runUpstreamChars = 0;
           const callTrace = createCallTrace({ limit: callTraceLimit });
           const runPolicy = createPolicyState({ allowDestructive, policy: policyMode });
-          // Per-run catalog cache: a failed listing fails closed for this run without a re-list
-          // storm, while notifications/tools/list_changed invalidates it immediately and a later
-          // run_code can recover once refreshCatalog()'s backoff expires.
-          let policyCatalog = null;
-          let policyCatalogSeq = -1;
-          const ensureAnnotations = () => {
-            if (!policyCatalog || policyCatalogSeq !== catalogInvalidationSeq) {
-              policyCatalogSeq = catalogInvalidationSeq;
-              policyCatalog = ensureCatalog()
-                .then(() => new Set(aliasFailures.keys()))
-                .catch(() => new Set(mcpBridge ? mcpBridge.aliases : []));
+          // Per-run, per-alias catalog cache: a failed listing fails closed for that alias for this
+          // run without a re-list storm, while notifications/tools/list_changed invalidates only the
+          // affected alias and a later run_code can recover once refreshAlias()'s backoff expires.
+          const policyCatalogByAlias = new Map();
+          const knownMcpAliases = new Set(mcpBridge ? mcpBridge.aliases : []);
+          const ensureAnnotations = (alias) => {
+            if (!mcpBridge || typeof alias !== 'string' || alias.length === 0) return Promise.resolve(new Set());
+            if (!knownMcpAliases.has(alias)) return Promise.resolve(new Set([alias]));
+            const gen = aliasCatalogGen.get(alias) ?? 0;
+            const cached = policyCatalogByAlias.get(alias);
+            if (!cached || cached.gen !== gen) {
+              const promise = refreshCatalog([alias])
+                .then(() => (aliasFailures.has(alias) ? new Set([alias]) : new Set()))
+                .catch(() => new Set([alias]));
+              policyCatalogByAlias.set(alias, { gen, promise });
+              return promise;
             }
-            return policyCatalog;
+            return cached.promise;
           };
           // Host-generated runId; _meta is only an untrusted correlation tag. All per-run state
           // lives in this closure, never in module globals.

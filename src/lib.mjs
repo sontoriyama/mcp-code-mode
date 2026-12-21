@@ -118,13 +118,19 @@ export async function runProgram(options = {}) {
   const cache = cfg.cacheDir && !cfg.noCache
     ? createCallCache({ dir: cfg.cacheDir, ttlMs: Number.isInteger(cfg.cacheTtlMs) ? cfg.cacheTtlMs : 0 })
     : null;
-  const cacheableTools = new Set();
+  const staticCacheableTools = new Set();
+  let mcpBridge = null;
   const callCacheHook = cache
     ? {
       key: (alias, tool, callArgs) => cache.key(alias, tool, callArgs),
       get: (key, getOpts) => cache.get(key, getOpts),
       set: (key, value) => cache.set(key, value),
-      isCacheable: (fullName) => cacheableTools.has(fullName),
+      isCacheable: (fullName) => {
+        if (staticCacheableTools.has(fullName)) return true;
+        if (!mcpBridge || typeof mcpBridge.annotationsFor !== 'function') return false;
+        const ann = mcpBridge.annotationsFor(fullName);
+        return Boolean(ann && typeof ann === 'object' && ann.readOnlyHint === true && ann.destructiveHint !== true);
+      },
     }
     : null;
 
@@ -137,7 +143,7 @@ export async function runProgram(options = {}) {
   const bridgeOpts = (callCacheHook || isAliasDenied)
     ? { ...(callCacheHook ? { callCache: callCacheHook } : {}), ...(isAliasDenied ? { isAliasDenied } : {}) }
     : undefined;
-  const mcpBridge = Object.keys(mcpServers).length > 0
+  mcpBridge = Object.keys(mcpServers).length > 0
     ? createMcpBridge(mcpServers, bridgeOpts)
     : null;
   const registry = createRegistry({
@@ -147,7 +153,7 @@ export async function runProgram(options = {}) {
     callCache: callCacheHook || undefined,
   });
   if (cache) {
-    for (const name of registry[CACHEABLE_TOOLS_SYM] ?? []) cacheableTools.add(name);
+    for (const name of registry[CACHEABLE_TOOLS_SYM] ?? []) staticCacheableTools.add(name);
   }
 
   // B5/B6: call trace and destructive policy, both host-owned (never run_code arguments).
@@ -158,20 +164,20 @@ export async function runProgram(options = {}) {
   const annotationsFor = (name) => (staticAnnotations.has(name)
     ? staticAnnotations.get(name)
     : (mcpBridge && typeof mcpBridge.annotationsFor === 'function' ? mcpBridge.annotationsFor(name) : undefined));
-  // One lazy catalog listing on the first upstream call (nothing at startup);
-  // resolves to the aliases whose catalog failed, so the gate fails closed.
-  let policyCatalog = null;
-  const ensureAnnotations = () => {
-    if (!policyCatalog) {
-      policyCatalog = (mcpBridge
-        ? mcpBridge.listAllWithStatus(undefined, { timeout: parseCatalogTimeoutMs(), signal })
-          .then((listed) => new Set(listed.unavailable ?? []))
-        : Promise.resolve(new Set())
-      // A failed listing is cached for the rest of the run: the call fails closed for
-      // that alias instead of re-listing on every attempt (no catalog storm).
-      ).catch(() => new Set(mcpBridge ? mcpBridge.aliases : []));
+  // Per-alias lazy catalog listing on the first upstream call for that alias (nothing at startup);
+  // resolves to the failed alias so the gate fails closed without touching other aliases.
+  const knownMcpAliases = new Set(mcpBridge ? mcpBridge.aliases : []);
+  const policyCatalogByAlias = new Map();
+  const ensureAnnotations = (alias) => {
+    if (!mcpBridge || typeof alias !== 'string' || alias.length === 0) return Promise.resolve(new Set());
+    if (!knownMcpAliases.has(alias)) return Promise.resolve(new Set([alias]));
+    if (!policyCatalogByAlias.has(alias)) {
+      const promise = mcpBridge.listTools(alias, { timeout: parseCatalogTimeoutMs(), signal })
+        .then(() => new Set())
+        .catch(() => new Set([alias]));
+      policyCatalogByAlias.set(alias, promise);
     }
-    return policyCatalog;
+    return policyCatalogByAlias.get(alias);
   };
   const outConfig = resolveOutDirConfig(process.env, process.cwd(), cfg.spillDir ?? cfg.outDir);
   let auditor;
@@ -254,24 +260,11 @@ export async function runProgram(options = {}) {
     return res;
   };
 
-  const loadCacheableTools = async () => {
-    if (!cache || !mcpBridge) return;
-    try {
-      const listed = await mcpBridge.listAllWithStatus(undefined, {
-        timeout: parseCatalogTimeoutMs(),
-        signal,
-      });
-      for (const entry of listed.tools) {
-        if (entry?.annotations?.readOnlyHint === true) cacheableTools.add(entry.name);
-      }
-    } catch {
-      // An unreadable catalog means nothing is provably read-only: cache nothing.
-    }
-  };
+  const cacheableToolsCount = () => staticCacheableTools.size
+    + (mcpBridge && typeof mcpBridge.countReadOnlyTools === 'function' ? mcpBridge.countReadOnlyTools() : 0);
 
   let timer = null;
   try {
-    if (cache) await loadCacheableTools();
     timer = setTimeout(() => controller.abort(new ExecutionTimeoutError(timeoutMs, label)), timeoutMs);
     timer.unref?.();
     const outcome = await executeProgram({
@@ -302,13 +295,16 @@ export async function runProgram(options = {}) {
       getCallTrace: () => callTrace.snapshot(),
       getPolicyStats: () => policy.stats(),
       getCacheStats: cache
-        ? () => ({
-          ...cache.stats(),
-          cacheableTools: cacheableTools.size,
-          ...(cacheableTools.size === 0
-            ? { note: 'no cacheable tools (cache applies to built-in read-only plugins gh/engram and MCP tools declaring annotations.readOnlyHint: true)' }
-            : {}),
-        })
+        ? () => {
+          const count = cacheableToolsCount();
+          return {
+            ...cache.stats(),
+            cacheableTools: count,
+            ...(count === 0
+              ? { note: 'no cacheable tools (cache applies to built-in read-only plugins gh/engram and MCP tools declaring annotations.readOnlyHint: true)' }
+              : {}),
+          };
+        }
         : undefined,
       // An embedding must not hijack the host's process.stdout/process.exit.
       isolateProcess: false,
