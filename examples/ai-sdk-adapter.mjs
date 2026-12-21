@@ -1,6 +1,8 @@
 // Zero-dependency adapter showing how to expose @sontoriyama/mcp-code-mode's
 // `runProgram` as a Vercel AI SDK / host-SDK `tool({ description, parameters, execute })`.
 // Runs offline without installing `ai` or `zod`: `node examples/ai-sdk-adapter.mjs`.
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { runProgram } from '../src/lib.mjs';
 
 export function createCodeModeTool(config = {}) {
@@ -35,7 +37,7 @@ export function createCodeModeTool(config = {}) {
 }
 
 // Self-contained offline demo when executed directly.
-if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('ai-sdk-adapter.mjs')) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const codeModeTool = createCodeModeTool();
   const out = await codeModeTool.execute({
     code: 'return await mapBounded(args.items, 2, async (n) => n * 2, { settle: true });',

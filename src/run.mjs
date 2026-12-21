@@ -665,7 +665,22 @@ export function parseCliArgs(argv, env = process.env) {
     if (!VALID_HOOK_TARGETS.includes(opts.hookTarget)) {
       throw new Error(`unknown --print-hook target: ${opts.hookTarget} (supported: ${VALID_HOOK_TARGETS.join(', ')})`);
     }
-    if (opts.validate || opts.force || opts.skillPath || opts.http || opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote) {
+    if (
+      opts.validate ||
+      opts.force ||
+      opts.skillPath ||
+      opts.http ||
+      opts.httpHost !== null ||
+      opts.httpPort !== null ||
+      opts.allowRemote ||
+      opts.hasCliMcpConfig ||
+      opts.hasCliCatalogLimit ||
+      opts.hasCliCallTraceLimit ||
+      opts.hasCliPlugins ||
+      opts.policy !== 'default' ||
+      opts.allowTools !== null ||
+      opts.denyTools !== null
+    ) {
       throw new Error('--print-hook cannot be combined with execution, setup, or server flags');
     }
     return opts;

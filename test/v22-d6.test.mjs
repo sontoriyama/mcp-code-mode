@@ -226,6 +226,7 @@ test('D6 CLI: --print-hook claude|gemini outputs valid advisory PreToolUse JSON 
     ['--print-hook'],
     ['--print-hook', '--setup'],
     ['--print-hook', 'claude', '--setup'],
+    ['--print-hook', 'claude', '--mcp-config', 'foo.json'],
     ['--print-hook', 'gemini', '-e', 'return 1'],
   ]) {
     const r = runCli(badArgs);
