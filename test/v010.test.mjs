@@ -471,7 +471,7 @@ test('McpHttpClient falls back automatically to legacy HTTP+SSE when POST return
 });
 
 test('real GitHub+Filesystem catalog fixture exposes 42 authentic tools and collapses cleanly', async () => {
-  const listRes = await runCli(['--mcp', `prod="${process.execPath}" "${REAL_CATALOG}"`, '--list-tools']);
+  const listRes = await runCli(['--mcp', `prod="${process.execPath}" "${REAL_CATALOG}"`, '--list-tools', '--all']);
   assert.equal(listRes.code, EXIT_CODES.OK, listRes.stderr);
   const payload = JSON.parse(listRes.stdout);
   assert.equal(payload.tools.length, 42);
@@ -709,27 +709,19 @@ test('v0.10.1: --body-file executes top-level return body files, supports --vali
   }
 });
 
-test('v0.10.4: --list-tools --filter emits actionable positional-filter hint', async () => {
-  assert.throws(
-    () => parseCliArgs(['--list-tools', '--filter', 'gh']),
-    /unknown flag: --filter \(did you mean --list-tools <filter>\?\)/,
-  );
-  assert.throws(
-    () => parseCliArgs(['--list-tools', '--filter=gh']),
-    /unknown flag: --filter=gh \(did you mean --list-tools <filter>\?\)/,
-  );
-  assert.throws(
-    () => parseCliArgs(['--filter', 'gh', '--list-tools']),
-    /unknown flag: --filter \(did you mean --list-tools <filter>\?\)/,
-  );
+test('v0.10.4 / Paso 8: --list-tools --filter is supported and requires --list-tools', async () => {
+  assert.equal(parseCliArgs(['--list-tools', '--filter', 'gh']).listFilter, 'gh');
+  assert.equal(parseCliArgs(['--list-tools', '--filter=gh']).listFilter, 'gh');
+  assert.equal(parseCliArgs(['--filter', 'gh', '--list-tools']).listFilter, 'gh');
   assert.throws(
     () => parseCliArgs(['--filter', 'gh']),
-    { message: /^unknown flag: --filter$/ },
+    /--filter requires --list-tools/,
   );
 
-  const cliRes = await runCli(['--list-tools', '--filter', 'gh']);
-  assert.equal(cliRes.code, EXIT_CODES.USAGE_ERROR);
-  assert.match(cliRes.stderr, /did you mean --list-tools <filter>\?/);
+  const cliRes = await runCli(['--plugins', 'gh', '--list-tools', '--filter', 'prStatus']);
+  assert.equal(cliRes.code, EXIT_CODES.OK, cliRes.stderr);
+  const parsed = JSON.parse(cliRes.stdout);
+  assert.ok(parsed.tools.some((t) => t.name === 'gh.prStatus'));
 });
 
 test('v0.10.4: spill.read() cross-CWD error prints active CODEMODE_OUT_DIR and hint', async () => {

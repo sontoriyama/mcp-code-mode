@@ -59,6 +59,15 @@ export interface SandboxOptions {
   provider?: unknown;
 }
 
+export interface ExecToolOptions {
+  /** Per-call timeout in milliseconds (default 180000). */
+  timeout?: number;
+  /** Optional AbortSignal to cancel the spawned process. */
+  signal?: AbortSignal;
+  /** Optional working directory for the spawned process (non-empty string). */
+  cwd?: string;
+}
+
 export interface RunProgramConfig {
   /** Path to an mcp.json-style config; merged before `mcpServers`. */
   mcpConfigPath?: string;
@@ -70,7 +79,7 @@ export interface RunProgramConfig {
   manifestPath?: string;
   /** Allow-list; `null`/absent allows everything, `[]` allows nothing (`--allow-tools`). */
   allowTools?: string[] | null;
-  /** Deny-list (exact, `prefix*`, `*suffix`, `*substr*`); always overrides `allowTools` (`--deny-tools`). */
+  /** Deny-list (exact, `prefix*`, `*suffix`, `*substr*`; patterns without `.` also match the short tool name after the last `.`); always overrides `allowTools` (`--deny-tools`). */
   denyTools?: string[] | null;
   /** Wall-clock budget for the whole program. Default 120000. */
   timeoutMs?: number;

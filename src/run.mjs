@@ -6,7 +6,7 @@
 // Output is spilled to CODEMODE_OUT_DIR when truncated or with --always-spill
 // (default: <tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/).
 // NOTE: This is a workflow/output-bounding runner, NOT a security sandbox.
-import { readFileSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
@@ -79,6 +79,8 @@ export const EXIT_CODES = Object.freeze({
 
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
+export const DEFAULT_CLI_LIST_TOOLS_LIMIT = 50;
+const DEFAULT_CLI_LIST_TOOLS_MAX_CHARS = 32_000;
 const LIST_TOOLS_NARROW_HINT_THRESHOLD = 20;
 
 export const VALID_HOOK_TARGETS = Object.freeze(['claude', 'gemini']);
@@ -196,6 +198,7 @@ export function parseCliArgs(argv, env = process.env) {
     programPath: null,
     code: null,
     argsJson: undefined,
+    argsFile: null,
     manifestPath: env.CODEMODE_MANIFEST || null,
     mcpConfigPath: env.CODEMODE_MCP_CONFIG || null,
     mcpSpecs: [],
@@ -212,6 +215,11 @@ export function parseCliArgs(argv, env = process.env) {
     allowRemote: false,
     includeStack: parseIncludeStackEnv(env.CODEMODE_INCLUDE_STACK),
     listFilter: null,
+    listLimit: null,
+    listOffset: 0,
+    listAll: false,
+    hasListFilterFlag: false,
+    hasListOffsetFlag: false,
     rawSchemas: false,
     skillTarget: 'default',
     hookTarget: null,
@@ -297,6 +305,17 @@ export function parseCliArgs(argv, env = process.env) {
       }
       opts.mode = 'body-file';
       opts.programPath = bodyFile;
+    } else if (arg === '--args-file') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--args-file requires a file path');
+      }
+      opts.argsFile = argv[++i];
+    } else if (arg.startsWith('--args-file=')) {
+      const argsFile = arg.slice('--args-file='.length);
+      if (argsFile.trim() === '' || argsFile.startsWith('-')) {
+        throw new Error('--args-file requires a file path');
+      }
+      opts.argsFile = argsFile;
     } else if (arg === '--manifest') {
       if (i + 1 >= argv.length) throw new Error('--manifest requires a file path');
       opts.manifestPath = argv[++i];
@@ -495,11 +514,55 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--list-tools') {
       opts.mode = 'list-tools';
       if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
+        if (opts.listFilter !== null) {
+          throw new Error('--filter cannot be combined with a positional --list-tools filter');
+        }
         opts.listFilter = argv[++i];
       }
     } else if (arg.startsWith('--list-tools=')) {
       opts.mode = 'list-tools';
-      opts.listFilter = arg.slice('--list-tools='.length) || null;
+      const val = arg.slice('--list-tools='.length) || null;
+      if (val && opts.listFilter !== null) {
+        throw new Error('--filter cannot be combined with a positional --list-tools filter');
+      }
+      if (val) opts.listFilter = val;
+    } else if (arg === '--filter') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--filter requires a non-empty filter string');
+      }
+      if (opts.listFilter !== null) {
+        throw new Error('--filter cannot be combined with a positional --list-tools filter');
+      }
+      opts.listFilter = argv[++i];
+      opts.hasListFilterFlag = true;
+    } else if (arg.startsWith('--filter=')) {
+      const val = arg.slice('--filter='.length);
+      if (val.trim() === '') {
+        throw new Error('--filter requires a non-empty filter string');
+      }
+      if (opts.listFilter !== null) {
+        throw new Error('--filter cannot be combined with a positional --list-tools filter');
+      }
+      opts.listFilter = val;
+      opts.hasListFilterFlag = true;
+    } else if (arg === '--limit') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--limit requires a positive integer');
+      }
+      opts.listLimit = parsePositiveIntFlag('--limit', argv[++i]);
+    } else if (arg.startsWith('--limit=')) {
+      opts.listLimit = parsePositiveIntFlag('--limit', arg.slice('--limit='.length));
+    } else if (arg === '--offset') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--offset requires a non-negative integer');
+      }
+      opts.listOffset = parseNonNegativeIntFlag('--offset', argv[++i]);
+      opts.hasListOffsetFlag = true;
+    } else if (arg.startsWith('--offset=')) {
+      opts.listOffset = parseNonNegativeIntFlag('--offset', arg.slice('--offset='.length));
+      opts.hasListOffsetFlag = true;
+    } else if (arg === '--all') {
+      opts.listAll = true;
     } else if (arg === '--raw-schemas') {
       opts.rawSchemas = true;
     } else if (arg === '--print-skill') {
@@ -610,9 +673,7 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--help' || arg === '-h') {
       opts.mode = 'help';
     } else if (arg.startsWith('--')) {
-      const unknownErr = (arg === '--filter' || arg.startsWith('--filter=')) && (opts.mode === 'list-tools' || argv.includes('--list-tools'))
-        ? new Error(`unknown flag: ${arg} (did you mean --list-tools <filter>?)`)
-        : new Error(`unknown flag: ${arg}`);
+      const unknownErr = new Error(`unknown flag: ${arg}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
       throw unknownErr;
     } else {
@@ -644,6 +705,24 @@ export function parseCliArgs(argv, env = process.env) {
   }
   if (opts.rawSchemas && opts.mode !== 'list-tools') {
     throw new Error('--raw-schemas requires --list-tools');
+  }
+  if (opts.listLimit !== null && opts.mode !== 'list-tools') {
+    throw new Error('--limit requires --list-tools');
+  }
+  if (opts.hasListOffsetFlag && opts.mode !== 'list-tools') {
+    throw new Error('--offset requires --list-tools');
+  }
+  if (opts.hasListFilterFlag && opts.mode !== 'list-tools') {
+    throw new Error('--filter requires --list-tools');
+  }
+  if (opts.listAll && opts.mode !== 'list-tools') {
+    throw new Error('--all requires --list-tools');
+  }
+  if (opts.listAll && opts.listLimit !== null) {
+    throw new Error('--all cannot be combined with --limit');
+  }
+  if (opts.argsFile !== null && opts.mode !== null && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode)) {
+    throw new Error('--args-file requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
   }
   if (opts.mode === 'print-skill') {
     if (positional.length > 0) {
@@ -770,7 +849,12 @@ export function parseCliArgs(argv, env = process.env) {
     if (opts.validate) {
       throw new Error('--validate / --dry-run cannot be combined with --list-tools');
     }
-    if (!opts.listFilter && positional.length > 0) opts.listFilter = positional[0];
+    if (positional.length > 0) {
+      if (opts.listFilter !== null) {
+        throw new Error('--filter cannot be combined with a positional --list-tools filter');
+      }
+      opts.listFilter = positional[0];
+    }
     return opts;
   }
 
@@ -780,6 +864,9 @@ export function parseCliArgs(argv, env = process.env) {
 
   if (opts.mode === 'body-file') {
     if (positional.length > 0) opts.argsJson = positional[0];
+    if (opts.argsFile !== null && opts.argsJson !== undefined) {
+      throw new Error('--args-file cannot be combined with positional jsonArgs');
+    }
     return opts;
   }
 
@@ -788,11 +875,17 @@ export function parseCliArgs(argv, env = process.env) {
       throw new Error('--code / -e requires a non-empty code string (on Windows, npm .cmd shims truncate multiline -e; pipe via stdin with "-" instead)');
     }
     if (positional.length > 0) opts.argsJson = positional[0];
+    if (opts.argsFile !== null && opts.argsJson !== undefined) {
+      throw new Error('--args-file cannot be combined with positional jsonArgs');
+    }
     return opts;
   }
 
   if (opts.mode === 'stdin') {
     if (positional.length > 0) opts.argsJson = positional[0];
+    if (opts.argsFile !== null && opts.argsJson !== undefined) {
+      throw new Error('--args-file cannot be combined with positional jsonArgs');
+    }
     return opts;
   }
 
@@ -800,6 +893,11 @@ export function parseCliArgs(argv, env = process.env) {
     opts.mode = 'file';
     opts.programPath = positional[0];
     opts.argsJson = positional[1];
+    if (opts.argsFile !== null && opts.argsJson !== undefined) {
+      throw new Error('--args-file cannot be combined with positional jsonArgs');
+    }
+  } else if (opts.argsFile !== null) {
+    throw new Error('--args-file requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
   }
 
   return opts;
@@ -811,6 +909,78 @@ function parsePositiveIntFlag(flag, raw) {
     throw new Error(`${flag} requires a positive integer, got: ${raw}`);
   }
   return n;
+}
+
+function parseNonNegativeIntFlag(flag, raw) {
+  const s = String(raw ?? '').trim();
+  if (!/^(0|[1-9]\d*)$/.test(s)) {
+    throw new Error(`${flag} requires a non-negative integer, got: ${raw}`);
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n)) {
+    throw new Error(`${flag} requires a non-negative integer, got: ${raw}`);
+  }
+  return n;
+}
+
+function readArgsFile(filePath, maxBytes = parseMaxStdinBytes()) {
+  const fullPath = resolve(filePath);
+  let fd;
+  try {
+    fd = openSync(fullPath, 'r');
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`--args-file must be a regular file: ${filePath}`);
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`--args-file exceeds limit of ${maxBytes} bytes`);
+    }
+    const chunks = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(1024, maxBytes + 1));
+    const buf = Buffer.allocUnsafe(chunkSize);
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new Error(`--args-file exceeds limit of ${maxBytes} bytes`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    const raw = Buffer.concat(chunks, total).toString('utf8').replace(/^\uFEFF/, '');
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(`invalid JSON in --args-file: ${filePath}`);
+    }
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
+  } catch (e) {
+    if (e instanceof Error && (e.message.startsWith('--args-file ') || e.message.startsWith('invalid JSON in --args-file'))) {
+      throw e;
+    }
+    throw new Error(`cannot read --args-file "${filePath}": ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+function loadCliArgs(opts) {
+  if (opts.argsFile !== null) {
+    return readArgsFile(opts.argsFile);
+  }
+  if (opts.argsJson !== undefined) {
+    try {
+      const parsed = JSON.parse(opts.argsJson);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
+    } catch {
+      throw new Error('invalid jsonArgs');
+    }
+  }
+  return {};
 }
 
 async function readStdin(maxBytes = parseMaxStdinBytes()) {
@@ -839,12 +1009,12 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --list-tools [filter] [--raw-schemas] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>]',
-    '      Omits raw upstream outputSchema by default in favor of compact TypeScript signature; pass --raw-schemas to include raw outputSchema.',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode --body-file <file> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode --list-tools [filter] [--filter <str>] [--limit <n>] [--offset <n>] [--all] [--raw-schemas] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>]',
+    `      Paginates by default (up to ${DEFAULT_CLI_LIST_TOOLS_LIMIT} tools / ~32 KB when unfiltered; pass --filter, --limit/--offset, or --all). Omits raw upstream outputSchema by default in favor of compact TypeScript signature; pass --raw-schemas to include raw outputSchema.`,
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
     '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.9k static schema tokens, 0 upstream spawns until first use).',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
@@ -868,12 +1038,12 @@ function usageText() {
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. --no-cache also bypasses the cache per run.',
     'quota: opt-in per-run host limits (default off, nothing changes without them): --max-tool-calls <n>, --max-upstream-bytes <n>, --max-inflight <n>, --subcall-timeout-ms <n>. An exceeded limit rejects that sub-call before dispatch with a stable code (QUOTA_TOOL_CALLS, QUOTA_UPSTREAM_BYTES, QUOTA_INFLIGHT) or aborts just that sub-call (SUBCALL_TIMEOUT); run_code arguments cannot set these limits.',
     'policy: --policy <default|readonly> (default "default"; incompatible with --allow-destructive -> exit 2). In default mode, tools declaring annotations.destructiveHint: true fail before dispatch with DESTRUCTIVE_TOOL_BLOCKED unless --allow-destructive is passed; in readonly mode, ONLY tools declaring annotations.readOnlyHint: true pass (all other calls fail before dispatch with READONLY_POLICY_BLOCKED, and run_code advertises annotations.readOnlyHint: true). list_tools flags blocked tools and stats.policy reports what happened in the run.',
-    'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*) always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED.',
+    'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED.',
     'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
     'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, AKIA/ASIA), PEM private keys, URL user:pass@ and high-entropy long tokens to [redacted], counted in stats.redaction.count. Pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
-    'runtime: inside -e / - (stdin) / --body-file plain JavaScript async bodies (no TypeScript annotations), helpers are globals: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } for per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never written to disk; persists per MCP session in --serve-mcp/--http), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON), signal (AbortSignal), spill.read(name?) (returns parsed envelope object) / spill.read({ name?, path?, offset?, maxChars? }), spill.grep({ pattern, name?, path?, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input, opts?).',
+    'runtime: inside -e / - (stdin) / --body-file plain JavaScript async bodies (no TypeScript annotations), helpers are globals: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args (from jsonArgs or --args-file <file>), await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } for per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never written to disk; persists per MCP session in --serve-mcp/--http), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }; opts: { timeout?, signal?, cwd? }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON; opts: { timeout?, signal?, cwd? }), signal (AbortSignal), spill.read(pathOrName) (always pass spill.path from the current envelope; returns parsed envelope object) / spill.read({ path, offset?, maxChars? }), spill.grep({ pattern, path, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input, opts?).',
     '         in <program.mjs> ESM modules, helpers arrive as arguments: export default async function run({ tools, args, mapBounded, state, execTool, execJson, spill, listTools, callTool, signal }) { ... }.',
     '         under --sandbox quickjs, execTool, execJson, and global signal are omitted (use mapBounded\'s callback signal).',
     '         for multiline -e scripts (especially via Windows .cmd shims), prefer stdin (-), --body-file <file>, or direct node invocation (and --direct-node in --setup).',
@@ -1046,11 +1216,11 @@ async function main() {
   }
 
   if (opts.validate) {
-    if (opts.argsJson !== undefined) {
+    if (opts.argsJson !== undefined || opts.argsFile !== null) {
       try {
-        JSON.parse(opts.argsJson);
-      } catch {
-        console.error('[codemode] invalid jsonArgs');
+        loadCliArgs(opts);
+      } catch (e) {
+        console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
         process.exit(EXIT_CODES.USAGE_ERROR);
       }
     }
@@ -1328,12 +1498,12 @@ async function main() {
           {
             name: 'execTool',
             signature: 'await execTool(toolName, cmd, args: string[], opts?)',
-            description: 'Async (await): Execute an arbitrary CLI (execFile, no shell) and return the raw stdout string (NOT { stdout }). Accepts opts: { timeout?, signal? }.',
+            description: 'Async (await): Execute an arbitrary CLI (execFile, no shell) and return the raw stdout string (NOT { stdout }). Accepts opts: { timeout?, signal?, cwd? }.',
           },
           {
             name: 'execJson',
             signature: 'await execJson(toolName, cmd, args: string[], opts?)',
-            description: 'Async (await): Execute an arbitrary CLI via execTool and return JSON.parse(stdout). Accepts opts: { timeout?, signal? }.',
+            description: 'Async (await): Execute an arbitrary CLI via execTool and return JSON.parse(stdout). Accepts opts: { timeout?, signal?, cwd? }.',
           },
           {
             name: 'callTool',
@@ -1341,6 +1511,29 @@ async function main() {
             description: 'Async (await): Invoke any allowed catalog tool dynamically by name.',
           },
         ];
+      const total = visible.length;
+      const offset = opts.listOffset;
+      const explicitLimit = opts.listLimit !== null;
+      const unbounded = opts.listAll;
+      const itemCap = unbounded
+        ? total
+        : explicitLimit
+          ? opts.listLimit
+          : (!opts.listFilter ? DEFAULT_CLI_LIST_TOOLS_LIMIT : total);
+      const remaining = Math.max(0, total - offset);
+      const end = offset + Math.min(remaining, itemCap);
+      const page = [];
+      let usedChars = 0;
+      for (let i = offset; i < end; i += 1) {
+        const entry = visible[i];
+        if (!unbounded && !explicitLimit) {
+          const itemChars = safeJsonStringify(entry).length + 1;
+          if (page.length > 0 && usedChars + itemChars > DEFAULT_CLI_LIST_TOOLS_MAX_CHARS) break;
+          usedChars += itemChars;
+        }
+        page.push(entry);
+      }
+      const truncated = offset + page.length < total;
       const allowPluginsHint = opts.sandbox !== 'quickjs' || opts.allowCliPlugins;
       const noSourcesHint = allowPluginsHint
         ? (opts.sandbox === 'quickjs'
@@ -1348,7 +1541,14 @@ async function main() {
           : 'no tool sources configured; pass --plugins gh,engram, --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>; or use execTool/execJson directly for arbitrary CLIs')
         : 'no tool sources configured; pass --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>';
       const payload = {
-        tools: visible,
+        tools: page,
+        total,
+        offset,
+        truncated,
+        ...(truncated ? {
+          nextOffset: offset + page.length,
+          hint: 'Output truncated; narrow with --filter <str> (or --list-tools <filter>), page with --offset <n> --limit <n>, or pass --all for the full catalog.',
+        } : {}),
         helpers,
         ...(mcpResult.unavailable.length > 0 ? {
           unavailable: mcpResult.unavailable,
@@ -1362,7 +1562,7 @@ async function main() {
       };
       console.log(safeJsonStringify(payload, 2));
       if (!opts.listFilter && visible.length > LIST_TOOLS_NARROW_HINT_THRESHOLD && !parseQuietEnv()) {
-        console.error(`[codemode] list-tools: ${visible.length} tools; narrow with --list-tools <filter> (MCP alias, mcp.<alias>, or name substring)`);
+        console.error(`[codemode] list-tools: ${visible.length} tools; narrow with --list-tools <filter> (showing ${page.length}/${visible.length}; also --filter/--limit/--offset/--all)`);
       }
       if (mcpResult.queriedCount > 0 && mcpResult.unavailable.length === mcpResult.queriedCount && visible.length === 0) {
         process.exitCode = EXIT_CODES.PROGRAM_ERROR;
@@ -1377,12 +1577,11 @@ async function main() {
   }
 
   let args = {};
-  if (opts.argsJson !== undefined) {
+  if (opts.argsJson !== undefined || opts.argsFile !== null) {
     try {
-      const parsed = JSON.parse(opts.argsJson);
-      args = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
-    } catch {
-      console.error('[codemode] invalid jsonArgs');
+      args = loadCliArgs(opts);
+    } catch (e) {
+      console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
       process.exit(EXIT_CODES.USAGE_ERROR);
     }
   }
@@ -1599,7 +1798,7 @@ async function main() {
     const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
     const { text: shown, truncated } = formatBoundedEnvelope(outcome, {
       hint: spillBasename
-        ? `Truncated; inspect with spill.read("${spillBasename}") (returns parsed envelope object) or spill.grep({ pattern, path }).`
+        ? `Truncated; always pass spill.path: spill.read("${spillBasename}") or spill.grep({ pattern, path }).`
         : 'Truncated; output exceeded limit.',
     });
     const outPath = outcome.spillPath;

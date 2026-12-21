@@ -569,9 +569,9 @@ test('D2: CLI --list-tools omits raw outputSchema with compact signature by defa
   const TYPED_MOCK = resolve('test/fixtures/typed-mcp-server.mjs');
   const SEARCH_CATALOG = resolve('test/fixtures/search-catalog-mcp-server.mjs');
 
-  // 1. Default --list-tools on 200 typed tools omits raw outputSchema, includes compact signature, and shrinks dramatically.
+  // 1. --list-tools --all on 200 typed tools omits raw outputSchema, includes compact signature, and shrinks dramatically.
   const searchSpec = `search="${process.execPath}" "${SEARCH_CATALOG}" 200 --typed`;
-  const compactRes = await runCli(['--mcp', searchSpec, '--list-tools']);
+  const compactRes = await runCli(['--mcp', searchSpec, '--list-tools', '--all']);
   assert.equal(compactRes.code, 0, compactRes.stderr);
   const compactPayload = JSON.parse(compactRes.stdout);
   assert.equal(compactPayload.tools.length, 200);
@@ -579,7 +579,7 @@ test('D2: CLI --list-tools omits raw outputSchema with compact signature by defa
   assert.match(compactPayload.tools[0].signature, /^mcp\.search\.\w+\(.*\): /);
 
   // 2. --raw-schemas preserves raw outputSchema alongside signature.
-  const rawRes = await runCli(['--mcp', searchSpec, '--list-tools', '--raw-schemas']);
+  const rawRes = await runCli(['--mcp', searchSpec, '--list-tools', '--all', '--raw-schemas']);
   assert.equal(rawRes.code, 0, rawRes.stderr);
   const rawPayload = JSON.parse(rawRes.stdout);
   assert.equal(rawPayload.tools.length, 200);

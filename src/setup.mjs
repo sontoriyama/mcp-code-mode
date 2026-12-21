@@ -258,6 +258,7 @@ export function resolveDirectNodeEntry({ args = DEFAULT_ARGS, execPath = process
 //   container  the JSON key holding the server map; `mcpServers` unless the agent invented its own
 //   entryType  a `type` field the agent requires inside each entry (`stdio` for VS Code)
 //   detect     directories (home-relative) whose presence means "this agent is installed here"
+//   optIn      when true, excluded from auto-detection (`--setup` without `--agents`) even if its config file exists
 function target(id, label, parts, form, extra = {}) {
   return Object.freeze({ id, label, relPath: join(...parts), form, ...extra });
 }
@@ -465,6 +466,9 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   target('antigravity', 'Antigravity', ['.gemini', 'antigravity', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity')] }),
   target('antigravity-cli', 'Antigravity CLI', ['.gemini', 'antigravity-cli', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity-cli')] }),
   target('pi', 'Pi', ['.pi', 'agent', 'mcp.json'], 'json', { detect: ['.pi'] }),
+  // Command Code ships its own native codemode, so this target is opt-in only (`--agents commandcode`):
+  // `optIn: true` keeps it out of auto-detection (`--setup` without `--agents`) even when `~/.commandcode/mcp.json` exists.
+  target('commandcode', 'Command Code', ['.commandcode', 'mcp.json'], 'json', { detect: [], optIn: true }),
   // VS Code calls the server map `servers`, not `mcpServers`, and its profile file is
   // `{ servers, inputs, sandbox }` where every stdio entry carries `type: 'stdio'` (read from the file
   // VS Code writes on this machine). A workspace `.vscode/mcp.json` takes the same shape.
@@ -1312,6 +1316,7 @@ function extensionInstalled({ dir, prefix }, homeDir) {
 
 export function detectedTargets(homeDir = homedir(), platform = process.platform) {
   return KNOWN_MCP_TARGETS.filter((t) => {
+    if (t.optIn) return false;
     if (existsSync(targetPath(t, homeDir, platform))) return true;
     const byPlatform = t.pathsToDetect?.[platform];
     if (byPlatform) return existsSync(resolveLayout(byPlatform, homeDir));

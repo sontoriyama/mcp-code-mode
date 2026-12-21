@@ -25,10 +25,10 @@ If you need **>= 4 homogeneous read queries** (PRs, issues, memories, MCP tools,
 ## Usage
 
 ```bash
-# 1. Progressive discovery (compacted MCP + CLI schemas)
-mcp-code-mode --mcp-config .mcp.json --list-tools [filter]
+# 1. Progressive discovery (compacted MCP + CLI schemas; paginated by default)
+mcp-code-mode --mcp-config .mcp.json --list-tools [--filter <str>] [--limit <n>] [--offset <n>] [--all]
 
-# 2. Inline MCP batching (no temp file)
+# 2. Inline MCP batching (no temp file; use --args-file <path> for large JSON on Windows)
 mcp-code-mode --mcp-config .mcp.json -e '
   return await mapBounded(args.ids, 4, (id, _i, signal) => tools.mcp.server.tool({ id }, { signal }));
 ' '{"ids":[1,2,3,4]}'
@@ -37,16 +37,16 @@ mcp-code-mode --mcp-config .mcp.json -e '
 mcp-code-mode --plugins "gh,engram" -e 'return tools.gh.searchPRs({ author: "@me", limit: 10 });'
 
 # 4. Follow-up filter on a spilled output without re-running tools
-# In parallel runs, always pass the explicit spill filename or spill.path instead of omitting the argument.
-mcp-code-mode -e "return spill.read().result.slice(0, 10);"
+# Always pass spill.path from the current envelope (omitting it reads the latest spill in the directory).
+mcp-code-mode -e "return spill.read(args.path).result.slice(0, 10);" '{"path":"<spill.path>"}'
 
 # 5. Search a spilled output by regex instead of paging it by hand
 # Returns { matches: [{ offset, match, before, after }], returned, truncated, totalChars, windowed, hint }.
-mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return hits.matches[0] ? spill.read({ offset: hits.matches[0].offset, maxChars: 300 }).text : 'no match';"
+mcp-code-mode -e "const hits = spill.grep({ path: args.path, pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return hits.matches[0] ? spill.read({ path: args.path, offset: hits.matches[0].offset, maxChars: 300 }).text : 'no match';" '{"path":"<spill.path>"}'
 ```
 
 Program modes & scope:
-- **Inline / stdin / body-file (`-e`, `-`, `--body-file <file>`):** runs a plain JavaScript async body (no TypeScript annotations) in strict mode with `tools` (`tools.mcp.<alias>.<tool>(input, opts)` for MCP servers; `tools.<plugin>.<tool>` for built-in plugins), `args`, `signal` (`AbortSignal`), `await mapBounded(items, concurrency, (item, idx, signal) => ..., { settle? })` (pass `{ settle: true }` for per-item `{ ok, value|error }` without aborting siblings), `state` (`state.get/set/delete/keys/clear`, bounded in-RAM session scratchpad: 64 keys, 2 MiB, never written to disk), `await execTool(toolName, cmd, args, { timeout, signal })`, `await execJson(toolName, cmd, args, { timeout, signal })`, `spill` (`spill.read(...)` to page, `spill.grep({ pattern, name?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? })` to search), `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
+- **Inline / stdin / body-file (`-e`, `-`, `--body-file <file>`):** runs a plain JavaScript async body (no TypeScript annotations) in strict mode with `tools` (`tools.mcp.<alias>.<tool>(input, opts)` for MCP servers; `tools.<plugin>.<tool>` for built-in plugins), `args` (from positional JSON or `--args-file <path>`), `signal` (`AbortSignal`), `await mapBounded(items, concurrency, (item, idx, signal) => ..., { settle? })` (pass `{ settle: true }` for per-item `{ ok, value|error }` without aborting siblings), `state` (`state.get/set/delete/keys/clear`, bounded in-RAM session scratchpad: 64 keys, 2 MiB, never written to disk), `await execTool(toolName, cmd, args, { timeout, signal, cwd })`, `await execJson(toolName, cmd, args, { timeout, signal, cwd })`, `spill` (`spill.read(spillPath)` / `spill.read({ path, offset?, maxChars? })` to page, `spill.grep({ pattern, path, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? })` to search — always pass `spill.path` from the current envelope), `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
 - **File / ESM module (`<program.mjs>`, or `-e`/`stdin`/`--body-file` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, state, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules. Prefer a file or `--body-file` when the program is long: on Windows a huge `-e` payload exits with `ENAMETOOLONG`.
 
 Envelope: `ok`, `version`, `result` (or `error: { kind, name?, message, stack? }` on failure; pass `--include-stack` or `CODEMODE_INCLUDE_STACK=1` for `error.stack`), `stats: { toolCalls, turnsSaved, durationMs }`; carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams during that run, and `spill.path` whenever output is spilled (truncated or `--always-spill`).

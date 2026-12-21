@@ -155,6 +155,13 @@ export async function execTool(toolName, cmd, args, opts) {
   }
   const { timeout = 180000 } = opts ?? {};
   const signal = assertValidSignal(opts?.signal);
+  let cwd;
+  if (opts?.cwd !== undefined) {
+    if (typeof opts.cwd !== 'string' || opts.cwd.trim() === '') {
+      throw new TypeError('execTool: opts.cwd must be a non-empty string');
+    }
+    cwd = opts.cwd;
+  }
   // The audit HMAC key is host-only: never hand it to a spawned CLI (any casing).
   const env = stripInheritedAuditKey({ ...process.env });
   try {
@@ -164,6 +171,7 @@ export async function execTool(toolName, cmd, args, opts) {
       timeout,
       signal,
       env,
+      ...(cwd !== undefined ? { cwd } : {}),
       windowsHide: true,
     });
     return stdout;
@@ -177,7 +185,14 @@ export async function execJson(toolName, cmd, args, opts) {
   try {
     return JSON.parse(out);
   } catch {
-    throw new ToolCallError(toolName, `invalid JSON from ${cmd}`);
+    const trimmed = String(out ?? '').replace(/\s+/g, ' ').trim();
+    const excerpt = trimmed.length === 0
+      ? '<empty output>'
+      : (trimmed.length > 80 ? `${trimmed.slice(0, 77)}...` : trimmed);
+    throw new ToolCallError(
+      toolName,
+      `invalid JSON from ${cmd} (got: ${JSON.stringify(excerpt)}). Hint: use execTool() for plain-text output or pass a JSON flag such as --json`,
+    );
   }
 }
 

@@ -18,7 +18,9 @@ const { envelope } = await runProgram({
 - `{ code }` is inline source, `{ file }` is a path. Passing both, or neither, throws a
   `TypeError`.
 - `config` uses the same names and defaults as the CLI flags: `mcpConfigPath`,
-  `mcpServers`, `plugins`, `manifestPath`, `allowTools`, `denyTools`, `policy`
+  `mcpServers`, `plugins`, `manifestPath`, `allowTools`, `denyTools` (exact,
+  `prefix*`, `*suffix`, `*substr*`; patterns without `.` also match the short
+  tool name after the last `.`), `policy`
   (`'default' | 'readonly'`, incompatible with `allowDestructive: true`), `timeoutMs`, `maxChars`,
   `callTraceLimit`, `allowDestructive`,
   `outDir`/`spillDir`, `alwaysSpill`, `redact` (default `true`; `false` disables

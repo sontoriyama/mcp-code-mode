@@ -318,17 +318,33 @@ export function makeDenyMatcher(denyTools) {
   }
   const entries = denyTools.map((e) => String(e).trim()).filter(Boolean);
   if (entries.length === 0) return () => false;
-  const exact = new Set();
-  const globs = [];
+  const exactFull = new Set();
+  const globsFull = [];
+  const exactShort = new Set();
+  const globsShort = [];
   for (const entry of entries) {
     const normalized = entry.replace(/\*+/g, '*');
     if (normalized === '*') return () => true;
-    if (!normalized.includes('*')) exact.add(normalized);
-    else globs.push(normalized.split('*'));
+    const hasDot = normalized.includes('.');
+    if (!normalized.includes('*')) {
+      exactFull.add(normalized);
+      if (!hasDot) exactShort.add(normalized);
+    } else {
+      const parts = normalized.split('*');
+      globsFull.push(parts);
+      if (!hasDot) globsShort.push(parts);
+    }
   }
   return (name) => {
     const str = String(name);
-    return exact.has(str) || globs.some((parts) => matchGlobParts(str, parts));
+    if (exactFull.has(str) || globsFull.some((parts) => matchGlobParts(str, parts))) {
+      return true;
+    }
+    if (exactShort.size === 0 && globsShort.length === 0) return false;
+    const dotIdx = str.lastIndexOf('.');
+    if (dotIdx === -1) return false;
+    const rawName = str.slice(dotIdx + 1);
+    return exactShort.has(rawName) || globsShort.some((parts) => matchGlobParts(rawName, parts));
   };
 }
 

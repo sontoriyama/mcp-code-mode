@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-21
+
+### Fixed
+
+- **Fail-closed short-name matching in `--deny-tools` (`src/tools.mjs`, `src/run.mjs`, `docs/lib.md`, `README.md`, `types.d.ts`):** `makeDenyMatcher` now matches patterns without `.` (e.g. `read_item`, `search*`) against both the full tool name and the short `rawName` (segment after the last `.`), preventing silent bypasses when operators deny un-namespaced tool names, while keeping namespaced patterns (`mcp.cache.read_item`) scoped to that namespace.
+
+### Added
+
+- **`opts.cwd` in `execTool` / `execJson` (`src/core.mjs`, `types.d.ts`, `README.md`):** accepts an optional non-empty string `cwd` (failing closed with `TypeError` on invalid values) and forwards it to `execFile`.
+- **`--args-file <path>` in CLI (`src/run.mjs`, `README.md`):** loads JSON `args` from disk (bounded by `CODEMODE_MAX_STDIN_BYTES`, avoiding Windows ~32 KB argv limits; mutually exclusive with positional `jsonArgs`, fail-closed `exit 2` on missing/invalid/oversized files, also verified under `--validate`).
+- **Paginated CLI `--list-tools` (`src/run.mjs`, `README.md`):** adds `--filter <str>`, `--limit <n>`, `--offset <n>`, and `--all`, and caps unfiltered output by default (`50` tools / `32,000` chars) with `total`, `offset`, `truncated`, `nextOffset`, and `hint` instead of dumping multi-hundred-KB catalogs.
+- **Opt-in `commandcode` target in `--setup` (`src/setup.mjs`, `README.md`):** supports `--setup --agents commandcode` (`~/.commandcode/mcp.json`) while excluding it from auto-detection (`optIn: true`) so it does not duplicate Command Code's native codemode.
+
+### Changed
+
+- **Actionable `execJson` parse errors (`src/core.mjs`):** non-JSON output now includes a bounded (`<= 80` chars) excerpt and a hint recommending `execTool()` for plain text or passing `--json`.
+- **Explicit `spill.path` hints (`src/run.mjs`, `src/skills-source.mjs`, `SKILL.md`, `skills/*/SKILL.md`):** truncated envelope hints and packaged skills reinforce always passing `spill.path` to `spill.read()` / `spill.grep()`.
+
 ## [2.2.0] - 2026-12-21
 
 ### Added
