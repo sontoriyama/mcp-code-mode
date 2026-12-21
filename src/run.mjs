@@ -98,7 +98,7 @@ export function renderHookConfig(target) {
             hooks: [
               {
                 type: 'command',
-                command: `node -e "process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: ${JSON.stringify(HOOK_ADVISORY_TEXT)} } }))"`,
+                command: `node -e "process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: '${HOOK_ADVISORY_TEXT}' } }))"`,
               },
             ],
           },
@@ -116,7 +116,7 @@ export function renderHookConfig(target) {
             {
               type: 'command',
               name: 'mcp-code-mode-advisory',
-              command: `node -e "process.stdout.write(JSON.stringify({ decision: 'allow', systemMessage: ${JSON.stringify(HOOK_ADVISORY_TEXT)} }))"`,
+              command: `node -e "process.stdout.write(JSON.stringify({ decision: 'allow', systemMessage: '${HOOK_ADVISORY_TEXT}' }))"`,
             },
           ],
         },
@@ -652,6 +652,10 @@ export function parseCliArgs(argv, env = process.env) {
       throw new Error(`unknown --print-skill target: ${opts.skillTarget} (supported: ${Object.keys(SKILL_FILES).join(', ')}, generic)`);
     }
     return opts;
+  }
+
+  if (opts.hookTarget !== null && opts.mode !== 'print-hook') {
+    throw new Error('--print-hook cannot be combined with execution, setup, or server flags');
   }
 
   if (opts.mode === 'print-hook') {
