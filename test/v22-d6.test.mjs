@@ -1,14 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { KNOWN_MCP_TARGETS, describeMcpEntry, setupMcpEntries } from '../src/setup.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const RUN_MJS = join(REPO_ROOT, 'src', 'run.mjs');
 const AI_SDK_ADAPTER = join(REPO_ROOT, 'examples', 'ai-sdk-adapter.mjs');
+
+function withFakeCliOnPath(fn) {
+  const binDir = mkdtempSync(join(tmpdir(), 'cm-d6-bin-'));
+  const prevPath = process.env.PATH ?? '';
+  try {
+    if (process.platform === 'win32') {
+      writeFileSync(join(binDir, 'mcp-code-mode.cmd'), ['@echo off', ''].join('\r\n'), 'utf8');
+    } else {
+      const binPath = join(binDir, 'mcp-code-mode');
+      writeFileSync(binPath, ['#!/bin/sh', 'exit 0', ''].join('\n'), 'utf8');
+      chmodSync(binPath, 0o755);
+    }
+    process.env.PATH = `${binDir}${delimiter}${prevPath}`;
+    return fn();
+  } finally {
+    process.env.PATH = prevPath;
+    rmSync(binDir, { recursive: true, force: true });
+  }
+}
 
 function runCli(args, opts = {}) {
   try {
@@ -29,8 +49,8 @@ function runCli(args, opts = {}) {
   }
 }
 
-test('D6 setup: gemini, antigravity, and antigravity-cli have independent paths and detection', async () => {
-  const { KNOWN_MCP_TARGETS, describeMcpEntry, setupMcpEntries } = await import('../src/setup.mjs');
+test('D6 setup: gemini, antigravity, and antigravity-cli have independent paths and detection', () => {
+  withFakeCliOnPath(() => {
   const home = mkdtempSync(join(tmpdir(), 'cm-d6-targets-'));
   try {
     const ids = new Set(KNOWN_MCP_TARGETS.map((t) => t.id));
@@ -71,10 +91,11 @@ test('D6 setup: gemini, antigravity, and antigravity-cli have independent paths 
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+  });
 });
 
-test('D6 setup: server-flag passthrough canonical order, absolute --mcp-config, fix hint, and direct-node', async () => {
-  const { describeMcpEntry, setupMcpEntries } = await import('../src/setup.mjs');
+test('D6 setup: server-flag passthrough canonical order, absolute --mcp-config, fix hint, and direct-node', () => {
+  withFakeCliOnPath(() => {
   const home = mkdtempSync(join(tmpdir(), 'cm-d6-pass-'));
   try {
     const relConfig = './examples/upstreams.example.json';
@@ -148,10 +169,11 @@ test('D6 setup: server-flag passthrough canonical order, absolute --mcp-config, 
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+  });
 });
 
-test('D6 setup/doctor: describeMcpEntry accepts valid passthrough in JSON/TOML/Chatbox and flags invalid/altered entries', async () => {
-  const { describeMcpEntry, setupMcpEntries } = await import('../src/setup.mjs');
+test('D6 setup/doctor: describeMcpEntry accepts valid passthrough in JSON/TOML/Chatbox and flags invalid/altered entries', () => {
+  withFakeCliOnPath(() => {
   const home = mkdtempSync(join(tmpdir(), 'cm-d6-doc-'));
   try {
     mkdirSync(join(home, '.codex'), { recursive: true });
@@ -198,6 +220,7 @@ test('D6 setup/doctor: describeMcpEntry accepts valid passthrough in JSON/TOML/C
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+  });
 });
 
 test('D6 CLI: --print-hook claude|gemini outputs valid advisory PreToolUse JSON and fails closed on invalid input', () => {
