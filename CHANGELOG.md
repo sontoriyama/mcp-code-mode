@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-21
+
+### Added
+
+- **Per-alias lazy catalog & execution isolation (`src/mcp-server.mjs`, `src/mcp-client.mjs`, `src/policy.mjs`, `src/lib.mjs`, `src/run.mjs`):** calling `tools.mcp.<alias>.*` in `run_code`, CLI, or `lib.mjs` (including with `--cache` enabled) now resolves and verifies only the target `<alias>` catalog instead of waking every configured upstream MCP server. A slow or hanging server `b` no longer blocks latency on a fast server `a`.
+- **Optional `alias` parameter on `search_tools` (`src/mcp-server.mjs`):** accepts `alias` (e.g. `"github"` or `"mcp.github"`) to search a single MCP server lazily without spawning other upstreams, returning `alias` plus `unavailable`/`unavailableReasons` when that server is in backoff, while keeping omitted `alias` 100% backwards-compatible (global search) and staying under the 8.6 KB `tools/list` schema budget.
+- **Prefix-scoped `list_tools`, `listTools(filter)`, and `describe_tool` (`src/mcp-server.mjs`):** alias-prefixed filters (`"a"`, `"mcp.a"`, `"a."`, `"mcp.a."`) and prefixed `describe_tool("mcp.a.tool")` or static plugin names resolve without waking unrelated MCP upstreams, while generic substring filters and short unprefixed names preserve global fallback.
+
+### Fixed
+
+- **Concurrency deduplication & fail-closed `list_changed` storm handling (`src/mcp-server.mjs`, `src/mcp-client.mjs`):** replaced the global `catalogInFlight` lock with per-alias `aliasCatalogInFlight` and `aliasCatalogGen` tracking so concurrent calls to `mcp.a.*` share one in-flight listing, mid-flight `notifications/tools/list_changed` revalidates only the affected alias (bounded retry cap of 1), `FAILURE_BACKOFF_MS` stays strictly isolated per alias across stdio and HTTP, and `ensureAnnotations` fails closed (`DESTRUCTIVE_POLICY_UNVERIFIED` / `READONLY_POLICY_BLOCKED`) if a mid-flight invalidation storm leaves an alias unverified.
+- **E2E `rpc()` early-exit hygiene (`test/lazy-per-alias.test.mjs`, `test/cache.test.mjs`, `test/call-trace.test.mjs`):** reject pending JSON-RPC promises immediately on child `exit`/`error` instead of waiting for test timeouts.
+
 ## [2.4.0] - 2026-12-21
 
 ### Added

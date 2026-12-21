@@ -148,6 +148,17 @@ test('B5: --call-trace-limit 0 disables stats.calls and stats.callsSummary acros
     );
     const pending = new Map();
     let buf = '';
+    let stderr = '';
+    let terminalErr = null;
+    const failPending = (err) => {
+      if (terminalErr) return;
+      terminalErr = err;
+      for (const entry of pending.values()) entry.reject(err);
+      pending.clear();
+    };
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.once('error', (err) => failPending(new Error(`serve-mcp spawn error: ${err.message}`)));
+    child.once('exit', (code, signal) => failPending(new Error(`serve-mcp exited early (code=${code}, signal=${signal}): ${stderr.trim()}`)));
     child.stdout.on('data', (chunk) => {
       buf += chunk.toString('utf8');
       for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
@@ -155,12 +166,13 @@ test('B5: --call-trace-limit 0 disables stats.calls and stats.callsSummary acros
         buf = buf.slice(nl + 1);
         if (!line) continue;
         const msg = JSON.parse(line);
-        const resolver = pending.get(msg.id);
-        if (resolver) { pending.delete(msg.id); resolver(msg); }
+        const entry = pending.get(msg.id);
+        if (entry) { pending.delete(msg.id); entry.resolve(msg); }
       }
     });
-    const rpc = (id, method, params) => new Promise((res) => {
-      pending.set(id, res);
+    const rpc = (id, method, params) => new Promise((res, rej) => {
+      if (terminalErr) { rej(terminalErr); return; }
+      pending.set(id, { resolve: res, reject: rej });
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
     await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
@@ -301,6 +313,17 @@ test('B5: run_code reports stats.calls through the MCP wire', { timeout: 120000 
     );
     const pending = new Map();
     let buf = '';
+    let stderr = '';
+    let terminalErr = null;
+    const failPending = (err) => {
+      if (terminalErr) return;
+      terminalErr = err;
+      for (const entry of pending.values()) entry.reject(err);
+      pending.clear();
+    };
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.once('error', (err) => failPending(new Error(`serve-mcp spawn error: ${err.message}`)));
+    child.once('exit', (code, signal) => failPending(new Error(`serve-mcp exited early (code=${code}, signal=${signal}): ${stderr.trim()}`)));
     child.stdout.on('data', (chunk) => {
       buf += chunk.toString('utf8');
       for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
@@ -308,12 +331,13 @@ test('B5: run_code reports stats.calls through the MCP wire', { timeout: 120000 
         buf = buf.slice(nl + 1);
         if (!line) continue;
         const msg = JSON.parse(line);
-        const resolver = pending.get(msg.id);
-        if (resolver) { pending.delete(msg.id); resolver(msg); }
+        const entry = pending.get(msg.id);
+        if (entry) { pending.delete(msg.id); entry.resolve(msg); }
       }
     });
-    const rpc = (id, method, params) => new Promise((res) => {
-      pending.set(id, res);
+    const rpc = (id, method, params) => new Promise((res, rej) => {
+      if (terminalErr) { rej(terminalErr); return; }
+      pending.set(id, { resolve: res, reject: rej });
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
     await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });

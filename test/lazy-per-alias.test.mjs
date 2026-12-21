@@ -40,6 +40,137 @@ function writeHangingMockServer(dir) {
   return file;
 }
 
+function writeFailingListMockServer(dir) {
+  const file = join(dir, 'failing-list-mcp-server.mjs');
+  const script = [
+    "import { appendFileSync } from 'node:fs';",
+    "import { createInterface } from 'node:readline';",
+    "const logFile = process.env.FAIL_LIST_LOG || '';",
+    "const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });",
+    "rl.on('line', (line) => {",
+    "  if (!line.trim()) return;",
+    "  const msg = JSON.parse(line);",
+    "  if (msg.id === undefined) return;",
+    "  if (msg.method === 'initialize') {",
+    "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'failing', version: '1.0.0' } } }) + '\\n');",
+    "    return;",
+    "  }",
+    "  if (msg.method === 'tools/list') {",
+    "    if (logFile) appendFileSync(logFile, 'list\\n');",
+    "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'upstream b list failed' } }) + '\\n');",
+    "    return;",
+    "  }",
+    "  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found' } }) + '\\n');",
+    "});",
+  ].join('\n');
+  writeFileSync(file, script, 'utf8');
+  return file;
+}
+
+async function withMcpServer(args, env, fn) {
+  const child = spawn(process.execPath, [RUNNER, '--serve-mcp', ...args], {
+    env: { ...process.env, ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const pending = new Map();
+  let buf = '';
+  let stderr = '';
+  let closing = false;
+  let terminalErr = null;
+  const failPending = (err) => {
+    if (closing || terminalErr) return;
+    terminalErr = err;
+    for (const entry of pending.values()) entry.reject(err);
+    pending.clear();
+  };
+  child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+  child.once('error', (err) => failPending(new Error(`serve-mcp spawn error: ${err.message}`)));
+  child.once('exit', (code, signal) => failPending(new Error(`serve-mcp exited early (code=${code}, signal=${signal}): ${stderr.trim()}`)));
+  child.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const entry = pending.get(msg.id);
+      if (entry) {
+        pending.delete(msg.id);
+        entry.resolve(msg);
+      }
+    }
+  });
+  const rpc = (id, method, params) => new Promise((resolveRpc, rejectRpc) => {
+    if (terminalErr) { rejectRpc(terminalErr); return; }
+    pending.set(id, { resolve: resolveRpc, reject: rejectRpc });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+  try {
+    await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    return await fn(rpc);
+  } finally {
+    closing = true;
+    try { child.stdin.end(); } catch {}
+    if (child.exitCode === null && child.signalCode === null) {
+      const closed = new Promise((resolveClose) => {
+        const done = () => { clearTimeout(timer); resolveClose(); };
+        const timer = setTimeout(() => { child.off('close', done); resolveClose(); }, 2000);
+        timer.unref?.();
+        child.once('close', done);
+      });
+      if (!child.killed) child.kill();
+      await closed;
+    }
+  }
+}
+
+function startHttpServer(args, env = {}) {
+  const child = spawn(process.execPath, [RUNNER, '--serve-mcp', '--http', '--port', '0', ...args], {
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let stderr = '';
+  const ready = new Promise((res, rej) => {
+    const timer = setTimeout(() => rej(new Error(`http server did not start: ${stderr}`)), 15000);
+    child.stderr.on('data', (d) => {
+      stderr += d.toString('utf8');
+      const m = /http listening on (http:\/\/\S+?:(\d+)\/mcp)/.exec(stderr);
+      if (m) { clearTimeout(timer); res({ url: m[1], port: Number(m[2]) }); }
+    });
+    child.once('error', (err) => { clearTimeout(timer); rej(err); });
+    child.once('exit', (code, signal) => { clearTimeout(timer); rej(new Error(`http server exited early (code=${code}, signal=${signal}): ${stderr}`)); });
+  });
+  return {
+    ready,
+    async stop() {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise((r) => {
+          const done = () => { clearTimeout(timer); r(); };
+          const timer = setTimeout(() => { child.off('exit', done); r(); }, 2000);
+          timer.unref?.();
+          child.once('exit', done);
+        });
+        if (!child.killed) child.kill();
+        await exited;
+      }
+    },
+  };
+}
+
+async function postHttpRpc(url, body, headers = {}) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  return { status: res.status, headers: res.headers, text, json };
+}
+
 function spawnCount(logFile) {
   if (!existsSync(logFile)) return 0;
   return readFileSync(logFile, 'utf8').split('\n').filter(Boolean).length;
@@ -71,6 +202,7 @@ function runCli(args, env = {}) {
 
 function makeFakeBridge({ aTools, bTools = null, aFail = false, bFail = false, onList }) {
   const knownAnnotations = new Map();
+  const aliasListGen = new Map();
   const listeners = new Set();
   const listCounts = { a: 0, b: 0 };
   const callCounts = { a: 0, b: 0 };
@@ -115,29 +247,34 @@ function makeFakeBridge({ aTools, bTools = null, aFail = false, bFail = false, o
       currentBFail = flag;
     },
     async listTools(alias) {
+      const gen = aliasListGen.get(alias) ?? 0;
       listCounts[alias] = (listCounts[alias] ?? 0) + 1;
       if (typeof onList === 'function') await onList(alias, listCounts[alias]);
       if (alias === 'b') {
         if (currentBFail) {
-          clearAlias('b');
+          if ((aliasListGen.get('b') ?? 0) === gen) clearAlias('b');
           throw new Error('upstream b list failed');
         }
         if (bTools === null) {
           throw new Error('server b must never be queried');
         }
-        clearAlias('b');
-        for (const t of bTools) {
-          knownAnnotations.set(t.name, t.annotations ?? null);
+        if ((aliasListGen.get('b') ?? 0) === gen) {
+          clearAlias('b');
+          for (const t of bTools) {
+            knownAnnotations.set(t.name, t.annotations ?? null);
+          }
         }
         return bTools;
       }
       if (currentAFail) {
-        clearAlias('a');
+        if ((aliasListGen.get('a') ?? 0) === gen) clearAlias('a');
         throw new Error('upstream a list failed');
       }
-      clearAlias('a');
-      for (const t of currentATools) {
-        knownAnnotations.set(t.name, t.annotations ?? null);
+      if ((aliasListGen.get('a') ?? 0) === gen) {
+        clearAlias('a');
+        for (const t of currentATools) {
+          knownAnnotations.set(t.name, t.annotations ?? null);
+        }
       }
       return currentATools;
     },
@@ -156,6 +293,7 @@ function makeFakeBridge({ aTools, bTools = null, aFail = false, bFail = false, o
       return () => listeners.delete(fn);
     },
     emitListChanged(alias) {
+      aliasListGen.set(alias, (aliasListGen.get(alias) ?? 0) + 1);
       clearAlias(alias);
       for (const fn of listeners) fn(alias);
     },
@@ -202,53 +340,24 @@ test('Session 1: mcp.a.read_item succeeds fast while server b hangs, with 0 spaw
     assert.equal(spawnCount(hangLog), 0, 'runCode must never spawn server b');
 
     // 3. MCP server (--serve-mcp --catalog-limit 0)
-    const child = spawn(
-      process.execPath,
+    await withMcpServer(
       [
-        RUNNER, '--serve-mcp', '--catalog-limit', '0',
+        '--catalog-limit', '0',
         '--mcp', `a=${process.execPath} "${CACHE_MOCK}"`,
         '--mcp', `b=${process.execPath} "${hangServer}"`,
       ],
-      {
-        env: { ...process.env, CACHE_MOCK_COUNT_FILE: aCounter, HANG_SPAWN_LOG: hangLog },
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
+      { CACHE_MOCK_COUNT_FILE: aCounter, HANG_SPAWN_LOG: hangLog },
+      async (rpc) => {
+        const r1 = await rpc(2, 'tools/call', {
+          name: 'run_code',
+          arguments: { code: 'return await tools.mcp.a.read_item({ id: 9 });' },
+        });
+        const env = JSON.parse(r1.result.content[0].text);
+        assert.equal(env.ok, true);
+        assert.deepEqual(env.result, { tool: 'read_item', args: { id: 9 }, seq: 3 });
+        assert.equal(spawnCount(hangLog), 0, 'MCP server must never spawn server b');
       },
     );
-    try {
-      const pending = new Map();
-      let buf = '';
-      child.stdout.on('data', (chunk) => {
-        buf += chunk.toString('utf8');
-        for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line) continue;
-          const msg = JSON.parse(line);
-          const resolver = pending.get(msg.id);
-          if (resolver) {
-            pending.delete(msg.id);
-            resolver(msg);
-          }
-        }
-      });
-      const rpc = (id, method, params) => new Promise((res) => {
-        pending.set(id, res);
-        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-      });
-
-      await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
-      const r1 = await rpc(2, 'tools/call', {
-        name: 'run_code',
-        arguments: { code: 'return await tools.mcp.a.read_item({ id: 9 });' },
-      });
-      const env = JSON.parse(r1.result.content[0].text);
-      assert.equal(env.ok, true);
-      assert.deepEqual(env.result, { tool: 'read_item', args: { id: 9 }, seq: 3 });
-      assert.equal(spawnCount(hangLog), 0, 'MCP server must never spawn server b');
-    } finally {
-      if (!child.killed) child.kill();
-    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -413,65 +522,36 @@ test('Session 1: --cache caches mcp.a.read_item without ever spawning hanging se
     assert.equal(spawnCount(hangLog), 0, 'lib runCode --cache must not spawn b');
 
     // 3. MCP server --serve-mcp --cache --catalog-limit 0: miss on new id then hit, 0 spawns of b.
-    const child = spawn(
-      process.execPath,
+    await withMcpServer(
       [
-        RUNNER, '--serve-mcp', '--catalog-limit', '0',
+        '--catalog-limit', '0',
         '--mcp', `a=${process.execPath} "${CACHE_MOCK}"`,
         '--mcp', `b=${process.execPath} "${hangServer}"`,
         '--cache', cacheDir,
       ],
-      {
-        env: { ...process.env, CACHE_MOCK_COUNT_FILE: aCounter, HANG_SPAWN_LOG: hangLog },
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
+      { CACHE_MOCK_COUNT_FILE: aCounter, HANG_SPAWN_LOG: hangLog },
+      async (rpc) => {
+        const m1 = await rpc(2, 'tools/call', {
+          name: 'run_code',
+          arguments: { code: 'return await tools.mcp.a.read_item({ id: 99 });' },
+        });
+        const e1 = JSON.parse(m1.result.content[0].text);
+        assert.equal(e1.ok, true);
+        assert.deepEqual(e1.stats.cache, { hits: 0, misses: 1, cacheableTools: 1 });
+        assert.equal(spawnCount(hangLog), 0, 'MCP server --cache run 1 must not spawn b');
+
+        const m2 = await rpc(3, 'tools/call', {
+          name: 'run_code',
+          arguments: { code: 'return await tools.mcp.a.read_item({ id: 99 });' },
+        });
+        const e2 = JSON.parse(m2.result.content[0].text);
+        assert.equal(e2.ok, true);
+        assert.equal(e2.stats.cache.hits, 1);
+        assert.equal(e2.stats.cache.misses, 0);
+        assert.deepEqual(e2.result, e1.result);
+        assert.equal(spawnCount(hangLog), 0, 'MCP server --cache run 2 must not spawn b');
       },
     );
-    try {
-      const pending = new Map();
-      let buf = '';
-      child.stdout.on('data', (chunk) => {
-        buf += chunk.toString('utf8');
-        for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line) continue;
-          const msg = JSON.parse(line);
-          const resolver = pending.get(msg.id);
-          if (resolver) {
-            pending.delete(msg.id);
-            resolver(msg);
-          }
-        }
-      });
-      const rpc = (id, method, params) => new Promise((res) => {
-        pending.set(id, res);
-        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-      });
-
-      await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
-      const m1 = await rpc(2, 'tools/call', {
-        name: 'run_code',
-        arguments: { code: 'return await tools.mcp.a.read_item({ id: 99 });' },
-      });
-      const e1 = JSON.parse(m1.result.content[0].text);
-      assert.equal(e1.ok, true);
-      assert.deepEqual(e1.stats.cache, { hits: 0, misses: 1, cacheableTools: 1 });
-      assert.equal(spawnCount(hangLog), 0, 'MCP server --cache run 1 must not spawn b');
-
-      const m2 = await rpc(3, 'tools/call', {
-        name: 'run_code',
-        arguments: { code: 'return await tools.mcp.a.read_item({ id: 99 });' },
-      });
-      const e2 = JSON.parse(m2.result.content[0].text);
-      assert.equal(e2.ok, true);
-      assert.equal(e2.stats.cache.hits, 1);
-      assert.equal(e2.stats.cache.misses, 0);
-      assert.deepEqual(e2.result, e1.result);
-      assert.equal(spawnCount(hangLog), 0, 'MCP server --cache run 2 must not spawn b');
-    } finally {
-      if (!child.killed) child.kill();
-    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -698,54 +778,24 @@ test('Session 2 (E2E): --serve-mcp --catalog-limit 0 list_tools(a) and describe_
     const hangLog = join(dir, 'hang-spawns.log');
     const aCounter = join(dir, 'a-calls.log');
 
-    const child = spawn(
-      process.execPath,
+    await withMcpServer(
       [
-        RUNNER, '--serve-mcp', '--catalog-limit', '0',
+        '--catalog-limit', '0',
         '--mcp', `a=${process.execPath} "${CACHE_MOCK}"`,
         '--mcp', `b=${process.execPath} "${hangServer}"`,
       ],
-      {
-        env: { ...process.env, CACHE_MOCK_COUNT_FILE: aCounter, HANG_SPAWN_LOG: hangLog },
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
+      { CACHE_MOCK_COUNT_FILE: aCounter, HANG_SPAWN_LOG: hangLog },
+      async (rpc) => {
+        const listed = await rpc(2, 'tools/call', { name: 'list_tools', arguments: { filter: 'mcp.a' } });
+        const listedNames = listed.result.structuredContent.tools.map((t) => t.name);
+        assert.ok(listedNames.includes('mcp.a.read_item'));
+        assert.equal(spawnCount(hangLog), 0, 'list_tools(mcp.a) must never spawn b');
+
+        const described = await rpc(3, 'tools/call', { name: 'describe_tool', arguments: { name: 'mcp.a.read_item' } });
+        assert.equal(described.result.structuredContent.name, 'mcp.a.read_item');
+        assert.equal(spawnCount(hangLog), 0, 'describe_tool(mcp.a.read_item) must never spawn b');
       },
     );
-    try {
-      const pending = new Map();
-      let buf = '';
-      child.stdout.on('data', (chunk) => {
-        buf += chunk.toString('utf8');
-        for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line) continue;
-          const msg = JSON.parse(line);
-          const resolver = pending.get(msg.id);
-          if (resolver) {
-            pending.delete(msg.id);
-            resolver(msg);
-          }
-        }
-      });
-      const rpc = (id, method, params) => new Promise((res) => {
-        pending.set(id, res);
-        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-      });
-
-      await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
-
-      const listed = await rpc(2, 'tools/call', { name: 'list_tools', arguments: { filter: 'mcp.a' } });
-      const listedNames = listed.result.structuredContent.tools.map((t) => t.name);
-      assert.ok(listedNames.includes('mcp.a.read_item'));
-      assert.equal(spawnCount(hangLog), 0, 'list_tools(mcp.a) must never spawn b');
-
-      const described = await rpc(3, 'tools/call', { name: 'describe_tool', arguments: { name: 'mcp.a.read_item' } });
-      assert.equal(described.result.structuredContent.name, 'mcp.a.read_item');
-      assert.equal(spawnCount(hangLog), 0, 'describe_tool(mcp.a.read_item) must never spawn b');
-    } finally {
-      if (!child.killed) child.kill();
-    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -983,4 +1033,381 @@ test('Session 2 (Gate S1): mcpAliasOf handles valid and malformed tool names', (
   assert.equal(mcpAliasOf('mcp.foo'), 'foo');
   assert.equal(mcpAliasOf('gh.search'), null);
   assert.equal(mcpAliasOf(''), null);
+});
+
+// ---------------------------------------------------------------------------
+// Session 3 regression tests: concurrency hardening, stdio/HTTP backoff
+// isolation, fail-closed list_changed storm, and optional search_tools alias
+// ---------------------------------------------------------------------------
+
+test('Session 3: 10 concurrent mcp.a.* calls + mid-flight notifications/tools/list_changed deduplicate in aliasCatalogInFlight and never wake b', async () => {
+  const staleTools = [
+    { name: 'mcp.a.ping', rawName: 'ping', description: 'stale ping', params: [], annotations: { readOnlyHint: true } },
+  ];
+  const freshTools = [
+    { name: 'mcp.a.ping', rawName: 'ping', description: 'fresh ping', params: [], annotations: { readOnlyHint: true } },
+    { name: 'mcp.a.fresh_tool', rawName: 'fresh_tool', description: 'fresh tool', params: [], annotations: { readOnlyHint: true } },
+  ];
+
+  // Part 1: Promise.all of 10 concurrent calls inside run_code + list_changed mid-flight during attempt 1.
+  let bridgeRef = null;
+  const { bridge, listCounts, callCounts } = makeFakeBridge({
+    aTools: staleTools,
+    onList: async (alias, count) => {
+      if (alias === 'a' && count === 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        bridgeRef.setATools(freshTools);
+        bridgeRef.emitListChanged('a');
+      }
+    },
+  });
+  bridgeRef = bridge;
+  const disp = createDispatcher({
+    version: '2.5.0-test',
+    registry: createRegistry({ plugins: [], mcpBridge: bridge }),
+    mcpBridge: bridge,
+    catalogLimit: 0,
+    policy: 'readonly',
+    stderrWrite: () => {},
+  });
+
+  try {
+    await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+    });
+
+    const runRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'run_code',
+        arguments: {
+          code: 'return await Promise.all(Array.from({ length: 10 }, (_, i) => tools.mcp.a.ping({ i })));',
+        },
+      },
+    });
+    const env = JSON.parse(runRes.result.content[0].text);
+    assert.equal(env.ok, true);
+    assert.equal(env.result.length, 10);
+    assert.equal(callCounts.a, 10);
+    assert.equal(listCounts.a, 2, '10 concurrent calls must deduplicate into 1 initial list + 1 mid-flight revalidation');
+    assert.equal(listCounts.b, 0, 'b must never be touched');
+
+    // Part 2: 10 concurrent external JSON-RPC list_tools/describe_tool calls on a + mid-flight list_changed.
+    const v3Tools = [
+      { name: 'mcp.a.ping', rawName: 'ping', description: 'v3 ping', params: [], annotations: { readOnlyHint: true } },
+      { name: 'mcp.a.v3_tool', rawName: 'v3_tool', description: 'v3 tool', params: [], annotations: { readOnlyHint: true } },
+    ];
+    let secondWaveTriggered = false;
+    const origListTools = bridge.listTools.bind(bridge);
+    bridge.listTools = async (alias) => {
+      if (alias === 'a' && !secondWaveTriggered) {
+        secondWaveTriggered = true;
+        const p = origListTools(alias);
+        await new Promise((r) => setTimeout(r, 25));
+        bridge.setATools(v3Tools);
+        bridge.emitListChanged('a');
+        return p;
+      }
+      return origListTools(alias);
+    };
+    bridge.emitListChanged('a');
+
+    const concurrent = await Promise.all(
+      Array.from({ length: 10 }, (_, i) => disp.handleMessage({
+        jsonrpc: '2.0',
+        id: 100 + i,
+        method: 'tools/call',
+        params: i % 2 === 0
+          ? { name: 'list_tools', arguments: { filter: 'mcp.a' } }
+          : { name: 'describe_tool', arguments: { name: 'mcp.a.v3_tool' } },
+      })),
+    );
+    for (let i = 0; i < concurrent.length; i += 1) {
+      if (i % 2 === 0) {
+        const names = concurrent[i].result.structuredContent.tools.map((t) => t.name);
+        assert.deepEqual(names, ['mcp.a.ping', 'mcp.a.v3_tool']);
+      } else {
+        assert.equal(concurrent[i].result.structuredContent.name, 'mcp.a.v3_tool');
+      }
+    }
+    assert.equal(listCounts.a, 4, 'second wave of 10 concurrent RPCs must also deduplicate into 2 list calls');
+    assert.equal(listCounts.b, 0, 'b must still remain at 0 spawns');
+  } finally {
+    disp.close();
+  }
+});
+
+test('Session 3: mid-flight list_changed storm fails closed in run_code (default & readonly) without waking b', async () => {
+  const aTools = [
+    { name: 'mcp.a.ping', rawName: 'ping', description: 'ping', params: [], annotations: { destructiveHint: true } },
+  ];
+  for (const policyMode of ['default', 'readonly']) {
+    let stormRef = null;
+    const { bridge, listCounts, callCounts } = makeFakeBridge({
+      aTools,
+      onList: async (alias) => {
+        if (alias === 'a') stormRef.emitListChanged('a');
+      },
+    });
+    stormRef = bridge;
+    const disp = createDispatcher({
+      version: '2.5.0-test',
+      registry: createRegistry({ plugins: [], mcpBridge: bridge }),
+      mcpBridge: bridge,
+      catalogLimit: 0,
+      policy: policyMode,
+      stderrWrite: () => {},
+    });
+    try {
+      await disp.handleMessage({
+        jsonrpc: '2.0',
+        id: 0,
+        method: 'initialize',
+        params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+      });
+      const res = await disp.handleMessage({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'run_code', arguments: { code: 'return await tools.mcp.a.ping({});' } },
+      });
+      const env = JSON.parse(res.result.content[0].text);
+      assert.equal(env.ok, false, `storm must fail closed in ${policyMode}`);
+      const expectedCode = policyMode === 'readonly' ? READONLY_POLICY_BLOCKED : DESTRUCTIVE_POLICY_UNVERIFIED;
+      assert.equal(env.error.code, expectedCode);
+      assert.equal(callCounts.a, 0, 'tool must never execute when catalog verification was invalidated');
+      assert.equal(listCounts.a, 2, 'bounded retry cap of 2 attempts');
+      assert.equal(listCounts.b, 0, 'b must never be touched');
+    } finally {
+      disp.close();
+    }
+  }
+});
+
+test('Session 3: search_tools optional alias parameter scopes lazily without waking b and preserves global contract', async () => {
+  const aTools = [
+    { name: 'mcp.a.ping', rawName: 'ping', description: 'ping server a', params: [], annotations: { readOnlyHint: true } },
+    { name: 'mcp.a.read_doc', rawName: 'read_doc', description: 'read document on a', params: [], annotations: { readOnlyHint: true } },
+  ];
+  const bTools = [
+    { name: 'mcp.b.ping', rawName: 'ping', description: 'ping server b', params: [], annotations: { readOnlyHint: true } },
+  ];
+  const { bridge, listCounts } = makeFakeBridge({ aTools, bTools });
+  const registry = createRegistry({ plugins: ['gh'], mcpBridge: bridge });
+  const disp = createDispatcher({
+    version: '2.5.0-test',
+    registry,
+    mcpBridge: bridge,
+    catalogLimit: 0,
+    stderrWrite: () => {},
+  });
+
+  try {
+    await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+    });
+
+    // 1. Scoped search with alias: "a" and alias: "mcp.a" -> only mcp.a.* tools, 0 spawns of b.
+    for (const [idx, aliasArg] of ['a', 'mcp.a'].entries()) {
+      const res = await disp.handleMessage({
+        jsonrpc: '2.0',
+        id: idx + 1,
+        method: 'tools/call',
+        params: { name: 'search_tools', arguments: { query: 'ping', alias: aliasArg } },
+      });
+      assert.equal(res.result.isError, undefined);
+      const st = res.result.structuredContent;
+      assert.equal(st.alias, 'a');
+      assert.deepEqual(st.tools.map((t) => t.name), ['mcp.a.ping', 'mcp.a.read_doc']);
+      assert.equal(listCounts.b, 0, `search_tools with alias=${aliasArg} must never wake b`);
+    }
+    assert.equal(listCounts.a, 1);
+
+    // 2. Invalid/unknown alias -> actionable error, 0 spawns of b.
+    const badAlias = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'search_tools', arguments: { query: 'ping', alias: '   ' } },
+    });
+    assert.equal(badAlias.result.isError, true);
+    assert.match(badAlias.result.content[0].text, /alias must be a non-empty string/);
+
+    const unknownAlias = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'search_tools', arguments: { query: 'ping', alias: 'ghost' } },
+    });
+    assert.equal(unknownAlias.result.isError, true);
+    assert.match(unknownAlias.result.content[0].text, /unknown MCP alias "ghost".*available: a, b/);
+    assert.equal(listCounts.b, 0);
+
+    // 3. Global search (no alias) preserves existing behavior and queries b too.
+    const globalRes = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'search_tools', arguments: { query: 'ping' } },
+    });
+    const globalSt = globalRes.result.structuredContent;
+    assert.equal('alias' in globalSt, false);
+    assert.ok(globalSt.tools.some((t) => t.name === 'mcp.a.ping'));
+    assert.ok(globalSt.tools.some((t) => t.name === 'mcp.b.ping'));
+    assert.equal(listCounts.b, 1);
+  } finally {
+    disp.close();
+  }
+});
+
+test('Session 3 (E2E stdio): FAILURE_BACKOFF_MS on failing b never blocks or degrades a, list_tools(a), or search_tools(alias: a)', { timeout: 60000 }, async () => {
+  const dir = makeTempDir();
+  try {
+    const failServer = writeFailingListMockServer(dir);
+    const failLog = join(dir, 'fail-b-list.log');
+    const aCounter = join(dir, 'a-calls.log');
+
+    await withMcpServer(
+      [
+        '--catalog-limit', '0',
+        '--mcp', `a=${process.execPath} "${CACHE_MOCK}"`,
+        '--mcp', `b=${process.execPath} "${failServer}"`,
+      ],
+      { CACHE_MOCK_COUNT_FILE: aCounter, FAIL_LIST_LOG: failLog },
+      async (rpc) => {
+        // 1. Trigger b failure -> enters FAILURE_BACKOFF_MS.
+        const b1 = await rpc(2, 'tools/call', { name: 'list_tools', arguments: { filter: 'b' } });
+        assert.deepEqual(b1.result.structuredContent.unavailable, ['b']);
+        assert.equal(spawnCount(failLog), 1);
+
+        // 2. Immediate retry on b stays in backoff (still 1 list attempt).
+        const b2 = await rpc(3, 'tools/call', { name: 'list_tools', arguments: { filter: 'b' } });
+        assert.deepEqual(b2.result.structuredContent.unavailable, ['b']);
+        assert.equal(spawnCount(failLog), 1, 'b must stay in FAILURE_BACKOFF_MS');
+
+        // 3. list_tools({ filter: "a" }) succeeds with no unavailable leakage.
+        const aList = await rpc(4, 'tools/call', { name: 'list_tools', arguments: { filter: 'a' } });
+        assert.ok(aList.result.structuredContent.tools.some((t) => t.name === 'mcp.a.read_item'));
+        assert.equal(aList.result.structuredContent.unavailable, undefined);
+        assert.equal(spawnCount(failLog), 1);
+
+        // 4. search_tools({ query: "read", alias: "a" }) succeeds without touching b.
+        const aSearch = await rpc(5, 'tools/call', { name: 'search_tools', arguments: { query: 'read', alias: 'a' } });
+        assert.equal(aSearch.result.structuredContent.alias, 'a');
+        assert.ok(aSearch.result.structuredContent.tools.some((t) => t.name === 'mcp.a.read_item'));
+        assert.equal(spawnCount(failLog), 1);
+
+        // 5. search_tools({ query: "ping", alias: "b" }) reports b unavailable and respects backoff.
+        const bSearch = await rpc(6, 'tools/call', { name: 'search_tools', arguments: { query: 'ping', alias: 'b' } });
+        assert.deepEqual(bSearch.result.structuredContent.unavailable, ['b']);
+        assert.equal(spawnCount(failLog), 1);
+
+        // 6. run_code calling 10 concurrent mcp.a.read_item calls succeeds cleanly while b is in backoff.
+        const aRun = await rpc(7, 'tools/call', {
+          name: 'run_code',
+          arguments: {
+            code: 'return await Promise.all(Array.from({ length: 10 }, (_, id) => tools.mcp.a.read_item({ id })));',
+          },
+        });
+        const env = JSON.parse(aRun.result.content[0].text);
+        assert.equal(env.ok, true);
+        assert.equal(env.result.length, 10);
+        assert.equal(spawnCount(failLog), 1);
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Session 3 (E2E HTTP): FAILURE_BACKOFF_MS on failing b never blocks a, list_tools(a), search_tools(alias: a), or 10 concurrent calls', { timeout: 60000 }, async () => {
+  const dir = makeTempDir();
+  const spillDir = join(dir, 'spills');
+  const failServer = writeFailingListMockServer(dir);
+  const failLog = join(dir, 'fail-b-http.log');
+  const aCounter = join(dir, 'a-http-calls.log');
+
+  const srv = startHttpServer(
+    [
+      '--catalog-limit', '0',
+      '--spill-dir', spillDir,
+      '--mcp', `a="${process.execPath}" "${CACHE_MOCK}"`,
+      '--mcp', `b="${process.execPath}" "${failServer}"`,
+    ],
+    { CACHE_MOCK_COUNT_FILE: aCounter, FAIL_LIST_LOG: failLog },
+  );
+
+  try {
+    const { url } = await srv.ready;
+    const init = await postHttpRpc(url, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } },
+    });
+    assert.equal(init.status, 200);
+    const sid = init.headers.get('mcp-session-id');
+    assert.ok(sid);
+    const H = { 'Mcp-Session-Id': sid };
+    await postHttpRpc(url, { jsonrpc: '2.0', method: 'notifications/initialized' }, H);
+
+    // 1. Trigger b failure over HTTP -> enters FAILURE_BACKOFF_MS.
+    const b1 = await postHttpRpc(url, {
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_tools', arguments: { filter: 'b' } },
+    }, H);
+    assert.equal(b1.status, 200);
+    assert.deepEqual(b1.json.result.structuredContent.unavailable, ['b']);
+    assert.equal(spawnCount(failLog), 1);
+
+    // 2. Immediate retry on b stays in backoff.
+    const b2 = await postHttpRpc(url, {
+      jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_tools', arguments: { filter: 'b' } },
+    }, H);
+    assert.deepEqual(b2.json.result.structuredContent.unavailable, ['b']);
+    assert.equal(spawnCount(failLog), 1, 'HTTP b must stay in FAILURE_BACKOFF_MS');
+
+    // 3. list_tools({ filter: "a" }) succeeds with no unavailable leakage.
+    const aList = await postHttpRpc(url, {
+      jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'list_tools', arguments: { filter: 'a' } },
+    }, H);
+    assert.ok(aList.json.result.structuredContent.tools.some((t) => t.name === 'mcp.a.read_item'));
+    assert.equal(aList.json.result.structuredContent.unavailable, undefined);
+    assert.equal(spawnCount(failLog), 1);
+
+    // 4. search_tools({ query: "read", alias: "a" }) succeeds over HTTP.
+    const aSearch = await postHttpRpc(url, {
+      jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'search_tools', arguments: { query: 'read', alias: 'a' } },
+    }, H);
+    assert.equal(aSearch.json.result.structuredContent.alias, 'a');
+    assert.ok(aSearch.json.result.structuredContent.tools.some((t) => t.name === 'mcp.a.read_item'));
+    assert.equal(spawnCount(failLog), 1);
+
+    // 5. 10 concurrent mcp.a.read_item calls inside run_code over HTTP succeed cleanly.
+    const aRun = await postHttpRpc(url, {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'run_code',
+        arguments: {
+          code: 'return await Promise.all(Array.from({ length: 10 }, (_, id) => tools.mcp.a.read_item({ id })));',
+        },
+      },
+    }, H);
+    const env = JSON.parse(aRun.json.result.content[0].text);
+    assert.equal(env.ok, true);
+    assert.equal(env.result.length, 10);
+    assert.equal(spawnCount(failLog), 1);
+  } finally {
+    await srv.stop();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
 });

@@ -145,6 +145,7 @@ function schemaSearchTools() {
     properties: {
       query: { type: 'string', description: 'Keywords ranked against names, descriptions and parameters.' },
       limit: { type: 'integer', minimum: 1, description: `Max matches to return (default ${DEFAULT_SEARCH_LIMIT}).` },
+      alias: { type: 'string', description: 'Optional MCP alias to scope search lazily.' },
     },
     required: ['query'],
     additionalProperties: false,
@@ -253,6 +254,7 @@ function schemaSearchToolsOutput() {
     required: ['query', 'total', 'tools'],
     properties: {
       query: { type: 'string' },
+      alias: { type: 'string' },
       total: { type: 'integer' },
       smallCatalog: { type: 'boolean' },
       tools: {
@@ -270,6 +272,8 @@ function schemaSearchToolsOutput() {
           additionalProperties: true,
         },
       },
+      unavailable: { type: 'array', items: { type: 'string' } },
+      unavailableReasons: { type: 'object' },
     },
     additionalProperties: true,
   };
@@ -866,7 +870,7 @@ export function createDispatcher({
             const cached = policyCatalogByAlias.get(alias);
             if (!cached || cached.gen !== gen) {
               const promise = refreshCatalog([alias])
-                .then(() => (aliasFailures.has(alias) ? new Set([alias]) : new Set()))
+                .then(() => ((!aliasTools.has(alias) || aliasFailures.has(alias)) ? new Set([alias]) : new Set()))
                 .catch(() => new Set([alias]));
               policyCatalogByAlias.set(alias, { gen, promise });
               return promise;
@@ -1070,10 +1074,43 @@ export function createDispatcher({
       if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
         throw new Error('search_tools: limit must be a positive integer');
       }
-      const entries = await ensureCatalog();
+      const rawAlias = args?.alias;
+      if (rawAlias !== undefined && (typeof rawAlias !== 'string' || rawAlias.trim().length === 0)) {
+        throw new Error('search_tools: alias must be a non-empty string');
+      }
+      let entries;
+      let scopedAlias = null;
+      if (rawAlias !== undefined) {
+        const trimmed = rawAlias.trim();
+        const normalized = trimmed.toLowerCase().startsWith('mcp.') ? trimmed.slice(4) : trimmed;
+        const matched = mcpBridge
+          ? mcpBridge.aliases.find((a) => a.toLowerCase() === normalized.toLowerCase()) ?? null
+          : null;
+        if (!matched) {
+          const available = mcpBridge && mcpBridge.aliases.length > 0
+            ? ` (available: ${mcpBridge.aliases.join(', ')})`
+            : '';
+          throw new Error(`search_tools: unknown MCP alias "${trimmed}"${available}.`);
+        }
+        scopedAlias = matched;
+        const allScoped = await ensureCatalog([scopedAlias]);
+        const prefix = `mcp.${scopedAlias}.`;
+        entries = allScoped.filter((entry) => entry.name.startsWith(prefix));
+      } else {
+        entries = await ensureCatalog();
+      }
       const found = searchTools(entries, query, limit);
+      const unavailable = scopedAlias && getUnavailableAliases().includes(scopedAlias)
+        ? [scopedAlias]
+        : [];
+      const unavailableReasons = Object.create(null);
+      for (const a of unavailable) {
+        const failure = aliasFailures.get(a);
+        if (failure?.reason) unavailableReasons[a] = failure.reason;
+      }
       return toolStructured(id, {
         query,
+        ...(scopedAlias ? { alias: scopedAlias } : {}),
         total: found.total,
         ...(found.smallCatalog ? { smallCatalog: true } : {}),
         tools: found.hits.map((entry) => ({
@@ -1082,6 +1119,10 @@ export function createDispatcher({
           description: clip(entry.description ?? '', 110),
           ...toolPolicyAndReadOnlyFlags(entry.name),
         })),
+        ...(unavailable.length > 0 ? {
+          unavailable,
+          ...(Object.keys(unavailableReasons).length > 0 ? { unavailableReasons } : {}),
+        } : {}),
       });
     } catch (e) {
       return toolError(id, e instanceof Error ? e.message : String(e));
