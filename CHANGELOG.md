@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.1] - 2026-12-22
+
+### Fixed
+
+- **MCP `2026-07-28` cache hints on `tools/list` and unified `server/discover` cache policy (`src/mcp-server.mjs`, #3):** emit `ttlMs` and `cacheScope` on `tools/list` responses via a single `currentCatalogCacheHints()` helper shared with `server/discover`, using `cacheScope: "private"` (preventing cross-tenant proxy caching over HTTP) and context-aware `ttlMs` (`3600000` for static catalogs, `300000` when dynamic upstreams are embedded, and `0` when an embedded upstream catalog is degraded). Fixes strict `ListToolsResult` validation in clients such as ZCode.
+- **Remove modern-only `resultType` from legacy `initialize` (`src/mcp-server.mjs`, #4):** `initializeResult()` no longer emits `resultType: "complete"`, matching legacy MCP (`2025-11-25` and earlier) while keeping the intentional legacy version negotiation boundary (`2026-07-28` uses stateless per-request `_meta` and `server/discover`).
+
 ## [2.5.0] - 2026-12-21
 
 ### Added

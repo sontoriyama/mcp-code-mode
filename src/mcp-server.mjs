@@ -351,9 +351,10 @@ export function createDispatcher({
   const effectiveCatalogLimit = Number.isInteger(catalogLimit) && catalogLimit >= 0
     ? Math.min(catalogLimit, MAX_CATALOG_LIMIT_CHARS)
     : DEFAULT_CATALOG_LIMIT_CHARS;
+  const hasMcpUpstreams = Boolean(mcpBridge && Array.isArray(mcpBridge.aliases) && mcpBridge.aliases.length > 0);
   const canEmitListChanged = effectiveCatalogLimit > 0
     && typeof notifyToolsListChanged === 'function'
-    && Boolean(mcpBridge && Array.isArray(mcpBridge.aliases) && mcpBridge.aliases.length > 0);
+    && hasMcpUpstreams;
   // B6: static catalog annotations (built plugins/manifest) plus the bridge's last-seen
   // upstream annotations. undefined means "never listed" and triggers one lazy listing.
   let staticAnnotations = null;
@@ -483,6 +484,18 @@ export function createDispatcher({
     return fail(id, -32602, 'Invalid params: missing params._meta (io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities) or a prior initialize handshake');
   }
 
+  // Unified MCP 2026-07-28 (SEP-2549) cache hints shared by server/discover and tools/list.
+  // Always use cacheScope: 'private' so an HTTP reverse proxy or shared gateway never
+  // cross-caches operator/session-specific catalogs across authorization contexts.
+  function currentCatalogCacheHints() {
+    const dynamic = effectiveCatalogLimit > 0 && hasMcpUpstreams;
+    const degraded = dynamic && getUnavailableAliases().length > 0;
+    return {
+      ttlMs: degraded ? 0 : (dynamic ? 300000 : 3600000),
+      cacheScope: 'private',
+    };
+  }
+
   function discoverResult() {
     return {
       resultType: 'complete',
@@ -492,15 +505,16 @@ export function createDispatcher({
         'io.modelcontextprotocol/serverInfo': { name: SERVER_NAME, version },
       },
       instructions: serverInstructions,
-      ttlMs: 3600000,
-      cacheScope: 'public',
+      ...currentCatalogCacheHints(),
     };
   }
 
+  // initialize is strictly a legacy-era handshake (MCP 2026-07-28 retired initialize in favor
+  // of stateless per-request _meta and server/discover), so it negotiates only LEGACY_VERSIONS
+  // and omits modern-only fields like resultType.
   function initializeResult(params) {
     const requested = params?.protocolVersion;
     return {
-      resultType: 'complete',
       protocolVersion: LEGACY_VERSIONS.includes(requested) ? requested : LEGACY_VERSIONS[0],
       capabilities: { tools: canEmitListChanged ? { listChanged: true } : {} },
       serverInfo: { name: SERVER_NAME, version },
@@ -1353,12 +1367,12 @@ export function createDispatcher({
           }
           return ok(id, discoverResult());
         }
-        case 'tools/list':
-        {
-            const rejected = rejectEra(id, params);
-            if (rejected) return rejected;
-          }
-          return ok(id, { resultType: 'complete', tools: await wireTools() });
+        case 'tools/list': {
+          const rejected = rejectEra(id, params);
+          if (rejected) return rejected;
+          const tools = await wireTools();
+          return ok(id, { resultType: 'complete', ...currentCatalogCacheHints(), tools });
+        }
         case 'tools/call':
         {
             const rejected = rejectEra(id, params);

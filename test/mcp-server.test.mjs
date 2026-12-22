@@ -1815,11 +1815,12 @@ test('D3: every array in own inputSchema/outputSchema declares valid items and t
     assert.equal(byName.list_spills.outputSchema.properties.spills.items.type, 'object');
 
     // Baseline on 73557a4 before D3: 9056 B (5 tools) and 9727 B (6 tools).
-    // Even after adding annotations and array items, compacting outputSchema descriptions saves >1 KB net.
+    // Even after adding annotations, array items, and MCP 2026-07-28 ttlMs/cacheScope (+40 B),
+    // compacting outputSchema descriptions saves >1 KB net.
     const bytes5 = Buffer.byteLength(JSON.stringify(listed5.result), 'utf8');
     const bytes6 = Buffer.byteLength(JSON.stringify(listed6.result), 'utf8');
-    assert.ok(bytes5 < 8000, `expected 5-tool tools/list < 8000 B (baseline 9056 B), got ${bytes5} B`);
-    assert.ok(bytes6 < 8600, `expected 6-tool tools/list < 8600 B (baseline 9727 B), got ${bytes6} B`);
+    assert.ok(bytes5 < 8050, `expected 5-tool tools/list < 8050 B (baseline 9056 B), got ${bytes5} B`);
+    assert.ok(bytes6 < 8650, `expected 6-tool tools/list < 8650 B (baseline 9727 B), got ${bytes6} B`);
   } finally {
     await Promise.allSettled([srv5.close(), srv6.close()]);
     rmSync(dir, { recursive: true, force: true });
@@ -2035,6 +2036,86 @@ test('D3: createDispatcher.close() unsubscribes from mcpBridge notifications/too
   } finally {
     dispatcher.close?.('cleanup');
     await bridge.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tools/list includes MCP 2026-07-28 cache hints (ttlMs, cacheScope) across static, dynamic, and degraded catalogs', async () => {
+  // 1. Static catalog (no upstreams): ttlMs 3600000, cacheScope private (both modern and legacy ZCode flow)
+  const srvStatic = startServer(['--catalog-limit', '0']);
+  try {
+    const discover = await srvStatic.call('server/discover', { _meta: meta() }).promise;
+    assert.equal(discover.result.ttlMs, 3600000);
+    assert.equal(discover.result.cacheScope, 'private');
+
+    const modernList = await srvStatic.call('tools/list', { _meta: meta() }).promise;
+    assert.equal(modernList.result.resultType, 'complete');
+    assert.equal(modernList.result.ttlMs, 3600000);
+    assert.equal(modernList.result.cacheScope, 'private');
+
+    // ZCode-style flow: initialize requesting 2026-07-28 downgrades to 2025-11-25 without resultType,
+    // and subsequent tools/list still satisfies 2026-07-28 ListToolsResult cache fields.
+    const init = await srvStatic.call('initialize', {
+      protocolVersion: '2026-07-28',
+      capabilities: {},
+      clientInfo: { name: 'zcode-like', version: '1.0.0' },
+    }).promise;
+    assert.equal(init.result.protocolVersion, '2025-11-25');
+    assert.equal(Object.hasOwn(init.result, 'resultType'), false);
+
+    const legacyList = await srvStatic.call('tools/list', {}).promise;
+    assert.equal(legacyList.result.resultType, 'complete');
+    assert.equal(legacyList.result.ttlMs, 3600000);
+    assert.equal(legacyList.result.cacheScope, 'private');
+  } finally {
+    await srvStatic.close();
+  }
+
+  // 2. Dynamic embedded catalog (upstreams healthy): shorter conservative ttlMs (300000), cacheScope private
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-cache-hints-'));
+  const bridgeOk = createMcpBridge({ mock: { command: process.execPath, args: [MOCK] } });
+  const dispOk = createDispatcher({
+    version: '2.5.1-test',
+    registry: createRegistry({ mcpBridge: bridgeOk }),
+    mcpBridge: bridgeOk,
+    outDir: dir,
+    stderrWrite: () => {},
+  });
+  try {
+    const listedOk = await dispOk.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: meta() } });
+    assert.equal(listedOk.result.resultType, 'complete');
+    assert.equal(listedOk.result.ttlMs, 300000);
+    assert.equal(listedOk.result.cacheScope, 'private');
+    const discoverOk = await dispOk.handleMessage({ jsonrpc: '2.0', id: 2, method: 'server/discover', params: { _meta: meta() } });
+    assert.equal(discoverOk.result.ttlMs, 300000);
+    assert.equal(discoverOk.result.cacheScope, 'private');
+  } finally {
+    dispOk.close('cleanup');
+    await bridgeOk.closeAll();
+  }
+
+  // 3. Degraded embedded catalog (an upstream failed to list): ttlMs 0 so clients do not cache a degraded catalog
+  const failingBridge = {
+    aliases: ['broken'],
+    listTools: async () => { throw new Error('upstream down'); },
+  };
+  const dispDegraded = createDispatcher({
+    version: '2.5.1-test',
+    registry: createRegistry({}),
+    mcpBridge: failingBridge,
+    outDir: dir,
+    stderrWrite: () => {},
+  });
+  try {
+    const listedBad = await dispDegraded.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: { _meta: meta() } });
+    assert.equal(listedBad.result.resultType, 'complete');
+    assert.equal(listedBad.result.ttlMs, 0);
+    assert.equal(listedBad.result.cacheScope, 'private');
+    const discoverBad = await dispDegraded.handleMessage({ jsonrpc: '2.0', id: 2, method: 'server/discover', params: { _meta: meta() } });
+    assert.equal(discoverBad.result.ttlMs, 0);
+    assert.equal(discoverBad.result.cacheScope, 'private');
+  } finally {
+    dispDegraded.close('cleanup');
     rmSync(dir, { recursive: true, force: true });
   }
 });

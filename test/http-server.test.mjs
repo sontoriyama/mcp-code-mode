@@ -196,6 +196,9 @@ test('http: stateless modern tools/list and tools/call work with MCP-Protocol-Ve
     const listed = await post(url, rpc(1, 'tools/list', { _meta: META }), { headers: H });
     assert.equal(listed.status, 200);
     assert.equal(listed.headers.get('mcp-session-id'), null, 'stateless modern calls do not mint a session');
+    assert.equal(listed.json.result.resultType, 'complete');
+    assert.equal(listed.json.result.ttlMs, 300000);
+    assert.equal(listed.json.result.cacheScope, 'private');
     const names = listed.json.result.tools.map((t) => t.name);
     assert.deepEqual(names, ['run_code', 'read_spill']);
     for (const tool of listed.json.result.tools) {
@@ -216,6 +219,8 @@ test('http: stateless modern tools/list and tools/call work with MCP-Protocol-Ve
     const { sid } = await initSession(url);
     const legacy = await post(url, rpc(3, 'tools/list', {}), { headers: { 'Mcp-Session-Id': sid } });
     assert.equal(legacy.status, 200);
+    assert.equal(legacy.json.result.ttlMs, 300000);
+    assert.equal(legacy.json.result.cacheScope, 'private');
     assert.deepEqual(legacy.json.result.tools, listed.json.result.tools);
   } finally {
     await srv.stop();
