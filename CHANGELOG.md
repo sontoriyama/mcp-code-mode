@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.2] - 2026-12-22
+
+### Added
+
+- **`--install-skill muse` target (`src/doctor.mjs`, `src/run.mjs`, `test/misiones-luns.test.mjs`, `test/v010.test.mjs`):** adds `muse` to `KNOWN_SKILL_LOCATIONS` pointing to `~/workspace/custom-skills/mcp-code-mode/SKILL.md` (reusing the canonical CLI `SKILL.md` with `name` and `description` frontmatter) with strict detection (`requireDetected: true`) so neither `--install-skill all` nor `--install-skill muse` creates orphan directories when `~/workspace/custom-skills` does not exist (pass `--dir` or `--skill-path` to install explicitly).
+- **`Harness Fit` Muse row (`README.md`):** documents Muse (`Yes (CLI)`, `Manually verified (Muse QA v2.6.1)`), CLI + workspace spill usage, `--install-skill muse`, absence of user-editable `mcpServers` JSON, and the `<redacted>` output filter quirk of Muse's VM harness.
+
 ## [2.6.1] - 2026-12-22
 
 ### Fixed
