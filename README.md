@@ -12,12 +12,13 @@
 **Many tools. One turn. One bounded answer. Nothing lost.**
 *The envelope is always parseable JSON. Truncation is never blind.*
 
-Portable MCP code mode (`Node.js >= 20` & `Bun`, `0` core npm deps, no Docker, no daemon) that collapses upstream MCP tool catalogs, batches and filters tool calls outside the context window, spills the full result to disk, and can run untrusted orchestration in an optional QuickJS-WASM sandbox.
+Not just an MCP proxy: portable JS code mode (`Node.js >= 20` & `Bun`, `0` core npm deps, no Docker, no daemon) that lets your agent combine **MCP servers + local CLIs + searchable `spill.grep()` + cross-run caching + production host guardrails** in one turn.
 
-- **Collapse & batch before context:** Collapse upstream stdio/HTTP/SSE MCP catalogs into 5 static tools (`run_code`, `read_spill`, `list_tools`, `search_tools`, `describe_tool`) at ~1.9k tokens (`--catalog-limit 0`, spawning 0 upstreams until first use), and fan out N MCP or CLI calls in 1 turn.
-- **Lossless spill you can page and grep:** Oversized outputs spill to `0600` disk files (`spill.read()` / `spill.grep()`) instead of blind truncation.
-- **Optional sandbox with `--allow-tools`:** Fast host execution by default (`--sandbox none`), or capability-isolated QuickJS-ng WebAssembly (`--sandbox quickjs`) with host-enforced allowlists.
-- **Safe by default + host-side guardrails:** automatic secret redaction (`[redacted]`) and `destructiveHint` blocking on by default, plus opt-in `--policy readonly`, `--deny-tools`/`--deny-servers`, NDJSON `--audit-log` receipts (HMAC-hashed args, no payloads), and per-run quotas (`--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`) that reject before dispatch with stable `QUOTA_*` codes.
+- **Mix MCP + local CLIs in 1 turn:** Collapse upstream stdio/HTTP/SSE MCP catalogs into 5 static tools (`run_code`, `read_spill`, `list_tools`, `search_tools`, `describe_tool`) at ~1.9k tokens (`--catalog-limit 0`, 0 upstream spawns until first use), and combine them with `execTool`/`execJson`, built-in plugins (`gh`, `engram`), or declarative CLI manifests (`--manifest`) in the same script.
+- **Searchable disk spill:** Oversized program outputs spill to `0600` disk files outside the repo (`spill.read()` / `spill.grep()`) so the agent searches exact offsets without blind truncation or re-running tools.
+- **Cross-run caching & shared HTTP gateway:** Cache `readOnlyHint: true` calls across runs (`--cache`, ~12x faster warm hits with 1 upstream call) or run one shared `--serve-mcp --http --cache` gateway for all local agents.
+- **Safe by default + host-side guardrails:** Automatic secret redaction (`[redacted]`) that scrubs real credentials (`Bearer <token>`) without false-positiving normal prose (`"Bearer token is required"`), `destructiveHint` blocking on by default, opt-in `--policy readonly`, `--deny-tools`/`--deny-servers`, HMAC-hashed NDJSON `--audit-log` receipts (no payloads), pre-dispatch `QUOTA_*` limits (`--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`), and fail-closed QuickJS-ng WASM isolation (`--sandbox quickjs`).
+- **20+ harnesses & zero-friction DX:** `--setup` and `--doctor` detect 20+ agents (Cursor, Claude Code, Codex, Antigravity, Windsurf, Cline, Jan, LM Studio, Zed, opencode…), catch skill drift via SHA-256, default to `--direct-node` on Windows, and ship compact `--help` (~2 KB) plus full `--help-all`.
 
 | Sandbox mode | Isolation | `--allow-tools` | Available API | When to use |
 | :--- | :--- | :--- | :--- | :--- |
@@ -39,7 +40,7 @@ Portable MCP code mode (`Node.js >= 20` & `Bun`, `0` core npm deps, no Docker, n
 git clone https://github.com/sontoriyama/mcp-code-mode.git && cd mcp-code-mode && node bench/benchmark.mjs --markdown
 ```
 
-Baseline below (`@sontoriyama/mcp-code-mode` `2.6.0`, `Node v24.22.1`, `win32/x64`, `2026-12-22`, raw output archived at [`bench/results/benchmark-2026-12-22-v2.6.md`](./bench/results/benchmark-2026-12-22-v2.6.md); historical `2.1.0` baseline and methodology remain archived separately at [`bench/results/benchmark-2026-12-20-v2.1.md`](./bench/results/benchmark-2026-12-20-v2.1.md)). Includes a realistic 42-tool GitHub+Filesystem MCP catalog, the honest cases where direct calling wins, and a 3-way 200-tool typed-output comparison; pass `--provider anthropic` or `--provider gemini` with your API key to measure exact provider token counts via `count_tokens`:
+Baseline below (`@sontoriyama/mcp-code-mode` `2.6.0`, `Node v24.22.1`, `win32/x64`, `2026-12-22`, raw output archived at [`bench/results/benchmark-2026-12-22-v2.6.md`](./bench/results/benchmark-2026-12-22-v2.6.md); historical `2.1.0` baseline and methodology remain archived separately at [`bench/results/benchmark-2026-12-20-v2.1.md`](./bench/results/benchmark-2026-12-20-v2.1.md)). Includes a realistic 42-tool GitHub+Filesystem MCP catalog, the honest cases where direct calling wins, and a 3-way 200-tool typed-output comparison; pass `--provider anthropic` or `--provider gemini` with your API key to measure exact provider token counts via `count_tokens` (verified with `--provider gemini` on `2.6.4`: **-62%** real tokens on the 42-tool GitHub+FS catalog, **-67%** on 120 tools, and **-81% / -90%** on the 200-tool typed catalog):
 
 | Scenario | Direct MCP | `mcp-code-mode` | Winner |
 | :--- | :---: | :---: | :--- |
