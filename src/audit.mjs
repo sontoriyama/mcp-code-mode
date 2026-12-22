@@ -170,6 +170,10 @@ export function currentCallScope() {
   return callScope.getStore() ?? null;
 }
 
+export function runWithNoCache(fn) {
+  return callScope.run({ noCache: true, cacheHit: false }, fn);
+}
+
 export function noteCacheHit() {
   const store = callScope.getStore();
   if (store) store.cacheHit = true;
@@ -320,6 +324,39 @@ export function createAuditor({
         emit({
           ...base(toolName), decision: 'denied', argsHash, keyId, cacheHit: false, noCache,
           status: 'denied', errorCode: 'TOOL_DENIED', durationMs: 0, responseBytes: 0,
+        });
+      },
+      planEvent({
+        toolName: rawName,
+        planId,
+        planSha256,
+        canonicalArgs,
+        decision = 'allowed',
+        status = 'ok',
+        errorCode = null,
+        preconditionStatus = null,
+        preconditionsChecked = 0,
+      } = {}) {
+        const toolName = safeToolName(rawName);
+        let argsHash = null;
+        if (typeof canonicalArgs === 'string') {
+          try { argsHash = hashArgs(toolName, canonicalArgs); } catch { /* ignore */ }
+        }
+        emit({
+          ...base(toolName),
+          decision,
+          argsHash,
+          keyId,
+          cacheHit: false,
+          noCache: true,
+          status,
+          errorCode,
+          durationMs: 0,
+          responseBytes: 0,
+          planId: sanitizeTag(planId),
+          planSha256: typeof planSha256 === 'string' ? planSha256 : null,
+          preconditionStatus,
+          preconditionsChecked,
         });
       },
       call(rawName, input, invoke, signal) {

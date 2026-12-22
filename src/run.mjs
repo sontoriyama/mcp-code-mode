@@ -22,6 +22,7 @@ import { setupMcpEntries, SetupUsageError } from './setup.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } from './mcp-client.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, parsePolicyMode, validatePolicyConfig } from './policy.mjs';
+import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import {
@@ -258,6 +259,8 @@ export function parseCliArgs(argv, env = process.env) {
     hasCliCallTraceLimit: false,
     hasCliPlugins: false,
     validate: false,
+    planFile: null,
+    replayStore: null,
   };
   let hasCliCatalogLimit = false;
   let hasCliPlugins = false;
@@ -481,6 +484,37 @@ export function parseCliArgs(argv, env = process.env) {
       applyDenyServersFlag(arg.slice('--deny-servers='.length));
     } else if (arg === '--allow-destructive') {
       opts.allowDestructive = true;
+    } else if (arg === '--verify-plan') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--verify-plan requires a file path');
+      }
+      opts.mode = 'verify-plan';
+      opts.planFile = argv[++i];
+    } else if (arg.startsWith('--verify-plan=')) {
+      const p = arg.slice('--verify-plan='.length);
+      if (p.trim() === '' || p.startsWith('-')) throw new Error('--verify-plan requires a file path');
+      opts.mode = 'verify-plan';
+      opts.planFile = p;
+    } else if (arg === '--execute-plan') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--execute-plan requires a file path');
+      }
+      opts.mode = 'execute-plan';
+      opts.planFile = argv[++i];
+    } else if (arg.startsWith('--execute-plan=')) {
+      const p = arg.slice('--execute-plan='.length);
+      if (p.trim() === '' || p.startsWith('-')) throw new Error('--execute-plan requires a file path');
+      opts.mode = 'execute-plan';
+      opts.planFile = p;
+    } else if (arg === '--replay-store') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--replay-store requires a directory path');
+      }
+      opts.replayStore = argv[++i];
+    } else if (arg.startsWith('--replay-store=')) {
+      const d = arg.slice('--replay-store='.length);
+      if (d.trim() === '' || d.startsWith('-')) throw new Error('--replay-store requires a directory path');
+      opts.replayStore = d;
     } else if (arg === '--policy') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--policy requires one of: default, readonly');
@@ -1192,6 +1226,95 @@ async function main() {
   if (opts.mode === 'help-all') {
     console.log(usageText());
     return;
+  }
+
+  if (opts.mode === 'verify-plan' || opts.mode === 'execute-plan') {
+    let plan;
+    try {
+      plan = JSON.parse(readFileSync(resolve(opts.planFile), 'utf8'));
+    } catch (e) {
+      console.error(`[codemode] failed to read plan file: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(EXIT_CODES.USAGE_ERROR);
+    }
+    if (opts.mode === 'verify-plan') {
+      try {
+        const info = validateWritePlan(plan);
+        console.log(JSON.stringify({ ok: true, ...info }));
+        return;
+      } catch (e) {
+        console.log(JSON.stringify({
+          ok: false,
+          error: { code: e?.code ?? WRITE_PLAN_CODES.INVALID, message: e instanceof Error ? e.message : String(e) },
+        }));
+        process.exit(EXIT_CODES.EXIT_BLOCKED);
+      }
+    }
+    // --execute-plan: revalidate with noCache: true, enforce policies + anti-replay, execute once, audit
+    const isDenied = makeDenyMatcher(opts.denyTools);
+    const auditor = opts.auditLog ? createAuditor({ logPath: opts.auditLog, actor: opts.auditActor }) : null;
+    const auditRun = auditor ? auditor.forRun({ noCache: true }) : null;
+    const replayGuard = opts.replayStore ? createReplayGuard({ storeDir: resolve(opts.replayStore) }) : null;
+    let mcpBridge = null;
+    try {
+      const mcpServers = {};
+      if (opts.mcpConfig) Object.assign(mcpServers, loadMcpConfig(opts.mcpConfig));
+      for (const spec of opts.mcpInline) {
+        const parsed = parseMcpInlineSpec(spec);
+        mcpServers[parsed.alias] = parsed.server;
+      }
+      if (Object.keys(mcpServers).length > 0) {
+        mcpBridge = createMcpBridge(mcpServers, { timeoutMs: opts.timeoutMs });
+      }
+      const annotationsCache = new Map();
+      const getAnnotations = async (toolName) => {
+        if (!toolName.startsWith('mcp.') || !mcpBridge) return undefined;
+        const rest = toolName.slice(4);
+        const dot = rest.indexOf('.');
+        if (dot <= 0) return undefined;
+        const alias = rest.slice(0, dot);
+        const rawTool = rest.slice(dot + 1);
+        if (!annotationsCache.has(alias)) {
+          const listed = await mcpBridge.listToolsForAlias(alias);
+          const byName = new Map();
+          for (const t of listed ?? []) byName.set(t.name, t.annotations);
+          annotationsCache.set(alias, byName);
+        }
+        return annotationsCache.get(alias)?.get(rawTool);
+      };
+      const invokeTool = async (toolName, toolArgs) => {
+        if (!toolName.startsWith('mcp.') || !mcpBridge) {
+          throw new Error(`Unsupported WritePlan tool "${toolName}" (expected mcp.<alias>.<tool>)`);
+        }
+        const rest = toolName.slice(4);
+        const dot = rest.indexOf('.');
+        const alias = rest.slice(0, dot);
+        const rawTool = rest.slice(dot + 1);
+        return mcpBridge.callTool(alias, rawTool, toolArgs ?? {});
+      };
+      const outcome = await executeWritePlan(plan, {
+        invokeTool,
+        getAnnotations,
+        isDenied,
+        policy: opts.policy,
+        allowDestructive: opts.allowDestructive,
+        replayGuard,
+        auditRun,
+      });
+      console.log(JSON.stringify(outcome));
+      return;
+    } catch (e) {
+      console.log(JSON.stringify({
+        ok: false,
+        error: {
+          code: e?.code ?? WRITE_PLAN_CODES.DISPATCH_ERROR,
+          message: e instanceof Error ? e.message : String(e),
+          ...(e?.details ? { details: e.details } : {}),
+        },
+      }));
+      process.exit(EXIT_CODES.EXIT_BLOCKED);
+    } finally {
+      try { await mcpBridge?.closeAll(); } finally { await auditor?.close(); }
+    }
   }
 
   if (opts.mode === 'print-skill') {

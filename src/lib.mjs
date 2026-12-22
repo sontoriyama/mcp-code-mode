@@ -28,6 +28,24 @@ import { createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, validatePolicyConfig } from './policy.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { VERSION } from './version.mjs';
+export {
+  createReplayGuard,
+  createWritePlan,
+  DEFAULT_PLAN_TTL_MS,
+  executeWritePlan,
+  hashMcpResponse,
+  hashWritePlan,
+  MAX_PLAN_TTL_MS,
+  MAX_PRECONDITIONS,
+  normalizeMcpResponse,
+  sealWritePlan,
+  validateWritePlan,
+  verifyWritePlan,
+  verifyWritePlanSignature,
+  WRITE_PLAN_CODES,
+  WRITE_PLAN_SCHEMA_VERSION,
+  WritePlanError,
+} from './write-plan.mjs';
 
 export const DEFAULT_LIBRARY_TIMEOUT_MS = 120000;
 
