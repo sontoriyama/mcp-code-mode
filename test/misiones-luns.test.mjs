@@ -127,18 +127,39 @@ test('M3: --install-skill all installs/updates only detected harnesses without c
   const emptyHome = mkdtempSync(join(tmpdir(), 'codemode-m3-empty-'));
   const partialHome = mkdtempSync(join(tmpdir(), 'codemode-m3-partial-'));
   try {
-    // 1. Empty home: skips all 3 harnesses, creates no orphan directories, returns hint.
+    // 1. Empty home: skips all 4 harnesses, creates no orphan directories, returns hint.
     const emptyRes = installAllSkills({ homeDir: emptyHome });
     assert.equal(emptyRes.ok, true);
     assert.equal(emptyRes.target, 'all');
-    assert.equal(emptyRes.results.length, 3);
+    assert.equal(emptyRes.results.length, 4);
     assert.ok(emptyRes.results.every((r) => r.status === 'skipped' && r.ok === true));
     assert.match(emptyRes.hint, /no known skill harnesses detected/i);
     assert.equal(existsSync(join(emptyHome, '.commandcode')), false);
     assert.equal(existsSync(join(emptyHome, '.gemini')), false);
     assert.equal(existsSync(join(emptyHome, '.pig')), false);
+    assert.equal(existsSync(join(emptyHome, 'workspace')), false);
 
-    // 2. Partial home: only .gemini exists -> installs antigravity, skips commandcode & pig.
+    // 1b. Explicit --install-skill muse skips without creating orphan ~/workspace/custom-skills when undetected.
+    const skippedMuse = installSkill({ target: 'muse', homeDir: emptyHome });
+    assert.equal(skippedMuse.ok, true);
+    assert.equal(skippedMuse.status, 'skipped');
+    assert.equal(skippedMuse.reason, 'agent not detected');
+    assert.equal(existsSync(join(emptyHome, 'workspace')), false);
+
+    // 1c. When ~/workspace/custom-skills exists, --install-skill muse installs idempotently with name/description frontmatter.
+    mkdirSync(join(emptyHome, 'workspace', 'custom-skills'), { recursive: true });
+    const installedMuse = installSkill({ target: 'muse', homeDir: emptyHome });
+    assert.equal(installedMuse.ok, true);
+    assert.equal(installedMuse.status, 'installed');
+    assert.equal(existsSync(installedMuse.path), true);
+    const museContent = readFileSync(installedMuse.path, 'utf8');
+    assert.match(museContent, /^---\r?\nname:\s*mcp-code-mode\r?\n/);
+    assert.match(museContent, /\ndescription:/);
+    const repeatMuse = installSkill({ target: 'muse', homeDir: emptyHome });
+    assert.equal(repeatMuse.ok, true);
+    assert.equal(repeatMuse.status, 'up-to-date');
+
+    // 2. Partial home: only .gemini exists -> installs antigravity, skips commandcode, pig & muse.
     mkdirSync(join(partialHome, '.gemini'), { recursive: true });
     const partialRes = installAllSkills({ homeDir: partialHome });
     assert.equal(partialRes.ok, true);
@@ -147,9 +168,11 @@ test('M3: --install-skill all installs/updates only detected harnesses without c
     assert.equal(byTarget.antigravity.status, 'installed');
     assert.equal(byTarget.commandcode.status, 'skipped');
     assert.equal(byTarget.pig.status, 'skipped');
+    assert.equal(byTarget.muse.status, 'skipped');
     assert.equal(existsSync(byTarget.antigravity.path), true);
     assert.equal(existsSync(join(partialHome, '.commandcode')), false);
     assert.equal(existsSync(join(partialHome, '.pig')), false);
+    assert.equal(existsSync(join(partialHome, 'workspace')), false);
 
     // 3. Explicit single target still creates its folder even when undetected.
     const explicitPig = installSkill({ target: 'pig', homeDir: partialHome });

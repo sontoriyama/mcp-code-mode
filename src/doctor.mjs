@@ -19,6 +19,7 @@ export const SKILL_FILES = Object.freeze(Object.assign(Object.create(null), {
   pig: new URL('../skills/pig/SKILL.md', import.meta.url),
   commandcode: new URL('../skills/commandcode/SKILL.md', import.meta.url),
   antigravity: new URL('../skills/antigravity/SKILL.md', import.meta.url),
+  muse: new URL('../SKILL.md', import.meta.url),
 }));
 
 // Known harness install locations relative to os.homedir().
@@ -26,10 +27,14 @@ export const KNOWN_SKILL_LOCATIONS = Object.freeze([
   Object.freeze({ target: 'commandcode', relPath: join('.commandcode', 'skills', 'mcp-code-mode', 'SKILL.md'), detectDirs: Object.freeze(['.commandcode']) }),
   Object.freeze({ target: 'antigravity', relPath: join('.gemini', 'skills', 'mcp-code-mode', 'SKILL.md'), detectDirs: Object.freeze(['.gemini']) }),
   Object.freeze({ target: 'pig', relPath: join('.pig', 'agent', 'skills', 'mcp-code-mode', 'SKILL.md'), detectDirs: Object.freeze(['.pig']) }),
+  Object.freeze({ target: 'muse', relPath: join('workspace', 'custom-skills', 'mcp-code-mode', 'SKILL.md'), detectDirs: Object.freeze([join('workspace', 'custom-skills')]), requireDetected: true }),
 ]);
 
 const KNOWN_LOCATION_BY_TARGET = Object.freeze(
   Object.fromEntries(KNOWN_SKILL_LOCATIONS.map((entry) => [entry.target, entry.relPath])),
+);
+const KNOWN_ENTRY_BY_TARGET = Object.freeze(
+  Object.fromEntries(KNOWN_SKILL_LOCATIONS.map((entry) => [entry.target, entry])),
 );
 
 export function normalizeSkillContent(text) {
@@ -682,7 +687,7 @@ export function installAllSkills({
     results,
     ...(hasConflict ? { fix: 'mcp-code-mode --install-skill all --force' } : {}),
     ...(allSkipped
-      ? { hint: 'no known skill harnesses detected; pass --install-skill <commandcode|antigravity|pig> or --install-skill generic --dir <dir> to install explicitly' }
+      ? { hint: 'no known skill harnesses detected; pass --install-skill <commandcode|antigravity|pig|muse> or --install-skill generic --dir <dir> to install explicitly' }
       : {}),
   };
 }
@@ -704,6 +709,17 @@ export function installSkill({
     return installAllSkills({ force, homeDir });
   }
   const destPath = resolveInstallTargetPath({ target, skillPath, dir, homeDir });
+  const knownEntry = KNOWN_ENTRY_BY_TARGET[target];
+  if (knownEntry?.requireDetected && !skillPath && !dir && !isSkillHarnessDetected(knownEntry, homeDir)) {
+    return {
+      ok: true,
+      status: 'skipped',
+      target,
+      path: destPath,
+      reason: 'agent not detected',
+      hint: `expected ${join(homeDir, knownEntry.detectDirs[0])} to exist; pass --dir <dir> or --skill-path <file> to install explicitly`,
+    };
+  }
   const expectedContent = renderSkill(target);
   const expectedSha256 = sha256Skill(expectedContent);
 

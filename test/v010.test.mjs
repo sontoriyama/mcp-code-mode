@@ -580,16 +580,16 @@ test('security and edge-case hardening: empty frontmatter, URL redaction, inline
 test('v0.10.1: --install-skill all installs, detects conflicts, and updates all known harnesses', async () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-install-all-'));
   try {
-    // Seed detected harness home directories so --install-skill all targets all 3.
-    for (const dir of ['.commandcode', '.gemini', '.pig']) {
+    // Seed detected harness home directories so --install-skill all targets all 4.
+    for (const dir of ['.commandcode', '.gemini', '.pig', join('workspace', 'custom-skills')]) {
       mkdirSync(join(fakeHome, dir), { recursive: true });
     }
     // 1. Fresh install
     const first = installAllSkills({ homeDir: fakeHome });
     assert.equal(first.ok, true);
     assert.equal(first.target, 'all');
-    assert.equal(first.results.length, 3);
-    assert.deepEqual(first.results.map((r) => r.target), ['commandcode', 'antigravity', 'pig']);
+    assert.equal(first.results.length, 4);
+    assert.deepEqual(first.results.map((r) => r.target), ['commandcode', 'antigravity', 'pig', 'muse']);
     assert.ok(first.results.every((r) => r.status === 'installed'));
     assert.equal(first.fix, undefined);
 
@@ -619,7 +619,7 @@ test('v0.10.1: --install-skill all installs, detects conflicts, and updates all 
     // 5. CLI end-to-end --install-skill all with isolated HOME/USERPROFILE
     const cliHome = mkdtempSync(join(tmpdir(), 'codemode-install-all-cli-'));
     try {
-      for (const dir of ['.commandcode', '.gemini', '.pig']) {
+      for (const dir of ['.commandcode', '.gemini', '.pig', join('workspace', 'custom-skills')]) {
         mkdirSync(join(cliHome, dir), { recursive: true });
       }
       const cliEnv = { HOME: cliHome, USERPROFILE: cliHome };
@@ -628,7 +628,7 @@ test('v0.10.1: --install-skill all installs, detects conflicts, and updates all 
       const cliFirstJson = JSON.parse(cliFirst.stdout);
       assert.equal(cliFirstJson.ok, true);
       assert.equal(cliFirstJson.target, 'all');
-      assert.equal(cliFirstJson.results.length, 3);
+      assert.equal(cliFirstJson.results.length, 4);
       assert.ok(cliFirstJson.results.every((r) => r.status === 'installed'));
 
       writeFileSync(cliFirstJson.results[0].path, '---\nname: mcp-code-mode\n---\nstale\n', 'utf8');

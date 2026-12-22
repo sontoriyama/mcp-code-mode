@@ -815,7 +815,7 @@ export function parseCliArgs(argv, env = process.env) {
       throw new Error('--install-skill all cannot be combined with --dir');
     }
     if ((opts.skillTarget === 'default' || opts.skillTarget === 'generic') && !opts.skillPath && !opts.dir) {
-      throw new Error(`--install-skill ${opts.skillTarget} requires --dir <dir> or --skill-path <file> (known default targets: commandcode, antigravity, pig)`);
+      throw new Error(`--install-skill ${opts.skillTarget} requires --dir <dir> or --skill-path <file> (known default targets: commandcode, antigravity, pig, muse)`);
     }
     return opts;
   }
@@ -1041,7 +1041,7 @@ function usageText() {
     '      Prints a minimal, advisory-only PreToolUse hook JSON snippet recommending Code Mode for fan-outs and verbose CLI/MCP outputs.',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
-    '      With "all", installs/updates only detected harnesses (commandcode, antigravity, pig) without creating folders for uninstalled agents; pass an explicit target (or "generic --dir <dir>" for Claude Code, Codex, etc.) to install into a new location.',
+    '      With "all", installs/updates only detected harnesses (commandcode, antigravity, pig, muse) without creating folders for uninstalled agents; pass an explicit target (or "generic --dir <dir>" for Claude Code, Codex, etc.) to install into a new location.',
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
