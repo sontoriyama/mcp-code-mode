@@ -1042,6 +1042,7 @@ test('--print-skill prints packaged SKILL.md targets verbatim and rejects unknow
     pig: readFileSync(resolve('skills/pig/SKILL.md'), 'utf8'),
     commandcode: readFileSync(resolve('skills/commandcode/SKILL.md'), 'utf8'),
     antigravity: readFileSync(resolve('skills/antigravity/SKILL.md'), 'utf8'),
+    muse: readFileSync(resolve('SKILL.md'), 'utf8'),
   };
 
   const implicit = await execFileAsync(process.execPath, [RUNNER, '--print-skill']);
@@ -1062,7 +1063,7 @@ test('--print-skill prints packaged SKILL.md targets verbatim and rejects unknow
   assert.equal(repeatedReset.stdout, expectedSkills.default);
 
   const help = await execFileAsync(process.execPath, [RUNNER, '--help']);
-  assert.match(help.stdout, /--print-skill \[default\|pig\|commandcode\|antigravity\|generic\]/);
+  assert.match(help.stdout, /--print-skill \[default\|pig\|commandcode\|antigravity\|muse\|generic\]/);
 
   for (const badArgs of [
     ['--print-skill', '../package.json'],

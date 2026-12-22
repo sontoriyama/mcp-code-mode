@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.3] - 2026-12-22
+
+### Fixed
+
+- **CLI `--print-skill` test alignment for `muse` target (`test/codemode.test.mjs`):** updated the `--print-skill` target matrix and `--help` assertion to include `muse` (unblocking npm publish after `v2.6.2` failed in CI before publishing).
+
 ## [2.6.2] - 2026-12-22
 
 ### Added
