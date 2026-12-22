@@ -521,7 +521,7 @@ export function runDoctor({
   const globalMismatch = detectGlobalVersionMismatch(version, env);
 
   const warnings = [];
-  if (sandbox?.quickjs?.status !== 'ready') {
+  if (sandbox?.quickjs?.status !== 'available') {
     warnings.push({
       code: 'QUICKJS_NOT_INSTALLED',
       message: 'Optional QuickJS-WASM sandbox peers are not installed (--sandbox quickjs will fail closed)',

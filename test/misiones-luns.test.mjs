@@ -365,7 +365,7 @@ test('doctor: additive top-level warnings highlight QuickJS, skill drift, and gl
     const codes = report.warnings.map((w) => w.code);
     assert.ok(codes.includes('SKILL_DRIFT'), `expected SKILL_DRIFT in ${JSON.stringify(codes)}`);
     assert.ok(codes.includes('GLOBAL_VERSION_MISMATCH'), `expected GLOBAL_VERSION_MISMATCH in ${JSON.stringify(codes)}`);
-    if (report.sandbox?.quickjs?.status !== 'ready') {
+    if (report.sandbox?.quickjs?.status !== 'available') {
       assert.ok(codes.includes('QUICKJS_NOT_INSTALLED'), `expected QUICKJS_NOT_INSTALLED in ${JSON.stringify(codes)}`);
     }
     const mismatchWarn = report.warnings.find((w) => w.code === 'GLOBAL_VERSION_MISMATCH');

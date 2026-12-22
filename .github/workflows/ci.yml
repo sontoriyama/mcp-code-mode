@@ -105,7 +105,7 @@ jobs:
           node-version: 24
       - name: Install optional QuickJS-WASM peer packages (pinned, no scripts, no save)
         run: npm install --no-save --ignore-scripts quickjs-emscripten-core@0.32.0 @jitl/quickjs-ng-wasmfile-release-sync@0.32.0
-      - name: Verify QuickJS-WASM sandbox is ready (fail if unavailable)
-        run: node -e "import('./src/sandbox/index.mjs').then(({ probeQuickJSSandbox }) => { const p = probeQuickJSSandbox(); console.log(JSON.stringify(p)); if (p.quickjs.status !== 'ready') process.exit(1); })"
+      - name: Verify QuickJS-WASM sandbox is available (fail if unavailable)
+        run: node -e "import('./src/sandbox/index.mjs').then(({ probeQuickJSSandbox }) => { const p = probeQuickJSSandbox(); console.log(JSON.stringify(p)); if (p.quickjs.status !== 'available') process.exit(1); })"
       - name: Run QuickJS sandbox and policy suites without skips
         run: node --test test/sandbox-quickjs.test.mjs test/destructive-policy.test.mjs
