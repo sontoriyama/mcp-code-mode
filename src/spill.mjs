@@ -17,7 +17,29 @@ import {
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 
-const realpath = realpathSync.native ?? realpathSync;
+export function safeRealpath(targetPath, { realpathNative = realpathSync.native, realpathFallback = realpathSync } = {}) {
+  if (typeof realpathNative === 'function') {
+    try {
+      return realpathNative(targetPath);
+    } catch (err) {
+      // On Windows (restricted sandboxes / AppContainer / certain reparse points),
+      // realpathSync.native (GetFinalPathNameByHandleW) can throw UNKNOWN or other
+      // non-missing-path errors where JS realpathSync (lstat + readlink) still resolves.
+      if (
+        err?.code === 'ENOENT'
+        || err?.code === 'ENOTDIR'
+        || typeof realpathFallback !== 'function'
+        || realpathFallback === realpathNative
+      ) {
+        throw err;
+      }
+      return realpathFallback(targetPath);
+    }
+  }
+  return realpathFallback(targetPath);
+}
+
+const realpath = (targetPath) => safeRealpath(targetPath);
 
 export const DEFAULT_SPILL_MAX_FILES = 50;
 export const DEFAULT_SPILL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -191,7 +213,9 @@ export function ensureOutDir(outDirOrConfig) {
 }
 
 export function isInsideDir(baseReal, candidateReal) {
-  const rel = relative(baseReal, candidateReal);
+  const base = process.platform === 'win32' ? baseReal.toLowerCase() : baseReal;
+  const candidate = process.platform === 'win32' ? candidateReal.toLowerCase() : candidateReal;
+  const rel = relative(base, candidate);
   return rel !== ''
     && rel !== '.'
     && rel !== '..'
@@ -217,7 +241,7 @@ function isFailedSpillHeader(filePath) {
   }
 }
 
-export function resolveSpillTarget(outDirOrConfig, nameOrPath) {
+export function resolveSpillTarget(outDirOrConfig, nameOrPath, { realpathFn = realpath, lstatFn = lstatSync } = {}) {
   const config = normalizeOutConfig(outDirOrConfig);
   const outDirHint = `spill.read path must stay inside CODEMODE_OUT_DIR (${config.outDir}); set CODEMODE_OUT_DIR to read spills generated from another working directory`;
 
@@ -297,11 +321,27 @@ export function resolveSpillTarget(outDirOrConfig, nameOrPath) {
   if (!isInsideDir(baseLexical, lexical) && !isInsideDir(baseReal, lexical)) {
     throw new Error(outDirHint);
   }
-  const real = realpath(lexical);
+  let real;
+  try {
+    real = realpathFn(lexical);
+  } catch (err) {
+    // Fail closed with the containment contract message when a symlink cannot be resolved
+    // (e.g. Windows sandbox realpath UNKNOWN/EACCES/EPERM or dangling symlink escape).
+    let isSymlink = false;
+    try {
+      isSymlink = lstatFn(lexical).isSymbolicLink();
+    } catch {
+      isSymlink = false;
+    }
+    if (isSymlink) {
+      throw new Error(outDirHint);
+    }
+    throw err;
+  }
   if (!isInsideDir(baseReal, real)) {
     throw new Error(outDirHint);
   }
-  if (!lstatSync(real).isFile()) {
+  if (!lstatFn(real).isFile()) {
     throw new Error('spill.read target must be a regular file');
   }
   return real;

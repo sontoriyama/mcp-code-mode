@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { boundOutput, DEFAULT_MAX_CHARS, EXIT_CODES, isDirectCliRun, MIN_MAX_CHARS, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
 import { createSpillHelper, ensureOutDir, executeProgram, readSpillPage, resolveOutDirConfig, SpillSecurityError } from '../src/executor.mjs';
-import { parseSpillMaxFiles, parseSpillTtlMs, pruneSpillDir } from '../src/spill.mjs';
+import { parseSpillMaxFiles, parseSpillTtlMs, pruneSpillDir, resolveSpillTarget, safeRealpath } from '../src/spill.mjs';
 import { clampConcurrency, createManifestTools, createRegistry, engram, execJson, execTool, gh, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -228,9 +228,10 @@ test('runner exits with code 2 on invalid jsonArgs and works via symlinked bin w
     let linked = false;
     try {
       symlinkSync(RUNNER, linkPath);
+      realpathSync(linkPath);
       linked = true;
     } catch {
-      // Windows without Developer Mode / admin cannot create file symlinks; skip symlink subcheck.
+      // Windows without Developer Mode / admin or restricted sandboxes cannot create/resolve file symlinks; skip symlink subcheck.
     }
     if (linked) {
       const { stdout } = await execFileAsync(
@@ -920,13 +921,11 @@ test('CLI spill.read() works through symlinked CODEMODE_OUT_DIR prefix and block
   mkdirSync(realOut);
   try {
     try {
-      symlinkSync(realOut, linkOut, 'dir');
+      symlinkSync(realOut, linkOut, process.platform === 'win32' ? 'junction' : 'dir');
+      realpathSync(linkOut);
     } catch (e) {
-      if (e.code === 'EPERM') {
-        t.skip('symlinks unavailable: EPERM');
-        return;
-      }
-      throw e;
+      t.skip(`directory symlinks unavailable: ${e.code || e.message}`);
+      return;
     }
 
     await execFileAsync(
@@ -949,6 +948,53 @@ test('CLI spill.read() works through symlinked CODEMODE_OUT_DIR prefix and block
     ).catch((e) => e);
     assert.equal(escaped.code, 1);
     assert.match(JSON.parse(escaped.stdout).error.message, /must stay inside/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('safeRealpath falls back on Windows UNKNOWN and resolveSpillTarget fails closed on unresolvable symlinks', () => {
+  const unknownErr = Object.assign(new Error('UNKNOWN: unknown error, realpath'), { code: 'UNKNOWN' });
+  const enoentErr = Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' });
+
+  // Falls back from realpathSync.native UNKNOWN to JS realpathSync.
+  assert.equal(
+    safeRealpath('/fake/link', {
+      realpathNative: () => { throw unknownErr; },
+      realpathFallback: () => '/real/target',
+    }),
+    '/real/target',
+  );
+
+  // Does not swallow ENOENT into fallback.
+  let fallbackCalled = false;
+  assert.throws(
+    () => safeRealpath('/fake/missing', {
+      realpathNative: () => { throw enoentErr; },
+      realpathFallback: () => { fallbackCalled = true; return '/never'; },
+    }),
+    (err) => err.code === 'ENOENT',
+  );
+  assert.equal(fallbackCalled, false);
+
+  // resolveSpillTarget fails closed with the containment contract message when realpath throws UNKNOWN on a symlink.
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-spill-unknown-'));
+  try {
+    const targetFile = join(dir, 'escape.json');
+    writeFileSync(targetFile, '{}');
+    assert.throws(
+      () => resolveSpillTarget(dir, targetFile, {
+        realpathFn: () => { throw unknownErr; },
+        lstatFn: () => ({ isSymbolicLink: () => true, isFile: () => false }),
+      }),
+      /must stay inside/,
+    );
+
+    // Non-symlink missing file still surfaces ENOENT cleanly.
+    assert.throws(
+      () => resolveSpillTarget(dir, join(dir, 'does-not-exist.json')),
+      (err) => err.code === 'ENOENT',
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

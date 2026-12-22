@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-22
+
+### Added
+
+- **Dedicated QuickJS-WASM CI verification (`.github/workflows/ci.yml`):** added an isolated `quickjs-sandbox` matrix job (`ubuntu-latest` + `windows-latest`, Node 24) that installs pinned optional peers (`quickjs-emscripten-core@0.32.0`, `@jitl/quickjs-ng-wasmfile-release-sync@0.32.0`) with `--no-save --ignore-scripts`, fails fast if `probeQuickJSSandbox().quickjs.status !== 'ready'`, and runs `test/sandbox-quickjs.test.mjs` and `test/destructive-policy.test.mjs` with zero skips — without affecting the 13 zero-dependency core CI jobs.
+- **Additive top-level `warnings` summary in `--doctor` (`src/doctor.mjs`):** surfaces non-blocking advisories (`QUICKJS_NOT_INSTALLED`, `SKILL_DRIFT` / `SKILL_OUTDATED` / `SKILL_UNREADABLE`, `GLOBAL_VERSION_MISMATCH` via zero-spawn PATH lookup, and `MCP_WRAPPER_WARNING`) at the top of `--doctor` output while preserving `ok: true` and `exit 0` for optional/advisory items.
+- **Explicit verification matrix in `README.md` (`Harness Fit`):** distinguishes `CI-tested`, `Manually verified`, `Probed (negative)`, and `Compatible by design` across hosts, and refreshes the `Measured Savings` baseline to `v2.6.0` (archived at `bench/results/benchmark-2026-12-22-v2.6.md`, clearly separated from the historical `v2.1.0` archive).
+
+### Fixed
+
+- **Windows symlink & restricted-sandbox `realpath` hardening (`src/spill.mjs`, `test/codemode.test.mjs`):** added `safeRealpath()` falling back from `realpathSync.native` (`GetFinalPathNameByHandleW`) to `realpathSync` on non-`ENOENT`/`ENOTDIR` errors such as Win32 `UNKNOWN`, normalized `win32` drive-letter casing in `isInsideDir()`, made `resolveSpillTarget()` fail closed with the containment contract message (`must stay inside CODEMODE_OUT_DIR`) when `realpath` fails on a symlink, and switched Windows directory symlink fixtures in `test/codemode.test.mjs` to `'junction'`.
+
 ## [2.5.1] - 2026-12-22
 
 ### Fixed

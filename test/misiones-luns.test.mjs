@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { formatEntryParams, formatEntrySignature } from '../src/ts-types.mjs';
@@ -322,6 +322,66 @@ test('M4: isAliasFullyDenied edge cases and lib runProgram denyServers skip spaw
     assert.equal(envelope.ok, true);
     assert.equal(existsSync(markerFile), false, 'lib runProgram with denyServers must not spawn canary');
     assert.ok(envelope.result.includes('mcp.cache.read_item'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('doctor: additive top-level warnings highlight QuickJS, skill drift, and global PATH version mismatch without breaking ok:true', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-doctor-warnings-'));
+  try {
+    const fakeHome = join(dir, 'home');
+    const fakeBinDir = join(dir, 'global-bin');
+    const fakePkgDir = join(fakeBinDir, 'node_modules', '@sontoriyama', 'mcp-code-mode');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(fakePkgDir, { recursive: true });
+
+    // 1. Seed a drifted skill (same skill_version, modified body)
+    const installed = installSkill({ target: 'antigravity', homeDir: fakeHome });
+    assert.equal(installed.ok, true);
+    const original = readFileSync(installed.path, 'utf8');
+    writeFileSync(installed.path, `${original}\n<!-- local drift -->\n`, 'utf8');
+
+    // 2. Seed a fake global mcp-code-mode binary on PATH with an older package.json version (1.8.3)
+    const binName = process.platform === 'win32' ? 'mcp-code-mode.cmd' : 'mcp-code-mode';
+    const fakeBin = join(fakeBinDir, binName);
+    writeFileSync(fakeBin, '#!/bin/sh\necho 1.8.3\n', 'utf8');
+    if (process.platform !== 'win32') chmodSync(fakeBin, 0o755);
+    writeFileSync(join(fakePkgDir, 'package.json'), JSON.stringify({ name: '@sontoriyama/mcp-code-mode', version: '1.8.3' }), 'utf8');
+
+    const envMismatch = process.platform === 'win32'
+      ? { PATH: fakeBinDir, PATHEXT: '.CMD;.EXE;.BAT' }
+      : { PATH: fakeBinDir };
+
+    const report = runDoctor({
+      version: '2.6.0',
+      homeDir: fakeHome,
+      skillsPolicy: 'warn',
+      env: envMismatch,
+    });
+
+    assert.equal(report.ok, true, 'advisory warnings must preserve ok: true');
+    assert.ok(Array.isArray(report.warnings), 'warnings summary must be present');
+    const codes = report.warnings.map((w) => w.code);
+    assert.ok(codes.includes('SKILL_DRIFT'), `expected SKILL_DRIFT in ${JSON.stringify(codes)}`);
+    assert.ok(codes.includes('GLOBAL_VERSION_MISMATCH'), `expected GLOBAL_VERSION_MISMATCH in ${JSON.stringify(codes)}`);
+    if (report.sandbox?.quickjs?.status !== 'ready') {
+      assert.ok(codes.includes('QUICKJS_NOT_INSTALLED'), `expected QUICKJS_NOT_INSTALLED in ${JSON.stringify(codes)}`);
+    }
+    const mismatchWarn = report.warnings.find((w) => w.code === 'GLOBAL_VERSION_MISMATCH');
+    assert.match(mismatchWarn.message, /v1\.8\.3/);
+    assert.match(mismatchWarn.message, /v2\.6\.0/);
+
+    // 3. Matching global version must NOT emit GLOBAL_VERSION_MISMATCH
+    writeFileSync(join(fakePkgDir, 'package.json'), JSON.stringify({ name: '@sontoriyama/mcp-code-mode', version: '2.6.0' }), 'utf8');
+    const matching = runDoctor({
+      version: '2.6.0',
+      homeDir: fakeHome,
+      skillsPolicy: 'warn',
+      env: envMismatch,
+    });
+    assert.equal(matching.ok, true);
+    assert.ok(!(matching.warnings ?? []).some((w) => w.code === 'GLOBAL_VERSION_MISMATCH'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

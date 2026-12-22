@@ -10,7 +10,7 @@ import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from './mcp-server.
 import { describeMcpEntry, KNOWN_MCP_TARGETS } from './setup.mjs';
 import { probeQuickJSSandbox } from './sandbox/index.mjs';
 import { normalizeSkillTarget } from './skills-source.mjs';
-import { resolveOutDirConfig } from './spill.mjs';
+import { resolveOutDirConfig, safeRealpath } from './spill.mjs';
 
 export const VALID_SKILLS_POLICIES = Object.freeze(['strict', 'error', 'warn', 'off']);
 
@@ -517,12 +517,48 @@ export function runDoctor({
     }
   });
 
+  const sandbox = probeQuickJSSandbox();
+  const globalMismatch = detectGlobalVersionMismatch(version, env);
+
+  const warnings = [];
+  if (sandbox?.quickjs?.status !== 'ready') {
+    warnings.push({
+      code: 'QUICKJS_NOT_INSTALLED',
+      message: 'Optional QuickJS-WASM sandbox peers are not installed (--sandbox quickjs will fail closed)',
+      ...(sandbox?.quickjs?.install ? { fix: sandbox.quickjs.install } : {}),
+    });
+  }
+  for (const s of skills) {
+    if (s.status === 'drift' || s.status === 'outdated' || s.status === 'unreadable') {
+      warnings.push({
+        code: s.status === 'drift' ? 'SKILL_DRIFT' : s.status === 'outdated' ? 'SKILL_OUTDATED' : 'SKILL_UNREADABLE',
+        target: s.target,
+        message: `Skill "${s.target}" status is ${s.status}`,
+        ...(s.fix ? { fix: s.fix } : {}),
+      });
+    }
+  }
+  if (globalMismatch) {
+    warnings.push({
+      code: 'GLOBAL_VERSION_MISMATCH',
+      message: `Global mcp-code-mode on PATH is v${globalMismatch.version} (${globalMismatch.path}), while this runner is v${version}`,
+      fix: 'npm install -g @sontoriyama/mcp-code-mode',
+    });
+  }
+  if (warningIds.size > 0) {
+    warnings.push({
+      code: 'MCP_WRAPPER_WARNING',
+      message: 'One or more agent MCP configs invoke a batch wrapper; see mcpWarnings and mcpEntries',
+    });
+  }
+
   return {
     ok,
     version,
+    ...(warnings.length > 0 ? { warnings } : {}),
     node: nodeCheck,
     entrypoint: getEntrypointInfo(),
-    sandbox: probeQuickJSSandbox(),
+    sandbox,
     catalogTimeoutMs,
     outDir: outDirCheck,
     ...(mcpConfigCheck ? { mcpConfig: mcpConfigCheck } : {}),
@@ -532,6 +568,44 @@ export function runDoctor({
     mcpEntries,
     ...(skillsUnavailable ? { skillsNote: SKILLS_UNAVAILABLE_MESSAGE } : {}),
   };
+}
+
+function detectGlobalVersionMismatch(currentVersion, env = process.env) {
+  if (typeof currentVersion !== 'string' || !/^\d+\.\d+\.\d+/.test(currentVersion)) return null;
+  const binPath = resolveExecutable('mcp-code-mode', env);
+  if (!binPath) return null;
+
+  const ownPkgPath = resolve(fileURLToPath(new URL('../package.json', import.meta.url)));
+  const ownPkgKey = process.platform === 'win32' ? ownPkgPath.toLowerCase() : ownPkgPath;
+  const binDir = dirname(binPath);
+
+  const candidates = [
+    join(binDir, 'node_modules', '@sontoriyama', 'mcp-code-mode', 'package.json'),
+    join(binDir, '..', 'lib', 'node_modules', '@sontoriyama', 'mcp-code-mode', 'package.json'),
+  ];
+  try {
+    const realBin = safeRealpath(binPath);
+    candidates.unshift(resolve(dirname(realBin), '..', 'package.json'));
+  } catch {
+    // Ignore realpath failure on shims or broken links.
+  }
+
+  for (const pkgPath of candidates) {
+    try {
+      if (!existsSync(pkgPath)) continue;
+      const resolvedPkg = resolve(pkgPath);
+      const pkgKey = process.platform === 'win32' ? resolvedPkg.toLowerCase() : resolvedPkg;
+      if (pkgKey === ownPkgKey) return null;
+      const parsed = JSON.parse(readFileSync(resolvedPkg, 'utf8'));
+      if (parsed?.name === '@sontoriyama/mcp-code-mode' && typeof parsed?.version === 'string' && parsed.version !== currentVersion) {
+        return { path: binPath, version: parsed.version };
+      }
+      if (parsed?.name === '@sontoriyama/mcp-code-mode') return null;
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 export function resolveInstallTargetPath({ target, skillPath = null, dir = null, homeDir = homedir() }) {
