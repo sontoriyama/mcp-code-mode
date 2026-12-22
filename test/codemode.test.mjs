@@ -1062,8 +1062,11 @@ test('--print-skill prints packaged SKILL.md targets verbatim and rejects unknow
   const repeatedReset = await execFileAsync(process.execPath, [RUNNER, '--print-skill', 'pig', '--print-skill']);
   assert.equal(repeatedReset.stdout, expectedSkills.default);
 
-  const help = await execFileAsync(process.execPath, [RUNNER, '--help']);
+  const help = await execFileAsync(process.execPath, [RUNNER, '--help-all']);
   assert.match(help.stdout, /--print-skill \[default\|pig\|commandcode\|antigravity\|muse\|generic\]/);
+  const shortHelp = await execFileAsync(process.execPath, [RUNNER, '--help']);
+  assert.ok(shortHelp.stdout.length < 3000, `expected compact --help (<3000 chars), got ${shortHelp.stdout.length}`);
+  assert.match(shortHelp.stdout, /--help-all/);
 
   for (const badArgs of [
     ['--print-skill', '../package.json'],

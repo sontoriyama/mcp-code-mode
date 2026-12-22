@@ -180,8 +180,8 @@ test('M3: --install-skill all installs/updates only detected harnesses without c
     assert.equal(explicitPig.status, 'installed');
     assert.equal(existsSync(explicitPig.path), true);
 
-    // 4. --help documents the detected-only behavior of --install-skill all.
-    const help = await runCli(['--help']);
+    // 4. --help-all documents the detected-only behavior of --install-skill all.
+    const help = await runCli(['--help-all']);
     assert.equal(help.code, 0);
     assert.match(help.stdout, /--install-skill[\s\S]*detected harnesses/i);
   } finally {

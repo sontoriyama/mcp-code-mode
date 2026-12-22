@@ -373,9 +373,9 @@ test('P2: stats.context.compressionRatio reports orthogonal savings on 1-to-1 fi
   assert.equal(tiny.envelope.stats.context.compressionRatio, 0);
 });
 
-test('P2: --help mentions multiline -e Windows .cmd workaround (stdin, --body-file, --direct-node)', async () => {
+test('P2: --help-all mentions multiline -e Windows .cmd workaround (stdin, --body-file, --direct-node)', async () => {
   const stdout = await new Promise((resolve, reject) => {
-    execFile(process.execPath, [RUNNER, '--help'], (err, out) => (err ? reject(err) : resolve(out)));
+    execFile(process.execPath, [RUNNER, '--help-all'], (err, out) => (err ? reject(err) : resolve(out)));
   });
   assert.match(stdout, /multiline -e scripts/i);
   assert.match(stdout, /Windows \.cmd/i);

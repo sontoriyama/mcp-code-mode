@@ -89,9 +89,16 @@ mcp-code-mode --mcp-config .mcp.json -e '
 | **Shared local HTTP gateway + cache (`--serve-mcp --http --cache`)** | Runs one shared HTTP/MCP gateway with `readOnlyHint` caching and a single collapsed catalog for all local agents on the machine | Repeated schema/docs/status lookups (Context7, Sentry, GitHub) |
 
 ```bash
-# Oversized CLI output (> 8 KB; proactive spill > 4 KB) spills to disk automatically; search it with regex without re-running git
-npx @sontoriyama/mcp-code-mode -e "const out = await execTool('git.log', 'git', ['log', '-n', '40', '--stat']); return { chars: out.length, log: out };"
-npx @sontoriyama/mcp-code-mode -e "return spill.grep({ pattern: 'quickjs|serve-mcp', maxMatches: 5, contextChars: 0 });"
+# 1 turn: mix local CLI (git) + built-in plugin (gh) + spill.grep() in one bounded run
+mcp-code-mode --plugins "gh" --always-spill -e '
+  const [log, prs] = await Promise.all([
+    execTool("git.log", "git", ["log", "-n", "20", "--oneline"]),
+    tools.gh.searchPRs({ author: "@me", limit: 5 }),
+  ]);
+  return { recentCommits: log.split("\n").slice(0, 5), openPrs: prs.length };
+'
+# Follow up on the full spilled payload by regex without re-running git or gh
+mcp-code-mode -e 'return spill.grep({ pattern: "quickjs|serve-mcp", maxMatches: 5, contextChars: 0 });'
 ```
 
 ## Harness Fit

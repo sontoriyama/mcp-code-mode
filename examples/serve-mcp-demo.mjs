@@ -186,10 +186,10 @@ async function main() {
 
   // Measure direct upstream tool catalog and calls
   const direct = startJsonRpc(process.execPath, [upstreamPath]);
-  // Start mcp-code-mode --serve-mcp wrapping that upstream (tight stdout cap to demonstrate spill)
+  // Start mcp-code-mode --serve-mcp wrapping that upstream (zero-skill mode + tight stdout cap to demonstrate spill)
   const bridge = startJsonRpc(
     process.execPath,
-    [RUNNER, '--serve-mcp', '--mcp-config', mcpConfigPath],
+    [RUNNER, '--serve-mcp', '--catalog-limit', '0', '--mcp-config', mcpConfigPath],
     {
       CODEMODE_OUT_DIR: outDir,
       CODEMODE_MAX_OUTPUT_CHARS: '4200',
@@ -221,7 +221,7 @@ async function main() {
     const bridgeSchemaChars = JSON.stringify(bridgeTools).length;
     const schemaSavedPct = Math.round((1 - bridgeSchemaChars / directSchemaChars) * 100);
 
-    console.log('=== 1. Tool-bloat collapse (--serve-mcp) ===');
+    console.log('=== 1. Tool-bloat collapse (--serve-mcp --catalog-limit 0) ===');
     console.log(`Direct upstream : ${directTools.length} tools (~${estTokens(directSchemaChars)} schema tokens)`);
     console.log(
       `mcp-code-mode   : ${bridgeTools.length} tools (${bridgeTools.map((t) => t.name).join(', ')}) (~${estTokens(bridgeSchemaChars)} schema tokens, -${schemaSavedPct}%)`,

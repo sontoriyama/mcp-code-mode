@@ -26,8 +26,8 @@ mcp-code-mode --doctor   # verify environment & detect skill drift after upgrade
 
 ## Trigger rule
 
-- **Use `mcp-code-mode`** for `>= 4` homogeneous read queries (`gh`, `engram`, `--manifest`, or `--mcp-config`) or multi-step read chains with filtering/aggregation.
-- **Skip it** for 1–3 simple queries (direct tool calls are cheaper), local file operations (use native tools), or writes/external side effects (keep those in explicit visible tool calls).
+- **Use `mcp-code-mode` (even in 1 turn)** for: mixing CLI + MCP (`execTool`/`execJson`, `gh`/`engram`, `--manifest`), verbose outputs (> 8–16 KB) with `--always-spill` + `spill.grep()`, `>= 4` homogeneous reads with `mapBounded` / `--cache` (`readOnlyHint`), or host guardrails (automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`).
+- **Skip it** for 1–3 simple queries (direct tool calls are cheaper), local file operations (use native parallel tools), or writes/external side effects (keep those in explicit visible tool calls).
 
 ## Usage
 

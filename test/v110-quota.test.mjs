@@ -300,7 +300,7 @@ test('CLI: quota flags parse, appear in --help, and surface the additive envelop
   assert.throws(() => parseCliArgs(['-e', 'return 1', '--max-tool-calls', '0'], {}), /positive integer/);
   assert.throws(() => parseCliArgs(['-e', 'return 1', '--subcall-timeout-ms=abc'], {}), /positive integer/);
 
-  const help = spawnSync(process.execPath, [RUNNER, '--help'], { encoding: 'utf8', timeout: 15000 });
+  const help = spawnSync(process.execPath, [RUNNER, '--help-all'], { encoding: 'utf8', timeout: 15000 });
   const helpText = `${help.stdout}${help.stderr}`;
   for (const flag of ['--max-tool-calls', '--max-upstream-bytes', '--max-inflight', '--subcall-timeout-ms']) {
     assert.ok(helpText.includes(flag), `help mentions ${flag}`);

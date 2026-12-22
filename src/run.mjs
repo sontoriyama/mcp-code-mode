@@ -691,6 +691,8 @@ export function parseCliArgs(argv, env = process.env) {
       opts.mode = 'version';
     } else if (arg === '--help' || arg === '-h') {
       opts.mode = 'help';
+    } else if (arg === '--help-all') {
+      opts.mode = 'help-all';
     } else if (arg.startsWith('--')) {
       const unknownErr = new Error(`unknown flag: ${arg}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
@@ -700,7 +702,7 @@ export function parseCliArgs(argv, env = process.env) {
     }
   }
 
-  if (opts.mode === 'version' || opts.mode === 'help') {
+  if (opts.mode === 'version' || opts.mode === 'help' || opts.mode === 'help-all') {
     return opts;
   }
 
@@ -1025,6 +1027,33 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
   }
 }
 
+function usageShortText() {
+  return [
+    'usage:',
+    '  mcp-code-mode -e <jsBody> [jsonArgs] [options]        Run inline JS async body (or `-` for stdin, `--body-file <file>`, `<program.mjs>`)',
+    '  mcp-code-mode --list-tools [filter] [options]         List compact MCP + CLI tool signatures (paginated)',
+    '  mcp-code-mode --serve-mcp [--catalog-limit 0] [...]   Run as stdio MCP proxy (5 static tools, ~1.9k tok, 0 spawns until use)',
+    '  mcp-code-mode --serve-mcp --http [--port 8787] [...]  Run as Streamable HTTP MCP gateway (127.0.0.1 default)',
+    '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run] Wire codemode MCP into detected agents (+20 hosts)',
+    '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync agent SKILL.md (antigravity, commandcode, pig, muse, generic)',
+    '  mcp-code-mode --doctor [--mcp-config <file>]          Verify environment, direct node command, and skill drift',
+    '  mcp-code-mode --version|-v | --help|-h | --help-all',
+    '',
+    'key options:',
+    '  --mcp-config <file> | --mcp "alias=cmd|url"           Connect stdio or Streamable HTTP/SSE MCP servers',
+    '  --plugins <csv> | --manifest <file>                   Enable built-in CLI plugins (gh,engram) or custom CLI manifest',
+    '  --always-spill | --spill-dir <dir>                    Spill full output to 0600 disk file for spill.grep() / spill.read()',
+    '  --cache <dir> [--cache-ttl <s>] | --no-cache          Reuse readOnlyHint tool results across runs',
+    '  --policy <default|readonly> | --deny-tools <csv>      Block destructive tools (default), enforce readonly, or deny patterns',
+    '  --sandbox <none|quickjs>                              Optional QuickJS-WASM sandbox (fail-closed if peers missing)',
+    '  --audit-log <file> | --max-tool-calls <n>             HMAC NDJSON receipts (no payloads) and pre-dispatch quotas',
+    '  --validate | --dry-run                                Check syntax/flags without executing',
+    '',
+    'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]) and destructiveHint tools blocked by default.',
+    'Run "mcp-code-mode --help-all" for all 50+ flags, guardrails, and runtime details.',
+  ].join('\n');
+}
+
 function usageText() {
   return [
     'usage:',
@@ -1072,7 +1101,7 @@ function usageText() {
 }
 
 function printUsage() {
-  console.error(usageText());
+  console.error(usageShortText());
 }
 
 export function buildRuntime(opts, { callCache } = {}) {
@@ -1156,6 +1185,11 @@ async function main() {
   }
 
   if (opts.mode === 'help') {
+    console.log(usageShortText());
+    return;
+  }
+
+  if (opts.mode === 'help-all') {
     console.log(usageText());
     return;
   }

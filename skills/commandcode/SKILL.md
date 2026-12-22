@@ -8,8 +8,9 @@ description: "Use proactively on the first call when a task lists, paginates, fa
 
 This harness ships a native **`codemode`** tool (`cmdc` >= 1.96, QuickJS sandbox, MCP-scope, read-only) — so for a pure MCP fan-out, prefer it. Use this CLI when you need what `codemode` does not cover:
 
-- **CLI plugins** — `gh` and `engram` batches (`codemode` scripts cannot run shell commands).
-- **`spill.grep()`** — regex search inside a spilled payload with absolute offsets, without reloading or re-running it (`codemode` caps output and spills, but its spill is only reachable with `read_file` offset/limit, not searchable in-process).
+- **CLI + MCP in one program** — `execTool`/`execJson`, `gh`/`engram` plugins, and `--manifest` (`codemode` scripts cannot run shell commands).
+- **`spill.grep()` & cross-run `--cache`** — regex search inside spilled payloads with absolute offsets without re-running, plus cross-run caching for `readOnlyHint` tools.
+- **Host guardrails** — automatic `[redacted]` scrubbing, `destructiveHint` blocking, `--policy readonly`, `--deny-tools`, quotas, and HMAC `--audit-log`.
 - **Portability** — the same program runs on Cursor, Codex, Claude Code, Antigravity and CI; `codemode` code does not.
 - **`--serve-mcp`** — collapses upstream catalogs into `run_code` + `read_spill` for hosts that do not have `codemode`.
 

@@ -183,7 +183,7 @@ test('B6: list_tools flags destructive tools, run_code cannot relax the gate, an
   } finally {
     s.cleanup();
   }
-  const help = runCli(['--help']);
+  const help = runCli(['--help-all']);
   const text = `${help.stdout}${help.stderr}`;
   assert.match(text, /--allow-destructive/);
   assert.match(text, /--call-trace-limit <n>/);
@@ -629,7 +629,7 @@ test('D4: --policy validates values and rejects --policy readonly --allow-destru
   assert.equal(conflict2.code, 2);
   assert.match(conflict2.stderr, /--policy readonly.*--allow-destructive/);
 
-  const help = runCli(['--help']);
+  const help = runCli(['--help-all']);
   assert.match(`${help.stdout}${help.stderr}`, /--policy <default\|readonly>/);
 });
 

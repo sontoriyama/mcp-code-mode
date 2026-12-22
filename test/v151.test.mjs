@@ -70,8 +70,8 @@ test('v1.5.1: signal is injected as AbortSignal in -e, stdin (-), --body-file, a
   }
 });
 
-test('v1.5.1: --help documents execTool raw stdout, execJson, signal, and -e vs .mjs contract', async () => {
-  const res = await runCli(['--help']);
+test('v1.5.1: --help-all documents execTool raw stdout, execJson, signal, and -e vs .mjs contract', async () => {
+  const res = await runCli(['--help-all']);
   assert.equal(res.code, EXIT_CODES.OK);
   assert.match(res.stdout, /await execTool\(toolName, cmd, args: string\[\], opts\?\)/);
   assert.match(res.stdout, /raw stdout string, NOT \{ stdout \}/);

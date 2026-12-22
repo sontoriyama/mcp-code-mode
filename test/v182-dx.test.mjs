@@ -116,8 +116,8 @@ test('valid spill.grep({ contextChars: 0 }) and offsetsOnly: true work on spille
   }
 });
 
-test('--help documents spill.grep options and stdout/stderr 2>&1 warning', async () => {
-  const res = await runCli(['--help']);
+test('--help-all documents spill.grep options and stdout/stderr 2>&1 warning', async () => {
+  const res = await runCli(['--help-all']);
   assert.equal(res.code, 0);
   const help = res.stdout + '\n' + res.stderr;
   for (const token of ['contextChars', 'maxMatches', 'offsetsOnly', 'maxChars', '2>&1', 'CODEMODE_QUIET=1']) {
@@ -277,8 +277,8 @@ test('TypeScript syntax annotations produce actionable plain-JavaScript SyntaxEr
   assert.match(truncatedObjEnv.error.message, /--body-file/);
 });
 
-test('--help, MCP initialize instructions, and run_code schema clarify tools.mcp.<alias>, mapBounded 3 args, and plain JS', async () => {
-  const help = await runCli(['--help']);
+test('--help-all, MCP initialize instructions, and run_code schema clarify tools.mcp.<alias>, mapBounded 3 args, and plain JS', async () => {
+  const help = await runCli(['--help-all']);
   assert.equal(help.code, 0);
   const helpText = `${help.stdout}\n${help.stderr}`;
   assert.match(helpText, /tools\.mcp\.<alias>\.<tool>/);
@@ -595,7 +595,7 @@ test('D2: CLI --list-tools omits raw outputSchema with compact signature by defa
   assert.equal(badFlag.code, 2);
   assert.match(badFlag.stderr, /--raw-schemas requires --list-tools/);
 
-  const help = await runCli(['--help']);
+  const help = await runCli(['--help-all']);
   assert.equal(help.code, 0);
   assert.match(`${help.stdout}\n${help.stderr}`, /--raw-schemas/);
 
