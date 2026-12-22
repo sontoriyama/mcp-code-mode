@@ -9,8 +9,8 @@ export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const SAFE_TOKEN_RE = /^(?!-)[A-Za-z0-9_.-]+$/;
 
 export class ToolCallError extends Error {
-  constructor(toolName, message) {
-    super(message);
+  constructor(toolName, message, options = undefined) {
+    super(message, options);
     this.name = 'ToolCallError';
     this.toolName = toolName;
   }
@@ -176,7 +176,7 @@ export async function execTool(toolName, cmd, args, opts) {
     });
     return stdout;
   } catch (e) {
-    throw new ToolCallError(toolName, extractErrorDetail(e, cmd));
+    throw new ToolCallError(toolName, extractErrorDetail(e, cmd), { cause: e });
   }
 }
 

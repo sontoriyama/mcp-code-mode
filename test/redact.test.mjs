@@ -354,3 +354,78 @@ test('D4: handleRunCode outer catch redacts e.message when redact is true and pr
     rawDisp.close('cleanup');
   }
 });
+
+test('bare Bearer with short or long token is redacted without breaking normal prose', () => {
+  assert.deepEqual(redactText('Bearer short123'), { text: 'Bearer [redacted]', count: 1 });
+  assert.deepEqual(redactText('Bearer tok_99'), { text: 'Bearer [redacted]', count: 1 });
+  assert.deepEqual(redactText('Bearer my-short'), { text: 'Bearer [redacted]', count: 1 });
+  assert.deepEqual(redactText('Bearer shorttok'), { text: 'Bearer [redacted]', count: 1 });
+  assert.deepEqual(redactText('bearer abc123'), { text: 'bearer [redacted]', count: 1 });
+  assert.deepEqual(redactText('{"h":"Bearer s3cr3t"}'), { text: '{"h":"Bearer [redacted]"}', count: 1 });
+  // Long JWT or known-prefix token after bare Bearer counts once, not twice
+  const bareJwt = 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+  assert.deepEqual(redactText(bareJwt), { text: 'Bearer [redacted]', count: 1 });
+  assert.deepEqual(redactText('Bearer sk-proj12345678'), { text: 'Bearer [redacted]', count: 1 });
+  // Idempotent on already-redacted bare Bearer
+  assert.deepEqual(redactText('Bearer [redacted]'), { text: 'Bearer [redacted]', count: 0 });
+  // Normal prose with the word bearer without a token stays intact
+  const safeProse = [
+    'the bearer of bad news',
+    'ring bearer',
+    'Bearer token is required',
+    'Requires Bearer token.',
+    'Bearer authentication failed',
+    'Bearer header missing',
+    'Use Bearer <token> in the header',
+    'Bearer -',
+    'The bearer passed the check',
+  ];
+  for (const text of safeProse) {
+    assert.deepEqual(redactText(text), { text, count: 0 }, `must not redact prose: ${text}`);
+  }
+});
+
+test('bare short Bearer in tool result, spill on disk, logs, and audit receipt is never leaked', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-bare-bearer-'));
+  const outDir = join(dir, 'out');
+  const auditPath = join(dir, 'audit.jsonl');
+  const bareSecret = 'tok9x7k';
+  const prog = [
+    `const raw = await execTool("demo.secret", process.execPath, ["-e", "process.stdout.write('Bearer ${bareSecret}')"]);`,
+    `console.log("log line: " + raw + " and the bearer of bad news");`,
+    `return { toolOut: raw, prose: "Requires Bearer token." };`,
+  ].join('\n');
+  try {
+    const res = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', prog, '--always-spill', '--audit-log', auditPath],
+      {
+        env: {
+          ...process.env,
+          CODEMODE_OUT_DIR: outDir,
+          CODEMODE_AUDIT_HMAC_KEY: 'test-key-bare-bearer',
+          CODEMODE_QUIET: '1',
+        },
+      },
+    );
+    assert.equal(res.stdout.includes(bareSecret), false, 'stdout envelope must not contain bare short Bearer token');
+    const envelope = JSON.parse(res.stdout);
+    assert.equal(envelope.ok, true);
+    assert.equal(envelope.result.toolOut, 'Bearer [redacted]');
+    assert.equal(envelope.result.prose, 'Requires Bearer token.');
+    assert.equal(envelope.logs[0], 'log line: Bearer [redacted] and the bearer of bad news');
+    assert.equal(envelope.stats.redaction.count, 2);
+
+    assert.ok(envelope.spill && envelope.spill.path);
+    const spillText = readFileSync(envelope.spill.path, 'utf8');
+    assert.equal(spillText.includes(bareSecret), false, 'spill on disk must not contain bare short Bearer token');
+    assert.match(spillText, /Bearer \[redacted\]/);
+
+    assert.equal(existsSync(auditPath), true, 'audit log must be written for the tool call');
+    const auditText = readFileSync(auditPath, 'utf8');
+    assert.ok(auditText.trim().length > 0, 'audit log must contain at least one receipt');
+    assert.equal(auditText.includes(bareSecret), false, 'audit log receipt must not contain bare short Bearer token');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

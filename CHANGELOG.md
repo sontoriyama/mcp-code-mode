@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.1] - 2026-12-22
+
+### Fixed
+
+- **Bare `Bearer <token>` secret redaction (`src/redact.mjs`, `test/redact.test.mjs`):** added a dedicated `BARE_BEARER_RE` pass with prose-word filtering (`isLikelyBearerToken`) right after `Authorization:` header redaction so bare `Bearer <token>` credentials — short or long, with or without an `Authorization:` prefix — are scrubbed to `Bearer [redacted]` across stdout envelopes, bounded previews, spill files on disk, logs, and errors (while audit receipts remain payload-free), without false-positiving normal prose containing the word `bearer` without a token (e.g. `"the bearer of bad news"`, `"Bearer token is required"`, `"ring bearer"`).
+- **`SUBCALL_TIMEOUT` error contract preservation (`src/quota.mjs`, `src/audit.mjs`, `src/core.mjs`, `test/v110-quota.test.mjs`):** added `normalizeSubcallTimeoutError()` in both `createQuotaDispatch` and `createAuditor().forRun()` and optional `cause` support on `SubcallTimeoutError` and `ToolCallError` so per-subcall timeouts (`--subcall-timeout-ms` / `config.subcallTimeoutMs`) consistently propagate `code: 'SUBCALL_TIMEOUT'` and an actionable message (`sub-call "<name>" exceeded subcallTimeoutMs (<ms>ms)`) across `tools.mcp`, `execTool`, and `execJson` while preserving the original transport error on `error.cause`.
+
+### Verified
+
+- **Behavioral checks confirmed green locally without changes:** `--policy readonly` blocking non-readonly/unannotated/direct-exec mutations (`READONLY_POLICY_BLOCKED`, `test/destructive-policy.test.mjs`), destructive tools blocked by default without `--allow-destructive` (`DESTRUCTIVE_TOOL_BLOCKED`, `test/destructive-policy.test.mjs`), `maxInflight` (`QUOTA_INFLIGHT`) and `maxUpstreamBytes` (`QUOTA_UPSTREAM_BYTES`) cutting hard (`test/v110-quota.test.mjs`), library `runProgram()` writing nothing to stdout/stderr nor calling `process.exit` (`test/lib.test.mjs`), and `--sandbox quickjs` failing closed when optional QuickJS-WASM peers are absent (`test/sandbox-quickjs.test.mjs`; real QuickJS-WASM peer isolation is verified by the dedicated `quickjs-sandbox` CI job).
+
 ## [2.6.0] - 2026-12-22
 
 ### Added

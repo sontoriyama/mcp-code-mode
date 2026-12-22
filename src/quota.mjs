@@ -30,13 +30,32 @@ export class QuotaError extends Error {
 }
 
 export class SubcallTimeoutError extends Error {
-  constructor(timeoutMs, toolName = null) {
-    super(`sub-call${toolName ? ` "${toolName}"` : ''} exceeded subcallTimeoutMs (${timeoutMs}ms)`);
+  constructor(timeoutMs, toolName = null, options = undefined) {
+    super(
+      `sub-call${toolName ? ` "${toolName}"` : ''} exceeded subcallTimeoutMs (${timeoutMs}ms)`,
+      options,
+    );
     this.name = 'SubcallTimeoutError';
     this.code = QUOTA_CODES.SUBCALL_TIMEOUT;
     this.timeoutMs = timeoutMs;
     if (toolName !== null) this.toolName = toolName;
   }
+}
+
+// When the per-call timeout signal aborted this sub-call, transport layers often
+// reject with a generic ToolCallError("... aborted") or AbortError. Preserve the
+// stable SUBCALL_TIMEOUT code and actionable message while keeping the original
+// transport error as `cause`.
+export function normalizeSubcallTimeoutError(err, callSignal) {
+  if (!callSignal?.aborted) return err;
+  const reason = callSignal.reason;
+  if (!(reason instanceof SubcallTimeoutError)) return err;
+  if (err instanceof SubcallTimeoutError && err.code === QUOTA_CODES.SUBCALL_TIMEOUT) return err;
+  return new SubcallTimeoutError(
+    reason.timeoutMs,
+    reason.toolName ?? null,
+    err !== undefined && err !== null ? { cause: err } : undefined,
+  );
 }
 
 export function isQuotaErrorCode(code) {
@@ -201,10 +220,15 @@ export function createQuotaDispatch(limits, { wrapInvoke = null } = {}) {
       try {
         result = wrapInvoke ? wrapInvoke(dispatchInvoke) : dispatchInvoke();
       } catch (e) {
+        const finalErr = normalizeSubcallTimeoutError(e, call.signal);
         cleanup();
-        throw e;
+        throw finalErr;
       }
       if (!result || typeof result.then !== 'function') {
+        if (call.signal?.aborted && call.signal.reason instanceof SubcallTimeoutError) {
+          cleanup();
+          return Promise.reject(call.signal.reason);
+        }
         const over = settled ? null : gate.chargeUpstream(measureBytes(result));
         cleanup();
         if (over) return Promise.reject(over);
@@ -212,6 +236,10 @@ export function createQuotaDispatch(limits, { wrapInvoke = null } = {}) {
       }
       return result.then(
         (value) => {
+          if (call.signal?.aborted && call.signal.reason instanceof SubcallTimeoutError) {
+            cleanup();
+            throw call.signal.reason;
+          }
           // A late promise after an abort/timeout must not mutate the settled snapshot.
           const over = settled ? null : gate.chargeUpstream(measureBytes(value));
           cleanup();
@@ -220,8 +248,9 @@ export function createQuotaDispatch(limits, { wrapInvoke = null } = {}) {
         },
         (e) => {
           if (!settled && e instanceof QuotaError && e.code === QUOTA_CODES.UPSTREAM_BYTES) gate.noteStreamExceeded();
+          const finalErr = normalizeSubcallTimeoutError(e, call.signal);
           cleanup();
-          throw e;
+          throw finalErr;
         },
       );
     },

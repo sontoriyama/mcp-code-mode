@@ -13,6 +13,26 @@ const PEM_BLOCK_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END
 const PEM_HEADER_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
 const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/]+):([^\s@/]+)@/gi;
 const AUTH_HEADER_RE = /\b(Authorization[ \t]*:[ \t]*(?:Bearer|Basic)[ \t]+)([^\s"'`<>\\,;()[\]{}]+)/gi;
+const BARE_BEARER_RE = /\b(Bearer[ \t]+)([^\s"'`<>\\,;()[\]{}]+)/gi;
+const BEARER_PROSE_WORDS = new Set([
+  'token', 'tokens', 'auth', 'authentication', 'authorization', 'header', 'headers',
+  'scheme', 'schemes', 'credential', 'credentials', 'prefix', 'format', 'value', 'values',
+  'string', 'type', 'mode', 'flow', 'missing', 'required', 'invalid', 'expired', 'expected',
+  'present', 'absent', 'provided', 'omitted', 'only', 'based', 'style', 'failed', 'error',
+  'support', 'supported', 'enabled', 'disabled', 'allowed', 'denied', 'rejected',
+  'of', 'is', 'are', 'was', 'were', 'be', 'been', 'to', 'in', 'for', 'with', 'from', 'by',
+  'on', 'at', 'as', 'or', 'and', 'not', 'no', 'the', 'a', 'an', 'if', 'that', 'this', 'it',
+  'can', 'may', 'must', 'should', 'will', 'has', 'have', 'had', 'does', 'do', 'did',
+]);
+
+function isLikelyBearerToken(prefix, token) {
+  if (!token || token.length < 2) return false;
+  if (!/[A-Za-z0-9]/.test(token)) return false;
+  const bareWord = /^[A-Za-z]+[.:!?]*$/.test(token) ? token.replace(/[.:!?]+$/, '').toLowerCase() : null;
+  if (bareWord !== null && BEARER_PROSE_WORDS.has(bareWord)) return false;
+  if (/[^a-z]/.test(token)) return true;
+  return prefix.charCodeAt(0) === 66 || token.length >= 16;
+}
 const JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/g;
 const KNOWN_PREFIX_RES = [
   /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
@@ -86,6 +106,11 @@ export function redactText(input) {
   replaceAll(PEM_HEADER_RE, () => REDACTED);
   replaceAll(URL_USERINFO_RE, (_match, scheme) => `${scheme}${REDACTED}@`);
   replaceAll(AUTH_HEADER_RE, (_match, prefix) => `${prefix}${REDACTED}`);
+  text = text.replace(BARE_BEARER_RE, (match, prefix, token) => {
+    if (!isLikelyBearerToken(prefix, token)) return match;
+    count += 1;
+    return `${prefix}${REDACTED}`;
+  });
   replaceAll(JWT_RE, () => REDACTED);
   for (const re of KNOWN_PREFIX_RES) replaceAll(re, () => REDACTED);
   text = text.replace(LONG_TOKEN_RE, (match, offset, fullText) => {

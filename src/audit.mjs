@@ -12,11 +12,13 @@ import { mergeSignals } from './core.mjs';
 import {
   QUOTA_CODES,
   QuotaError,
+  SubcallTimeoutError,
   createQuotaDispatch,
   createQuotaGate,
   isQuotaErrorCode,
   measureBytes,
   normalizeQuotaLimits,
+  normalizeSubcallTimeoutError,
 } from './quota.mjs';
 
 export const AUDIT_SCHEMA_VERSION = 1;
@@ -394,11 +396,17 @@ export function createAuditor({
         try {
           result = callScope.run(scope, () => invoke(snapshot, extraSignal, budget));
         } catch (e) {
+          const finalErr = normalizeSubcallTimeoutError(e, quotaCall?.signal);
           done();
-          finish(classifyError(e, effectiveSignal));
-          throw e;
+          finish(classifyError(finalErr, effectiveSignal));
+          throw finalErr;
         }
         if (!result || typeof result.then !== 'function') {
+          if (quotaCall?.signal?.aborted && quotaCall.signal.reason instanceof SubcallTimeoutError) {
+            done();
+            finish(classifyError(quotaCall.signal.reason, effectiveSignal));
+            return Promise.reject(quotaCall.signal.reason);
+          }
           const { bytes, over } = settled ? { bytes: 0, over: null } : settleUpstream(result);
           done();
           if (over) {
@@ -410,6 +418,11 @@ export function createAuditor({
         }
         return result.then(
           (value) => {
+            if (quotaCall?.signal?.aborted && quotaCall.signal.reason instanceof SubcallTimeoutError) {
+              done();
+              finish(classifyError(quotaCall.signal.reason, effectiveSignal));
+              throw quotaCall.signal.reason;
+            }
             const { bytes, over } = settled ? { bytes: 0, over: null } : settleUpstream(value);
             done();
             if (over !== null && over !== undefined) {
@@ -422,9 +435,10 @@ export function createAuditor({
           (e) => {
             // A rejection that arrives after the receipt closed must not touch the snapshot.
             if (!settled && quota && e && e.code === QUOTA_CODES.UPSTREAM_BYTES) quota.noteStreamExceeded();
+            const finalErr = normalizeSubcallTimeoutError(e, quotaCall?.signal);
             done();
-            finish(classifyError(e, effectiveSignal));
-            throw e;
+            finish(classifyError(finalErr, effectiveSignal));
+            throw finalErr;
           },
         );
       },

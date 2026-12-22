@@ -12,7 +12,7 @@ import { AUDIT_SCHEMA_VERSION, createAuditor, createRunDispatch } from '../src/a
 import { runProgram } from '../src/lib.mjs';
 import { createMcpBridge } from '../src/mcp-client.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
-import { QUOTA_CODES, QuotaError, normalizeQuotaLimits } from '../src/quota.mjs';
+import { QUOTA_CODES, QuotaError, SubcallTimeoutError, normalizeQuotaLimits } from '../src/quota.mjs';
 import { parseCliArgs } from '../src/run.mjs';
 import { createRegistry } from '../src/tools.mjs';
 
@@ -150,7 +150,13 @@ test('subcallTimeoutMs: aborts only that sub-call, one terminal timeout receipt,
   };
 
   const started = Date.now();
-  await assert.rejects(dispatch.call('t.hang', {}, hanging, runController.signal), /transport aborted/);
+  await assert.rejects(
+    dispatch.call('t.hang', {}, hanging, runController.signal),
+    (e) => e instanceof SubcallTimeoutError
+      && e.code === QUOTA_CODES.SUBCALL_TIMEOUT
+      && /subcallTimeoutMs/.test(e.message)
+      && e.cause?.message === 'transport aborted',
+  );
   assert.ok(Date.now() - started < 5000, 'call settled promptly');
   assert.ok(seenSignal?.aborted, 'the per-call signal was aborted');
   assert.equal(abortReason?.name, 'SubcallTimeoutError');
@@ -203,7 +209,12 @@ test('a late QUOTA_UPSTREAM_BYTES rejection after timeout does not mutate the se
   const lateRejection = () => new Promise((_resolve, reject) => {
     setTimeout(() => reject(new QuotaError(QUOTA_CODES.UPSTREAM_BYTES, 'stream budget passed')), 60);
   });
-  await assert.rejects(dispatch.call('t.late', {}, lateRejection), /stream budget passed/);
+  await assert.rejects(
+    dispatch.call('t.late', {}, lateRejection),
+    (e) => e instanceof SubcallTimeoutError
+      && e.code === QUOTA_CODES.SUBCALL_TIMEOUT
+      && e.cause?.message === 'stream budget passed',
+  );
   const snap = dispatch.quotaStats();
   assert.equal(snap.rejected.upstreamBytes, 0, 'no post-settle rejection counted');
   assert.equal(snap.used.upstreamBytes, 0, 'no post-settle bytes charged');
@@ -329,10 +340,89 @@ test('subcallTimeoutMs fires in a plain process when the awaited sub-call has no
       await dispatch.call('t.hang', {}, hang);
       console.log('RESOLVED');
     } catch (e) {
-      console.log('REJECTED ' + e.message);
+      console.log('REJECTED ' + e.code + ' | ' + e.message + ' | ' + e.cause?.message);
     }
   `;
   const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 15000 });
   assert.equal(res.status, 0, res.stderr);
-  assert.match(res.stdout, /REJECTED aborted SubcallTimeoutError/);
+  assert.match(res.stdout, /REJECTED SUBCALL_TIMEOUT \| sub-call "t\.hang" exceeded subcallTimeoutMs \(60ms\) \| aborted SubcallTimeoutError/);
+});
+
+test('subcallTimeoutMs preserves SUBCALL_TIMEOUT code, actionable message, and original cause across tools.mcp, execTool, and execJson', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cm-subcall-timeout-'));
+  const hangServer = join(dir, 'hang-mcp-server.mjs');
+  writeFileSync(hangServer, `
+    import readline from 'node:readline';
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { protocolVersion: '2026-07-28', capabilities: { tools: {} }, serverInfo: { name: 'hang-mock', version: '1.0.0' } },
+        }) + '\\n');
+      } else if (msg.method === 'tools/list') {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { tools: [{ name: 'hang', description: 'Never responds', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } }] },
+        }) + '\\n');
+      }
+      // tools/call intentionally never responds
+    });
+  `);
+
+  const mcpServers = { slow: { command: process.execPath, args: [hangServer] } };
+  const hangCmd = 'setTimeout(() => {}, 10000)';
+  try {
+    // 1) Caught inside program across tools.mcp, execTool, and execJson
+    const program = `
+      const out = {};
+      for (const [label, fn] of [
+        ['mcp', () => tools.mcp.slow.hang({})],
+        ['execTool', () => execTool('slow.cli', process.execPath, ['-e', ${JSON.stringify(hangCmd)}])],
+        ['execJson', () => execJson('slow.json', process.execPath, ['-e', ${JSON.stringify(hangCmd)}])],
+      ]) {
+        try {
+          await fn();
+          out[label] = { ok: true };
+        } catch (e) {
+          out[label] = {
+            name: e.name,
+            code: e.code,
+            message: e.message,
+            causeName: e.cause?.name ?? null,
+            causeMessage: e.cause?.message ?? null,
+          };
+        }
+      }
+      return out;
+    `;
+    const { envelope } = await runProgram({
+      code: program,
+      config: { mcpServers, subcallTimeoutMs: 120, outDir: dir },
+    });
+    assert.equal(envelope.ok, true, JSON.stringify(envelope.error));
+    for (const key of ['mcp', 'execTool', 'execJson']) {
+      const entry = envelope.result[key];
+      assert.equal(entry.code, 'SUBCALL_TIMEOUT', `${key} must propagate SUBCALL_TIMEOUT`);
+      assert.match(entry.message, /exceeded subcallTimeoutMs \(120ms\)/, `${key} message must be actionable`);
+      assert.equal(entry.causeName, 'ToolCallError', `${key} must preserve original transport cause`);
+      assert.ok(entry.causeMessage && entry.causeMessage.length > 0, `${key} cause must keep original detail`);
+    }
+    assert.equal(envelope.quota.rejected.timeouts, 3);
+
+    // 2) Uncaught timeout surfaces SUBCALL_TIMEOUT in envelope.error
+    const { envelope: uncaught } = await runProgram({
+      code: 'await tools.mcp.slow.hang({}); return "never";',
+      config: { mcpServers, subcallTimeoutMs: 120, outDir: dir },
+    });
+    assert.equal(uncaught.ok, false);
+    assert.equal(uncaught.error.code, 'SUBCALL_TIMEOUT');
+    assert.match(uncaught.error.message, /exceeded subcallTimeoutMs \(120ms\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
