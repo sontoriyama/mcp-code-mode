@@ -17,6 +17,11 @@ export const WRITE_PLAN_SCHEMA_VERSION = 1;
 export const DEFAULT_PLAN_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const MAX_PLAN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const MAX_PRECONDITIONS = 16;
+export const MAX_IGNORE_PATHS = 32;
+
+const MAX_IGNORE_PATH_LEN = 256;
+const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9_$:@/-]+$/;
 
 export const WRITE_PLAN_CODES = Object.freeze({
   INVALID: 'WRITE_PLAN_INVALID',
@@ -71,9 +76,85 @@ export function normalizeMcpResponse(result) {
   return result;
 }
 
-export function hashMcpResponse(result) {
+export function validateIgnorePaths(ignorePaths, label = 'ignorePaths') {
+  if (ignorePaths === undefined) return undefined;
+  if (!Array.isArray(ignorePaths)) {
+    throw new WritePlanError(WRITE_PLAN_CODES.INVALID, `${label} must be an array of dot-separated field paths`);
+  }
+  if (ignorePaths.length > MAX_IGNORE_PATHS) {
+    throw new WritePlanError(WRITE_PLAN_CODES.INVALID, `${label} exceeds maximum (${MAX_IGNORE_PATHS})`);
+  }
+  for (let i = 0; i < ignorePaths.length; i += 1) {
+    const raw = ignorePaths[i];
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_IGNORE_PATH_LEN) {
+      throw new WritePlanError(WRITE_PLAN_CODES.INVALID, `${label}[${i}] must be a non-empty string (max ${MAX_IGNORE_PATH_LEN} chars)`);
+    }
+    const segments = raw.split('.');
+    for (const seg of segments) {
+      if (!seg || FORBIDDEN_PATH_SEGMENTS.has(seg) || !SAFE_PATH_SEGMENT_RE.test(seg)) {
+        throw new WritePlanError(WRITE_PLAN_CODES.INVALID, `${label}[${i}] contains invalid or forbidden path segment: "${seg}"`);
+      }
+    }
+  }
+  return ignorePaths;
+}
+
+function buildIgnoreTrie(ignorePaths) {
+  const root = new Map();
+  for (const path of ignorePaths) {
+    const segments = path.split('.');
+    let node = root;
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      const isLeaf = i === segments.length - 1;
+      const existing = node.get(seg);
+      if (existing === true) break;
+      if (isLeaf) {
+        node.set(seg, true);
+      } else {
+        let next = existing;
+        if (!(next instanceof Map)) {
+          next = new Map();
+          node.set(seg, next);
+        }
+        node = next;
+      }
+    }
+  }
+  return root;
+}
+
+function pruneWithTrie(value, trie) {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => pruneWithTrie(item, trie));
+  }
+  const out = {};
+  for (const key of Object.keys(value)) {
+    const rule = trie.get(key);
+    if (rule === true) continue;
+    if (rule instanceof Map) {
+      out[key] = pruneWithTrie(value[key], rule);
+    } else {
+      out[key] = value[key];
+    }
+  }
+  return out;
+}
+
+export function omitPaths(value, ignorePaths) {
+  if (ignorePaths === undefined) return value;
+  validateIgnorePaths(ignorePaths, 'ignorePaths');
+  if (ignorePaths.length === 0) return value;
+  return pruneWithTrie(value, buildIgnoreTrie(ignorePaths));
+}
+
+export function hashMcpResponse(result, { ignorePaths } = {}) {
   const normalized = normalizeMcpResponse(result);
-  const canonical = canonicalizeJson(normalized);
+  const filtered = ignorePaths !== undefined ? omitPaths(normalized, ignorePaths) : normalized;
+  const canonical = canonicalizeJson(filtered);
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
@@ -110,11 +191,18 @@ export function createWritePlan({
     createdAt: new Date(createdMs).toISOString(),
     expiresAt: resolvedExpiresAt,
     preconditions: Array.isArray(preconditions)
-      ? preconditions.map((p) => ({
-          tool: String(p?.tool ?? ''),
-          args: snapshotArgs(p?.args ?? {}).value,
-          expectedSha256: String(p?.expectedSha256 ?? '').toLowerCase(),
-        }))
+      ? preconditions.map((p) => {
+          const entry = {
+            tool: String(p?.tool ?? ''),
+            args: snapshotArgs(p?.args ?? {}).value,
+            expectedSha256: String(p?.expectedSha256 ?? '').toLowerCase(),
+          };
+          if (p?.ignorePaths !== undefined) {
+            validateIgnorePaths(p.ignorePaths, 'ignorePaths');
+            entry.ignorePaths = [...new Set(p.ignorePaths)].sort();
+          }
+          return entry;
+        })
       : preconditions,
     action: action && typeof action === 'object'
       ? {
@@ -220,6 +308,9 @@ export function validateWritePlan(plan, {
     }
     if (typeof pre.expectedSha256 !== 'string' || !HEX64_RE.test(pre.expectedSha256)) {
       throw new WritePlanError(WRITE_PLAN_CODES.INVALID, `WritePlan precondition[${i}].expectedSha256 must be a 64-char lowercase hex SHA-256`);
+    }
+    if (pre.ignorePaths !== undefined) {
+      validateIgnorePaths(pre.ignorePaths, `WritePlan precondition[${i}].ignorePaths`);
     }
   }
   if (!plan.action || typeof plan.action !== 'object' || typeof plan.action.tool !== 'string' || plan.action.tool.trim() === '') {
@@ -366,7 +457,7 @@ export async function verifyWritePlan(plan, {
       );
     }
 
-    const actualHash = hashMcpResponse(fresh);
+    const actualHash = hashMcpResponse(fresh, { ignorePaths: pre.ignorePaths });
     const matched = actualHash === pre.expectedSha256;
     results.push({
       index: i,

@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.1] - 2026-12-22
+
+### Added
+
+- **Precondition `ignorePaths` support in `WritePlan` (`src/write-plan.mjs`, `test/write-plan.test.mjs`):** optional per-precondition `ignorePaths` array to strip volatile fields (such as `requestId`, `meta.fetchedAt`, or `items.@timestamp`) immutably via a `Map`-based trie before `canonicalizeJson` + `sha256` hashing. Supports nested objects and arrays, blocks `__proto__`/`constructor`/`prototype`, enforces `MAX_IGNORE_PATHS` (32), validates and canonically sorts/deduplicates paths in `createWritePlan()`, and includes `ignorePaths` in the HMAC-signed payload (`WRITE_PLAN_TAMPERED` on post-seal mutation).
+
+## [2.7.0] - 2026-12-22
+
+### Added
+
+- **Host-side `WritePlan` TOCTOU revalidation, HMAC sealing, and anti-replay guard (`src/write-plan.mjs`, `test/write-plan.test.mjs`, `README.md`):** introduces deterministic `WritePlan` preconditions with SHA-256 response hashing, HMAC-SHA256 plan sealing/verification, and single-use anti-replay tracking to prevent stale or tampered mutations.
+
 ## [2.6.4] - 2026-12-22
 
 ### Changed

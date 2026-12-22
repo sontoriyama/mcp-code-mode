@@ -337,4 +337,152 @@ describe('write-plan (TOCTOU revalidation + host receipts)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('ignorePaths: ignores volatile fields (requestId, meta.fetchedAt) between t0 and t1 and executes once', async () => {
+    const fx = makeFixture();
+    let callCount = 0;
+    const invokeWithVolatile = async (tool, args, opts) => {
+      if (tool === 'mcp.erp.get') {
+        callCount += 1;
+        return {
+          structuredContent: {
+            ...fx.state,
+            requestId: `req-${callCount}`,
+            meta: { fetchedAt: `2026-12-22T17:00:0${callCount}Z`, region: 'eu-west-1' },
+          },
+        };
+      }
+      return fx.invokeTool(tool, args, opts);
+    };
+
+    const ignorePaths = ['requestId', 'meta.fetchedAt'];
+    const readT0 = await invokeWithVolatile('mcp.erp.get', { id: 'ORD-1' });
+    const snapshotBefore = structuredClone(readT0);
+    const expectedSha256 = hashMcpResponse(readT0, { ignorePaths });
+    // Immutability check: original object must not be mutated
+    assert.deepEqual(readT0, snapshotBefore);
+
+    const plan = sealWritePlan(
+      createWritePlan({
+        preconditions: [{ tool: 'mcp.erp.get', args: { id: 'ORD-1' }, expectedSha256, ignorePaths }],
+        action: { tool: 'mcp.erp.update', args: { id: 'ORD-1', status: 'approved' } },
+      }),
+      { hmacKey: TEST_KEY },
+    );
+
+    const res = await executeWritePlan(plan, {
+      invokeTool: invokeWithVolatile,
+      getAnnotations: (t) => fx.annotations[t],
+      hmacKey: TEST_KEY,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.preconditionStatus, 'matched');
+    assert.equal(fx.getWrites(), 1);
+  });
+
+  it('ignorePaths: non-ignored field mutation still triggers STALE_WRITE_PLAN', async () => {
+    const fx = makeFixture();
+    let callCount = 0;
+    const invokeWithVolatile = async (tool, args, opts) => {
+      if (tool === 'mcp.erp.get') {
+        callCount += 1;
+        return {
+          structuredContent: {
+            ...fx.state,
+            requestId: `req-${callCount}`,
+            meta: { fetchedAt: `2026-12-22T17:00:0${callCount}Z`, region: 'eu-west-1' },
+          },
+        };
+      }
+      return fx.invokeTool(tool, args, opts);
+    };
+
+    const ignorePaths = ['requestId', 'meta.fetchedAt'];
+    const readT0 = await invokeWithVolatile('mcp.erp.get', { id: 'ORD-1' });
+    const plan = sealWritePlan(
+      createWritePlan({
+        preconditions: [{ tool: 'mcp.erp.get', args: { id: 'ORD-1' }, expectedSha256: hashMcpResponse(readT0, { ignorePaths }), ignorePaths }],
+        action: { tool: 'mcp.erp.update', args: { id: 'ORD-1', status: 'approved' } },
+      }),
+      { hmacKey: TEST_KEY },
+    );
+
+    // Mutate a non-ignored business field
+    fx.state.version = 99;
+
+    await assert.rejects(
+      () => executeWritePlan(plan, {
+        invokeTool: invokeWithVolatile,
+        getAnnotations: (t) => fx.annotations[t],
+        hmacKey: TEST_KEY,
+      }),
+      (err) => err.code === WRITE_PLAN_CODES.STALE,
+    );
+    assert.equal(fx.getWrites(), 0);
+  });
+
+  it('ignorePaths: rejects forbidden/invalid path segments and detects tampering in signed plans', async () => {
+    const fx = makeFixture();
+    const read = await fx.invokeTool('mcp.erp.get', { id: 'ORD-1' });
+    const hash = hashMcpResponse(read);
+
+    for (const bad of [['__proto__'], ['meta.constructor'], ['a.prototype.b'], ['a..b'], [''], ['a[0]']]) {
+      assert.throws(
+        () => hashMcpResponse(read, { ignorePaths: bad }),
+        (e) => e.code === WRITE_PLAN_CODES.INVALID,
+      );
+      assert.throws(
+        () => createWritePlan({
+          preconditions: [{ tool: 'mcp.erp.get', args: { id: 'ORD-1' }, expectedSha256: hash, ignorePaths: bad }],
+          action: { tool: 'mcp.erp.update', args: { id: 'ORD-1', status: 'approved' } },
+        }),
+        (e) => e.code === WRITE_PLAN_CODES.INVALID,
+      );
+    }
+
+    // Exceeds MAX_IGNORE_PATHS (32) in both hashMcpResponse and createWritePlan
+    const tooMany = Array.from({ length: 33 }, (_, i) => `f${i}`);
+    assert.throws(
+      () => hashMcpResponse(read, { ignorePaths: tooMany }),
+      (e) => e.code === WRITE_PLAN_CODES.INVALID,
+    );
+    assert.throws(
+      () => createWritePlan({
+        preconditions: [{ tool: 'mcp.erp.get', args: { id: 'ORD-1' }, expectedSha256: hash, ignorePaths: tooMany }],
+        action: { tool: 'mcp.erp.update', args: { id: 'ORD-1', status: 'approved' } },
+      }),
+      (e) => e.code === WRITE_PLAN_CODES.INVALID,
+    );
+
+    // Arrays of objects + Object.create(null) + @/: segment keys
+    const arrA = { structuredContent: { items: [{ id: 1, '@timestamp': 't1' }, { id: 2, '@timestamp': 't2' }] } };
+    const arrB = { structuredContent: { items: [{ id: 1, '@timestamp': 't9' }, { id: 2, '@timestamp': 't8' }] } };
+    assert.equal(
+      hashMcpResponse(arrA, { ignorePaths: ['items.@timestamp'] }),
+      hashMcpResponse(arrB, { ignorePaths: ['items.@timestamp'] }),
+    );
+    const nullProtoA = Object.assign(Object.create(null), { id: 1, traceId: 'a' });
+    const nullProtoB = Object.assign(Object.create(null), { id: 1, traceId: 'b' });
+    assert.equal(
+      hashMcpResponse(nullProtoA, { ignorePaths: ['traceId'] }),
+      hashMcpResponse(nullProtoB, { ignorePaths: ['traceId'] }),
+    );
+
+    // Tampering ignorePaths after sealing -> WRITE_PLAN_TAMPERED
+    const signed = sealWritePlan(
+      createWritePlan({
+        preconditions: [{ tool: 'mcp.erp.get', args: { id: 'ORD-1' }, expectedSha256: hash, ignorePaths: ['requestId'] }],
+        action: { tool: 'mcp.erp.update', args: { id: 'ORD-1', status: 'approved' } },
+      }),
+      { hmacKey: TEST_KEY },
+    );
+    const tampered = {
+      ...signed,
+      preconditions: [{ ...signed.preconditions[0], ignorePaths: ['requestId', 'version'] }],
+    };
+    assert.throws(
+      () => validateWritePlan(tampered, { hmacKey: TEST_KEY }),
+      (e) => e.code === WRITE_PLAN_CODES.TAMPERED,
+    );
+  });
 });
