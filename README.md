@@ -159,7 +159,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.6.3",
+  "version": "2.6.4",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -332,7 +332,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.6.3",
+  "version": "2.6.4",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -444,7 +444,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`: max total character budget for `run_code`'s MCP description in `--serve-mcp` mode (default `6000`, range `0..1000000`), including its ~465-character base instructions and catalog header (small non-zero values below that still query upstreams and omit the catalog). Set `0` for pure lazy discovery (`list_tools`, `search_tools` and `describe_tool` always exposed, static ~1.9k-token `tools/list` schema, zero upstream spawns on `tools/list`). CLI overrides env; invalid values exit with code `2`.
 - `--print-skill [default|pig|commandcode|antigravity|generic] [--slim]`: print the packaged `SKILL.md` (or the `pig`, `commandcode`, or `antigravity` variant; `generic` is an alias of `default`) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo. `--slim` prints the `<400`-token condensed contract instead.
 - `--print-hook <claude|gemini>`: print a minimal, advisory-only `PreToolUse` hook JSON snippet recommending Code Mode for multi-step reads, fan-outs, and verbose CLI/MCP outputs.
-- `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
+- `--version` / `-v`, `--help` / `-h`, `--help-all`: print the version, compact usage text, or full flag/env reference to stdout and exit `0`.
 - `CODEMODE_MAX_OUTPUT_CHARS` (`8000` CLI / `32000` `--serve-mcp`, minimum `200`), `CODEMODE_NO_SPILL` (`1` to disable all disk spills), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_SPILL_DIR` / `CODEMODE_OUT_DIR` (custom spill directory; overridden by `--spill-dir`; defaults to `%LOCALAPPDATA%\mcp-code-mode\spills\<cwdHash>` on Windows and `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>` on POSIX), `CODEMODE_SPILL_MAX_FILES` (`50`, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (`604800000` / 7d, `0` = no expiry), `CODEMODE_SPILL_MIN_AGE_MS` (`900000` / 15m grace window for count-based pruning, bounded by `hardMaxFiles`), `CODEMODE_CATALOG_TIMEOUT_MS` (`15000` ms — first-call cold-start timeout for hanging upstreams; in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms), `CODEMODE_QUIET` (`1` to suppress the per-run `[codemode] v... N chars` stderr summary line), `CODEMODE_MCP_VERBOSE` (`1`), `CODEMODE_SANDBOX` (`none` / `quickjs`), `CODEMODE_SANDBOX_MEMORY_MB` (`64`), `CODEMODE_SANDBOX_STACK_KB` (`512`).
 
 Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every CLI program run isolates `stdout` and `process.exit()`, guaranteeing a valid JSON envelope on `stdout` (with `version`, `unavailable` whenever `await listTools()` observed failed/backoff upstreams during that run, and `spill.path` when truncated) and a deterministic exit code:

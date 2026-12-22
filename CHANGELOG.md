@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.4] - 2026-12-22
+
+### Changed
+
+- **Compact `--help` and full `--help-all` (`src/run.mjs`, `README.md`, tests):** split CLI help so `--help` / `-h` prints a concise ~2 KB summary of common flags and commands while `--help-all` prints the complete ~10.8 KB flag and environment variable reference.
+- **Demo & 1-turn skill guidance (`examples/serve-mcp-demo.mjs`, `src/skills-source.mjs`, `skills/antigravity/SKILL.md`, `skills/commandcode/SKILL.md`):** switched `examples/serve-mcp-demo.mjs` to `--catalog-limit 0` and refined 1-turn skill guidance for Antigravity and Command Code.
+- **Documentation (`README.md`):** highlighted default-on security guardrails, updated Antigravity and PiG harness fit entries, and documented the custom spill directory write+read flow and `spill.read()` signature.
+
 ## [2.6.3] - 2026-12-22
 
 ### Fixed
