@@ -1,7 +1,7 @@
 ---
 name: mcp-code-mode
-skill_version: "9"
-description: "Use in Antigravity on the first call when a task lists, paginates, fans out, or reads verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCP servers) without flooding context. Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout, --always-spill, and spill.grep()/spill.read(). Keep local file reads, searches, and edits on Antigravity's native parallel tools; keep writes and external side effects in explicit tool calls."
+skill_version: "10"
+description: "Use in Antigravity on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), running read batches with --compact, mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Fan-out reads are a secondary trigger. Keep local file ops on native parallel tools and writes/side effects explicit."
 ---
 
 # mcp-code-mode (Antigravity)
@@ -24,10 +24,13 @@ mcp-code-mode --install-skill antigravity
 mcp-code-mode --doctor   # verify environment & detect skill drift after upgrades
 ```
 
-## Trigger rule
+## Trigger rule (evaluate in order, 1 turn is enough)
 
-- **Use `mcp-code-mode` (even in 1 turn)** for: mixing CLI + MCP (`execTool`/`execJson`, `gh`/`engram`, `--manifest`), verbose outputs (> 8–16 KB) with `--always-spill` + `spill.grep()`, `>= 4` homogeneous reads with `mapBounded` / `--cache` (`readOnlyHint`), or host guardrails (automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`).
-- **Skip it** for 1–3 simple queries (direct tool calls are cheaper), local file operations (use native parallel tools), or writes/external side effects (keep those in explicit visible tool calls).
+1. **Verbose / batch reads (> 8–16 KB)** → `mcp-code-mode --compact` (add `--always-spill` + `spill.grep()` if the full payload may be needed; omit `--compact` for literal schema/trace audits or transport diagnostics).
+2. **CLI + MCP composition** → single script (`execTool`/`execJson`, `gh`/`engram`, `--manifest`).
+3. **Guardrails required** → automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`.
+4. **Homogeneous read fan-out** → `mapBounded` / `--cache` (`readOnlyHint`).
+- **Skip** for `<= 3` terse reads (`< 8 KB`), local file ops (use native parallel tools), or writes/external side effects (keep those explicit).
 
 ## Usage
 

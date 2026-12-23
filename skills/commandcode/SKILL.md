@@ -1,7 +1,7 @@
 ---
 name: mcp-code-mode
-skill_version: "9"
-description: "Use proactively on the first call when a task lists, paginates, fans out, or reads verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external APIs/MCPs). Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout, --always-spill, sliding-window spill.grep(), and --serve-mcp --http + --cache. Not for local file reads/searches/edits (native parallel tools are faster) nor for writes and external side effects."
+skill_version: "10"
+description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), running read batches with --compact, mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Fan-out reads are a secondary trigger. Not for local file reads/edits nor writes/side effects."
 ---
 
 # mcp-code-mode (Command Code)
@@ -19,9 +19,13 @@ It is **not** the tool for local files: reading, searching and editing stay on t
 Installed globally: `mcp-code-mode` (Node >= 20, zero dependencies). On demand: `npx @sontoriyama/mcp-code-mode --version`. From the repo clone, `node src/run.mjs` is equivalent.
 If a new release is blocked by an `npm` `min-release-age` gate (`ENOVERSIONS`/`ETARGET`), retry that one install with `--min-release-age=0` (older `npm` versions have no gate and ignore this flag; `pnpm` uses `minimumReleaseAgeExclude` and `bun` uses `minimumReleaseAgeExcludes`).
 
-## Trigger rule
+## Trigger rule (evaluate in order, 1 turn is enough)
 
-If you need **>= 4 homogeneous read queries** (PRs, issues, memories, MCP tools, any CLI/API) or a multi-step read chain with filtering/pagination, write one program and run it once. With 1-2 queries, call the tool directly: the program does not pay for itself.
+1. **Verbose / batch reads (> 8–16 KB)** → `mcp-code-mode --compact` (add `--always-spill` + `spill.grep()` if the full payload may be needed; omit `--compact` for literal schema/trace audits or transport diagnostics).
+2. **CLI + MCP composition** → single script (`execTool`/`execJson`, `gh`/`engram`, `--manifest`).
+3. **Guardrails required** → automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`.
+4. **Homogeneous read fan-out** → `mapBounded` / `--cache` (`readOnlyHint`).
+- **Skip** for `<= 3` terse reads (`< 8 KB`), local file ops (use native parallel tools), or writes/external side effects (keep those explicit).
 
 ## Usage
 

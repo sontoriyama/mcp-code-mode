@@ -2,7 +2,7 @@
 // Generates SKILL.md, skills/commandcode/SKILL.md, skills/antigravity/SKILL.md, and skills/pig/SKILL.md.
 // Zero external dependencies.
 
-export const CANONICAL_SKILL_VERSION = '9';
+export const CANONICAL_SKILL_VERSION = '10';
 
 export const SKILL_TARGETS = Object.freeze(['default', 'commandcode', 'antigravity', 'pig']);
 
@@ -60,10 +60,10 @@ function frontmatter({ name = 'mcp-code-mode', description }) {
 }
 
 const DESCRIPTIONS = {
-  default: 'Proactive Code Mode for tasks that list, paginate, fan out, or read verbose MCP/CLI outputs (> 8-16 KB). Route the first call through mcp-code-mode instead of waiting for 3-4 direct calls; supports bounded stdout, disk spill, spill.grep(), and read_spill({ all: true, query }).',
-  commandcode: 'Use proactively on the first call when a task lists, paginates, fans out, or reads verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external APIs/MCPs). Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout, --always-spill, sliding-window spill.grep(), and --serve-mcp --http + --cache. Not for local file reads/searches/edits (native parallel tools are faster) nor for writes and external side effects.',
-  antigravity: 'Use in Antigravity on the first call when a task lists, paginates, fans out, or reads verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCP servers) without flooding context. Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout, --always-spill, and spill.grep()/spill.read(). Keep local file reads, searches, and edits on Antigravity\'s native parallel tools; keep writes and external side effects in explicit tool calls.',
-  pig: 'Batch many read-only MCP/CLI queries into one turn on PiG. Trigger: 4+ homogeneous reads (PRs, issues, memory, files), fan-out with a concurrency cap, or filtering a huge payload before it reaches the model. Use PiG\'s native codemode tool when enabled; fall back to the Node runner when codemode is off or for the listed cases.',
+  default: 'Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), running read batches with --compact, mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Fan-out reads are a secondary trigger.',
+  commandcode: 'Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), running read batches with --compact, mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Fan-out reads are a secondary trigger. Not for local file reads/edits nor writes/side effects.',
+  antigravity: 'Use in Antigravity on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), running read batches with --compact, mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Fan-out reads are a secondary trigger. Keep local file ops on native parallel tools and writes/side effects explicit.',
+  pig: 'Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), running read batches with --compact, mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG\'s native codemode tool for local harness logic when enabled; use mcp-code-mode when the bottleneck is output volume/shape, queryable spills, or host guardrails.',
 };
 
 export function buildSkillContent(target = 'default') {
@@ -144,9 +144,13 @@ export function buildSkillContent(target = 'default') {
       'Installed globally: `mcp-code-mode` (Node >= 20, zero dependencies). On demand: `npx @sontoriyama/mcp-code-mode --version`. From the repo clone, `node src/run.mjs` is equivalent.',
       'If a new release is blocked by an `npm` `min-release-age` gate (`ENOVERSIONS`/`ETARGET`), retry that one install with `--min-release-age=0` (older `npm` versions have no gate and ignore this flag; `pnpm` uses `minimumReleaseAgeExclude` and `bun` uses `minimumReleaseAgeExcludes`).',
       '',
-      '## Trigger rule',
+      '## Trigger rule (evaluate in order, 1 turn is enough)',
       '',
-      'If you need **>= 4 homogeneous read queries** (PRs, issues, memories, MCP tools, any CLI/API) or a multi-step read chain with filtering/pagination, write one program and run it once. With 1-2 queries, call the tool directly: the program does not pay for itself.',
+      '1. **Verbose / batch reads (> 8–16 KB)** → `mcp-code-mode --compact` (add `--always-spill` + `spill.grep()` if the full payload may be needed; omit `--compact` for literal schema/trace audits or transport diagnostics).',
+      '2. **CLI + MCP composition** → single script (`execTool`/`execJson`, `gh`/`engram`, `--manifest`).',
+      '3. **Guardrails required** → automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`.',
+      '4. **Homogeneous read fan-out** → `mapBounded` / `--cache` (`readOnlyHint`).',
+      '- **Skip** for `<= 3` terse reads (`< 8 KB`), local file ops (use native parallel tools), or writes/external side effects (keep those explicit).',
       '',
       CANONICAL_USAGE_AND_SCOPE,
       '',
@@ -201,10 +205,13 @@ export function buildSkillContent(target = 'default') {
       'mcp-code-mode --doctor   # verify environment & detect skill drift after upgrades',
       '```',
       '',
-      '## Trigger rule',
+      '## Trigger rule (evaluate in order, 1 turn is enough)',
       '',
-      '- **Use `mcp-code-mode` (even in 1 turn)** for: mixing CLI + MCP (`execTool`/`execJson`, `gh`/`engram`, `--manifest`), verbose outputs (> 8–16 KB) with `--always-spill` + `spill.grep()`, `>= 4` homogeneous reads with `mapBounded` / `--cache` (`readOnlyHint`), or host guardrails (automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`).',
-      '- **Skip it** for 1–3 simple queries (direct tool calls are cheaper), local file operations (use native parallel tools), or writes/external side effects (keep those in explicit visible tool calls).',
+      '1. **Verbose / batch reads (> 8–16 KB)** → `mcp-code-mode --compact` (add `--always-spill` + `spill.grep()` if the full payload may be needed; omit `--compact` for literal schema/trace audits or transport diagnostics).',
+      '2. **CLI + MCP composition** → single script (`execTool`/`execJson`, `gh`/`engram`, `--manifest`).',
+      '3. **Guardrails required** → automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`.',
+      '4. **Homogeneous read fan-out** → `mapBounded` / `--cache` (`readOnlyHint`).',
+      '- **Skip** for `<= 3` terse reads (`< 8 KB`), local file ops (use native parallel tools), or writes/external side effects (keep those explicit).',
       '',
       CANONICAL_USAGE_AND_SCOPE,
       '',
