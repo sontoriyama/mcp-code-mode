@@ -1,7 +1,7 @@
 ---
 name: mcp-code-mode-pig
 skill_version: "10"
-description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), running read batches with --compact, mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG's native codemode tool for local harness logic when enabled; use mcp-code-mode when the bottleneck is output volume/shape, queryable spills, or host guardrails."
+description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), triaging noisy test/build runs with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG's native codemode tool for local harness logic when enabled; keep local file edits native."
 ---
 
 # Code mode on PiG
@@ -69,7 +69,8 @@ Reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) inside PiG when 
 **Version-dependent (verified against PiG 1.7.0):**
 3. you need a declarative `--manifest` with typed validation instead of a shell command string;
 4. the spill must live at a stable path inside the repo via `CODEMODE_OUT_DIR=.agent/out` (by default `mcp-code-mode` spills to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/`);
-5. you need `--list-tools` as a committed, diffable catalog.
+5. you need `--list-tools` as a committed, diffable catalog;
+6. you are triaging noisy test/build output (> 8 KB) or broad cross-file sweeps with `--compact --always-spill` to avoid `O(N²)` context bloat while keeping local file edits native.
 
 Full comparison and verification recipe: `docs/pig.md` in that repository.
 

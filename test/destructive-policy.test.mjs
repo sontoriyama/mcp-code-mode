@@ -19,6 +19,9 @@ try {
 } catch {
   realQuickJS = null;
 }
+if (process.env.CODEMODE_REQUIRE_QUICKJS === '1') {
+  assert.ok(realQuickJS, 'CODEMODE_REQUIRE_QUICKJS=1 requires QuickJS-WASM optional peers to be installed');
+}
 const quickjsOpts = realQuickJS ? { timeout: 120000 } : { skip: 'optional QuickJS-WASM peers not installed' };
 
 const RUNNER = resolve('src/run.mjs');
@@ -121,7 +124,7 @@ async function withServer(serverArgs, env, fn) {
 async function listAndRun(rpc, code, runArgs = {}) {
   const listed = await rpc(2, 'tools/call', { name: 'list_tools', arguments: {} });
   const tools = JSON.parse(listed.result.content[0].text).tools;
-  const ran = await rpc(3, 'tools/call', { name: 'run_code', arguments: { code, ...runArgs } });
+  const ran = await rpc(3, 'tools/call', { name: 'run_code', arguments: { code, verbose: true, ...runArgs } });
   return { tools, env: JSON.parse(ran.result.content[0].text) };
 }
 
@@ -273,7 +276,7 @@ test('B6: serve-mcp recovers after a transient catalog failure once backoff expi
       method: 'tools/call',
       params: {
         name: 'run_code',
-        arguments: { code },
+        arguments: { code, verbose: true },
         _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} },
       },
     });
@@ -657,6 +660,7 @@ test('D4: --policy readonly allows readOnlyHint tools, blocks non-readonly/unann
       '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`,
       '--mcp', `plain=${process.execPath} "${mockPath}"`,
       '--policy', 'readonly',
+      '--full',
     ], { CACHE_MOCK_COUNT_FILE: s.counter });
     assert.equal(res.code, 0, res.stderr);
     assert.equal(res.envelope.result.seq, 1);

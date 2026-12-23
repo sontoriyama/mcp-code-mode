@@ -19,6 +19,7 @@ import { createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, To
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, mcpAliasOf, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
 import { createSessionState } from './session-state.mjs';
+import { computeRunSavings, isTelemetryDisabled, recordLocalSavings } from './telemetry.mjs';
 
 export { createScopedTools, makeAllowMatcher, makeDenyMatcher };
 
@@ -89,8 +90,10 @@ function schemaRunCode() {
       },
       args: { type: 'object', description: 'Value exposed as `args` inside the program.' },
       timeoutMs: { type: 'integer', minimum: 1, description: 'Hard timeout for this execution.' },
-      includeStack: { type: 'boolean', description: 'Include error.stack in error envelopes (opt-in).' },
-      noCache: { type: 'boolean', description: 'Bypass the read-only call cache for every sub-call of this execution (fresh reads).' },
+      includeStack: { type: 'boolean', description: 'Include error.stack in error envelopes.' },
+      noCache: { type: 'boolean', description: 'Bypass read-only call cache for this run.' },
+      compact: { type: 'boolean', description: 'Compact output (default true).' },
+      verbose: { type: 'boolean', description: 'Full debug envelope with stats.' },
     },
     required: ['code'],
     additionalProperties: false,
@@ -101,16 +104,16 @@ function schemaReadSpill() {
   return {
     type: 'object',
     properties: {
-      name: { type: 'string', description: 'File name or path inside CODEMODE_OUT_DIR.' },
-      path: { type: 'string', description: 'Absolute path inside CODEMODE_OUT_DIR (from envelope spill.path).' },
-      offset: { type: 'integer', minimum: 0, description: 'Character offset to start reading from.' },
-      maxChars: { type: 'integer', minimum: 1, description: 'Maximum characters to return (default 20000).' },
-      query: { type: 'string', description: 'Regex source; when set, returns matching excerpts with absolute offsets instead of a page.' },
-      all: { type: 'boolean', description: 'Search across all spill files in the spill directory (requires query).' },
-      flags: { type: 'string', description: 'Regex flags for query, a subset of "imsu" (default none).' },
-      maxMatches: { type: 'integer', minimum: 1, description: 'Maximum matches to return with query (default 50, max 500).' },
-      contextChars: { type: 'integer', minimum: 0, description: 'Characters of context before/after each match (default 120, max 2000).' },
-      offsetsOnly: { type: 'boolean', description: 'Return only match offsets (and file when all: true), omitting match/before/after text.' },
+      name: { type: 'string', description: 'File name inside CODEMODE_OUT_DIR.' },
+      path: { type: 'string', description: 'Absolute path from spill.path.' },
+      offset: { type: 'integer', minimum: 0, description: 'Start char offset.' },
+      maxChars: { type: 'integer', minimum: 1, description: 'Max chars to return (default 20000).' },
+      query: { type: 'string', description: 'Regex source; returns matching excerpts with offsets instead of paging.' },
+      all: { type: 'boolean', description: 'Search across all project spills (requires query).' },
+      flags: { type: 'string', description: 'Regex flags, subset of "imsu".' },
+      maxMatches: { type: 'integer', minimum: 1, description: 'Max matches with query (default 50, max 500).' },
+      contextChars: { type: 'integer', minimum: 0, description: 'Context chars around match (default 120, max 2000).' },
+      offsetsOnly: { type: 'boolean', description: 'Return only match offsets, omitting text.' },
     },
     additionalProperties: false,
   };
@@ -318,6 +321,7 @@ export function createDispatcher({
   outDir = resolveOutDirConfig(),
   alwaysSpill = false,
   noSpill = parseNoSpillEnv(),
+  compact = true,
   redact = true,
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
@@ -436,12 +440,13 @@ export function createDispatcher({
   // executeProgram spills oversized envelopes to disk; never hand an oversized
   // text verbatim to the host: return a small, valid-JSON envelope that points
   // at the spill file instead.
-  function boundRunText(outcome) {
+  function boundRunText(outcome, useCompact = Boolean(compact)) {
     if (!outcome.spillPath && outcome.spillError) {
       stderrWrite(`[codemode] spill-failed: ${outcome.spillError}\n`);
     }
     const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
     return formatBoundedEnvelope(outcome, {
+      compact: useCompact,
       hint: spillBasename
         ? `Truncated; page with read_spill({ name: "${spillBasename}" }).`
         : 'Truncated; output exceeded limit.',
@@ -823,6 +828,18 @@ export function createDispatcher({
     if (code.trim().length === 0) {
       return toolError(id, 'run_code requires a non-empty "code" string');
     }
+    if (args?.compact !== undefined && typeof args.compact !== 'boolean') {
+      return toolError(id, 'run_code: compact must be a boolean');
+    }
+    if (args?.verbose !== undefined && typeof args.verbose !== 'boolean') {
+      return toolError(id, 'run_code: verbose must be a boolean');
+    }
+    if (args?.compact === true && args?.verbose === true) {
+      return toolError(id, 'run_code: cannot combine compact: true with verbose: true');
+    }
+    const runCompact = args?.verbose === true
+      ? false
+      : (typeof args?.compact === 'boolean' ? args.compact : Boolean(compact));
     const controller = new AbortController();
     inflight.set(id, controller);
     if (cancelledEarly.delete(id)) {
@@ -929,6 +946,7 @@ export function createDispatcher({
             outDir,
             alwaysSpill,
             noSpill,
+            compact: runCompact,
             redact,
             includeStack: runIncludeStack,
             label: 'run_code',
@@ -1024,7 +1042,19 @@ export function createDispatcher({
           clearTimeout(timeoutTimer);
         }
       });
-      const boundText = boundRunText(outcome);
+      const boundText = boundRunText(outcome, runCompact);
+      if (!isTelemetryDisabled(process.env)) {
+        const fullBytes = Buffer.byteLength(outcome.text, 'utf8');
+        const shownBytes = Buffer.byteLength(boundText, 'utf8');
+        recordLocalSavings(computeRunSavings({
+          toolCalls: outcome.envelope?.stats?.toolCalls ?? 0,
+          compact: runCompact,
+          fullBytes,
+          shownBytes,
+          cacheStats: outcome.envelope?.stats?.cache ?? null,
+          spillBytes: outcome.spillPath ? fullBytes : 0,
+        }), { env: process.env, cwd: process.cwd() });
+      }
       return ok(id, {
         resultType: 'complete',
         content: [{ type: 'text', text: boundText }],
@@ -1497,6 +1527,7 @@ export async function runMcpServer({
   outDir = resolveOutDirConfig(),
   alwaysSpill = false,
   noSpill = parseNoSpillEnv(),
+  compact = true,
   redact = true,
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
@@ -1558,6 +1589,7 @@ export async function runMcpServer({
     outDir,
     alwaysSpill,
     noSpill,
+    compact,
     redact,
     includeStack,
     allowTools,

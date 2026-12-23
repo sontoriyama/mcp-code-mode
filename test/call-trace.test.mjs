@@ -176,7 +176,7 @@ test('B5: --call-trace-limit 0 disables stats.calls and stats.callsSummary acros
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
     await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
-    const ran = await rpc(2, 'tools/call', { name: 'run_code', arguments: { code: READ3, callTraceLimit: 5 } });
+    const ran = await rpc(2, 'tools/call', { name: 'run_code', arguments: { code: READ3, verbose: true, callTraceLimit: 5 } });
     assert.notEqual(ran.result.isError, true);
     const env = JSON.parse(ran.result.content[0].text);
     assert.equal(env.ok, true);
@@ -187,7 +187,7 @@ test('B5: --call-trace-limit 0 disables stats.calls and stats.callsSummary acros
     // Invalid opts.signal on callTool fails before counting or tracing in MCP --serve-mcp.
     const badMcp = await rpc(3, 'tools/call', {
       name: 'run_code',
-      arguments: { code: 'return await callTool("mcp.cache.read_item", { id: 1 }, { signal: 0 });' },
+      arguments: { code: 'return await callTool("mcp.cache.read_item", { id: 1 }, { signal: 0 });', verbose: true },
     });
     const badMcpEnv = JSON.parse(badMcp.result.content[0].text);
     assert.equal(badMcpEnv.ok, false);
@@ -219,7 +219,7 @@ test('B5: --call-trace-limit 0 disables stats.calls and stats.callsSummary acros
           method: 'tools/call',
           params: {
             name: 'run_code',
-            arguments: { code: READ3 },
+            arguments: { code: READ3, verbose: true },
             _meta: {
               'io.modelcontextprotocol/protocolVersion': '2026-07-28',
               'io.modelcontextprotocol/clientCapabilities': {},
@@ -342,7 +342,7 @@ test('B5: run_code reports stats.calls through the MCP wire', { timeout: 120000 
     });
     await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
     // callTraceLimit is host-owned: a run_code argument must not change the cap.
-    const ran = await rpc(2, 'tools/call', { name: 'run_code', arguments: { code: READ3, callTraceLimit: 1 } });
+    const ran = await rpc(2, 'tools/call', { name: 'run_code', arguments: { code: READ3, verbose: true, callTraceLimit: 1 } });
     const env = JSON.parse(ran.result.content[0].text);
     assert.equal(env.ok, true);
     assert.equal(env.stats.calls.length, 3, 'run_code arguments cannot override --call-trace-limit');

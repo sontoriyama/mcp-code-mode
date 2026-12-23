@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { formatEntryParams, formatEntrySignature } from '../src/ts-types.mjs';
 import { compactInputSchema } from '../src/mcp-client.mjs';
-import { runDoctor, installAllSkills, installSkill } from '../src/doctor.mjs';
+import { runDoctor, installAllSkills, installSkill, detectPathShadowing, readPackageVersionForBin } from '../src/doctor.mjs';
 import { setupMcpEntries } from '../src/setup.mjs';
 import { isAliasFullyDenied } from '../src/tools.mjs';
 import { runProgram } from '../src/lib.mjs';
@@ -407,5 +407,124 @@ test('doctor: additive top-level warnings highlight QuickJS, skill drift, and gl
     assert.ok(!(matching.warnings ?? []).some((w) => w.code === 'GLOBAL_VERSION_MISMATCH'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0.2: detectPathShadowing covers empty PATH, duplicate dirs, win32 PATHEXT order, pnpm/npm shims, and local-checkout vs path-active', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-path-shadow-'));
+  try {
+    // 1. Empty PATH
+    const empty = detectPathShadowing('2.8.2', { env: { PATH: '' }, platform: 'linux' });
+    assert.equal(empty.found, 0);
+    assert.equal(empty.shadowed, false);
+    assert.equal(empty.runningFrom, 'unlisted');
+    assert.equal(empty.active, null);
+    assert.deepEqual(empty.entries, []);
+
+    // 2. pnpm/volta style external store shim ($basedir / %~dp0 pointing outside node_modules sibling)
+    const pnpmBin = join(dir, 'pnpm-bin');
+    const pnpmStorePkg = join(dir, 'pnpm-store', '5', 'node_modules', '@sontoriyama', 'mcp-code-mode');
+    mkdirSync(pnpmBin, { recursive: true });
+    mkdirSync(join(pnpmStorePkg, 'src'), { recursive: true });
+    const pnpmPkgJson = join(pnpmStorePkg, 'package.json');
+    writeFileSync(pnpmPkgJson, JSON.stringify({ name: '@sontoriyama/mcp-code-mode', version: '2.7.1' }), 'utf8');
+    writeFileSync(join(pnpmStorePkg, 'src', 'run.mjs'), '// stub\n', 'utf8');
+
+    const relToStoreRun = '../pnpm-store/5/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs';
+    // Extensionless POSIX shim (ignored on win32 unless PATHEXT has "", resolved on linux)
+    const posixShim = join(pnpmBin, 'mcp-code-mode');
+    writeFileSync(posixShim, `#!/bin/sh\nbasedir=$(dirname "$0")\nexec node "$basedir/${relToStoreRun}" "$@"\n`, 'utf8');
+    if (process.platform !== 'win32') chmodSync(posixShim, 0o755);
+    // Windows .cmd shim using %~dp0
+    const cmdShim = join(pnpmBin, 'mcp-code-mode.cmd');
+    writeFileSync(cmdShim, `@ECHO off\r\nnode "%~dp0\\${relToStoreRun.replace(/\//g, '\\')}" %*\r\n`, 'utf8');
+
+    assert.equal(readPackageVersionForBin(cmdShim).version, '2.7.1');
+    assert.equal(readPackageVersionForBin(posixShim).version, '2.7.1');
+
+    // 3. Second global bin directory with newer v2.8.2 + same-dir .exe vs .cmd precedence on win32
+    const npmBin = join(dir, 'npm-bin');
+    const npmPkg = join(npmBin, 'node_modules', '@sontoriyama', 'mcp-code-mode');
+    mkdirSync(npmPkg, { recursive: true });
+    const npmPkgJson = join(npmPkg, 'package.json');
+    writeFileSync(npmPkgJson, JSON.stringify({ name: '@sontoriyama/mcp-code-mode', version: '2.8.2' }), 'utf8');
+    writeFileSync(join(npmBin, 'mcp-code-mode'), '#!/bin/sh\n', 'utf8');
+    if (process.platform !== 'win32') chmodSync(join(npmBin, 'mcp-code-mode'), 0o755);
+    writeFileSync(join(npmBin, 'mcp-code-mode.cmd'), '@ECHO off\r\n', 'utf8');
+    writeFileSync(join(npmBin, 'mcp-code-mode.exe'), Buffer.from([0x4d, 0x5a, 0x90, 0x00])); // binary PE header (NUL byte safe)
+
+    // On win32: duplicate quoted pnpmBin + npmBin; extensionless `mcp-code-mode` must NOT be picked,
+    // and inside npmBin `.exe` must precede `.cmd` per PATHEXT='.COM;.EXE;.BAT;.CMD'.
+    const winShadow = detectPathShadowing('2.8.2', {
+      env: {
+        PATH: `"${pnpmBin}";${pnpmBin.toUpperCase()};${npmBin}`,
+        PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      },
+      platform: 'win32',
+      ownPackagePath: npmPkgJson,
+    });
+    assert.equal(winShadow.found, 3, `expected [pnpm .cmd, npm .exe, npm .cmd], got ${JSON.stringify(winShadow.entries)}`);
+    assert.equal(winShadow.shadowed, true);
+    assert.equal(winShadow.entries[0].path, cmdShim);
+    assert.equal(winShadow.entries[0].version, '2.7.1');
+    assert.equal(winShadow.entries[1].path, join(npmBin, 'mcp-code-mode.exe'));
+    assert.equal(winShadow.entries[2].path, join(npmBin, 'mcp-code-mode.cmd'));
+    assert.equal(winShadow.runningFrom, 'path-shadowed');
+    assert.match(winShadow.hint, /Remove duplicate global installs/);
+
+    // Single matching entry on PATH -> shadowed: false, runningFrom: 'path-active'
+    const cleanActive = detectPathShadowing('2.7.1', {
+      env: { PATH: `${pnpmBin};"${pnpmBin}"`, PATHEXT: '.CMD' },
+      platform: 'win32',
+      ownPackagePath: pnpmPkgJson,
+    });
+    assert.equal(cleanActive.found, 1);
+    assert.equal(cleanActive.shadowed, false);
+    assert.equal(cleanActive.runningFrom, 'path-active');
+    assert.equal(cleanActive.hint, undefined);
+
+    // Local checkout v2.8.2 while single PATH entry is v2.7.1 -> shadowed: true, runningFrom: 'local-checkout'
+    const localVsOldGlobal = detectPathShadowing('2.8.2', {
+      env: { PATH: pnpmBin, PATHEXT: '.CMD' },
+      platform: 'win32',
+    });
+    assert.equal(localVsOldGlobal.found, 1);
+    assert.equal(localVsOldGlobal.shadowed, true);
+    assert.equal(localVsOldGlobal.runningFrom, 'local-checkout');
+    assert.match(localVsOldGlobal.hint, /v2\.7\.1/);
+
+    // runDoctor surfaces PATH_SHADOWING warning when multiple binaries exist on PATH
+    const fakeHome = join(dir, 'home');
+    mkdirSync(fakeHome, { recursive: true });
+    const doc = runDoctor({
+      version: '2.8.2',
+      homeDir: fakeHome,
+      skillsPolicy: 'off',
+      env: process.platform === 'win32'
+        ? { PATH: `${pnpmBin};${npmBin}`, PATHEXT: '.CMD;.EXE' }
+        : { PATH: `${pnpmBin}:${npmBin}` },
+    });
+    assert.equal(doc.ok, true);
+    assert.equal(doc.pathShadowing.shadowed, true);
+    const shadowWarn = (doc.warnings ?? []).find((w) => w.code === 'PATH_SHADOWING');
+    assert.ok(shadowWarn, `expected PATH_SHADOWING in ${JSON.stringify(doc.warnings)}`);
+    assert.match(shadowWarn.message, /Multiple mcp-code-mode executables found on PATH/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1.5: types.d.ts declares CompactEnvelope, SpillReadResult, SpillGrepMatch, SpillGrepResult, and RunProgramConfig compact/verbose', () => {
+  const dts = readFileSync(resolve('types.d.ts'), 'utf8');
+  for (const needle of [
+    'export interface CompactEnvelope {',
+    'export interface SpillReadResult {',
+    'nextOffset: number | null;',
+    'export interface SpillGrepMatch {',
+    'export interface SpillGrepResult {',
+    'compact?: boolean;',
+    'verbose?: boolean;',
+  ]) {
+    assert.ok(dts.includes(needle), `types.d.ts missing: ${needle}`);
   }
 });

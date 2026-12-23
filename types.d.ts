@@ -101,6 +101,10 @@ export interface RunProgramConfig {
   spillDir?: string;
   /** Always write the full output to a spill file (`--always-spill`). */
   alwaysSpill?: boolean;
+  /** Emit compact envelope omitting version, timestamps, and stats (`--compact`; default `true` when `policy` is `'readonly'`). */
+  compact?: boolean;
+  /** Emit full canonical debug envelope with version, timestamps, and stats (`--full` / `verbose: true`; overrides `compact`). */
+  verbose?: boolean;
   /** Scrub secrets from spills and bounded previews (`--redact=off` disables; default on). */
   redact?: boolean;
   /** Rows kept in `stats.calls` (top-N by duration; default 20, `0` disables `stats.calls`/`stats.callsSummary`, `--call-trace-limit`). Host-owned: never a `run_code` argument. */
@@ -129,7 +133,7 @@ export interface RunProgramConfig {
   auditActor?: string;
   /** Receives sink/hook failure diagnostics (never raw data). */
   onAuditError?: (message: string) => void;
-  /** HMAC key (>= 32 bytes) for args hashes; defaults to MCP_AUDIT_HMAC_KEY or an ephemeral key. */
+  /** HMAC key (>= 32 bytes) for argsHash and receiptMac; defaults to MCP_AUDIT_HMAC_KEY or an ephemeral key. */
   auditHmacKey?: Uint8Array;
   /** Execution isolation mode (`--sandbox`). Default `'none'`. */
   sandbox?: SandboxMode;
@@ -285,6 +289,61 @@ export interface CodeModeEnvelope {
   hint?: string;
 }
 
+export interface CompactEnvelope {
+  ok: boolean;
+  sandbox?: SandboxMode;
+  logs?: string[];
+  result?: unknown;
+  resultHead?: string;
+  resultHeadIsPartial?: boolean;
+  resultShape?: ResultShape;
+  error?: EnvelopeError;
+  /** Optional single-line actionable hint on error or truncation. */
+  hint?: string;
+  timedOut?: boolean;
+  cancelled?: boolean;
+  unavailable?: string[];
+  unavailableCount?: number;
+  quota?: CodeModeEnvelope['quota'];
+  /** Present when secret redaction scrubbed at least one match. */
+  redacted?: number;
+  spill?: { path: string };
+  truncated?: boolean;
+  totalChars?: number;
+  maxChars?: number;
+  totalBytes?: number;
+  maxBytes?: number;
+}
+
+export interface SpillReadResult {
+  text: string;
+  totalChars: number;
+  offset: number;
+  truncated: boolean;
+  nextOffset: number | null;
+}
+
+export interface SpillGrepMatch {
+  file?: string;
+  offset: number;
+  match?: string;
+  before?: string;
+  after?: string;
+}
+
+export interface SpillGrepResult {
+  matches: SpillGrepMatch[];
+  returned: number;
+  truncated: boolean;
+  windowed: boolean;
+  totalChars?: number | null;
+  filesSearched?: number;
+  all?: boolean;
+  payloadTruncated?: boolean;
+  droppedMatches?: number;
+  hint?: string;
+}
+
 export interface RunProgramOptions {
   /** Inline program source. Mutually exclusive with `file`. */
   code?: string;
@@ -294,6 +353,66 @@ export interface RunProgramOptions {
   args?: Record<string, unknown>;
   config?: RunProgramConfig;
 }
+
+export interface VerifyAuditOptions {
+  /** Primary HMAC key (>= 32 bytes). */
+  hmacKey?: Uint8Array;
+  /** Additional HMAC keys (>= 32 bytes each) for verifying logs across key-rotation epochs. */
+  hmacKeys?: Uint8Array[];
+  /** Environment dictionary providing `MCP_AUDIT_HMAC_KEY` and/or comma-separated `MCP_AUDIT_HMAC_KEYS`. */
+  env?: Record<string, string | undefined>;
+  /** Maximum audit file byte size allowed by `verifyAuditLog` (default 256 MiB). */
+  maxBytes?: number;
+}
+
+export interface AuditVerificationError {
+  code: string;
+  line: number;
+  message: string;
+  runId?: string;
+  callId?: number;
+  previousLine?: number;
+  missingCallId?: number;
+  maxCallId?: number;
+  receiptKeyId?: string;
+  configuredKeyIds?: string[];
+}
+
+export type VerifyAuditContentResult =
+  | {
+      ok: true;
+      schemaVersion: number;
+      receipts: number;
+      runs: number;
+      keyIds: string[];
+    }
+  | {
+      ok: false;
+      schemaVersion: number;
+      verifiedReceipts: number;
+      error: AuditVerificationError;
+    };
+
+export type VerifyAuditLogResult = VerifyAuditContentResult & { file: string };
+
+export declare const AUDIT_SCHEMA_VERSION: 1;
+export declare const AUDIT_VERIFY_CODES: Readonly<{
+  KEY_REQUIRED: 'AUDIT_KEY_REQUIRED';
+  KEY_INVALID: 'AUDIT_KEY_INVALID';
+  FILE_ERROR: 'AUDIT_FILE_ERROR';
+  INVALID_JSON: 'AUDIT_INVALID_JSON';
+  INVALID_SCHEMA: 'AUDIT_INVALID_SCHEMA';
+  UNSIGNED_RECEIPT: 'AUDIT_UNSIGNED_RECEIPT';
+  KEY_ID_MISMATCH: 'AUDIT_KEY_ID_MISMATCH';
+  HMAC_MISMATCH: 'AUDIT_HMAC_MISMATCH';
+  DUPLICATE_CALL_ID: 'AUDIT_DUPLICATE_CALL_ID';
+  MISSING_CALL_ID: 'AUDIT_MISSING_CALL_ID';
+}>;
+
+export declare function computeAuditKeyId(key: Uint8Array): string;
+export declare function computeReceiptMac(key: Uint8Array, receipt: Record<string, unknown>): string;
+export declare function verifyAuditContent(ndjsonText: string, options?: VerifyAuditOptions): VerifyAuditContentResult;
+export declare function verifyAuditLog(filePath: string, options?: VerifyAuditOptions): VerifyAuditLogResult;
 
 /**
  * Runs one code-mode program in-process and resolves with the envelope the CLI

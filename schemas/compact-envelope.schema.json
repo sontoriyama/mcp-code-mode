@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sontoriyama/mcp-code-mode/schemas/compact-envelope.schema.json",
+  "title": "CompactEnvelope",
+  "description": "Minified single-line JSON envelope emitted by mcp-code-mode in compact mode (--compact, --preset read, --policy readonly default, and --serve-mcp run_code default).",
+  "type": "object",
+  "required": ["ok"],
+  "properties": {
+    "ok": { "type": "boolean" },
+    "result": { "description": "Program return value when ok is true and output fits budget." },
+    "resultHead": {
+      "type": "string",
+      "description": "Bounded preview of result when truncated and budget permits."
+    },
+    "resultHeadIsPartial": {
+      "type": "boolean",
+      "description": "True when resultHead was sliced to fit budget."
+    },
+    "resultShape": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "type": "string" },
+        "length": { "type": "integer", "minimum": 0 },
+        "keys": { "type": "array", "items": { "type": "string" } },
+        "truncatedKeys": { "type": "boolean" },
+        "itemKeys": { "type": "array", "items": { "type": "string" } },
+        "truncatedItemKeys": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": ["kind", "message"],
+      "properties": {
+        "kind": { "type": "string" },
+        "name": { "type": "string" },
+        "code": { "type": "string" },
+        "toolName": { "type": "string" },
+        "exitCode": { "type": "integer" },
+        "timeoutMs": { "type": "integer", "minimum": 1 },
+        "message": { "type": "string" },
+        "stack": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "hint": {
+      "type": "string",
+      "pattern": "^[^\\r\\n]+$",
+      "description": "Single-line actionable recovery hint on error or truncation."
+    },
+    "logs": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string" }
+    },
+    "spill": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "sandbox": { "type": "string", "enum": ["quickjs"] },
+    "timedOut": { "type": "boolean" },
+    "cancelled": { "type": "boolean" },
+    "unavailable": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string" }
+    },
+    "unavailableCount": { "type": "integer", "minimum": 1 },
+    "quota": {
+      "type": "object",
+      "required": ["limits", "used", "inflightPeak", "rejected"],
+      "properties": {
+        "limits": {
+          "type": "object",
+          "properties": {
+            "maxToolCalls": { "type": "integer", "minimum": 1 },
+            "maxUpstreamBytes": { "type": "integer", "minimum": 1 },
+            "maxInflight": { "type": "integer", "minimum": 1 },
+            "subcallTimeoutMs": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
+        "used": {
+          "type": "object",
+          "required": ["toolCalls", "upstreamBytes"],
+          "properties": {
+            "toolCalls": { "type": "integer", "minimum": 0 },
+            "upstreamBytes": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "inflightPeak": { "type": "integer", "minimum": 0 },
+        "rejected": {
+          "type": "object",
+          "required": ["toolCalls", "upstreamBytes", "inflight", "timeouts"],
+          "properties": {
+            "toolCalls": { "type": "integer", "minimum": 0 },
+            "upstreamBytes": { "type": "integer", "minimum": 0 },
+            "inflight": { "type": "integer", "minimum": 0 },
+            "timeouts": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "redacted": { "type": "integer", "minimum": 1 },
+    "truncated": { "type": "boolean" },
+    "totalChars": { "type": "integer", "minimum": 0 },
+    "maxChars": { "type": "integer", "minimum": 1 },
+    "totalBytes": { "type": "integer", "minimum": 0 },
+    "maxBytes": { "type": "integer", "minimum": 1 }
+  },
+  "additionalProperties": false
+}

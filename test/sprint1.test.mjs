@@ -375,7 +375,7 @@ test('M8: stats.context is measured, stats.tokens is a declared estimate and no 
       // Use execTool via node -e to simulate a 20KB upstream payload in run_code
       const r1 = await srv.request('tools/call', {
         name: 'run_code',
-        arguments: { code: 'const s = await execTool("t.big", process.execPath, ["-e", "process.stdout.write(\\"x\\".repeat(20000))"]); return s.length;' },
+        arguments: { code: 'const s = await execTool("t.big", process.execPath, ["-e", "process.stdout.write(\\"x\\".repeat(20000))"]); return s.length;', verbose: true },
       });
       const env1 = JSON.parse(r1.result.content[0].text);
       assert.ok(env1.stats.tokens.estimate > 4500);
@@ -386,7 +386,7 @@ test('M8: stats.context is measured, stats.tokens is a declared estimate and no 
 
       const r2 = await srv.request('tools/call', {
         name: 'run_code',
-        arguments: { code: 'const s = await execTool("t.big2", process.execPath, ["-e", "process.stdout.write(\\"y\\".repeat(20000))"]); return s.length;' },
+        arguments: { code: 'const s = await execTool("t.big2", process.execPath, ["-e", "process.stdout.write(\\"y\\".repeat(20000))"]); return s.length;', verbose: true },
       });
       const env2 = JSON.parse(r2.result.content[0].text);
       assert.equal(

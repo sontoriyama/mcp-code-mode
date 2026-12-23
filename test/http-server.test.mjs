@@ -94,7 +94,7 @@ test('http: tools/list, run_code with an upstream mock tool, and read_spill afte
 
     const ran = await post(url, rpc(3, 'tools/call', {
       name: 'run_code',
-      arguments: { code: 'return await tools.mcp.mock.echo_item({ id: 7, tag: "a" });' },
+      arguments: { code: 'return await tools.mcp.mock.echo_item({ id: 7, tag: "a" });', verbose: true },
     }), { headers: H });
     assert.equal(ran.status, 200);
     const env = envelopeOf(ran);

@@ -320,7 +320,17 @@ test('createDispatcher respects noSpill=true on >32 KB payloads', async () => {
     });
     assert.equal(res.error, undefined);
     assert.notEqual(res.result?.isError, true);
-    assert.ok(res.result?.content?.[0]?.text?.includes('code mode output truncated'));
+    const compactBounded = JSON.parse(res.result?.content?.[0]?.text);
+    assert.equal(compactBounded.truncated, true);
+    assert.equal(compactBounded.spill, undefined);
+
+    const fullRes = await dispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'run_code', arguments: { code: 'return "s".repeat(35000);', verbose: true } },
+    });
+    assert.ok(fullRes.result?.content?.[0]?.text?.includes('code mode output truncated'));
     assert.equal(readdirSync(dir).length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });

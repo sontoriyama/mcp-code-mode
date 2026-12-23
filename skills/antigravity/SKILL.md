@@ -1,14 +1,16 @@
 ---
 name: mcp-code-mode
 skill_version: "10"
-description: "Use in Antigravity on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), running read batches with --compact, mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Fan-out reads are a secondary trigger. Keep local file ops on native parallel tools and writes/side effects explicit."
+description: "Use in Antigravity on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits, targeted single-file reads, and writes/side effects on native parallel tools."
 ---
 
 # mcp-code-mode (Antigravity)
 
-Antigravity already has fast native parallel tools for local files (`read_file`, search, edit). **Do not** route local file reads or edits through `mcp-code-mode`.
+Keep local file **edits** and targeted single-file reads on Antigravity's fast native parallel tools (`edit_file`, `write_file`, `read_file`). Do **not** route local file edits through `mcp-code-mode`.
 
-Use `mcp-code-mode` **proactively on the first call** when a task smells like a list, pagination, fan-out, or verbose output (> 8–16 KB) against `gh`, `engram`, external CLIs, or MCP servers — or multi-step filtering/pagination that would otherwise burn many turns and dump raw JSON into context. Use `--always-spill` + `spill.grep()` when you want to keep only a compact summary in context while preserving the full payload on disk.
+Use `mcp-code-mode --compact --always-spill` **proactively on the first call** for:
+- **Noisy test/build triage (> 8 KB)** (`npm test`, builds) and **broad cross-file sweeps** across `src/`/`test/` — return only `{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }` while keeping the full log lossless in `spill.path` (`spill.grep()` on failure), stopping `O(N²)` context-bloat cost on expensive reasoning models.
+- **Verbose CLI/MCP reads, pagination, or fan-outs (> 8–16 KB)** against `gh`, `engram`, external CLIs, or MCP servers that would otherwise burn turns and dump raw JSON into context.
 
 ## Install
 
@@ -26,11 +28,11 @@ mcp-code-mode --doctor   # verify environment & detect skill drift after upgrade
 
 ## Trigger rule (evaluate in order, 1 turn is enough)
 
-1. **Verbose / batch reads (> 8–16 KB)** → `mcp-code-mode --compact` (add `--always-spill` + `spill.grep()` if the full payload may be needed; omit `--compact` for literal schema/trace audits or transport diagnostics).
+1. **Noisy test/build triage, broad cross-file sweeps, or verbose reads (> 8–16 KB)** → `mcp-code-mode --compact --always-spill` (prevents `O(N²)` context bloat while preserving lossless `spill.path` for `spill.grep()`; omit `--compact` only for literal schema/trace audits or transport diagnostics).
 2. **CLI + MCP composition** → single script (`execTool`/`execJson`, `gh`/`engram`, `--manifest`).
 3. **Guardrails required** → automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`.
 4. **Homogeneous read fan-out** → `mapBounded` / `--cache` (`readOnlyHint`).
-- **Skip** for `<= 3` terse reads (`< 8 KB`), local file ops (use native parallel tools), or writes/external side effects (keep those explicit).
+- **Skip** for `<= 3` terse reads (`< 8 KB`), local file edits or targeted single-file reads (use native parallel tools), or writes/external side effects (keep those explicit).
 
 ## Usage
 

@@ -227,7 +227,7 @@ test('M5: --serve-mcp stdio honours --cache and reports per-run stats.cache', { 
   try {
     child = spawn(
       process.execPath,
-      [RUNNER, '--serve-mcp', '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`, '--cache', s.cacheDir, '--allow-destructive'],
+      [RUNNER, '--serve-mcp', '--full', '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`, '--cache', s.cacheDir, '--allow-destructive'],
       { env: { ...process.env, CACHE_MOCK_COUNT_FILE: s.counter }, stdio: ['pipe', 'pipe', 'pipe'] },
     );
     const pending = new Map();
@@ -294,7 +294,7 @@ test('M5: --serve-mcp --http honours --cache and reports per-run stats.cache', {
   try {
     child = spawn(
       process.execPath,
-      [RUNNER, '--serve-mcp', '--http', '--port', '0', '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`, '--cache', s.cacheDir],
+      [RUNNER, '--serve-mcp', '--full', '--http', '--port', '0', '--mcp', `cache=${process.execPath} "${CACHE_MOCK}"`, '--cache', s.cacheDir],
       { env: { ...process.env, CACHE_MOCK_COUNT_FILE: s.counter }, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     const url = await new Promise((resolveUrl, rejectUrl) => {

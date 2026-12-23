@@ -7,7 +7,24 @@
 import { readFileSync } from 'node:fs';
 import { basename, extname, resolve } from 'node:path';
 
-import { createAuditor, createRunDispatch } from './audit.mjs';
+import {
+  AUDIT_SCHEMA_VERSION,
+  AUDIT_VERIFY_CODES,
+  computeAuditKeyId,
+  computeReceiptMac,
+  createAuditor,
+  createRunDispatch,
+  verifyAuditContent,
+  verifyAuditLog,
+} from './audit.mjs';
+export {
+  AUDIT_SCHEMA_VERSION,
+  AUDIT_VERIFY_CODES,
+  computeAuditKeyId,
+  computeReceiptMac,
+  verifyAuditContent,
+  verifyAuditLog,
+};
 import { createCallCache } from './cache.mjs';
 import { mergeSignals } from './core.mjs';
 import {
@@ -75,12 +92,24 @@ export async function runProgram(options = {}) {
   const { code, file, args = {}, config = {} } = options ?? {};
   const { hasCode, hasFile } = requireProgram(options ?? {});
   const cfg = config ?? {};
+  if (cfg.compact !== undefined && typeof cfg.compact !== 'boolean') {
+    throw new TypeError('config.compact must be a boolean');
+  }
+  if (cfg.verbose !== undefined && typeof cfg.verbose !== 'boolean') {
+    throw new TypeError('config.verbose must be a boolean');
+  }
+  if (cfg.compact === true && cfg.verbose === true) {
+    throw new TypeError('config.compact: true cannot be combined with config.verbose: true');
+  }
   const policyMode = validatePolicyConfig({
     policy: cfg.policy,
     allowDestructive: cfg.allowDestructive === true,
     policySource: 'config.policy',
     allowDestructiveSource: 'config.allowDestructive',
   });
+  const effectiveCompact = cfg.verbose === true
+    ? false
+    : (typeof cfg.compact === 'boolean' ? cfg.compact : policyMode === 'readonly');
   const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
   let effectiveDenyTools = cfg.denyTools ?? null;
   if (cfg.denyServers !== null && cfg.denyServers !== undefined) {
@@ -294,6 +323,7 @@ export async function runProgram(options = {}) {
       spill: createSpillHelper(outConfig),
       outDir: outConfig,
       alwaysSpill: Boolean(cfg.alwaysSpill),
+      compact: effectiveCompact,
       redact: cfg.redact !== false,
       includeStack: Boolean(cfg.includeStack),
       label,
@@ -334,6 +364,7 @@ export async function runProgram(options = {}) {
     });
     const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
     const { text } = formatBoundedEnvelope(outcome, {
+      compact: effectiveCompact,
       hint: spillBasename
         ? `Truncated; inspect with spill.read("${spillBasename}").`
         : 'Truncated; output exceeded limit.',

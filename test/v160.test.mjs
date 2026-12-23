@@ -48,6 +48,8 @@ test('v1.6.0: skills single source of truth matches all 4 SKILL.md files and syn
     assert.match(onDisk, /QUOTA_TOOL_CALLS/, `${target} skill should document quota codes`);
     assert.match(onDisk, /DESTRUCTIVE_TOOL_BLOCKED/, `${target} skill should document destructive policy code`);
     assert.match(onDisk, /SANDBOX_ESCAPE_BLOCKED/, `${target} skill should document sandbox escape code`);
+    assert.match(onDisk, /O\(N(?:²|\^2)\)/, `${target} skill should document O(N²) context-bloat defense`);
+    assert.match(onDisk, /--compact --always-spill/, `${target} skill should document --compact --always-spill triage pattern`);
     if (target !== 'pig') {
       assert.match(onDisk, /`signal` \(`AbortSignal`\)/, `${target} skill should document signal in inline scope`);
     }
@@ -55,6 +57,7 @@ test('v1.6.0: skills single source of truth matches all 4 SKILL.md files and syn
   assert.match(renderSlimSkill(), /QUOTA_TOOL_CALLS/, 'slim skill should document quota codes');
   assert.match(renderSlimSkill(), /DESTRUCTIVE_TOOL_BLOCKED/, 'slim skill should document destructive policy code');
   assert.match(renderSlimSkill(), /SANDBOX_ESCAPE_BLOCKED/, 'slim skill should document sandbox escape code');
+  assert.match(renderSlimSkill(), /O\(N(?:²|\^2)\)/, 'slim skill should document O(N²) context-bloat defense');
   assert.equal(renderSkill('generic').replace(/\r\n/g, '\n'), renderSkill('default').replace(/\r\n/g, '\n'));
 
   const checkRes = await runNode(SYNC_SCRIPT, ['--check']);

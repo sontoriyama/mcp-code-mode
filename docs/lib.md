@@ -30,7 +30,9 @@ const { envelope } = await runProgram({
   `sandbox`/`sandboxOptions`/`allowCliPlugins` for the optional QuickJS-WASM sandbox,
   plus `cacheDir`/`cacheTtlMs`/`noCache` for the call cache,
   `auditLogPath`/`onAuditReceipt`/`auditActor`/`auditHmacKey`/`onAuditError` for
-  host-side audit receipts (opt-in; receipts never include payloads or the key),
+  host-side audit receipts (opt-in; receipts carry `argsHash` and `receiptMac` and
+  never include payloads or the key; verify offline via exported `verifyAuditLog` /
+  `verifyAuditContent`, see [`docs/security-threat-model.md`](./security-threat-model.md)),
   and `maxToolCalls`/`maxUpstreamBytes`/`maxInflight`/`subcallTimeoutMs` for
   host-side per-run quotas (opt-in; see below).
 - **Opt-in host-side quotas (default off):** each of `maxToolCalls`,

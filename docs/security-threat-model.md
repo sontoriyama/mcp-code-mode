@@ -1,0 +1,157 @@
+# Architecture & Threat Model
+
+`@sontoriyama/mcp-code-mode` applies defense-in-depth across four independent layers — **secret redaction (`[redacted]`)**, **private spill storage (`0700`/`0600`)**, **out-of-band HMAC audit logs (`--audit-log` / `verify-audit`)**, and **optional capability isolation (`--sandbox quickjs`)** — while keeping zero runtime dependencies in the core package.
+
+## Quick Verification Path
+
+1. **Enforce untrusted-code isolation + read-only policy**:
+   ```bash
+   mcp-code-mode --sandbox quickjs --preset read --mcp-config upstreams.json --audit-log ./audit.ndjson -e '...'
+   ```
+2. **Verify audit log integrity offline**:
+   ```bash
+   MCP_AUDIT_HMAC_KEY="<hex-or-base64-32B+>" mcp-code-mode verify-audit ./audit.ndjson
+   ```
+3. **Check sandbox peer availability and PATH precedence**:
+   ```bash
+   mcp-code-mode --doctor
+   ```
+
+---
+
+## 1. Architecture & Trust Boundaries
+
+```text
++-------------------------------------------------------------------------+
+| AI Harness / Caller (CLI or MCP JSON-RPC over stdio / loopback HTTP)    |
++-------------------------------------------------------------------------+
+                                    |
+                                    v
++-------------------------------------------------------------------------+
+| Host Supervisor (Node.js >= 20.10.0 / Bun)                              |
+|  - Enforces host-owned policy (--policy readonly, destructiveHint gate, |
+|    --allow-tools, --deny-tools, --deny-servers, pre-dispatch quotas)    |
+|  - Scrubs MCP_AUDIT_HMAC_KEY(S) from child environments                 |
+|  - Applies [redacted] before stdout serialization & 0600 spill writes   |
+|  - Emits out-of-band 0600 NDJSON receipts (argsHash + receiptMac)       |
++-----------------------+-------------------------+-----------------------+
+                        |                         |
+        --sandbox none  |                         |  --sandbox quickjs
+        (default)       v                         v  (recommended for LLM code)
++-------------------------------+   +-------------------------------------+
+| In-Process AsyncFunction      |   | Worker Thread + QuickJS-ng WASM     |
+|  - Full OS / user privileges  |   |  - Compiled with -s FILESYSTEM=0    |
+|  - NOT a security sandbox     |   |  - Fresh Runtime + Context per run  |
+|  - Exposes execTool/execJson  |   |  - Narrow JSON bridge + hard limits |
++-------------------------------+   +-------------------------------------+
+```
+
+| Boundary | Controlled by | Untrusted input cannot override |
+| :--- | :--- | :--- |
+| **Host policy & quotas** | CLI flags / `RunProgramConfig` (`--policy`, `--deny-tools`, `--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`) | `run_code` arguments cannot relax policy, redaction, quotas, or sandbox mode |
+| **Network exposure (`--http`)** | Binds `127.0.0.1` by default (`1 MiB` body cap) | Non-loopback binding fails closed without `--allow-remote` (place behind an authenticated reverse proxy if exposed) |
+| **Upstream servers & CLIs** | User's `mcp.json` / `--plugins` / `--manifest` | Upstream tools execute with their own OS credentials; scope access via `--policy readonly` and `--allow-tools` |
+
+---
+
+## 2. Secret Redaction (`[redacted]`)
+
+Redaction (`src/redact.mjs`) is **enabled by default** (`--redact=on`) and runs over `envelope.logs`, `envelope.result`, and `envelope.error` *before* JSON serialization, as well as `--verify-plan`, `--execute-plan`, and `verify-audit` outputs.
+
+### What `[redacted]` Covers vs. What Remains Out of Scope
+
+| Category | Status | Details |
+| :--- | :---: | :--- |
+| **PEM private keys** | Covered | Full `-----BEGIN ... PRIVATE KEY-----` blocks and standalone headers |
+| **Auth headers & URL credentials** | Covered | `Authorization: Bearer\|Basic <token>`, prose-aware `Bearer <token>`, and `scheme://user:pass@host` |
+| **JWTs & vendor token prefixes** | Covered | 3-part `eyJ...` JWTs, `github_pat_`, `gh[pousr]_`, `glpat-`, `xox[baprs]-`, `AIza`, `npm_`, `pypi-`, `sk_live_`/`rk_test_`, `sk-`, `AKIA`/`ASIA` |
+| **High-entropy long tokens** | Covered | Tokens `>= 32` chars with Shannon entropy `>= 4.2` (splits file/URL paths per `/` segment; exempts UUIDs and 40/64-hex SHAs) |
+| **Binary / raw byte payloads** | **Out of scope** | `Buffer`, `Uint8Array`, `{ type: "Buffer", data: [...] }` byte arrays, and opaque binary encodings are **not** UTF-8 decoded or scanned by `redactDeep` |
+| **Spill files at rest on disk** | **Partial (Confidential)** | Text serialized into spill files passes through `[redacted]` when `--redact=on`, **but** spill files retain untruncated upstream data (PII, business records, internal URLs, short `< 32`-char secrets, or full cleartext when `--redact=off`) |
+| **Short / low-entropy custom secrets** | **Out of scope** | Passwords or custom tokens shorter than 32 characters without a recognized header or prefix |
+
+> **Operational rule:** Treat `[redacted]` as an accidental-leak guardrail for LLM context windows, **not** a substitute for access control on spill directories or secret-free upstream responses.
+
+---
+
+## 3. Filesystem Permissions (`0700` / `0600`) & OS Caveats
+
+Both spill storage (`src/spill.mjs`) and audit logs (`src/audit.mjs`) live outside the repository working tree by default so sensitive data is never accidentally committed by `git add .`.
+
+| Artifact | Default Location | Symlink / TOCTOU Protection | Permissions & Retention |
+| :--- | :--- | :--- | :--- |
+| **Spill directory** | **POSIX:** `$TMPDIR/mcp-code-mode-<uid>/<cwdHash>`<br>**Windows:** `%LOCALAPPDATA%\mcp-code-mode\spills\<cwdHash>` | `lstatSync` rejects symlinks and non-directories; POSIX verifies `st.uid === process.getuid()` | Created `0700` (`chmod 0700` enforced on POSIX if group/world bits are set). Auto-pruned (`50` files / `7d` TTL default) |
+| **Spill JSON files** | `<spillDir>/<timestamp>-<label>-<id>.json` | Written via exclusive temp file (`flag: 'wx'`) + atomic rename; `spill.read()` / `read_spill` confine resolution to realpath inside `<spillDir>` | Created `0600` |
+| **Audit NDJSON log** | Opt-in path via `--audit-log <file>` | `lstatSync` + `O_NOFOLLOW` + post-open `fstatSync(fd).isFile()` rejects symlinks, FIFOs, and device nodes | Opened `O_CREAT \| O_APPEND` with mode `0600` (`fchmodSync(fd, 0o600)` on POSIX); synchronous single-write lines |
+
+> **Windows NTFS ACL caveat:** Windows ignores POSIX `0700`/`0600` group/other permission bits (mapping mode bits only to the DOS read-only attribute). Multi-user isolation on Windows relies on NTFS ACL inheritance from `%LOCALAPPDATA%` (per-user profile). Never point `--spill-dir` or `--audit-log` at a shared world-readable directory (such as `C:\Temp`) on multi-user Windows hosts.
+
+---
+
+## 4. HMAC Audit Log, Key Rotation & Offline Verification
+
+When `--audit-log <file>` is enabled, receipts are generated **exclusively on the host** around the single sub-call dispatch point:
+
+- **Zero payload / zero key leakage:** Receipts record metadata, timings, byte counts, `keyId`, `argsHash`, and `receiptMac` — never raw arguments, tool responses, error messages, or HMAC key material. `stripInheritedAuditKey` removes all case variants of `MCP_AUDIT_HMAC_KEY` and `MCP_AUDIT_HMAC_KEYS` before spawning any child MCP server or CLI tool.
+- **Single-evaluation TOCTOU resistance:** `snapshotArgs` canonicalizes tool inputs once (`UTF-16` key order, cycle/depth/node-bounded) and parses the canonical string into the exact object dispatched upstream, preventing stateful getters or `Proxy` traps from diverging between audit and execution.
+- **Domain-separated HMAC-SHA256 primitives (`>= 32` decoded bytes, strict hex or base64):**
+  - `keyId` = `SHA256("mcp-code-mode:audit-key-id:v1\0" || key)[0..16 hex]`
+  - `argsHash` = `HMAC-SHA256(key, "mcp-code-mode:args:v1\0" || toolName || "\0" || canonicalArgs)`
+  - `receiptMac` = `HMAC-SHA256(key, "mcp-code-mode:receipt:v1\0" || canonicalReceiptWithoutMac)`
+
+### Offline Verification (`verify-audit`)
+
+Verify any NDJSON audit log without network or upstream server access:
+
+```bash
+MCP_AUDIT_HMAC_KEY="<active-key>" mcp-code-mode verify-audit ./audit.ndjson
+# Equivalent flag form:
+MCP_AUDIT_HMAC_KEY="<active-key>" mcp-code-mode --verify-audit ./audit.ndjson
+```
+
+| Exit Code | Meaning | Condition |
+| :---: | :--- | :--- |
+| `0` | **Verified** | All lines are valid schema v1 JSON, every `receiptMac` matches in constant time (`timingSafeEqual`), and per-run `callId` sets (`1..maxCallId`) have no duplicates or gaps |
+| `1` | **Integrity failure** | `AUDIT_HMAC_MISMATCH`, `AUDIT_UNSIGNED_RECEIPT` (stripped MAC), `AUDIT_KEY_ID_MISMATCH`, `AUDIT_DUPLICATE_CALL_ID`, `AUDIT_MISSING_CALL_ID`, `AUDIT_INVALID_JSON`, or `AUDIT_INVALID_SCHEMA` |
+| `2` | **Usage / config error** | Missing or malformed `MCP_AUDIT_HMAC_KEY` / `MCP_AUDIT_HMAC_KEYS` (never falls back to an ephemeral key), unreadable/missing/symlink log path, or invalid CLI flags |
+
+### Key Rotation Procedure
+
+1. **Provision a new `>= 32`-byte key** (e.g. `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`).
+2. **Switch the active writer key:** Update `MCP_AUDIT_HMAC_KEY` on the host process (ideally rotating the log file per epoch, though in-place rotation on the same NDJSON file is supported because every receipt embeds its 16-hex `keyId`).
+3. **Verify across rotation epochs:** Supply the active key and retired valid keys via comma-separated `MCP_AUDIT_HMAC_KEYS`:
+   ```bash
+   MCP_AUDIT_HMAC_KEY="<new-key>" \
+   MCP_AUDIT_HMAC_KEYS="<new-key>,<previous-key>" \
+     mcp-code-mode verify-audit ./audit.ndjson
+   ```
+4. **Retire compromised or expired keys:** Once historical logs for an epoch are archived to immutable storage (WORM / S3 Object Lock), remove the retired key from `MCP_AUDIT_HMAC_KEYS` so older keys can no longer validate new audit assertions.
+
+> **Truncation boundary:** Per-receipt `receiptMac` + per-run `callId` (`1..maxCallId`) detects field edits, forged lines, replayed lines, and deleted leading/middle calls within a run. Detecting deletion of an **entire run** or trailing lines at the end of a file requires shipping NDJSON lines to an append-only remote log sink.
+
+---
+
+## 5. QuickJS-WASM Sandbox Boundary (`--sandbox quickjs`)
+
+`--sandbox none` (the zero-overhead default) executes JavaScript directly in the host Node.js/Bun process and is **not** a security boundary. Hosts executing model-authored snippets without human review **must** enable `--sandbox quickjs` (or `CODEMODE_SANDBOX=quickjs`).
+
+| Vector / Resource | Enforcement in `--sandbox quickjs` | Fail-Closed Behavior |
+| :--- | :--- | :--- |
+| **Missing WASM peers** | Optional peers `quickjs-emscripten-core` + `@jitl/quickjs-ng-wasmfile-release-sync` loaded lazily | Fails closed with `SANDBOX_UNAVAILABLE`; **never** falls back to host `AsyncFunction` |
+| **Filesystem & WASI** | QuickJS-ng compiled with `-s FILESYSTEM=0`; `spill.read`/`spill.grep` confined to `<spillDir>` realpath | No host FS syscalls exist in WASM; path traversal throws |
+| **Network & host globals** | Non-configurable throwing accessors on `process`, `fetch`, `require`, `WebAssembly`, `execTool`, `execJson`; `XMLHttpRequest`/`WebSocket`/`Worker` absent | Throws `SandboxEscapeError` (`SANDBOX_ESCAPE_BLOCKED`) |
+| **Module loading** | `runtime.setModuleLoader` blocks dynamic `import()`; pre-scan blocks static ESM `import` / multi-file `<program.mjs>` | Throws `SANDBOX_ESCAPE_BLOCKED` (dynamic) or `SANDBOX_IMPORT_ERROR` (static) |
+| **Host CLI plugins** | `--plugins gh,engram,...` spawn host processes and are disabled by default under `--sandbox quickjs` | Fails closed (`SandboxConfigError`) unless `--allow-cli-plugins` is explicitly passed |
+| **Error spoofing** | Per-run 16-byte random nonce + guest `WeakMap` for `ToolCallError` revival | Guest scripts cannot forge `DESTRUCTIVE_TOOL_BLOCKED` or `ExecutionTimeoutError` |
+| **Memory, stack & bridge** | `--sandbox-memory-mb` (`8..1024`, default `64`), `--sandbox-stack-kb` (`64..8192`, default `512`), `maxBridgeBytes` (captured intrinsics + host `Buffer.byteLength`) | Clean OOM / stack / bridge error; poisoned workers are recycled |
+| **CPU & GC-thrash loops** | Worker thread two-layer watchdog: `SharedArrayBuffer` `setInterruptHandler` (`<1 ms`) + `worker.terminate()` hard-kill after `~75 ms` grace | Terminates within `timeoutMs` (CLI exit `124`, `timedOut: true`) without freezing `--serve-mcp` |
+
+---
+
+## 6. Deployment Security Checklist
+
+- [ ] Enable `--sandbox quickjs` whenever an LLM generates `run_code` snippets without human approval.
+- [ ] Pair `--sandbox quickjs` with `--policy readonly` (or `--preset read`) and least-privilege `--allow-tools` / `--deny-tools`.
+- [ ] Set a persistent `>= 32`-byte `MCP_AUDIT_HMAC_KEY` in the host supervisor (never inside agent-editable `.env` files in the workspace) and verify receipts in CI/cron with `mcp-code-mode verify-audit <file>`.
+- [ ] Keep `--spill-dir` and `--audit-log` on private per-user storage (`0700`/`0600` on POSIX, `%LOCALAPPDATA%` on Windows).
+- [ ] Keep `--serve-mcp --http` bound to `127.0.0.1` unless placed behind an authenticating TLS reverse proxy.

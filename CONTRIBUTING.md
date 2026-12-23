@@ -24,6 +24,33 @@ npm run demo
 npm run bench
 ```
 
+## Release Policy (`2.x` Predictable Trains)
+
+From `2.x` onward, releases follow predictable semantic trains instead of per-commit bumps:
+
+- **Patch (`2.x.y`):** Bug fixes, security hardening, and documentation fixes only (no new flags or behavior changes).
+- **Minor (`2.x.0`):** Additive CLI flags, optional envelope fields, new plugins, or compatibility updates, accompanied by behavior-focused changelog entries and migration notes when defaults evolve.
+- **Major (`x.0.0`):** Breaking changes to CLI flags, JSON envelopes, exit codes, or defaults.
+
+### Minimum Compatibility Matrix
+
+| Dimension | Supported Baseline | Notes |
+| :--- | :--- | :--- |
+| **Node.js** | `>= 20.10.0` (ESM only) | Tested in CI on Node 20, 22, and 24 |
+| **Runtime deps** | `0` core dependencies | Optional `quickjs-emscripten-core` / `@jitl/quickjs-ng-wasmfile-release-sync` peer deps for `--sandbox quickjs` |
+| **OS** | Linux, macOS, Windows | Windows uses `--direct-node` in `--setup` to avoid `.cmd` shim truncation |
+| **MCP transport** | stdio + Streamable HTTP / SSE | Lazy upstream spawning with `--catalog-limit 0` |
+| **QuickJS sandbox** | `>= 0.31.0` (optional) | Fail-closed (`SANDBOX_UNAVAILABLE`) when peer deps are missing |
+
+## Good First Issues
+
+Looking for a scoped first contribution? These areas are well-isolated and easy to verify with `npm test`:
+
+- CLI plugin adapters and parsers under `src/plugins/`
+- Redaction edge-case tests in `test/redact.test.mjs`
+- Harness detection fixtures and docs under `docs/`
+- Mock MCP server integration tests under `test/fixtures/`
+
 ## Pull Requests
 
 1. Keep changes focused and include unit/integration tests under `test/`.

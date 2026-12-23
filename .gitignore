@@ -15,5 +15,6 @@ DIFF-PARA-AUDITAR.TXT
 enviar-a-gemi*.md
 dist/
 
-# Notas de trabajo del arnés ODD (no son del producto: no se versionan)
+# Local ODD harness notes (not part of the product)
 /odd/
+PROMOTION.md

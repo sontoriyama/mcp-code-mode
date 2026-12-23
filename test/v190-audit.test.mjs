@@ -6,8 +6,20 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
-  canonicalizeJson, createAuditor, extractMetaCorrelationId, resolveAuditKey, sanitizeTag, snapshotArgs, stripInheritedAuditKey,
+  AUDIT_VERIFY_CODES,
+  canonicalizeJson,
+  computeAuditKeyId,
+  computeReceiptMac,
+  createAuditor,
+  extractMetaCorrelationId,
+  resolveAuditKey,
+  sanitizeTag,
+  snapshotArgs,
+  stripInheritedAuditKey,
+  verifyAuditContent,
+  verifyAuditLog,
 } from '../src/audit.mjs';
+import { loadQuickJSModule } from '../src/sandbox/index.mjs';
 import { runProgram } from '../src/lib.mjs';
 import { createDispatcher } from '../src/mcp-server.mjs';
 import { createMcpBridge } from '../src/mcp-client.mjs';
@@ -243,11 +255,12 @@ test('CLI: --audit-log writes receipts; invalid MCP_AUDIT_HMAC_KEY fails fast wi
   }
 });
 
-const hasQuickJs = (() => {
-  try { createRequire(import.meta.url).resolve('quickjs-emscripten-core'); return true; } catch { return false; }
-})();
+const hasQuickJs = await loadQuickJSModule().then(() => true, () => false);
+if (process.env.CODEMODE_REQUIRE_QUICKJS === '1') {
+  assert.equal(hasQuickJs, true, 'CODEMODE_REQUIRE_QUICKJS=1 requires QuickJS-WASM peers to be installed');
+}
 
-test('quickjs: host emits receipts; the script cannot forge actor or runId', { timeout: 120000, skip: hasQuickJs ? false : 'quickjs-emscripten-core not installed' }, async () => {
+test('quickjs: host emits receipts; the script cannot forge actor or runId', { timeout: 120000, skip: hasQuickJs ? false : 'optional QuickJS-WASM peers not installed' }, async () => {
   await withCountFile(async (dir) => {
     const log = join(dir, 'q.ndjson');
     await runProgram({
@@ -259,6 +272,9 @@ test('quickjs: host emits receipts; the script cannot forge actor or runId', { t
     assert.equal(r[0].actor, 'host');
     assert.notEqual(r[0].runId, 'evil');
     assert.ok(existsSync(log));
+    const verified = verifyAuditLog(log, { hmacKey: KEY });
+    assert.equal(verified.ok, true);
+    assert.equal(verified.receipts, 1);
   });
 });
 
@@ -427,4 +443,260 @@ test('concurrent close() is idempotent and aborting a call clears any pending re
   assert.equal(seen[0].status, 'aborted');
   await Promise.all([a.close(), a.close()]);
   assert.equal(seen.length, 1);
+});
+
+test('receiptMac & verifyAuditLog: verifies multi-run receipts including out-of-order concurrent calls and planEvent', async () => {
+  const dir = tmp();
+  try {
+    const log = join(dir, 'verified.ndjson');
+    const auditor = createAuditor({ logPath: log, hmacKey: KEY, actor: 'sec-ops' });
+    const run1 = auditor.forRun({ metaCorrelationId: 'req-1' });
+    let releaseFirst;
+    const gate = new Promise((r) => { releaseFirst = r; });
+    const pSlow = run1.call('mcp.cm.slow', { step: 1 }, async () => { await gate; return 'slow'; });
+    const pFast = run1.call('mcp.cm.fast', { step: 2 }, async () => 'fast');
+    await pFast;
+    releaseFirst();
+    await pSlow;
+    run1.denied('mcp.cm.secret', { attempt: true });
+
+    const run2 = auditor.forRun({});
+    run2.planEvent({
+      toolName: 'mcp.cm.apply',
+      planId: 'plan-1',
+      planSha256: 'a'.repeat(64),
+      canonicalArgs: '{"id":1}',
+      decision: 'allowed',
+      status: 'ok',
+      preconditionStatus: 'matched',
+      preconditionsChecked: 1,
+    });
+    await auditor.close();
+
+    const lines = readLines(log);
+    assert.equal(lines.length, 4);
+    // Out-of-order completion: callId 2 emitted before callId 1 in run1.
+    assert.deepEqual(lines.slice(0, 3).map((r) => r.callId), [2, 1, 3]);
+    for (const r of lines) {
+      assert.match(r.receiptMac, /^hmac-sha256:[0-9a-f]{64}$/);
+      assert.equal(r.receiptMac, computeReceiptMac(KEY, r));
+    }
+
+    const res = verifyAuditLog(log, { hmacKey: KEY });
+    assert.equal(res.ok, true);
+    assert.equal(res.schemaVersion, 1);
+    assert.equal(res.receipts, 4);
+    assert.equal(res.runs, 2);
+    assert.deepEqual(res.keyIds, [computeAuditKeyId(KEY)]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('verifyAuditLog / verifyAuditContent: detects tampering, downgrade, wrong key, replay, deletion, and malformed lines', async () => {
+  const seen = [];
+  const auditor = createAuditor({ onReceipt: (r) => seen.push(r), hmacKey: KEY, actor: 'ci' });
+  const run = auditor.forRun({});
+  await run.call('mcp.cm.one', { a: 1 }, async () => 'ok');
+  await run.call('mcp.cm.two', { a: 2 }, async () => 'ok');
+  run.denied('mcp.cm.three', { a: 3 });
+  await auditor.close();
+
+  const validNdjson = `${seen.map((r) => JSON.stringify(r)).join('\n')}\n`;
+  assert.equal(verifyAuditContent(validNdjson, { hmacKey: KEY }).ok, true);
+  assert.deepEqual(verifyAuditContent('', { hmacKey: KEY }), {
+    ok: true,
+    schemaVersion: 1,
+    receipts: 0,
+    runs: 0,
+    keyIds: [],
+  });
+
+  // 1. Field tampering (decision: denied -> allowed)
+  const tampered = seen.map((r, idx) => (idx === 2 ? { ...r, decision: 'allowed', status: 'ok', errorCode: null } : r));
+  const resTampered = verifyAuditContent(tampered.map((r) => JSON.stringify(r)).join('\n'), { hmacKey: KEY });
+  assert.equal(resTampered.ok, false);
+  assert.equal(resTampered.verifiedReceipts, 2);
+  assert.equal(resTampered.error.code, AUDIT_VERIFY_CODES.HMAC_MISMATCH);
+  assert.equal(resTampered.error.line, 3);
+
+  // 2. Stripped receiptMac (downgrade attack)
+  const stripped = { ...seen[0] };
+  delete stripped.receiptMac;
+  const resUnsigned = verifyAuditContent(JSON.stringify(stripped), { hmacKey: KEY });
+  assert.equal(resUnsigned.ok, false);
+  assert.equal(resUnsigned.error.code, AUDIT_VERIFY_CODES.UNSIGNED_RECEIPT);
+  assert.equal(resUnsigned.error.line, 1);
+
+  // 3. Wrong key (keyId mismatch)
+  const otherKey = Buffer.alloc(32, 9);
+  const resWrongKey = verifyAuditContent(validNdjson, { hmacKey: otherKey });
+  assert.equal(resWrongKey.ok, false);
+  assert.equal(resWrongKey.error.code, AUDIT_VERIFY_CODES.KEY_ID_MISMATCH);
+  assert.equal(resWrongKey.error.line, 1);
+
+  // 4. Same keyId forged with altered MAC bytes (constant-time MAC mismatch)
+  const badMac = { ...seen[0], receiptMac: `hmac-sha256:${'0'.repeat(64)}` };
+  const resBadMac = verifyAuditContent(JSON.stringify(badMac), { hmacKey: KEY });
+  assert.equal(resBadMac.ok, false);
+  assert.equal(resBadMac.error.code, AUDIT_VERIFY_CODES.HMAC_MISMATCH);
+
+  // 5. Replayed / duplicate receipt line
+  const duplicated = [seen[0], seen[1], seen[0]].map((r) => JSON.stringify(r)).join('\n');
+  const resDup = verifyAuditContent(duplicated, { hmacKey: KEY });
+  assert.equal(resDup.ok, false);
+  assert.equal(resDup.error.code, AUDIT_VERIFY_CODES.DUPLICATE_CALL_ID);
+  assert.equal(resDup.error.line, 3);
+
+  // 6. Deleted leading or middle receipt within a run (callId gap)
+  const deletedMid = [seen[0], seen[2]].map((r) => JSON.stringify(r)).join('\n');
+  const resGap = verifyAuditContent(deletedMid, { hmacKey: KEY });
+  assert.equal(resGap.ok, false);
+  assert.equal(resGap.error.code, AUDIT_VERIFY_CODES.MISSING_CALL_ID);
+  assert.equal(resGap.error.missingCallId, 2);
+
+  // 7. Malformed JSON or blank interior line
+  const resBadJson = verifyAuditContent(`${JSON.stringify(seen[0])}\n{not-json}\n`, { hmacKey: KEY });
+  assert.equal(resBadJson.ok, false);
+  assert.equal(resBadJson.error.code, AUDIT_VERIFY_CODES.INVALID_JSON);
+  assert.equal(resBadJson.error.line, 2);
+
+  const resBlankLine = verifyAuditContent(`${JSON.stringify(seen[0])}\n\n${JSON.stringify(seen[1])}\n`, { hmacKey: KEY });
+  assert.equal(resBlankLine.ok, false);
+  assert.equal(resBlankLine.error.code, AUDIT_VERIFY_CODES.INVALID_JSON);
+  assert.equal(resBlankLine.error.line, 2);
+});
+
+test('verifyAuditLog: supports HMAC key rotation across multiple epochs via MCP_AUDIT_HMAC_KEYS', async () => {
+  const dir = tmp();
+  try {
+    const log = join(dir, 'rotated.ndjson');
+    const keyEpoch1 = Buffer.alloc(32, 0x11);
+    const keyEpoch2 = Buffer.alloc(32, 0x22);
+
+    const a1 = createAuditor({ logPath: log, hmacKey: keyEpoch1, actor: 'epoch-1' });
+    await a1.forRun({}).call('t.old', { id: 1 }, async () => 'ok');
+    await a1.close();
+
+    const a2 = createAuditor({ logPath: log, hmacKey: keyEpoch2, actor: 'epoch-2' });
+    await a2.forRun({}).call('t.new', { id: 2 }, async () => 'ok');
+    await a2.close();
+
+    // Single key fails on the rotated epoch
+    const partial = verifyAuditLog(log, { env: { MCP_AUDIT_HMAC_KEY: keyEpoch2.toString('hex') } });
+    assert.equal(partial.ok, false);
+    assert.equal(partial.error.code, AUDIT_VERIFY_CODES.KEY_ID_MISMATCH);
+    assert.equal(partial.error.line, 1);
+
+    // Keyring verifies both epochs cleanly
+    const rotated = verifyAuditLog(log, {
+      env: {
+        MCP_AUDIT_HMAC_KEY: keyEpoch2.toString('hex'),
+        MCP_AUDIT_HMAC_KEYS: `${keyEpoch1.toString('base64')},${keyEpoch2.toString('hex')}`,
+      },
+    });
+    assert.equal(rotated.ok, true);
+    assert.equal(rotated.receipts, 2);
+    assert.equal(rotated.runs, 2);
+    assert.deepEqual(rotated.keyIds, [computeAuditKeyId(keyEpoch1), computeAuditKeyId(keyEpoch2)]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI: verify-audit <file> and --verify-audit <file> enforce exit codes 0, 1, and 2', () => {
+  const dir = tmp();
+  try {
+    const log = join(dir, 'cli-verify.ndjson');
+    const keyHex = 'ef'.repeat(32);
+    const gen = spawnSync(
+      process.execPath,
+      ['src/run.mjs', '-e', 'return await tools.mcp.cm.read_item({ id: 42 });', '--mcp', `cm=${process.execPath} "${MOCK}"`, '--audit-log', log, '--audit-actor', 'auditor-1'],
+      { encoding: 'utf8', env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex } },
+    );
+    assert.equal(gen.status, 0, gen.stderr);
+
+    // Exit 0 for subcommand, --verify-audit <file>, and --verify-audit=<file>
+    for (const args of [
+      ['src/run.mjs', 'verify-audit', log],
+      ['src/run.mjs', '--verify-audit', log],
+      ['src/run.mjs', `--verify-audit=${log}`],
+    ]) {
+      const ok = spawnSync(process.execPath, args, {
+        encoding: 'utf8',
+        env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex },
+      });
+      assert.equal(ok.status, 0, `${args.join(' ')} failed: ${ok.stderr}`);
+      const parsed = JSON.parse(ok.stdout);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.receipts, 1);
+      assert.equal(parsed.runs, 1);
+    }
+
+    // Exit 0 when --help is combined with verify-audit
+    const helpRes = spawnSync(process.execPath, ['src/run.mjs', 'verify-audit', '--help'], { encoding: 'utf8' });
+    assert.equal(helpRes.status, 0);
+
+    // Exit 2 when MCP_AUDIT_HMAC_KEY / MCP_AUDIT_HMAC_KEYS are absent (never generates ephemeral key)
+    const cleanEnv = { ...process.env };
+    stripInheritedAuditKey(cleanEnv);
+    delete cleanEnv.MCP_AUDIT_HMAC_KEYS;
+    const noKey = spawnSync(process.execPath, ['src/run.mjs', 'verify-audit', log], { encoding: 'utf8', env: cleanEnv });
+    assert.equal(noKey.status, 2);
+    assert.match(noKey.stderr, /MCP_AUDIT_HMAC_KEY/);
+
+    // Exit 2 when key is malformed/short, without leaking key text
+    const shortSecret = 'deadbeefcafe1234';
+    const badKey = spawnSync(process.execPath, ['src/run.mjs', 'verify-audit', log], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, MCP_AUDIT_HMAC_KEY: shortSecret },
+    });
+    assert.equal(badKey.status, 2);
+    assert.ok(!badKey.stderr.includes(shortSecret));
+    assert.ok(!badKey.stdout.includes(shortSecret));
+
+    // Exit 2 on missing file, missing argument, extra positional argument, or symlink
+    for (const badArgs of [
+      ['src/run.mjs', 'verify-audit'],
+      ['src/run.mjs', '--verify-audit'],
+      ['src/run.mjs', '--verify-audit='],
+      ['src/run.mjs', 'verify-audit', join(dir, 'nonexistent.ndjson')],
+      ['src/run.mjs', 'verify-audit', log, 'extra.ndjson'],
+      ['src/run.mjs', 'verify-audit', log, '--compact'],
+    ]) {
+      const r = spawnSync(process.execPath, badArgs, {
+        encoding: 'utf8',
+        env: { ...cleanEnv, MCP_AUDIT_HMAC_KEY: keyHex },
+      });
+      assert.equal(r.status, 2, `expected exit 2 for ${badArgs.join(' ')}, got ${r.status}`);
+    }
+
+    const link = join(dir, 'symlink.ndjson');
+    let linked = true;
+    try { symlinkSync(log, link); } catch { linked = false; }
+    if (linked) {
+      const symRes = spawnSync(process.execPath, ['src/run.mjs', 'verify-audit', link], {
+        encoding: 'utf8',
+        env: { ...cleanEnv, MCP_AUDIT_HMAC_KEY: keyHex },
+      });
+      assert.equal(symRes.status, 2);
+    }
+
+    // Exit 1 when audit log is tampered
+    const tamperedPath = join(dir, 'tampered.ndjson');
+    const rec = readLines(log)[0];
+    rec.actor = 'forged-actor';
+    writeFileSync(tamperedPath, `${JSON.stringify(rec)}\n`, 'utf8');
+    const tamperedRes = spawnSync(process.execPath, ['src/run.mjs', 'verify-audit', tamperedPath], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, MCP_AUDIT_HMAC_KEY: keyHex },
+    });
+    assert.equal(tamperedRes.status, 1);
+    const tamperedJson = JSON.parse(tamperedRes.stdout);
+    assert.equal(tamperedJson.ok, false);
+    assert.equal(tamperedJson.error.code, AUDIT_VERIFY_CODES.HMAC_MISMATCH);
+    assert.equal(tamperedJson.error.line, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

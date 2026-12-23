@@ -14,8 +14,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: publish-${{ inputs.tag || github.ref_name }}
@@ -24,6 +23,9 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,6 +34,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
 
       - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
         run: |
@@ -63,13 +66,23 @@ jobs:
             echo "already_published=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run test suite and verify tarball
+      - name: Run test suite, validate strict engines, and verify tarball hygiene
         if: steps.npm_check.outputs.already_published != 'true'
         run: |
+          npm run skills:check
           npm test
-          npm pack --dry-run
+          PACK_REPORT=$(npm run --silent pack:check)
+          echo "$PACK_REPORT"
+          npm pack --pack-destination "$RUNNER_TEMP"
+          SHA256=$(sha256sum "$RUNNER_TEMP"/sontoriyama-mcp-code-mode-*.tgz | awk '{print $1}')
+          echo "tarball sha256: $SHA256"
+          {
+            echo "### Supply-Chain Tarball Digest"
+            echo "- **SHA-256**: \`${SHA256}\`"
+            echo "- **Pack verification**: \`${PACK_REPORT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish with provenance
+      - name: Publish with OIDC provenance
         if: steps.npm_check.outputs.already_published != 'true'
         run: npm publish --provenance --access public
 

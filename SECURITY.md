@@ -2,14 +2,16 @@
 
 ## Supported Versions
 
-Security fixes are applied to the latest `1.x` minor release:
+Security fixes are applied to the latest `2.x` minor release:
 
 | Version | Supported |
 | :--- | :---: |
-| `1.x` | Yes |
-| `< 1.0.0` | No |
+| `2.x` | Yes |
+| `< 2.0.0` | No |
 
 ## Threat Model (Read Before Reporting)
+
+For the full defense-in-depth architecture — including `[redacted]` coverage and binary/spill-at-rest caveats, `0700`/`0600` permissions (and Windows NTFS ACL inheritance), HMAC audit log key rotation + offline `mcp-code-mode verify-audit <file>` verification, and the QuickJS-WASM capability boundary — read [`docs/security-threat-model.md`](./docs/security-threat-model.md).
 
 ### Sandbox Boundary
 

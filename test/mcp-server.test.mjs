@@ -479,7 +479,7 @@ test('a cancellation delivered in the same stdin chunk as its request still abor
       {
         id: slowId,
         method: 'tools/call',
-        params: { _meta: meta(), name: 'run_code', arguments: { code: 'await new Promise((r) => setTimeout(r, 1000)); return "slow";' } },
+        params: { _meta: meta(), name: 'run_code', arguments: { code: 'await new Promise((r) => setTimeout(r, 1000)); return "slow";', verbose: true } },
       },
       {
         id: fastId,
@@ -1234,7 +1234,7 @@ test('run_code: stats.context.returnedChars equals the envelope text the client 
   try {
     const code = 'const r = await callTool("mcp.mock.echo_item", { id: 1 }); return { echoed: r.echoed };';
     for (const round of [1, 2]) {
-      const ran = await srv.call('tools/call', { _meta: meta(), name: 'run_code', arguments: { code } }).promise;
+      const ran = await srv.call('tools/call', { _meta: meta(), name: 'run_code', arguments: { code, verbose: true } }).promise;
       const text = ran.result.content[0].text;
       const envelope = JSON.parse(text);
       assert.equal(
@@ -1270,7 +1270,7 @@ test('run_code: once a run is capped, the session saving reports itself as a low
     const second = await srv.call('tools/call', {
       _meta: meta(),
       name: 'run_code',
-      arguments: { code: 'return 1 + 1;' },
+      arguments: { code: 'return 1 + 1;', verbose: true },
     }).promise;
     const envelope = JSON.parse(second.result.content[0].text);
     assert.equal(envelope.stats.session.tokens.bound, 'min', 'a capped run makes the session figure a lower bound');
@@ -1621,7 +1621,7 @@ test('run_code with --no-spill keeps the schema-valid { ok, text } fallback when
     const ran = await srv.call('tools/call', {
       _meta: meta(),
       name: 'run_code',
-      arguments: { code: 'return "z".repeat(80000);' },
+      arguments: { code: 'return "z".repeat(80000);', verbose: true },
     }).promise;
     const text = ran.result.content[0].text;
     assert.throws(() => JSON.parse(text), 'without a spill the bounded text is cut mid-envelope');

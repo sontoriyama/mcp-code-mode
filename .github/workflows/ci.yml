@@ -5,18 +5,21 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node-version: [20, 22, 24]
+        node-version: ['20.10.0', '22', '24']
         exclude:
           - os: macos-latest
-            node-version: 20
+            node-version: '20.10.0'
           - os: macos-latest
-            node-version: 22
+            node-version: '22'
 
     runs-on: ${{ matrix.os }}
 
@@ -25,12 +28,14 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
+      - name: Verify skill files are in sync
+        run: npm run skills:check
       - name: Run test suite
         run: npm test
       - name: Run serve-mcp demo
         run: npm run demo
-      - name: Verify package tarball
-        run: npm pack --dry-run
+      - name: Verify package manifest, engines, and npm pack --dry-run hygiene
+        run: npm run pack:check
 
   bun-test:
     strategy:
@@ -107,5 +112,7 @@ jobs:
         run: npm install --no-save --ignore-scripts quickjs-emscripten-core@0.32.0 @jitl/quickjs-ng-wasmfile-release-sync@0.32.0
       - name: Verify QuickJS-WASM sandbox is available (fail if unavailable)
         run: node -e "import('./src/sandbox/index.mjs').then(({ probeQuickJSSandbox }) => { const p = probeQuickJSSandbox(); console.log(JSON.stringify(p)); if (p.quickjs.status !== 'available') process.exit(1); })"
-      - name: Run QuickJS sandbox and policy suites without skips
-        run: node --test test/sandbox-quickjs.test.mjs test/destructive-policy.test.mjs
+      - name: Run QuickJS sandbox, policy, and audit suites without skips
+        env:
+          CODEMODE_REQUIRE_QUICKJS: '1'
+        run: node --test test/sandbox-quickjs.test.mjs test/destructive-policy.test.mjs test/v190-audit.test.mjs

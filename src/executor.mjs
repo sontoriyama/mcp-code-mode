@@ -630,12 +630,88 @@ function buildResultHead(result, maxChars) {
   return { head: `${sliceCharsHeadSafe(raw, budget - 1)}…`, partial: true };
 }
 
+export function sanitizeSingleLineHint(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export function compactErrorHint(envelope) {
+  if (!envelope || typeof envelope !== 'object') return null;
+  if (envelope.ok) {
+    if (envelope.truncated) {
+      return envelope.spill?.path
+        ? 'Truncated; inspect spill.path with spill.read() or spill.grep().'
+        : 'Truncated; raise CODEMODE_MAX_OUTPUT_CHARS or filter output.';
+    }
+    return null;
+  }
+  if (envelope.timedOut || envelope.error?.kind === 'timeout') {
+    return 'Raise --timeout-ms or reduce batch fan-out/concurrency.';
+  }
+  if (envelope.cancelled) {
+    return 'Run was cancelled; retry if still needed.';
+  }
+  const code = envelope.error?.code;
+  const msg = typeof envelope.error?.message === 'string' ? envelope.error.message : '';
+  if (code === 'ENOENT' || /\bENOENT\b/.test(msg)) {
+    return 'Command or file not found; verify PATH or pass an absolute path.';
+  }
+  if (code === 'EACCES' || code === 'EPERM' || /\b(?:EACCES|EPERM)\b/.test(msg)) {
+    return 'Permission denied; check file mode or directory access.';
+  }
+  if (
+    code === 'ECONNREFUSED'
+    || code === 'ENOTFOUND'
+    || code === 'ECONNRESET'
+    || code === 'EHOSTUNREACH'
+    || /\b(?:ECONNREFUSED|ENOTFOUND|ECONNRESET|EHOSTUNREACH)\b/.test(msg)
+  ) {
+    return 'Upstream endpoint unreachable; verify MCP server URL or local process is running.';
+  }
+  if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || /\b(?:ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT)\b/.test(msg)) {
+    return 'Network connection timed out; check upstream availability or timeout settings.';
+  }
+  if (code === 'TOOL_DENIED') return 'Tool blocked by allow/deny policy; check --allow-tools/--deny-tools.';
+  if (code === 'DESTRUCTIVE_TOOL_BLOCKED') return 'Destructive tool blocked; invoke as a native MCP tool or pass --allow-destructive.';
+  if (code === 'DESTRUCTIVE_POLICY_UNVERIFIED') return 'Upstream catalog unreadable; fix MCP server tools/list before calling its tools.';
+  if (code === 'READONLY_POLICY_BLOCKED') return 'Blocked by --policy readonly; drop --preset read/--policy readonly for writes.';
+  if (code === 'QUOTA_TOOL_CALLS' || code === 'QUOTA_UPSTREAM_BYTES' || code === 'QUOTA_INFLIGHT') {
+    return 'Host quota exceeded; lower fan-out or raise --max-* flags.';
+  }
+  if (code === 'SUBCALL_TIMEOUT') return 'Sub-call timed out; raise --subcall-timeout-ms or narrow the query.';
+  if (code === 'STATE_MAX_KEYS' || code === 'STATE_MAX_BYTES') {
+    return 'Session state limit reached; delete unused keys or spill large payloads.';
+  }
+  if (code === 'SANDBOX_UNAVAILABLE') return 'QuickJS sandbox peers missing; install them or run without --sandbox quickjs.';
+  if (code === 'SANDBOX_ESCAPE_BLOCKED') return 'Sandbox escape blocked; use only tools.* and allowed helpers inside QuickJS.';
+  if (code === 'SANDBOX_CONFIG_ERROR' || code === 'SANDBOX_IMPORT_ERROR' || envelope.error?.kind === 'sandbox') {
+    return 'Sandbox configuration/import rejected; check --sandbox flags and remove host imports.';
+  }
+  if (envelope.error?.kind === 'process-exit') {
+    return 'process.exit() is blocked in programs; use "return value" or throw an Error.';
+  }
+  if (envelope.error?.name === 'SyntaxError') {
+    return 'Plain JavaScript syntax error; remove TypeScript types or pass multiline code via stdin/--body-file.';
+  }
+  if (envelope.error?.kind === 'tool-call') {
+    return 'Upstream tool call failed; inspect tool args or run with --full / verbose: true for diagnostics.';
+  }
+  return null;
+}
+
 export function projectCompactEnvelope(envelope) {
   if (!envelope || typeof envelope !== 'object') return envelope;
   const ok = Boolean(envelope.ok);
   const redactionCount = Number.isInteger(envelope.stats?.redaction?.count) && envelope.stats.redaction.count > 0
     ? envelope.stats.redaction.count
     : 0;
+  const rawHint = (!ok || envelope.truncated)
+    ? (sanitizeSingleLineHint(envelope.hint) ?? sanitizeSingleLineHint(compactErrorHint(envelope)))
+    : null;
   return {
     ...(envelope.spill ? { spill: envelope.spill } : {}),
     ok,
@@ -644,6 +720,7 @@ export function projectCompactEnvelope(envelope) {
     ...(ok
       ? { result: Object.hasOwn(envelope, 'result') ? envelope.result : null }
       : { error: envelope.error }),
+    ...(rawHint ? { hint: rawHint } : {}),
     ...(envelope.timedOut ? { timedOut: true } : {}),
     ...(envelope.cancelled ? { cancelled: true } : {}),
     ...(Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
@@ -651,6 +728,7 @@ export function projectCompactEnvelope(envelope) {
       : {}),
     ...(envelope.quota && typeof envelope.quota === 'object' ? { quota: envelope.quota } : {}),
     ...(redactionCount > 0 ? { redacted: redactionCount } : {}),
+    ...(envelope.truncated ? { truncated: true } : {}),
   };
 }
 
@@ -697,6 +775,12 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     const unavailableCountField = Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
       ? { unavailableCount: envelope.unavailable.length }
       : {};
+    const effectiveHint = sanitizeSingleLineHint(hint) ?? sanitizeSingleLineHint(compactErrorHint({
+      ...envelope,
+      ok: outcome.ok,
+      truncated: true,
+      ...(outcome.spillPath ? { spill: { path: outcome.spillPath } } : {}),
+    }));
     const bare = {
       ...spillField,
       ok: outcome.ok,
@@ -729,7 +813,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       truncated: true,
       totalChars: outcome.text.length,
     };
-    const coreWithHint = outcome.ok && hint ? { ...core, hint } : null;
+    const coreWithHint = effectiveHint ? { ...core, hint: effectiveHint } : null;
     const compactNoLogs = {
       ...spillField,
       ok: outcome.ok,
@@ -744,7 +828,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       totalChars: outcome.text.length,
       maxChars: outcome.maxChars,
       ...byteFields,
-      ...(hint ? { hint } : {}),
+      ...(effectiveHint ? { hint: effectiveHint } : {}),
     };
     const compactFull = Object.hasOwn(logsField, 'logs')
       ? {
@@ -762,7 +846,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
         totalChars: outcome.text.length,
         maxChars: outcome.maxChars,
         ...byteFields,
-        ...(hint ? { hint } : {}),
+        ...(effectiveHint ? { hint: effectiveHint } : {}),
       }
       : null;
 
@@ -808,6 +892,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
         ...redactedField,
         truncated: true,
         totalChars: outcome.text.length,
+        ...(effectiveHint ? { hint: effectiveHint } : {}),
       }
       : null;
     const compactResultNoLogsCore = resultFitsBudget
@@ -1536,7 +1621,7 @@ function grepSingleSpillFile(target, re, {
       truncated: hitLimit,
       totalChars,
       windowed: false,
-      hint: hitLimit ? `stopped at maxMatches=${limit}; raise it or narrow the pattern` : undefined,
+      ...(hitLimit ? { hint: `stopped at maxMatches=${limit}; raise it or narrow the pattern` } : {}),
     };
   }
 
@@ -1736,7 +1821,7 @@ export function grepSpill(outDirOrConfig, { name, path, all = false, pattern, fl
     filesSearched,
     all: true,
     windowed: anyWindowed,
-    hint: hitLimit ? `stopped at maxMatches=${limit}; raise it or narrow the pattern` : undefined,
+    ...(hitLimit ? { hint: `stopped at maxMatches=${limit}; raise it or narrow the pattern` } : {}),
   });
 }
 

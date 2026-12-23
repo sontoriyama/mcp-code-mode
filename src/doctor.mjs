@@ -11,6 +11,7 @@ import { describeMcpEntry, KNOWN_MCP_TARGETS } from './setup.mjs';
 import { probeQuickJSSandbox } from './sandbox/index.mjs';
 import { normalizeSkillTarget } from './skills-source.mjs';
 import { resolveOutDirConfig, safeRealpath } from './spill.mjs';
+import { isTelemetryDisabled, readLocalSavingsSummary } from './telemetry.mjs';
 
 export const VALID_SKILLS_POLICIES = Object.freeze(['strict', 'error', 'warn', 'off']);
 
@@ -361,6 +362,7 @@ export function runDoctor({
   skillsPolicy = skillPath ? 'error' : 'warn',
   homeDir = homedir(),
   env = process.env,
+  telemetryDisabled = isTelemetryDisabled(env),
 } = {}) {
   if (!VALID_SKILLS_POLICIES.includes(skillsPolicy)) {
     throw new Error(`invalid --skills policy: ${skillsPolicy} (supported: ${VALID_SKILLS_POLICIES.join(', ')})`);
@@ -524,6 +526,8 @@ export function runDoctor({
 
   const sandbox = probeQuickJSSandbox();
   const globalMismatch = detectGlobalVersionMismatch(version, env);
+  const pathShadowing = detectPathShadowing(version, env);
+  const savings = readLocalSavingsSummary({ outDir, env, disabled: Boolean(telemetryDisabled) });
 
   const warnings = [];
   if (sandbox?.quickjs?.status !== 'available') {
@@ -550,6 +554,19 @@ export function runDoctor({
       fix: 'npm install -g @sontoriyama/mcp-code-mode',
     });
   }
+  if (pathShadowing?.shadowed) {
+    const activeLabel = pathShadowing.active?.path
+      ? `${pathShadowing.active.path}${pathShadowing.active.version ? ` (v${pathShadowing.active.version})` : ''}`
+      : 'unknown';
+    const message = pathShadowing.entries.length > 1
+      ? `Multiple mcp-code-mode executables found on PATH (${pathShadowing.entries.length}); active binary is ${activeLabel}`
+      : `PATH mcp-code-mode binary ${activeLabel} differs from running v${version} (${pathShadowing.runningFrom})`;
+    warnings.push({
+      code: 'PATH_SHADOWING',
+      message,
+      ...(pathShadowing.hint ? { fix: pathShadowing.hint } : {}),
+    });
+  }
   if (warningIds.size > 0) {
     warnings.push({
       code: 'MCP_WRAPPER_WARNING',
@@ -566,12 +583,209 @@ export function runDoctor({
     sandbox,
     catalogTimeoutMs,
     outDir: outDirCheck,
+    savings,
     ...(mcpConfigCheck ? { mcpConfig: mcpConfigCheck } : {}),
+    pathShadowing,
     skillsPolicy,
     skills,
     ...(warningIds.size > 0 ? { mcpWarnings } : {}),
     mcpEntries,
     ...(skillsUnavailable ? { skillsNote: SKILLS_UNAVAILABLE_MESSAGE } : {}),
+  };
+}
+
+function findOwningPackageJson(startPath, maxUp = 6) {
+  let dir = dirname(resolve(startPath));
+  for (let depth = 0; depth < maxUp; depth += 1) {
+    const candidate = join(dir, 'package.json');
+    try {
+      if (existsSync(candidate)) {
+        const parsed = JSON.parse(readFileSync(candidate, 'utf8'));
+        if (parsed?.name === '@sontoriyama/mcp-code-mode' && typeof parsed?.version === 'string') {
+          return { version: parsed.version, packagePath: resolve(candidate) };
+        }
+      }
+    } catch {
+      // Ignore unreadable or non-JSON candidate and continue climbing.
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function extractShimTargetPaths(binPath) {
+  try {
+    const st = statSync(binPath);
+    if (!st.isFile() || st.size <= 0 || st.size > 16384) return [];
+    const buf = readFileSync(binPath);
+    // Skip binary executables (PE/ELF/Mach-O/NUL bytes)
+    if (buf.includes(0)) return [];
+    const text = buf.toString('utf8');
+    const binDir = dirname(resolve(binPath));
+    const targets = [];
+    const tokenRe = /["']([^"'\r\n]*mcp-code-mode[^"'\r\n]*)["']|([^\s"'\r\n]*mcp-code-mode[^\s"'\r\n]*)/gi;
+    for (const match of text.matchAll(tokenRe)) {
+      let raw = (match[1] ?? match[2] ?? '').trim();
+      if (!raw) continue;
+      raw = raw
+        .replace(/^%~dp0[\\/]?/i, `${binDir}/`)
+        .replace(/^\$dp0[\\/]?/i, `${binDir}/`)
+        .replace(/^\$basedir[\\/]?/i, `${binDir}/`)
+        .replace(/^\$\{basedir\}[\\/]?/i, `${binDir}/`);
+      const resolved = isAbsolute(raw) ? resolve(raw) : resolve(binDir, raw);
+      targets.push(resolved);
+    }
+    return targets;
+  } catch {
+    return [];
+  }
+}
+
+export function readPackageVersionForBin(binPath) {
+  const binDir = dirname(resolve(binPath));
+  const directCandidates = [
+    join(binDir, 'node_modules', '@sontoriyama', 'mcp-code-mode', 'package.json'),
+    join(binDir, '..', 'lib', 'node_modules', '@sontoriyama', 'mcp-code-mode', 'package.json'),
+  ];
+  for (const pkgPath of directCandidates) {
+    try {
+      if (!existsSync(pkgPath)) continue;
+      const parsed = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      if (parsed?.name === '@sontoriyama/mcp-code-mode' && typeof parsed?.version === 'string') {
+        return { version: parsed.version, packagePath: resolve(pkgPath) };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  try {
+    const realBin = safeRealpath(binPath);
+    const fromReal = findOwningPackageJson(realBin);
+    if (fromReal) return fromReal;
+  } catch {
+    // Ignore realpath failure on shims or broken links.
+  }
+
+  const fromLexical = findOwningPackageJson(binPath);
+  if (fromLexical) return fromLexical;
+
+  for (const shimTarget of extractShimTargetPaths(binPath)) {
+    try {
+      const targetToWalk = existsSync(shimTarget) ? safeRealpath(shimTarget) : shimTarget;
+      const fromShim = findOwningPackageJson(targetToWalk);
+      if (fromShim) return fromShim;
+    } catch {
+      const fromShimLex = findOwningPackageJson(shimTarget);
+      if (fromShimLex) return fromShimLex;
+    }
+  }
+
+  return { version: null, packagePath: null };
+}
+
+export function detectPathShadowing(currentVersion, envOrOpts = process.env) {
+  const isOptionsWrapper = Boolean(
+    envOrOpts
+    && typeof envOrOpts === 'object'
+    && (Object.hasOwn(envOrOpts, 'env') || Object.hasOwn(envOrOpts, 'platform') || Object.hasOwn(envOrOpts, 'ownPackagePath')),
+  );
+  const env = isOptionsWrapper ? (envOrOpts.env ?? process.env) : (envOrOpts ?? process.env);
+  const platform = isOptionsWrapper ? (envOrOpts.platform ?? process.platform) : process.platform;
+  const isWin = platform === 'win32';
+  const pathDelim = isWin ? ';' : ':';
+  const ownPkgPath = resolve(
+    isOptionsWrapper && envOrOpts.ownPackagePath
+      ? envOrOpts.ownPackagePath
+      : fileURLToPath(new URL('../package.json', import.meta.url)),
+  );
+  const normalizePathKey = (p) => (isWin ? resolve(p).toLowerCase() : resolve(p));
+  const ownPkgKey = normalizePathKey(ownPkgPath);
+
+  const rawPathext = isWin
+    ? ((isWin === (process.platform === 'win32') ? getEnvVarCaseInsensitive(env, 'PATHEXT') : (env.PATHEXT ?? env.Pathext ?? env.pathext)) || '.COM;.EXE;.BAT;.CMD')
+    : '';
+  const pathext = isWin
+    ? [...new Set(String(rawPathext).split(';').map((e) => e.trim().toLowerCase()).filter(Boolean))]
+    : [''];
+  const rawPath = isWin
+    ? (env.PATH ?? env.Path ?? env.path ?? getEnvVarCaseInsensitive(env, 'PATH') ?? '')
+    : (env.PATH ?? '');
+  const dirs = String(rawPath)
+    .split(pathDelim)
+    .map((d) => (isWin ? d.trim().replace(/^"+|"+$/g, '') : d.trim()))
+    .filter(Boolean);
+
+  const checkFile = (candidate) => {
+    try {
+      const st = statSync(candidate);
+      if (!st.isFile()) return false;
+      if (!isWin && process.platform !== 'win32') accessSync(candidate, fsConstants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const seenDirs = new Set();
+  const seenBins = new Set();
+  const entries = [];
+  for (const dir of dirs) {
+    const dirKey = normalizePathKey(dir);
+    if (seenDirs.has(dirKey)) continue;
+    seenDirs.add(dirKey);
+
+    const candidatesInDir = isWin
+      ? pathext.map((ext) => join(dir, ext.startsWith('.') ? `mcp-code-mode${ext}` : `mcp-code-mode.${ext}`))
+      : [join(dir, 'mcp-code-mode')];
+
+    for (const candidate of candidatesInDir) {
+      if (!checkFile(candidate)) continue;
+      const binKey = normalizePathKey(candidate);
+      if (seenBins.has(binKey)) continue;
+      seenBins.add(binKey);
+      const meta = readPackageVersionForBin(candidate);
+      entries.push({
+        path: candidate,
+        ...(meta.version ? { version: meta.version } : {}),
+        ...(meta.packagePath ? { packagePath: meta.packagePath } : {}),
+      });
+    }
+  }
+
+  const active = entries[0] ?? null;
+  const matchingIndex = entries.findIndex((e) => e.packagePath && normalizePathKey(e.packagePath) === ownPkgKey);
+  const runningFrom = entries.length === 0
+    ? 'unlisted'
+    : matchingIndex === 0
+      ? 'path-active'
+      : matchingIndex > 0
+        ? 'path-shadowed'
+        : 'local-checkout';
+
+  const distinctVersions = new Set(entries.map((e) => e.version).filter(Boolean));
+  const hasMismatchWithCurrent = typeof currentVersion === 'string'
+    && /^\d+\.\d+\.\d+/.test(currentVersion)
+    && Boolean(active?.version)
+    && active.version !== currentVersion;
+  const shadowed = entries.length > 1 || distinctVersions.size > 1 || hasMismatchWithCurrent;
+
+  return {
+    found: entries.length,
+    shadowed,
+    runningFrom,
+    active,
+    entries,
+    precedence: 'Direct local invocation (node src/run.mjs) runs the checkout directly; bare mcp-code-mode resolves entries[0] on PATH first.',
+    ...(shadowed
+      ? {
+        hint: entries.length > 1
+          ? 'Remove duplicate global installs/shims or reorder PATH so the intended mcp-code-mode binary resolves first (local checkout wins only when invoked directly via node src/run.mjs).'
+          : `PATH resolves mcp-code-mode to v${active?.version ?? 'unknown'} (${active?.path ?? 'unknown'}) while this runner is v${currentVersion}; upgrade global install (npm i -g @sontoriyama/mcp-code-mode) or invoke local checkout via node src/run.mjs.`,
+      }
+      : {}),
   };
 }
 

@@ -6,8 +6,9 @@
 // receipt never carries raw arguments, payloads, error messages or the key: only an
 // HMAC of the canonical arguments, sizes, timings and short sanitized codes.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, openSync, writeSync } from 'node:fs';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { mergeSignals } from './core.mjs';
 import {
   QUOTA_CODES,
@@ -23,6 +24,20 @@ import {
 
 export const AUDIT_SCHEMA_VERSION = 1;
 export const MIN_HMAC_KEY_BYTES = 32;
+export const DEFAULT_MAX_AUDIT_VERIFY_BYTES = 256 * 1024 * 1024;
+
+export const AUDIT_VERIFY_CODES = Object.freeze({
+  KEY_REQUIRED: 'AUDIT_KEY_REQUIRED',
+  KEY_INVALID: 'AUDIT_KEY_INVALID',
+  FILE_ERROR: 'AUDIT_FILE_ERROR',
+  INVALID_JSON: 'AUDIT_INVALID_JSON',
+  INVALID_SCHEMA: 'AUDIT_INVALID_SCHEMA',
+  UNSIGNED_RECEIPT: 'AUDIT_UNSIGNED_RECEIPT',
+  KEY_ID_MISMATCH: 'AUDIT_KEY_ID_MISMATCH',
+  HMAC_MISMATCH: 'AUDIT_HMAC_MISMATCH',
+  DUPLICATE_CALL_ID: 'AUDIT_DUPLICATE_CALL_ID',
+  MISSING_CALL_ID: 'AUDIT_MISSING_CALL_ID',
+});
 const MAX_TAG_CHARS = 128;
 const DEFAULT_MAX_DEPTH = 64;
 const MAX_CANONICAL_NODES = 100_000;
@@ -112,11 +127,12 @@ export function snapshotArgs(input, maxDepth = DEFAULT_MAX_DEPTH) {
 // ---------------------------------------------------------------------------
 
 // Windows process.env is case-insensitive, but a plain copy is not: strip every casing
-// of the host audit key before handing an inherited env to a child process.
+// of the host audit key(s) before handing an inherited env to a child process.
 export function stripInheritedAuditKey(env) {
   if (!env || typeof env !== 'object') return env;
   for (const k of Object.keys(env)) {
-    if (k.toUpperCase() === 'MCP_AUDIT_HMAC_KEY') delete env[k];
+    const upper = k.toUpperCase();
+    if (upper === 'MCP_AUDIT_HMAC_KEY' || upper === 'MCP_AUDIT_HMAC_KEYS') delete env[k];
   }
   return env;
 }
@@ -138,26 +154,76 @@ export function extractMetaCorrelationId(meta) {
   return null;
 }
 
+function decodeStrictAuditKeyText(raw, label = 'MCP_AUDIT_HMAC_KEY') {
+  const text = String(raw).trim();
+  // Strict formats only: Buffer.from silently drops invalid characters, which would yield a corrupt key.
+  let decoded;
+  if (text.length > 0 && /^[0-9a-fA-F]+$/.test(text) && text.length % 2 === 0) {
+    decoded = Buffer.from(text, 'hex');
+  } else if (text.length > 0 && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) {
+    decoded = Buffer.from(text, 'base64');
+  } else {
+    const err = new RangeError(`${label} must be strict hex or base64`);
+    err.code = AUDIT_VERIFY_CODES.KEY_INVALID;
+    throw err;
+  }
+  if (decoded.length < MIN_HMAC_KEY_BYTES) {
+    const err = new RangeError(`${label} must decode (hex or base64) to at least ${MIN_HMAC_KEY_BYTES} bytes`);
+    err.code = AUDIT_VERIFY_CODES.KEY_INVALID;
+    throw err;
+  }
+  return decoded;
+}
+
+function normalizeBinaryAuditKey(key, label = 'auditHmacKey') {
+  if (!(key instanceof Uint8Array)) {
+    const err = new TypeError(`${label} must be a Buffer or Uint8Array`);
+    err.code = AUDIT_VERIFY_CODES.KEY_INVALID;
+    throw err;
+  }
+  if (key.length < MIN_HMAC_KEY_BYTES) {
+    const err = new RangeError(`${label} must be at least ${MIN_HMAC_KEY_BYTES} bytes`);
+    err.code = AUDIT_VERIFY_CODES.KEY_INVALID;
+    throw err;
+  }
+  return Buffer.from(key);
+}
+
 export function resolveAuditKey({ key, env = process.env } = {}) {
   if (key !== undefined && key !== null) {
-    if (!(key instanceof Uint8Array)) throw new TypeError('auditHmacKey must be a Buffer or Uint8Array');
-    if (key.length < MIN_HMAC_KEY_BYTES) throw new RangeError(`auditHmacKey must be at least ${MIN_HMAC_KEY_BYTES} bytes`);
-    return Buffer.from(key);
+    return normalizeBinaryAuditKey(key, 'auditHmacKey');
   }
   const raw = env?.MCP_AUDIT_HMAC_KEY;
   if (raw !== undefined && raw !== '') {
-    const text = String(raw).trim();
-    // Strict formats only: Buffer.from silently drops invalid characters, which would yield a corrupt key.
-    let decoded;
-    if (/^[0-9a-fA-F]+$/.test(text) && text.length % 2 === 0) decoded = Buffer.from(text, 'hex');
-    else if (/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) decoded = Buffer.from(text, 'base64');
-    else throw new RangeError('MCP_AUDIT_HMAC_KEY must be strict hex or base64');
-    if (decoded.length < MIN_HMAC_KEY_BYTES) {
-      throw new RangeError(`MCP_AUDIT_HMAC_KEY must decode (hex or base64) to at least ${MIN_HMAC_KEY_BYTES} bytes`);
-    }
-    return decoded;
+    return decodeStrictAuditKeyText(raw, 'MCP_AUDIT_HMAC_KEY');
   }
   return randomBytes(MIN_HMAC_KEY_BYTES);
+}
+
+export function computeAuditKeyId(key) {
+  const buf = normalizeBinaryAuditKey(key, 'auditHmacKey');
+  return createHash('sha256')
+    .update('mcp-code-mode:audit-key-id:v1\0')
+    .update(buf)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function computeReceiptMacBuffer(key, receipt) {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+    throw new TypeError('audit receipt must be a plain object');
+  }
+  const { receiptMac: _ignored, ...payload } = receipt;
+  const canonical = canonicalizeJson(payload);
+  return createHmac('sha256', key)
+    .update('mcp-code-mode:receipt:v1\0')
+    .update(canonical, 'utf8')
+    .digest();
+}
+
+export function computeReceiptMac(key, receipt) {
+  const buf = normalizeBinaryAuditKey(key, 'auditHmacKey');
+  return `hmac-sha256:${computeReceiptMacBuffer(buf, receipt).toString('hex')}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -261,7 +327,7 @@ export function createAuditor({
   const hasHook = typeof onReceipt === 'function';
   if (!logPath && !hasHook) return null;
   const key = resolveAuditKey({ key: hmacKey, env });
-  const keyId = createHash('sha256').update('mcp-code-mode:audit-key-id:v1\0').update(key).digest('hex').slice(0, 16);
+  const keyId = computeAuditKeyId(key);
   const hostActor = sanitizeTag(actor);
   let fd = logPath ? openPrivateAppend(logPath) : null;
   const pending = new Set();
@@ -274,8 +340,12 @@ export function createAuditor({
     } catch { /* diagnostics must never break dispatch */ }
   };
 
-  const emit = (receipt) => {
+  const emit = (rawReceipt) => {
     if (closed) return;
+    const receipt = {
+      ...rawReceipt,
+      receiptMac: `hmac-sha256:${computeReceiptMacBuffer(key, rawReceipt).toString('hex')}`,
+    };
     if (fd !== null) {
       try {
         appendLine(fd, `${JSON.stringify(receipt)}\n`);
@@ -528,4 +598,325 @@ export function createRunDispatch({ auditor = null, runId, metaCorrelationId = n
       return callScope.run({ noCache, cacheHit: false }, () => invoke(input));
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Offline HMAC verification (verify-audit / --verify-audit)
+// ---------------------------------------------------------------------------
+
+const VALID_DECISIONS = new Set(['allowed', 'denied']);
+const VALID_STATUSES = new Set(['ok', 'denied', 'error', 'timeout', 'aborted']);
+const HMAC_PREFIX = 'hmac-sha256:';
+const HMAC_RE = /^hmac-sha256:[0-9a-f]{64}$/;
+const KEY_ID_RE = /^[0-9a-f]{16}$/;
+
+function resolveVerifyAuditKeyring({ hmacKey, hmacKeys, env = process.env } = {}) {
+  const keyring = new Map();
+  const addBuf = (buf) => {
+    const id = computeAuditKeyId(buf);
+    if (!keyring.has(id)) keyring.set(id, buf);
+  };
+  if (hmacKey !== undefined && hmacKey !== null) {
+    addBuf(normalizeBinaryAuditKey(hmacKey, 'hmacKey'));
+  }
+  if (hmacKeys !== undefined && hmacKeys !== null) {
+    if (!Array.isArray(hmacKeys)) {
+      const err = new TypeError('hmacKeys must be an array of Buffers or Uint8Arrays');
+      err.code = AUDIT_VERIFY_CODES.KEY_INVALID;
+      throw err;
+    }
+    for (let i = 0; i < hmacKeys.length; i += 1) {
+      addBuf(normalizeBinaryAuditKey(hmacKeys[i], `hmacKeys[${i}]`));
+    }
+  }
+  const rawSingle = env?.MCP_AUDIT_HMAC_KEY;
+  if (rawSingle !== undefined && rawSingle !== '') {
+    addBuf(decodeStrictAuditKeyText(rawSingle, 'MCP_AUDIT_HMAC_KEY'));
+  }
+  const rawMulti = env?.MCP_AUDIT_HMAC_KEYS;
+  if (rawMulti !== undefined && rawMulti !== '') {
+    const items = String(rawMulti).split(',').map((s) => s.trim()).filter(Boolean);
+    if (items.length === 0) {
+      const err = new RangeError('MCP_AUDIT_HMAC_KEYS must contain at least one strict hex or base64 key');
+      err.code = AUDIT_VERIFY_CODES.KEY_INVALID;
+      throw err;
+    }
+    for (let i = 0; i < items.length; i += 1) {
+      addBuf(decodeStrictAuditKeyText(items[i], `MCP_AUDIT_HMAC_KEYS[${i}]`));
+    }
+  }
+  if (keyring.size === 0) {
+    const err = new Error('MCP_AUDIT_HMAC_KEY (or MCP_AUDIT_HMAC_KEYS) is required for offline audit verification');
+    err.code = AUDIT_VERIFY_CODES.KEY_REQUIRED;
+    throw err;
+  }
+  return keyring;
+}
+
+function validateReceiptSchema(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return 'receipt must be a JSON object';
+  }
+  if (obj.schemaVersion !== AUDIT_SCHEMA_VERSION) {
+    return `unsupported schemaVersion (expected ${AUDIT_SCHEMA_VERSION})`;
+  }
+  if (typeof obj.timestamp !== 'string' || obj.timestamp.length === 0 || !Number.isFinite(Date.parse(obj.timestamp))) {
+    return 'timestamp must be a valid ISO-8601 string';
+  }
+  if (typeof obj.runId !== 'string' || obj.runId.length === 0 || obj.runId.length > MAX_TAG_CHARS) {
+    return 'runId must be a non-empty string';
+  }
+  if (!Number.isSafeInteger(obj.callId) || obj.callId < 1) {
+    return 'callId must be a positive integer';
+  }
+  if (obj.metaCorrelationId !== null && typeof obj.metaCorrelationId !== 'string') {
+    return 'metaCorrelationId must be string or null';
+  }
+  if (obj.actor !== null && typeof obj.actor !== 'string') {
+    return 'actor must be string or null';
+  }
+  if (obj.server !== null && typeof obj.server !== 'string') {
+    return 'server must be string or null';
+  }
+  if (typeof obj.toolName !== 'string' || obj.toolName.length > MAX_NAME_CHARS) {
+    return 'toolName must be a string up to 256 chars';
+  }
+  if (!VALID_DECISIONS.has(obj.decision)) {
+    return 'decision must be "allowed" or "denied"';
+  }
+  if (obj.argsHash !== null && (typeof obj.argsHash !== 'string' || !HMAC_RE.test(obj.argsHash))) {
+    return 'argsHash must be null or "hmac-sha256:<64-hex>"';
+  }
+  if (typeof obj.keyId !== 'string' || !KEY_ID_RE.test(obj.keyId)) {
+    return 'keyId must be a 16-char lowercase hex digest';
+  }
+  if (typeof obj.cacheHit !== 'boolean' || typeof obj.noCache !== 'boolean') {
+    return 'cacheHit and noCache must be booleans';
+  }
+  if (!VALID_STATUSES.has(obj.status)) {
+    return 'status must be one of: ok, denied, error, timeout, aborted';
+  }
+  if (obj.errorCode !== null && typeof obj.errorCode !== 'string') {
+    return 'errorCode must be string or null';
+  }
+  if (typeof obj.durationMs !== 'number' || !Number.isFinite(obj.durationMs) || obj.durationMs < 0) {
+    return 'durationMs must be a non-negative finite number';
+  }
+  if (!Number.isSafeInteger(obj.responseBytes) || obj.responseBytes < 0) {
+    return 'responseBytes must be a non-negative safe integer';
+  }
+  if (obj.planId !== undefined && obj.planId !== null && typeof obj.planId !== 'string') {
+    return 'planId must be string or null';
+  }
+  if (obj.planSha256 !== undefined && obj.planSha256 !== null && typeof obj.planSha256 !== 'string') {
+    return 'planSha256 must be string or null';
+  }
+  if (obj.preconditionStatus !== undefined && obj.preconditionStatus !== null && typeof obj.preconditionStatus !== 'string') {
+    return 'preconditionStatus must be string or null';
+  }
+  if (obj.preconditionsChecked !== undefined && (!Number.isSafeInteger(obj.preconditionsChecked) || obj.preconditionsChecked < 0)) {
+    return 'preconditionsChecked must be a non-negative integer';
+  }
+  return null;
+}
+
+function verifyAuditContentWithKeyring(ndjsonText, keyring) {
+  if (typeof ndjsonText !== 'string') {
+    throw new TypeError('verifyAuditContent requires an NDJSON string');
+  }
+  if (ndjsonText === '') {
+    return {
+      ok: true,
+      schemaVersion: AUDIT_SCHEMA_VERSION,
+      receipts: 0,
+      runs: 0,
+      keyIds: [],
+    };
+  }
+  const rawLines = ndjsonText.split(/\r?\n/);
+  if (rawLines[rawLines.length - 1] === '') rawLines.pop();
+
+  const runs = new Map();
+  const usedKeyIds = [];
+  const usedKeyIdSet = new Set();
+  let verifiedReceipts = 0;
+
+  const fail = (code, line, message, extra = {}) => ({
+    ok: false,
+    schemaVersion: AUDIT_SCHEMA_VERSION,
+    verifiedReceipts,
+    error: { code, line, message, ...extra },
+  });
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const lineNo = i + 1;
+    const rawLine = rawLines[i];
+    if (rawLine.trim() === '') {
+      return fail(AUDIT_VERIFY_CODES.INVALID_JSON, lineNo, `Empty NDJSON line at line ${lineNo}`);
+    }
+    let obj;
+    try {
+      obj = JSON.parse(rawLine);
+    } catch {
+      return fail(AUDIT_VERIFY_CODES.INVALID_JSON, lineNo, `Malformed JSON at line ${lineNo}`);
+    }
+
+    const schemaErr = validateReceiptSchema(obj);
+    if (schemaErr !== null) {
+      return fail(AUDIT_VERIFY_CODES.INVALID_SCHEMA, lineNo, `Invalid audit receipt at line ${lineNo}: ${schemaErr}`);
+    }
+
+    if (obj.receiptMac === undefined || obj.receiptMac === null) {
+      return fail(
+        AUDIT_VERIFY_CODES.UNSIGNED_RECEIPT,
+        lineNo,
+        `Receipt at line ${lineNo} is missing receiptMac (unsigned or downgraded record)`,
+      );
+    }
+    if (typeof obj.receiptMac !== 'string' || !HMAC_RE.test(obj.receiptMac)) {
+      return fail(
+        AUDIT_VERIFY_CODES.INVALID_SCHEMA,
+        lineNo,
+        `Invalid receiptMac format at line ${lineNo} (expected "hmac-sha256:<64-hex>")`,
+      );
+    }
+
+    const matchedKey = keyring.get(obj.keyId);
+    if (!matchedKey) {
+      return fail(
+        AUDIT_VERIFY_CODES.KEY_ID_MISMATCH,
+        lineNo,
+        `Receipt keyId "${obj.keyId}" at line ${lineNo} does not match any provided HMAC key (wrong key, rotated key omitted from MCP_AUDIT_HMAC_KEYS, or log recorded with an ephemeral key)`,
+        { receiptKeyId: obj.keyId, configuredKeyIds: [...keyring.keys()] },
+      );
+    }
+
+    let expectedBuf;
+    try {
+      expectedBuf = computeReceiptMacBuffer(matchedKey, obj);
+    } catch {
+      return fail(AUDIT_VERIFY_CODES.INVALID_SCHEMA, lineNo, `Receipt at line ${lineNo} could not be canonicalized`);
+    }
+    const actualBuf = Buffer.from(obj.receiptMac.slice(HMAC_PREFIX.length), 'hex');
+    if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+      return fail(
+        AUDIT_VERIFY_CODES.HMAC_MISMATCH,
+        lineNo,
+        `HMAC verification failed at line ${lineNo} (runId="${obj.runId}", callId=${obj.callId})`,
+        { runId: obj.runId, callId: obj.callId },
+      );
+    }
+
+    let runState = runs.get(obj.runId);
+    if (!runState) {
+      runState = { seen: new Map(), maxCallId: 0, firstLine: lineNo };
+      runs.set(obj.runId, runState);
+    }
+    if (runState.seen.has(obj.callId)) {
+      return fail(
+        AUDIT_VERIFY_CODES.DUPLICATE_CALL_ID,
+        lineNo,
+        `Duplicate callId ${obj.callId} for runId "${obj.runId}" at line ${lineNo} (first seen at line ${runState.seen.get(obj.callId)})`,
+        { runId: obj.runId, callId: obj.callId, previousLine: runState.seen.get(obj.callId) },
+      );
+    }
+    runState.seen.set(obj.callId, lineNo);
+    if (obj.callId > runState.maxCallId) runState.maxCallId = obj.callId;
+
+    if (!usedKeyIdSet.has(obj.keyId)) {
+      usedKeyIdSet.add(obj.keyId);
+      usedKeyIds.push(obj.keyId);
+    }
+    verifiedReceipts += 1;
+  }
+
+  for (const [runId, state] of runs.entries()) {
+    for (let c = 1; c <= state.maxCallId; c += 1) {
+      if (!state.seen.has(c)) {
+        return fail(
+          AUDIT_VERIFY_CODES.MISSING_CALL_ID,
+          state.firstLine,
+          `Missing callId ${c} (of 1..${state.maxCallId}) for runId "${runId}" starting near line ${state.firstLine}`,
+          { runId, missingCallId: c, maxCallId: state.maxCallId },
+        );
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    schemaVersion: AUDIT_SCHEMA_VERSION,
+    receipts: verifiedReceipts,
+    runs: runs.size,
+    keyIds: usedKeyIds,
+  };
+}
+
+function readPrivateAuditFile(filePath, maxBytes = DEFAULT_MAX_AUDIT_VERIFY_BYTES) {
+  if (typeof filePath !== 'string' || filePath.trim() === '') {
+    const err = new Error('verify-audit requires a file path');
+    err.code = AUDIT_VERIFY_CODES.FILE_ERROR;
+    throw err;
+  }
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    const err = new RangeError('maxBytes must be a positive safe integer');
+    err.code = AUDIT_VERIFY_CODES.FILE_ERROR;
+    throw err;
+  }
+  const resolved = resolve(filePath);
+  let st;
+  try {
+    st = lstatSync(resolved);
+  } catch (e) {
+    const err = new Error(`cannot access audit log "${filePath}": ${e instanceof Error ? e.message : String(e)}`);
+    err.code = AUDIT_VERIFY_CODES.FILE_ERROR;
+    throw err;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    const err = new Error('audit log path must be a regular file (symlinks and special files are rejected)');
+    err.code = AUDIT_VERIFY_CODES.FILE_ERROR;
+    throw err;
+  }
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let fd;
+  try {
+    fd = openSync(resolved, flags);
+  } catch (e) {
+    const err = new Error(`cannot open audit log "${filePath}": ${e instanceof Error ? e.message : String(e)}`);
+    err.code = AUDIT_VERIFY_CODES.FILE_ERROR;
+    throw err;
+  }
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      const err = new Error('audit log path must be a regular file');
+      err.code = AUDIT_VERIFY_CODES.FILE_ERROR;
+      throw err;
+    }
+    if (fst.size > maxBytes) {
+      const err = new RangeError(`audit log exceeds maximum verification size (${maxBytes} bytes)`);
+      err.code = AUDIT_VERIFY_CODES.FILE_ERROR;
+      throw err;
+    }
+    return { resolved, text: readFileSync(fd, 'utf8') };
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+export function verifyAuditContent(ndjsonText, options = {}) {
+  if (typeof ndjsonText !== 'string') {
+    throw new TypeError('verifyAuditContent requires an NDJSON string');
+  }
+  const keyring = resolveVerifyAuditKeyring(options);
+  return verifyAuditContentWithKeyring(ndjsonText, keyring);
+}
+
+export function verifyAuditLog(filePath, options = {}) {
+  // Validate HMAC key(s) once so missing/invalid key configuration fails fast before file I/O.
+  const keyring = resolveVerifyAuditKeyring(options);
+  const { maxBytes = DEFAULT_MAX_AUDIT_VERIFY_BYTES } = options ?? {};
+  const { resolved, text } = readPrivateAuditFile(filePath, maxBytes);
+  const res = verifyAuditContentWithKeyring(text, keyring);
+  return { file: resolved, ...res };
 }

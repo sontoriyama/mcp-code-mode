@@ -5,7 +5,10 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { applyEnvelopeRedaction, formatBoundedEnvelope, projectCompactEnvelope } from '../src/executor.mjs';
+import { applyEnvelopeRedaction, compactErrorHint, createSpillHelper, formatBoundedEnvelope, projectCompactEnvelope, sanitizeSingleLineHint } from '../src/executor.mjs';
+import { createDispatcher } from '../src/mcp-server.mjs';
+import { createRegistry } from '../src/tools.mjs';
+import { runProgram } from '../src/lib.mjs';
 import { EXIT_CODES, parseCliArgs } from '../src/run.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -615,5 +618,335 @@ test('--help and --help-all document --compact while keeping --help <= 2400 char
   assert.equal(programLines.length, 4);
   for (const line of programLines) {
     assert.ok(line.includes('[--compact]'), `expected [--compact] in usage line: ${line}`);
+  }
+});
+
+// Minimal zero-dependency JSON Schema Draft 2020-12 validator for our contract schemas.
+function validateAgainstSchema(schema, value, path = '$') {
+  if (Array.isArray(schema.oneOf)) {
+    const branchErrors = [];
+    let matches = 0;
+    for (const sub of schema.oneOf) {
+      const errs = validateAgainstSchema(sub, value, path);
+      if (errs.length === 0) matches += 1;
+      else branchErrors.push(`(${sub.title || 'branch'}: ${errs.join('; ')})`);
+    }
+    if (matches !== 1) {
+      return [`${path}: expected exactly 1 oneOf branch to match, got ${matches} ${branchErrors.join(' ')}`];
+    }
+    return [];
+  }
+  const errors = [];
+  if (schema.type !== undefined) {
+    const allowedTypes = Array.isArray(schema.type) ? schema.type : [schema.type];
+    const actualType = value === null
+      ? 'null'
+      : Array.isArray(value)
+        ? 'array'
+        : (typeof value === 'number' && Number.isInteger(value))
+          ? 'integer'
+          : typeof value;
+    const typeOk = allowedTypes.some((t) => (
+      t === actualType || (t === 'number' && actualType === 'integer')
+    ));
+    if (!typeOk) {
+      errors.push(`${path}: expected type ${allowedTypes.join('|')}, got ${actualType}`);
+      return errors;
+    }
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    errors.push(`${path}: value ${JSON.stringify(value)} not in enum ${JSON.stringify(schema.enum)}`);
+  }
+  if (typeof value === 'string') {
+    if (typeof schema.minLength === 'number' && value.length < schema.minLength) {
+      errors.push(`${path}: string length ${value.length} < minLength ${schema.minLength}`);
+    }
+    if (typeof schema.pattern === 'string' && !(new RegExp(schema.pattern).test(value))) {
+      errors.push(`${path}: string ${JSON.stringify(value)} does not match /${schema.pattern}/`);
+    }
+  }
+  if (typeof value === 'number') {
+    if (typeof schema.minimum === 'number' && value < schema.minimum) {
+      errors.push(`${path}: ${value} < minimum ${schema.minimum}`);
+    }
+  }
+  if (Array.isArray(value)) {
+    if (typeof schema.minItems === 'number' && value.length < schema.minItems) {
+      errors.push(`${path}: array length ${value.length} < minItems ${schema.minItems}`);
+    }
+    if (schema.items) {
+      value.forEach((item, idx) => {
+        errors.push(...validateAgainstSchema(schema.items, item, `${path}[${idx}]`));
+      });
+    }
+  }
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    if (Array.isArray(schema.required)) {
+      for (const req of schema.required) {
+        if (!Object.hasOwn(value, req)) errors.push(`${path}: missing required property "${req}"`);
+      }
+    }
+    const props = schema.properties ?? {};
+    for (const [k, v] of Object.entries(value)) {
+      if (Object.hasOwn(props, k)) {
+        errors.push(...validateAgainstSchema(props[k], v, `${path}.${k}`));
+      } else if (schema.additionalProperties === false) {
+        errors.push(`${path}: unexpected additional property "${k}"`);
+      }
+    }
+  }
+  return errors;
+}
+
+test('P0.1: --policy readonly and --preset read default to compact, --full restores canonical envelope, and invalid --preset/--full fail with exit 2', async () => {
+  const cacheMock = resolve('test/fixtures/cache-mock-mcp-server.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-preset-read-'));
+  try {
+    const counter = join(dir, 'counts.json');
+    // 1. --policy readonly defaults to compact single-line JSON
+    const roDefault = await runCli(
+      ['--policy', 'readonly', '--mcp', `cache=${process.execPath} "${cacheMock}"`, '-e', 'return await tools.mcp.cache.read_item({ id: 7 });'],
+      { env: { CACHE_MOCK_COUNT_FILE: counter, CODEMODE_QUIET: '1' } },
+    );
+    assert.equal(roDefault.code, 0, roDefault.stderr);
+    assert.equal(roDefault.stdout.trim().includes('\n'), false, 'readonly mode must emit single-line compact JSON by default');
+    const roEnv = JSON.parse(roDefault.stdout.trim());
+    assert.equal(roEnv.ok, true);
+    assertNoVerboseTelemetry(roEnv, '--policy readonly default');
+
+    // 2. --policy readonly --full and --preset read --full restore full canonical envelope
+    const roFull = await runCli(
+      ['--preset', 'read', '--full', '--mcp', `cache=${process.execPath} "${cacheMock}"`, '-e', 'return await tools.mcp.cache.read_item({ id: 8 });'],
+      { env: { CACHE_MOCK_COUNT_FILE: counter, CODEMODE_QUIET: '1' } },
+    );
+    assert.equal(roFull.code, 0, roFull.stderr);
+    assert.equal(roFull.stdout.trim().includes('\n'), true);
+    const fullEnv = JSON.parse(roFull.stdout);
+    assert.equal(typeof fullEnv.version, 'string');
+    assert.equal(typeof fullEnv.stats?.durationMs, 'number');
+
+    // 3. --preset read enforces readonly (blocks writes with READONLY_POLICY_BLOCKED + 1-line hint)
+    const blocked = await runCli(
+      ['--preset=read', '--mcp', `cache=${process.execPath} "${cacheMock}"`, '-e', 'return await tools.mcp.cache.write_item({ id: 1 });'],
+      { env: { CACHE_MOCK_COUNT_FILE: counter, CODEMODE_QUIET: '1' } },
+    );
+    assert.equal(blocked.code, EXIT_CODES.PROGRAM_ERROR);
+    const blockedEnv = JSON.parse(blocked.stdout.trim());
+    assert.equal(blockedEnv.ok, false);
+    assert.equal(blockedEnv.error.code, 'READONLY_POLICY_BLOCKED');
+    assert.match(blockedEnv.hint, /--policy readonly/);
+    assert.equal(blockedEnv.hint.includes('\n'), false);
+    assertNoVerboseTelemetry(blockedEnv);
+
+    // 4. runProgram in src/lib.mjs defaults to compact under policy: 'readonly' and honors verbose: true
+    const libCompact = await runProgram({
+      code: 'return { x: 1 };',
+      config: { policy: 'readonly' },
+    });
+    assertNoVerboseTelemetry(libCompact.envelope, 'runProgram policy:readonly default');
+    const libVerbose = await runProgram({
+      code: 'return { x: 1 };',
+      config: { policy: 'readonly', verbose: true },
+    });
+    assert.equal(typeof libVerbose.envelope.version, 'string');
+    assert.equal(typeof libVerbose.envelope.stats?.durationMs, 'number');
+    await assert.rejects(
+      () => runProgram({ code: 'return 1;', config: { compact: true, verbose: true } }),
+      TypeError,
+    );
+
+    // 5. Invalid --preset preserves raw user value in error message (P2 fix) and invalid combinations exit 2
+    assert.throws(() => parseCliArgs(['--preset', 'FooBar', '-e', 'return 1;']), /unknown --preset: FooBar \(supported: read\)/);
+    for (const badArgs of [
+      ['--preset', 'FooBar', '-e', 'return 1;'],
+      ['--preset', 'read', '--doctor'],
+      ['--preset', 'read', '--serve-mcp'],
+      ['--preset', 'read', '--validate', '-e', 'return 1;'],
+      ['--preset', 'read'],
+      ['--full', '--doctor'],
+      ['--full', '--list-tools'],
+      ['--full', '--validate', '-e', 'return 1;'],
+      ['--full'],
+    ]) {
+      const badRes = await runCli(badArgs);
+      assert.equal(badRes.code, EXIT_CODES.USAGE_ERROR, `expected exit 2 for ${badArgs.join(' ')}, got ${badRes.code}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0.1: --serve-mcp run_code defaults to compact, supports verbose: true / compact: false / --full, and keeps read_spill canonical', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'codemode-mcp-compact-'));
+  const disp = createDispatcher({
+    version: '2.8.2-test',
+    registry: createRegistry(),
+    outDir,
+    alwaysSpill: true,
+    stderrWrite: () => {},
+  });
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  try {
+    // 1. Default run_code is compact while disk spill + read_spill remain full canonical
+    const defCall = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { _meta: meta, name: 'run_code', arguments: { code: 'return { tag: "SPILL_MARKER_77" };' } },
+    });
+    const defText = defCall.result.content[0].text;
+    assert.equal(defText.includes('\n'), false, `expected single-line compact run_code text, got: ${defText}`);
+    const defEnv = JSON.parse(defText);
+    assert.equal(defEnv.ok, true);
+    assert.deepEqual(defEnv.result, { tag: 'SPILL_MARKER_77' });
+    assert.ok(defEnv.spill?.path);
+    assertNoVerboseTelemetry(defEnv, 'MCP run_code default');
+
+    // Disk spill is canonical
+    const diskSpill = JSON.parse(readFileSync(defEnv.spill.path, 'utf8'));
+    assert.equal(diskSpill.version, '2.8.2-test');
+    assert.equal(typeof diskSpill.stats?.durationMs, 'number');
+
+    // read_spill page and query remain canonical
+    const pageCall = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { _meta: meta, name: 'read_spill', arguments: { path: defEnv.spill.path, offset: 0, maxChars: 5000 } },
+    });
+    const pagePayload = pageCall.result.structuredContent;
+    assert.equal(typeof pagePayload.text, 'string');
+    assert.match(pagePayload.text, /"version": "2\.8\.2-test"/);
+    assert.equal(pagePayload.truncated, false);
+    assert.equal(pagePayload.nextOffset, null);
+
+    const grepCall = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { _meta: meta, name: 'read_spill', arguments: { path: defEnv.spill.path, query: 'SPILL_MARKER_77', contextChars: 10 } },
+    });
+    const grepPayload = grepCall.result.structuredContent;
+    assert.equal(grepPayload.returned, 1);
+    assert.equal(grepPayload.matches[0].match, 'SPILL_MARKER_77');
+
+    // 2. verbose: true and compact: false return full canonical envelope
+    for (const [reqId, extra] of [[4, { verbose: true }], [5, { compact: false }]]) {
+      const fullCall = await disp.handleMessage({
+        jsonrpc: '2.0',
+        id: reqId,
+        method: 'tools/call',
+        params: { _meta: meta, name: 'run_code', arguments: { code: 'return 99;', ...extra } },
+      });
+      const fullEnv = JSON.parse(fullCall.result.content[0].text);
+      assert.equal(fullEnv.version, '2.8.2-test');
+      assert.equal(typeof fullEnv.startedAt, 'string');
+      assert.equal(typeof fullEnv.stats?.durationMs, 'number');
+    }
+
+    // 3. Conflicting compact: true + verbose: true returns isError: true
+    const conflictCall = await disp.handleMessage({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { _meta: meta, name: 'run_code', arguments: { code: 'return 1;', compact: true, verbose: true } },
+    });
+    assert.equal(conflictCall.result.isError, true);
+    assert.match(conflictCall.result.content[0].text, /cannot combine compact: true with verbose: true/);
+  } finally {
+    disp.close('done');
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('P1.5 & P1.6: schemas/ packaged in package.json, runtime payloads conform to strict JSON Schemas, and compactErrorHint covers errors & truncation in 1 line', async () => {
+  const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
+  assert.ok(Array.isArray(pkg.files) && pkg.files.includes('schemas/'), 'package.json files must include "schemas/"');
+  assert.equal(pkg.exports?.['./schemas/*'], './schemas/*', 'package.json exports must expose "./schemas/*"');
+
+  const compactSchema = JSON.parse(readFileSync(resolve('schemas/compact-envelope.schema.json'), 'utf8'));
+  const spillSchema = JSON.parse(readFileSync(resolve('schemas/spill-result.schema.json'), 'utf8'));
+
+  // Negative schema test: verbose canonical envelope MUST be rejected by strict compact-envelope.schema.json
+  const verboseRejection = validateAgainstSchema(compactSchema, {
+    ok: true,
+    version: '2.8.2',
+    result: 1,
+    stats: { toolCalls: 0, turnsSaved: 0, durationMs: 1 },
+  });
+  assert.ok(verboseRejection.length > 0, 'strict compact schema must reject verbose keys');
+
+  // Sanitization guarantees single-line hint without control characters
+  assert.equal(sanitizeSingleLineHint('Line 1\r\nLine 2\t\tLine 3'), 'Line 1 Line 2 Line 3');
+  assert.equal(sanitizeSingleLineHint('   \r\n  '), null);
+
+  // Validate compactErrorHint across all error & truncation categories and check against schema
+  const errorEnvelopes = [
+    { ok: true, truncated: true, spill: { path: '/tmp/run.json' }, result: null },
+    { ok: true, truncated: true, result: null },
+    { ok: false, timedOut: true, error: { kind: 'timeout', timeoutMs: 100, message: 'timed out' } },
+    { ok: false, cancelled: true, error: { kind: 'exception', message: 'cancelled' } },
+    { ok: false, error: { kind: 'exception', code: 'ENOENT', message: 'spawn gh ENOENT' } },
+    { ok: false, error: { kind: 'exception', code: 'EACCES', message: 'EACCES' } },
+    { ok: false, error: { kind: 'tool-call', toolName: 'mcp.x.y', message: 'fetch failed: ECONNREFUSED 127.0.0.1:8787' } },
+    { ok: false, error: { kind: 'tool-call', toolName: 'mcp.x.y', code: 'ETIMEDOUT', message: 'connect ETIMEDOUT' } },
+    { ok: false, error: { kind: 'tool-call', toolName: 'mcp.x.y', code: 'TOOL_DENIED', message: 'denied' } },
+    { ok: false, error: { kind: 'tool-call', toolName: 'mcp.x.y', code: 'DESTRUCTIVE_TOOL_BLOCKED', message: 'destructive' } },
+    { ok: false, error: { kind: 'tool-call', toolName: 'mcp.x.y', code: 'DESTRUCTIVE_POLICY_UNVERIFIED', message: 'unverified' } },
+    { ok: false, error: { kind: 'tool-call', toolName: 'mcp.x.y', code: 'READONLY_POLICY_BLOCKED', message: 'readonly' } },
+    { ok: false, error: { kind: 'exception', code: 'QUOTA_TOOL_CALLS', message: 'quota' } },
+    { ok: false, error: { kind: 'exception', code: 'SUBCALL_TIMEOUT', message: 'subcall' } },
+    { ok: false, error: { kind: 'exception', code: 'STATE_MAX_KEYS', message: 'state' } },
+    { ok: false, error: { kind: 'sandbox', code: 'SANDBOX_UNAVAILABLE', message: 'quickjs missing' } },
+    { ok: false, error: { kind: 'sandbox', code: 'SANDBOX_ESCAPE_BLOCKED', message: 'escape' } },
+    { ok: false, error: { kind: 'process-exit', exitCode: 1, message: 'process.exit blocked' } },
+    { ok: false, error: { kind: 'exception', name: 'SyntaxError', message: 'Unexpected token :' } },
+  ];
+
+  for (const sample of errorEnvelopes) {
+    const hint = compactErrorHint(sample);
+    assert.ok(typeof hint === 'string' && hint.length > 0, `expected non-empty hint for ${JSON.stringify(sample)}`);
+    assert.equal(/[\r\n]/.test(hint), false, `hint must be 1 line: ${hint}`);
+    const projected = projectCompactEnvelope({ ...sample, version: '2.8.2', program: 'inline', stats: { redaction: { count: 1 } } });
+    assert.equal(projected.hint, hint);
+    assert.deepEqual(validateAgainstSchema(compactSchema, projected), []);
+  }
+
+  // Validate bounded compact truncation + real spill.read / spill.grep outputs against schemas
+  const outDir = mkdtempSync(join(tmpdir(), 'codemode-schema-runtime-'));
+  try {
+    const res = await runCli(
+      ['--compact', '-e', 'return { list: Array.from({ length: 120 }, (_, i) => ({ id: i, text: "ITEM_" + i + "_" + "x".repeat(40) })) };'],
+      { env: { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '700', CODEMODE_QUIET: '1' } },
+    );
+    assert.equal(res.code, 0, res.stderr);
+    const truncCompact = JSON.parse(res.stdout.trim());
+    assert.equal(truncCompact.truncated, true);
+    assert.ok(typeof truncCompact.hint === 'string' && !truncCompact.hint.includes('\n'));
+    assert.deepEqual(validateAgainstSchema(compactSchema, truncCompact), []);
+
+    const spill = createSpillHelper(outDir);
+    const page1 = spill.read({ path: truncCompact.spill.path, offset: 0, maxChars: 200 });
+    assert.equal(page1.truncated, true);
+    assert.equal(typeof page1.nextOffset, 'number');
+    assert.deepEqual(validateAgainstSchema(spillSchema, page1), []);
+
+    const pageEnd = spill.read({ path: truncCompact.spill.path, offset: 0, maxChars: 100000 });
+    assert.equal(pageEnd.truncated, false);
+    assert.equal(pageEnd.nextOffset, null);
+    assert.deepEqual(validateAgainstSchema(spillSchema, pageEnd), []);
+
+    const grepSingle = spill.grep({ path: truncCompact.spill.path, pattern: 'ITEM_42', contextChars: 20 });
+    assert.equal(grepSingle.returned, 1);
+    assert.deepEqual(validateAgainstSchema(spillSchema, grepSingle), []);
+
+    const grepAll = spill.grep({ all: true, pattern: 'ITEM_1', maxMatches: 3, offsetsOnly: true });
+    assert.equal(grepAll.all, true);
+    assert.deepEqual(validateAgainstSchema(spillSchema, grepAll), []);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
   }
 });

@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sontoriyama/mcp-code-mode/schemas/spill-result.schema.json",
+  "title": "SpillResult",
+  "description": "Canonical paginated or regex-searched payload returned by spill.read({ offset, maxChars }), spill.grep(), and MCP read_spill.",
+  "oneOf": [
+    {
+      "title": "SpillReadResult",
+      "type": "object",
+      "required": ["text", "totalChars", "offset", "truncated", "nextOffset"],
+      "properties": {
+        "text": { "type": "string" },
+        "totalChars": { "type": "integer", "minimum": 0 },
+        "offset": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" },
+        "nextOffset": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "title": "SpillGrepResult",
+      "type": "object",
+      "required": ["matches", "returned", "truncated", "windowed"],
+      "properties": {
+        "matches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["offset"],
+            "properties": {
+              "file": { "type": "string" },
+              "offset": { "type": "integer", "minimum": 0 },
+              "match": { "type": "string" },
+              "before": { "type": "string" },
+              "after": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "returned": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" },
+        "windowed": { "type": "boolean" },
+        "totalChars": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "filesSearched": { "type": "integer", "minimum": 0 },
+        "all": { "type": "boolean" },
+        "payloadTruncated": { "type": "boolean" },
+        "droppedMatches": { "type": "integer", "minimum": 1 },
+        "hint": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  ]
+}

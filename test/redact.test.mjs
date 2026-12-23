@@ -179,10 +179,13 @@ test('serve-mcp run_code envelope is redacted, and --redact=off is honored', asy
   assert.equal(redacted.result.isError, undefined);
   for (const raw of RAW) assert.equal(redactedText.includes(raw), false);
   const redactedEnvelope = JSON.parse(redactedText);
-  assert.equal(redactedEnvelope.stats.redaction.count, 2);
+  assert.equal(redactedEnvelope.redacted, 2);
   assert.equal(redactedEnvelope.result.aws, '[redacted]');
 
-  const rawRes = await runCodeOverMcp(['--redact=off'], code);
+  const redactedFull = await runCodeOverMcp(['--full'], code);
+  assert.equal(JSON.parse(redactedFull.result.content[0].text).stats.redaction.count, 2);
+
+  const rawRes = await runCodeOverMcp(['--full', '--redact=off'], code);
   const rawText = rawRes.result.content[0].text;
   for (const raw of [SECRETS.aws, SECRETS.github]) assert.equal(rawText.includes(raw), true);
   assert.equal(rawText.includes('[redacted]'), false);

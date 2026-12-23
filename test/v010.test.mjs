@@ -165,7 +165,7 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
     await srv.request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '0' } });
     const r1 = await srv.request('tools/call', {
       name: 'run_code',
-      arguments: { code: 'return await mapBounded([1,2,3], 3, (id) => tools.mcp.mock.echo_item({ id }));' },
+      arguments: { code: 'return await mapBounded([1,2,3], 3, (id) => tools.mcp.mock.echo_item({ id }));', verbose: true },
     });
     const env1 = JSON.parse(r1.result.content[0].text);
     assert.equal(env1.stats.toolCalls, 3);
@@ -186,7 +186,7 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
 
     const r2 = await srv.request('tools/call', {
       name: 'run_code',
-      arguments: { code: 'return await callTool("mcp.mock.echo_item", { id: 9 });' },
+      arguments: { code: 'return await callTool("mcp.mock.echo_item", { id: 9 });', verbose: true },
     });
     const env2 = JSON.parse(r2.result.content[0].text);
     assert.equal(env2.stats.toolCalls, 1);
@@ -203,7 +203,7 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
     // session commit happens once, at the end, on every path. Committing early on the
     // upstreamChars === 0 branch counted those runs twice, so every later envelope inflated
     // `runs` from the second call onwards.
-    const r3 = await srv.request('tools/call', { name: 'run_code', arguments: { code: 'return 1 + 1;' } });
+    const r3 = await srv.request('tools/call', { name: 'run_code', arguments: { code: 'return 1 + 1;', verbose: true } });
     const env3 = JSON.parse(r3.result.content[0].text);
     assert.equal(env3.stats.toolCalls, 0);
     assert.deepEqual(env3.stats.session, {
@@ -216,7 +216,7 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
 
     // A second run with nothing from upstream exposes the corruption: the first one already left
     // the committed counter one ahead of the runs that really happened.
-    const r4 = await srv.request('tools/call', { name: 'run_code', arguments: { code: 'return 2 + 2;' } });
+    const r4 = await srv.request('tools/call', { name: 'run_code', arguments: { code: 'return 2 + 2;', verbose: true } });
     const env4 = JSON.parse(r4.result.content[0].text);
     // A run that moves no upstream bytes publishes no measurement at all: without `context` there is
     // no token block to tie, and inventing one would publish a number nobody measured.

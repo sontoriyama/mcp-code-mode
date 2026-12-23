@@ -533,7 +533,7 @@ test('Session 1: --cache caches mcp.a.read_item without ever spawning hanging se
       async (rpc) => {
         const m1 = await rpc(2, 'tools/call', {
           name: 'run_code',
-          arguments: { code: 'return await tools.mcp.a.read_item({ id: 99 });' },
+          arguments: { code: 'return await tools.mcp.a.read_item({ id: 99 });', verbose: true },
         });
         const e1 = JSON.parse(m1.result.content[0].text);
         assert.equal(e1.ok, true);
@@ -542,7 +542,7 @@ test('Session 1: --cache caches mcp.a.read_item without ever spawning hanging se
 
         const m2 = await rpc(3, 'tools/call', {
           name: 'run_code',
-          arguments: { code: 'return await tools.mcp.a.read_item({ id: 99 });' },
+          arguments: { code: 'return await tools.mcp.a.read_item({ id: 99 });', verbose: true },
         });
         const e2 = JSON.parse(m2.result.content[0].text);
         assert.equal(e2.ok, true);

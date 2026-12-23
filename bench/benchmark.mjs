@@ -12,8 +12,12 @@
 //   4. 10x small MCP fetch + aggregate (turn savings, tiny payloads)
 //   5. Single 1-step MCP call (honest baseline where direct calling wins)
 //   6. 200-tool catalog: Plain MCP vs mcp-code-mode untyped vs typed (outputSchema -> TS)
+//   7a. Warm --serve-mcp parallel fan-out latency (10x 40 ms slow MCP ops)
+//   7b. --compact token/char savings on a 5-PR gh-style CLI batch (vs raw CLI and --full)
+//   7c. read_spill targeted search cost vs 10 individual MCP calls (~40 KB payload)
+//   7d. Noisy node --test triage (~60 KB -> compact summary + lossless spill.path)
 import { execFile, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -106,6 +110,7 @@ function cleanBenchEnv(outDir, extra = {}) {
     CODEMODE_PLUGINS: '',
     CODEMODE_ALWAYS_SPILL: '',
     CODEMODE_MAX_OUTPUT_CHARS: '32000',
+    CODEMODE_NO_TELEMETRY: '1',
     ...extra,
   };
 }
@@ -133,10 +138,10 @@ async function stopChild(child, rl, graceMs = 2000) {
   clearTimeout(killTimer);
 }
 
-async function runRunner(args, outDir) {
+async function runRunner(args, outDir, extraEnv = {}) {
   const t0 = performance.now();
   const { stdout } = await execFileAsync(process.execPath, [RUNNER, ...args], {
-    env: cleanBenchEnv(outDir),
+    env: cleanBenchEnv(outDir, extraEnv),
   });
   return { ms: Math.round(performance.now() - t0), chars: stdout.length, bytes: byteLen(stdout), stdout };
 }
@@ -399,7 +404,287 @@ async function measureTypedComparison(dir, outDir) {
   ];
 }
 
+async function measureStarCases(dir, outDir, mcpConfigPath) {
+  // 7a. Warm --serve-mcp parallel fan-out latency (10x 40 ms slow MCP ops)
+  const bridgeFanout = createMcpBridge({ mock: { command: process.execPath, args: [MOCK_SERVER] } });
+  let directFanoutMs = 0;
+  let directFanoutChars = 0;
+  let directFanoutBytes = 0;
+  try {
+    // Warm up upstream spawn before timing sequential vs parallel fan-out
+    await bridgeFanout.namespace.mock.slow_op({ ms: 1 });
+    const tSeq = performance.now();
+    for (let i = 0; i < 10; i++) {
+      const r = await bridgeFanout.namespace.mock.slow_op({ ms: 40 });
+      const s = JSON.stringify(r);
+      directFanoutChars += s.length;
+      directFanoutBytes += byteLen(s);
+    }
+    directFanoutMs = Math.round(performance.now() - tSeq);
+  } finally {
+    await bridgeFanout.closeAll();
+  }
+
+  let cmFanoutMs = 0;
+  let cmFanoutChars = 0;
+  let cmFanoutBytes = 0;
+  const fanoutSession = await openMcpSession(
+    process.execPath,
+    [RUNNER, '--serve-mcp', '--catalog-limit', '0', '--mcp-config', mcpConfigPath],
+    cleanBenchEnv(outDir),
+  );
+  try {
+    // Warm up upstream mock server inside --serve-mcp once
+    extractToolText(
+      await fanoutSession.request('tools/call', {
+        name: 'run_code',
+        arguments: { code: 'return await tools.mcp.mock.slow_op({ ms: 1 });' },
+      }),
+      'star-7a-warmup',
+    );
+    const tPar = performance.now();
+    const res = extractToolText(
+      await fanoutSession.request('tools/call', {
+        name: 'run_code',
+        arguments: {
+          code: 'const rows = await mapBounded(args.delays, 10, (ms, _i, signal) => tools.mcp.mock.slow_op({ ms }, { signal })); return { done: rows.length };',
+          args: { delays: Array(10).fill(40) },
+        },
+      }),
+      'star-7a-fanout',
+    );
+    cmFanoutMs = Math.round(performance.now() - tPar);
+    cmFanoutChars = res.length;
+    cmFanoutBytes = byteLen(res);
+  } finally {
+    await fanoutSession.close();
+  }
+
+  // 7b. --compact token/char savings on a 5-PR gh-style CLI batch (offline deterministic mock gh)
+  const mockGhScript = join(dir, 'mock-gh.mjs');
+  writeFileSync(
+    mockGhScript,
+    `const prNum = Number(process.argv[3] || 101);
+const payload = {
+  number: prNum,
+  title: 'feat(core): batch PR #' + prNum + ' hardening and docs',
+  state: 'OPEN',
+  isDraft: false,
+  mergeable: 'MERGEABLE',
+  reviewDecision: prNum % 2 === 1 ? 'APPROVED' : 'REVIEW_REQUIRED',
+  headRefName: 'feat/pr-' + prNum,
+  baseRefName: 'main',
+  url: 'https://github.com/acme/mcp-code-mode/pull/' + prNum,
+  statusCheckRollup: [
+    { name: 'test (ubuntu-latest, 20)', status: 'COMPLETED', conclusion: 'SUCCESS' },
+    { name: 'test (windows-latest, 24)', status: 'COMPLETED', conclusion: 'SUCCESS' },
+    { name: 'pack-hygiene', status: 'COMPLETED', conclusion: 'SUCCESS' },
+  ],
+  reviews: [
+    { author: { login: 'maintainer' }, state: 'COMMENTED', body: 'Looks clean overall; please keep the spill contract lossless and add a targeted regression test for edge cases.' },
+  ],
+  comments: [
+    { author: { login: 'ci-bot' }, body: 'Build matrix passed across Node 20/22/24. Tarball size verified under 350 kB with zero runtime dependencies.' },
+    { author: { login: 'reviewer' }, body: 'Verified locally on Windows and Linux. Ready to merge after final compact envelope check.' },
+  ],
+};
+process.stdout.write(JSON.stringify(payload, null, 2));
+`,
+    'utf8',
+  );
+  const mockGhManifest = join(dir, 'mock-gh.manifest.json');
+  writeFileSync(
+    mockGhManifest,
+    JSON.stringify({
+      tools: {
+        'gh.prView': {
+          cmd: process.execPath,
+          args: [mockGhScript, 'pr', '{{number}}'],
+          parse: 'json',
+          annotations: { readOnlyHint: true },
+        },
+      },
+    }),
+    'utf8',
+  );
+
+  const prIds = [101, 102, 103, 104, 105];
+  const tGhDirect = performance.now();
+  let ghDirectChars = 0;
+  let ghDirectBytes = 0;
+  for (const n of prIds) {
+    const { stdout } = await execFileAsync(process.execPath, [mockGhScript, 'pr', String(n)]);
+    ghDirectChars += stdout.length;
+    ghDirectBytes += byteLen(stdout);
+  }
+  const ghDirectMs = Math.round(performance.now() - tGhDirect);
+
+  const ghBatchCode = 'const prs = await mapBounded(args.prs, 5, (number, _i, signal) => tools.gh.prView({ number: String(number) }, { signal })); return prs.map(({ number, title, reviewDecision, mergeable }) => ({ number, title, reviewDecision, mergeable }));';
+  const ghFull = await runRunner(
+    ['--manifest', mockGhManifest, '--full', '-e', ghBatchCode, JSON.stringify({ prs: prIds })],
+    outDir,
+  );
+  const ghCompact = await runRunner(
+    ['--manifest', mockGhManifest, '--compact', '-e', ghBatchCode, JSON.stringify({ prs: prIds })],
+    outDir,
+  );
+
+  // 7c. read_spill targeted search cost vs 10 individual MCP calls (~40 KB payload)
+  const bridgeSpill = createMcpBridge({ mock: { command: process.execPath, args: [MOCK_SERVER] } });
+  const tSpillDirect = performance.now();
+  let spillDirectChars = 0;
+  let spillDirectBytes = 0;
+  try {
+    for (let id = 1; id <= 10; id++) {
+      const r = await bridgeSpill.namespace.mock.echo_item({ id, tag: id === 7 ? 'needle-incident' : 'normal', padBytes: 4096 });
+      const s = JSON.stringify(r);
+      spillDirectChars += s.length;
+      spillDirectBytes += byteLen(s);
+    }
+  } finally {
+    await bridgeSpill.closeAll();
+  }
+  const spillDirectMs = Math.round(performance.now() - tSpillDirect);
+
+  const spillOutDir = join(dir, 'star-spill');
+  const spillSession = await openMcpSession(
+    process.execPath,
+    [RUNNER, '--serve-mcp', '--catalog-limit', '0', '--always-spill', '--spill-dir', spillOutDir, '--mcp-config', mcpConfigPath],
+    cleanBenchEnv(spillOutDir, { CODEMODE_MAX_OUTPUT_CHARS: '2000' }),
+  );
+  let cmSpillMs = 0;
+  let cmSpillChars = 0;
+  let cmSpillBytes = 0;
+  try {
+    const tSpillCm = performance.now();
+    const runText = extractToolText(
+      await spillSession.request('tools/call', {
+        name: 'run_code',
+        arguments: {
+          code: 'const rows = await mapBounded(args.ids, 5, (id, _i, signal) => tools.mcp.mock.echo_item({ id, tag: id === 7 ? "needle-incident" : "normal", padBytes: 4096 }, { signal })); return { count: rows.length, rows };',
+          args: { ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+        },
+      }),
+      'star-7c-run',
+    );
+    const parsedRun = JSON.parse(runText);
+    const spillPath = parsedRun?.spill?.path;
+    if (!spillPath) throw new Error('star-7c: expected spill.path on --always-spill run_code response');
+    const grepText = extractToolText(
+      await spillSession.request('tools/call', {
+        name: 'read_spill',
+        arguments: { path: spillPath, query: 'needle-incident', contextChars: 40 },
+      }),
+      'star-7c-read-spill',
+    );
+    cmSpillMs = Math.round(performance.now() - tSpillCm);
+    cmSpillChars = runText.length + grepText.length;
+    cmSpillBytes = byteLen(runText) + byteLen(grepText);
+  } finally {
+    await spillSession.close();
+  }
+
+  // 7d. Noisy node --test triage (~60 KB raw output -> compact summary + lossless spill.path)
+  const mockNoisyTestScript = join(dir, 'mock-noisy-test.mjs');
+  writeFileSync(
+    mockNoisyTestScript,
+    `const lines = [];
+for (let i = 1; i <= 740; i++) {
+  const id = String(i).padStart(3, '0');
+  lines.push('  ✔ test/suite-' + String((i % 24) + 1).padStart(2, '0') + '.test.mjs > verifies bounded envelope invariant #' + id + ' (1.24ms)');
+}
+lines.push('  ✖ test/auth-session.test.mjs > rejects expired bearer token (4.12ms)');
+lines.push('    AssertionError [ERR_ASSERTION]: Expected status 401, got 200');
+lines.push('      at TestContext.<anonymous> (test/auth-session.test.mjs:88:12)');
+lines.push('  ✖ test/quota-guard.test.mjs > blocks excess upstream bytes before dispatch (2.85ms)');
+lines.push('    AssertionError [ERR_ASSERTION]: Expected QUOTA_UPSTREAM_BYTES error');
+lines.push('      at TestContext.<anonymous> (test/quota-guard.test.mjs:142:10)');
+lines.push('ℹ tests 742');
+lines.push('ℹ suites 24');
+lines.push('ℹ pass 740');
+lines.push('ℹ fail 2');
+lines.push('ℹ cancelled 0');
+lines.push('ℹ skipped 0');
+process.stdout.write(lines.join('\\n') + '\\n');
+process.exitCode = 1;
+`,
+    'utf8',
+  );
+
+  const tTestDirect = performance.now();
+  let testDirectStdout = '';
+  try {
+    const res = await execFileAsync(process.execPath, [mockNoisyTestScript], { maxBuffer: 5 * 1024 * 1024 });
+    testDirectStdout = res.stdout;
+  } catch (err) {
+    testDirectStdout = String(err.stdout ?? '');
+  }
+  const testDirectMs = Math.round(performance.now() - tTestDirect);
+  const testDirectChars = testDirectStdout.length;
+  const testDirectBytes = byteLen(testDirectStdout);
+
+  const triageCode = `
+    const { spawnSync } = await import('node:child_process');
+    const r = spawnSync(process.execPath, [args.script], { encoding: 'utf8', maxBuffer: 5 * 1024 * 1024 });
+    const rawLog = (r.stdout || '') + (r.stderr || '');
+    const pick = (re) => { const m = rawLog.match(re); return m ? Number(m[1]) : 0; };
+    const failingTests = rawLog.split(/\\r?\\n/).filter((l) => l.includes('✖')).map((l) => l.trim());
+    return {
+      exitCode: r.status ?? 1,
+      pass: pick(/ℹ pass (\\d+)/),
+      fail: pick(/ℹ fail (\\d+)/),
+      skipped: pick(/ℹ skipped (\\d+)/),
+      failingTests,
+      rawLog,
+    };
+  `;
+  const testTriageOutDir = join(dir, 'star-triage');
+  const testTriage = await runRunner(
+    ['--compact', '--always-spill', '--spill-dir', testTriageOutDir, '-e', triageCode, JSON.stringify({ script: mockNoisyTestScript })],
+    testTriageOutDir,
+    { CODEMODE_MAX_OUTPUT_CHARS: '420' },
+  );
+  const parsedTriage = JSON.parse(testTriage.stdout);
+  if (!parsedTriage?.spill?.path || statSync(parsedTriage.spill.path).size < testDirectBytes) {
+    throw new Error('star-7d: expected lossless spill.path containing the full noisy test log');
+  }
+
+  const fanoutSpeedup = cmFanoutMs > 0 ? (directFanoutMs / cmFanoutMs).toFixed(1) : 'n/a';
+  const ghVsRawPct = ghDirectChars > 0 ? ((1 - ghCompact.chars / ghDirectChars) * 100).toFixed(1) : '0.0';
+  const ghCompactVsFullPct = ghFull.chars > 0 ? ((1 - ghCompact.chars / ghFull.chars) * 100).toFixed(1) : '0.0';
+  const spillSavingsPct = spillDirectChars > 0 ? ((1 - cmSpillChars / spillDirectChars) * 100).toFixed(1) : '0.0';
+  const triageSavingsPct = testDirectChars > 0 ? ((1 - testTriage.chars / testDirectChars) * 100).toFixed(1) : '0.0';
+
+  return [
+    {
+      scenario: '7a. Warm fan-out latency (10x 40 ms slow MCP ops)',
+      baseline: `10 turns · ${directFanoutMs} ms · ${fmtSize(directFanoutBytes, estTokens(directFanoutChars))}`,
+      codemode: `1 turn · ${cmFanoutMs} ms · ${fmtSize(cmFanoutBytes, estTokens(cmFanoutChars))}`,
+      winner: `mcp-code-mode (${fanoutSpeedup}x faster wall-clock, 10x fewer turns)`,
+    },
+    {
+      scenario: '7b. --compact on 5-PR gh/CLI batch',
+      baseline: `5 CLI calls · ${ghDirectMs} ms · ${fmtSize(ghDirectBytes, estTokens(ghDirectChars))} (vs --full: ${fmtSize(ghFull.bytes, estTokens(ghFull.chars))})`,
+      codemode: `1 turn · ${ghCompact.ms} ms · ${fmtSize(ghCompact.bytes, estTokens(ghCompact.chars))}`,
+      winner: `mcp-code-mode (-${ghVsRawPct}% vs raw gh CLI; -${ghCompactVsFullPct}% --compact vs --full)`,
+    },
+    {
+      scenario: '7c. read_spill search vs 10 MCP calls (~40 KB)',
+      baseline: `10 MCP calls · ${spillDirectMs} ms · ${fmtSize(spillDirectBytes, estTokens(spillDirectChars))}`,
+      codemode: `2 MCP calls (run_code + read_spill) · ${cmSpillMs} ms · ${fmtSize(cmSpillBytes, estTokens(cmSpillChars))}`,
+      winner: `mcp-code-mode (-${spillSavingsPct}% wire tok via lossless disk spill + grep)`,
+    },
+    {
+      scenario: '7d. Noisy node --test triage (~60 KB -> compact + spill)',
+      baseline: `raw stdout · ${testDirectMs} ms · ${fmtSize(testDirectBytes, estTokens(testDirectChars))}`,
+      codemode: `1 turn · ${testTriage.ms} ms · ${fmtSize(testTriage.bytes, estTokens(testTriage.chars))}`,
+      winner: `mcp-code-mode (-${triageSavingsPct}% context tok/turn, lossless spill.path)`,
+    },
+  ];
+}
+
 async function main() {
+  const tBenchStart = performance.now();
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-bench-'));
   const outDir = join(dir, 'out');
   const mcpConfigPath = join(dir, 'mcp.json');
@@ -578,6 +863,8 @@ async function main() {
     );
 
     const typedResults = await measureTypedComparison(dir, outDir);
+    const starRows = await measureStarCases(dir, outDir, mcpConfigPath);
+    const totalElapsedSec = ((performance.now() - tBenchStart) / 1000).toFixed(1);
 
     const tokPrefix = TOKEN_PROVIDER ? '' : '~';
     const tokMode = TOKEN_PROVIDER ? `1a-1e & 6: ${TOKEN_PROVIDER} count_tokens; 2-5: est. chars/4` : 'est. chars/4';
@@ -672,10 +959,22 @@ async function main() {
       }
       console.log('');
       console.log(summaryLine);
+      console.log('');
+      console.log('### 7. Star Cases (Reproducible <= 30 s: Fan-Out Latency, `--compact` on `gh`/CLI, `read_spill`, Noisy Test Triage)');
+      console.log('');
+      console.log('| Scenario | Baseline (Direct MCP / Raw CLI) | `mcp-code-mode` | Result |');
+      console.log('| :--- | :---: | :---: | :--- |');
+      for (const r of starRows) {
+        console.log(`| ${r.scenario} | ${r.baseline} | ${r.codemode} | ${r.winner} |`);
+      }
+      console.log('');
+      console.log(`Total benchmark wall-clock: ${totalElapsedSec}s (offline, deterministic, <= 30s target).`);
     } else {
       console.table(rows);
       console.table(typedRows);
       console.log(summaryLine);
+      console.table(starRows);
+      console.log(`Total benchmark wall-clock: ${totalElapsedSec}s (offline, deterministic, <= 30s target).`);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

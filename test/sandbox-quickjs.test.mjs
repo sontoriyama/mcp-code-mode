@@ -26,6 +26,7 @@ import {
   SandboxUnavailableError,
 } from '../src/sandbox/index.mjs';
 import { createRegistry, ToolCallError } from '../src/tools.mjs';
+import { VERSION } from '../src/version.mjs';
 
 test('sandbox parsers validate mode, memoryMb, and stackKb bounds', () => {
   assert.equal(parseSandboxMode(undefined), 'none');
@@ -187,6 +188,9 @@ try {
   realQuickJS = await loadQuickJSModule();
 } catch {
   realQuickJS = null;
+}
+if (process.env.CODEMODE_REQUIRE_QUICKJS === '1') {
+  assert.ok(realQuickJS, 'CODEMODE_REQUIRE_QUICKJS=1 requires QuickJS-WASM optional peers to be installed');
 }
 
 const realOpts = realQuickJS ? {} : { skip: 'optional QuickJS-WASM peers not installed (npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync)' };
@@ -786,6 +790,7 @@ test('QuickJS: validateProgram rejects ESM import/export and file mode with impo
   const { executeInQuickJS } = await import('../src/sandbox/quickjs-runner.mjs');
   const loaded = await loadQuickJSModule().catch(() => null);
   if (!loaded) {
+    assert.notEqual(process.env.CODEMODE_REQUIRE_QUICKJS, '1', 'CODEMODE_REQUIRE_QUICKJS=1 forbids skipping QuickJS tests');
     t.skip('quickjs-emscripten-core not installed');
     return;
   }
@@ -800,6 +805,7 @@ test('QuickJS: mapBounded provides cooperative signal and callTool honors aborte
   const { executeInQuickJS } = await import('../src/sandbox/quickjs-runner.mjs');
   const loaded = await loadQuickJSModule().catch(() => null);
   if (!loaded) {
+    assert.notEqual(process.env.CODEMODE_REQUIRE_QUICKJS, '1', 'CODEMODE_REQUIRE_QUICKJS=1 forbids skipping QuickJS tests');
     t.skip('quickjs-emscripten-core not installed');
     return;
   }
@@ -1348,6 +1354,175 @@ test('QuickJS pre-warm closes cleanly in stdio --serve-mcp and HTTP startHttpSer
     } finally {
       await handle.close();
     }
+  } finally {
+    rmSync(spillDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test('fail-closed: MCP run_code and runProgram surface SANDBOX_UNAVAILABLE when importer cannot resolve peers', async () => {
+  const missingImporter = async (spec) => {
+    const err = new Error(`Cannot find package '${spec}'`);
+    err.code = 'ERR_MODULE_NOT_FOUND';
+    throw err;
+  };
+
+  delete globalThis.__qjs_must_not_run;
+  try {
+    const { envelope: libEnv } = await runProgram({
+      code: 'globalThis.__qjs_must_not_run = true; return 1;',
+      config: {
+        sandbox: 'quickjs',
+        sandboxOptions: { importer: missingImporter },
+      },
+    });
+    assert.equal(globalThis.__qjs_must_not_run, undefined);
+    assert.equal(libEnv.ok, false);
+    assert.equal(libEnv.error.kind, 'sandbox');
+    assert.equal(libEnv.error.code, 'SANDBOX_UNAVAILABLE');
+
+    const registry = createRegistry({ plugins: [] });
+    const dispatcher = createDispatcher({
+      version: VERSION,
+      registry,
+      sandbox: 'quickjs',
+      sandboxOptions: { importer: missingImporter },
+    });
+    await dispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25' },
+    });
+    const resp = await dispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'run_code', arguments: { code: 'globalThis.__qjs_must_not_run = true; return 1;' } },
+    });
+    const mcpEnv = JSON.parse(resp.result.content[0].text);
+    assert.equal(globalThis.__qjs_must_not_run, undefined);
+    assert.equal(mcpEnv.ok, false);
+    assert.equal(mcpEnv.error.code, 'SANDBOX_UNAVAILABLE');
+  } finally {
+    delete globalThis.__qjs_must_not_run;
+  }
+});
+
+test('real QuickJS-WASM: stack overflow, spill FS traversal, non-configurable traps, and CLI timeout 124 fail closed', realOpts, async () => {
+  const spillDir = mkdtempSync(join(tmpdir(), 'cm-qjs-fc-'));
+  try {
+    const outCfg = resolveOutDirConfig(process.env, process.cwd(), spillDir);
+    const spillHelper = createSpillHelper(outCfg);
+
+    // 1. Stack limit (64 KiB) fails closed on deep recursion without killing subsequent runs.
+    const stackRes = await executeProgram({
+      mode: 'code',
+      source: 'function dive(n) { return 1 + dive(n + 1); } return dive(0);',
+      version: VERSION,
+      sandbox: 'quickjs',
+      sandboxOptions: { stackKb: 64 },
+    });
+    assert.equal(stackRes.ok, false);
+    assert.equal(stackRes.envelope.sandbox, 'quickjs');
+    assert.match(stackRes.envelope.error.message, /stack/i);
+
+    const afterStack = await executeProgram({
+      mode: 'code',
+      source: 'return 40 + 2;',
+      version: VERSION,
+      sandbox: 'quickjs',
+    });
+    assert.equal(afterStack.ok, true);
+    assert.equal(afterStack.envelope.result, 42);
+
+    // 2. Spill helper inside QuickJS blocks path traversal and absolute host paths.
+    const fsEscape = await executeProgram({
+      mode: 'code',
+      source: `
+        const attempts = [
+          () => spill.read('../package.json'),
+          () => spill.read('../../package.json'),
+          () => spill.read('/etc/passwd'),
+          () => spill.read('C:\\\\Windows\\\\win.ini'),
+          () => spill.grep({ pattern: 'name', path: '../package.json' }),
+        ];
+        const outcomes = [];
+        for (const fn of attempts) {
+          try {
+            fn();
+            outcomes.push('ALLOWED');
+          } catch (e) {
+            outcomes.push('BLOCKED');
+          }
+        }
+        return outcomes;
+      `,
+      spill: spillHelper,
+      outDir: outCfg,
+      version: VERSION,
+      sandbox: 'quickjs',
+    });
+    assert.equal(fsEscape.ok, true, JSON.stringify(fsEscape.envelope.error));
+    assert.deepEqual(fsEscape.envelope.result, ['BLOCKED', 'BLOCKED', 'BLOCKED', 'BLOCKED', 'BLOCKED']);
+
+    // 3. Non-configurable blocked global traps cannot be deleted or redefined, and browser/host network APIs are absent.
+    const trapCheck = await executeProgram({
+      mode: 'code',
+      source: `
+        let deleteProcess = false;
+        try { deleteProcess = Reflect.deleteProperty(globalThis, 'process'); } catch {}
+        let redefineFetch = false;
+        try {
+          Object.defineProperty(globalThis, 'fetch', { value: () => 'escaped' });
+          redefineFetch = true;
+        } catch {}
+        let stillTraps = false;
+        try {
+          void globalThis.process;
+        } catch (e) {
+          stillTraps = e?.code === 'SANDBOX_ESCAPE_BLOCKED';
+        }
+        return {
+          deleteProcess,
+          redefineFetch,
+          stillTraps,
+          absentApis: {
+            XMLHttpRequest: typeof XMLHttpRequest,
+            WebSocket: typeof WebSocket,
+            Worker: typeof Worker,
+            Deno: typeof Deno,
+            Bun: typeof Bun,
+          },
+        };
+      `,
+      version: VERSION,
+      sandbox: 'quickjs',
+    });
+    assert.equal(trapCheck.ok, true, JSON.stringify(trapCheck.envelope.error));
+    assert.equal(trapCheck.envelope.result.deleteProcess, false);
+    assert.equal(trapCheck.envelope.result.redefineFetch, false);
+    assert.equal(trapCheck.envelope.result.stillTraps, true);
+    assert.deepEqual(trapCheck.envelope.result.absentApis, {
+      XMLHttpRequest: 'undefined',
+      WebSocket: 'undefined',
+      Worker: 'undefined',
+      Deno: 'undefined',
+      Bun: 'undefined',
+    });
+
+    // 4. CLI timeout in --sandbox quickjs exits with code 124 (EXIT_CODES.TIMEOUT).
+    let cliTimeoutErr = null;
+    try {
+      await execFileAsync(process.execPath, [RUNNER, '--sandbox', 'quickjs', '--timeout-ms', '150', '-e', 'while (true) {}']);
+    } catch (err) {
+      cliTimeoutErr = err;
+    }
+    assert.ok(cliTimeoutErr, 'CLI timeout in QuickJS must exit non-zero');
+    assert.equal(cliTimeoutErr.code, 124);
+    const cliEnv = JSON.parse(cliTimeoutErr.stdout);
+    assert.equal(cliEnv.ok, false);
+    assert.equal(cliEnv.timedOut, true);
+    assert.equal(cliEnv.sandbox, 'quickjs');
   } finally {
     rmSync(spillDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }

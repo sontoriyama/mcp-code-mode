@@ -1,7 +1,7 @@
 ---
 name: mcp-code-mode
 skill_version: "10"
-description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), running read batches with --compact, mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Fan-out reads are a secondary trigger. Not for local file reads/edits nor writes/side effects."
+description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits, targeted single-file reads, and writes/side effects on native tools."
 ---
 
 # mcp-code-mode (Command Code)
@@ -14,18 +14,18 @@ This harness ships a native **`codemode`** tool (`cmdc` >= 1.96, QuickJS sandbox
 - **Portability** — the same program runs on Cursor, Codex, Claude Code, Antigravity and CI; `codemode` code does not.
 - **`--serve-mcp`** — collapses upstream catalogs into `run_code` + `read_spill` for hosts that do not have `codemode`.
 
-It is **not** the tool for local files: reading, searching and editing stay on the native tools.
+Keep local file **edits** and targeted single-file reads on native parallel tools. For **noisy test/build triage (> 8 KB)** (`npm test`, builds) and **broad cross-file sweeps**, route through `mcp-code-mode --compact --always-spill` so only a compact summary (`{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }`) enters context while the full log stays lossless in `spill.path` — preventing `O(N²)` turn-cost growth on expensive reasoning models.
 
 Installed globally: `mcp-code-mode` (Node >= 20, zero dependencies). On demand: `npx @sontoriyama/mcp-code-mode --version`. From the repo clone, `node src/run.mjs` is equivalent.
 If a new release is blocked by an `npm` `min-release-age` gate (`ENOVERSIONS`/`ETARGET`), retry that one install with `--min-release-age=0` (older `npm` versions have no gate and ignore this flag; `pnpm` uses `minimumReleaseAgeExclude` and `bun` uses `minimumReleaseAgeExcludes`).
 
 ## Trigger rule (evaluate in order, 1 turn is enough)
 
-1. **Verbose / batch reads (> 8–16 KB)** → `mcp-code-mode --compact` (add `--always-spill` + `spill.grep()` if the full payload may be needed; omit `--compact` for literal schema/trace audits or transport diagnostics).
+1. **Noisy test/build triage, broad cross-file sweeps, or verbose reads (> 8–16 KB)** → `mcp-code-mode --compact --always-spill` (keeps context small against `O(N²)` bloat while preserving lossless `spill.path` for `spill.grep()`; omit `--compact` only for literal schema/trace audits or transport diagnostics).
 2. **CLI + MCP composition** → single script (`execTool`/`execJson`, `gh`/`engram`, `--manifest`).
 3. **Guardrails required** → automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`.
 4. **Homogeneous read fan-out** → `mapBounded` / `--cache` (`readOnlyHint`).
-- **Skip** for `<= 3` terse reads (`< 8 KB`), local file ops (use native parallel tools), or writes/external side effects (keep those explicit).
+- **Skip** for `<= 3` terse reads (`< 8 KB`), local file edits or targeted single-file reads (use native parallel tools), or writes/external side effects (keep those explicit).
 
 ## Usage
 
