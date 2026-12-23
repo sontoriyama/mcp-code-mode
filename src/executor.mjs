@@ -441,7 +441,8 @@ export function applyEnvelopeRedaction(envelope, redact = true) {
     if (res.count > 0) value[key] = res.value;
   }
   if (count === 0) return envelope;
-  return { ...value, stats: { ...value.stats, redaction: { count } } };
+  const baseStats = value.stats && typeof value.stats === 'object' ? value.stats : {};
+  return { ...value, stats: { ...baseStats, redaction: { count } } };
 }
 
 export function safeJsonStringify(value, space = 0) {
@@ -629,7 +630,186 @@ function buildResultHead(result, maxChars) {
   return { head: `${sliceCharsHeadSafe(raw, budget - 1)}…`, partial: true };
 }
 
-export function formatBoundedEnvelope(outcome, { hint } = {}) {
+export function projectCompactEnvelope(envelope) {
+  if (!envelope || typeof envelope !== 'object') return envelope;
+  const ok = Boolean(envelope.ok);
+  const redactionCount = Number.isInteger(envelope.stats?.redaction?.count) && envelope.stats.redaction.count > 0
+    ? envelope.stats.redaction.count
+    : 0;
+  return {
+    ...(envelope.spill ? { spill: envelope.spill } : {}),
+    ok,
+    ...(envelope.sandbox && envelope.sandbox !== 'none' ? { sandbox: envelope.sandbox } : {}),
+    ...(Array.isArray(envelope.logs) && envelope.logs.length > 0 ? { logs: envelope.logs } : {}),
+    ...(ok
+      ? { result: Object.hasOwn(envelope, 'result') ? envelope.result : null }
+      : { error: envelope.error }),
+    ...(envelope.timedOut ? { timedOut: true } : {}),
+    ...(envelope.cancelled ? { cancelled: true } : {}),
+    ...(Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
+      ? { unavailable: envelope.unavailable }
+      : {}),
+    ...(envelope.quota && typeof envelope.quota === 'object' ? { quota: envelope.quota } : {}),
+    ...(redactionCount > 0 ? { redacted: redactionCount } : {}),
+  };
+}
+
+export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = false } = {}) {
+  if (isCompact) {
+    const sourceEnvelope = outcome.spillPath && outcome.envelope && !outcome.envelope.spill
+      ? { ...outcome.envelope, spill: { path: outcome.spillPath } }
+      : outcome.envelope;
+    const projected = projectCompactEnvelope(sourceEnvelope);
+    const compactText = safeJsonStringify(projected, 0);
+    if (!exceedsOutputLimit(compactText, outcome.maxChars, outcome.maxBytes)) {
+      return { text: compactText, truncated: false };
+    }
+    if (!outcome.spillPath) {
+      return boundOutput(compactText, outcome.maxChars, outcome.maxBytes);
+    }
+
+    const { envelope } = outcome;
+    const sandboxField = envelope.sandbox && envelope.sandbox !== 'none'
+      ? { sandbox: envelope.sandbox }
+      : {};
+    const logsField = Array.isArray(envelope.logs) && envelope.logs.length > 0
+      ? { logs: envelope.logs }
+      : {};
+    const unavailableField = Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
+      ? { unavailable: envelope.unavailable }
+      : {};
+    const quotaField = envelope.quota && typeof envelope.quota === 'object'
+      ? { quota: envelope.quota }
+      : {};
+    const redactionCount = Number.isInteger(envelope.stats?.redaction?.count) && envelope.stats.redaction.count > 0
+      ? envelope.stats.redaction.count
+      : 0;
+    const redactedField = redactionCount > 0 ? { redacted: redactionCount } : {};
+    const byteFields = outcome.maxBytes !== null && outcome.maxBytes !== undefined
+      ? { totalBytes: Buffer.byteLength(outcome.text, 'utf8'), maxBytes: outcome.maxBytes }
+      : {};
+    const errorSummary = outcome.ok ? undefined : summarizeErrorForBoundedEnvelope(envelope.error);
+    const bareError = outcome.ok ? undefined : {
+      kind: errorSummary?.kind ?? 'exception',
+      ...(errorSummary?.name ? { name: errorSummary.name } : {}),
+      ...(errorSummary?.code ? { code: errorSummary.code } : {}),
+      ...(errorSummary?.toolName ? { toolName: errorSummary.toolName } : {}),
+      message: 'Error truncated; see spill.path',
+    };
+    const bare = {
+      spill: { path: outcome.spillPath },
+      ok: outcome.ok,
+      ...(outcome.ok ? {} : { error: bareError }),
+      ...(envelope.timedOut ? { timedOut: true } : {}),
+      ...(envelope.cancelled ? { cancelled: true } : {}),
+      ...unavailableField,
+      truncated: true,
+      totalChars: outcome.text.length,
+    };
+    const coreMinimal = {
+      spill: { path: outcome.spillPath },
+      ok: outcome.ok,
+      ...(outcome.ok ? {} : { error: errorSummary }),
+      ...(envelope.timedOut ? { timedOut: true } : {}),
+      ...(envelope.cancelled ? { cancelled: true } : {}),
+      ...unavailableField,
+      truncated: true,
+      totalChars: outcome.text.length,
+    };
+    const core = {
+      spill: { path: outcome.spillPath },
+      ok: outcome.ok,
+      ...(outcome.ok ? {} : { error: errorSummary }),
+      ...(envelope.timedOut ? { timedOut: true } : {}),
+      ...(envelope.cancelled ? { cancelled: true } : {}),
+      ...unavailableField,
+      ...quotaField,
+      ...redactedField,
+      truncated: true,
+      totalChars: outcome.text.length,
+    };
+    const coreWithHint = outcome.ok && hint ? { ...core, hint } : null;
+    const compactNoLogs = {
+      spill: { path: outcome.spillPath },
+      ok: outcome.ok,
+      ...sandboxField,
+      ...(outcome.ok ? {} : { error: errorSummary }),
+      ...(envelope.timedOut ? { timedOut: true } : {}),
+      ...(envelope.cancelled ? { cancelled: true } : {}),
+      ...unavailableField,
+      ...quotaField,
+      ...redactedField,
+      truncated: true,
+      totalChars: outcome.text.length,
+      maxChars: outcome.maxChars,
+      ...byteFields,
+      ...(hint ? { hint } : {}),
+    };
+    const compactFull = Object.hasOwn(logsField, 'logs')
+      ? {
+        spill: { path: outcome.spillPath },
+        ok: outcome.ok,
+        ...sandboxField,
+        ...logsField,
+        ...(outcome.ok ? {} : { error: errorSummary }),
+        ...(envelope.timedOut ? { timedOut: true } : {}),
+        ...(envelope.cancelled ? { cancelled: true } : {}),
+        ...unavailableField,
+        ...quotaField,
+        ...redactedField,
+        truncated: true,
+        totalChars: outcome.text.length,
+        maxChars: outcome.maxChars,
+        ...byteFields,
+        ...(hint ? { hint } : {}),
+      }
+      : null;
+
+    const resultShape = outcome.ok ? buildResultShape(envelope.result) : null;
+    const headInfo = outcome.ok ? buildResultHead(envelope.result, outcome.maxChars) : null;
+    const shapeField = resultShape ? { resultShape } : {};
+    const headFields = headInfo
+      ? { resultHead: headInfo.head, resultHeadIsPartial: headInfo.partial }
+      : {};
+    const compactFullWithPreview = compactFull && (resultShape || headInfo)
+      ? { ...compactFull, ...shapeField, ...headFields }
+      : null;
+    const compactFullWithShape = compactFull && resultShape && headInfo
+      ? { ...compactFull, ...shapeField }
+      : null;
+    const compactNoLogsWithPreview = (resultShape || headInfo)
+      ? { ...compactNoLogs, ...shapeField, ...headFields }
+      : null;
+    const compactNoLogsWithShape = (resultShape && headInfo)
+      ? { ...compactNoLogs, ...shapeField }
+      : null;
+
+    for (const candidate of [
+      compactFullWithPreview,
+      compactFullWithShape,
+      compactFull,
+      compactNoLogsWithPreview,
+      compactNoLogsWithShape,
+      compactNoLogs,
+      coreWithHint,
+      core,
+      coreMinimal,
+      bare,
+    ]) {
+      if (!candidate) continue;
+      const text = safeJsonStringify(candidate, 0);
+      if (!exceedsOutputLimit(text, outcome.maxChars, outcome.maxBytes)) {
+        return { text, truncated: true };
+      }
+    }
+    const bareText = safeJsonStringify(bare, 0);
+    if (Number.isFinite(outcome.maxBytes) && outcome.maxBytes > 0
+      && Buffer.byteLength(bareText, 'utf8') > outcome.maxBytes) {
+      return boundOutput(bareText, outcome.maxChars, outcome.maxBytes);
+    }
+    return { text: bareText, truncated: true };
+  }
+
   if (!exceedsOutputLimit(outcome.text, outcome.maxChars, outcome.maxBytes)) {
     return { text: outcome.text, truncated: false };
   }

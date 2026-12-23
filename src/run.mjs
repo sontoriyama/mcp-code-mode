@@ -49,6 +49,7 @@ import {
   parseIncludeStackEnv,
   parseMaxChars,
   parseNoSpillEnv,
+  projectCompactEnvelope,
   resolveOutDirConfig,
   safeJsonStringify,
   validateProgram,
@@ -67,6 +68,7 @@ export {
   MIN_MAX_CHARS,
   parseMaxChars,
   parseNoSpillEnv,
+  projectCompactEnvelope,
   safeJsonStringify,
   validateProgram,
 };
@@ -208,6 +210,7 @@ export function parseCliArgs(argv, env = process.env) {
     deprecatedNoDefaultPlugins: false,
     alwaysSpill: false,
     noSpill: parseNoSpillEnv(env.CODEMODE_NO_SPILL),
+    compact: false,
     redact: true,
     spillDir: null,
     spillIndex: false,
@@ -373,6 +376,8 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--no-spill') {
       opts.noSpill = true;
       opts.alwaysSpill = false;
+    } else if (arg === '--compact') {
+      opts.compact = true;
     } else if (arg === '--redact') {
       opts.redact = true;
     } else if (arg.startsWith('--redact=')) {
@@ -780,6 +785,12 @@ export function parseCliArgs(argv, env = process.env) {
   if (opts.argsFile !== null && opts.mode !== null && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode)) {
     throw new Error('--args-file requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
   }
+  if (opts.compact && opts.mode !== null && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode)) {
+    throw new Error(`--compact cannot be combined with --${opts.mode} (requires a program: <program.mjs>, --body-file <file>, --code/-e, or -/--stdin)`);
+  }
+  if (opts.compact && opts.validate) {
+    throw new Error('--compact cannot be combined with --validate / --dry-run');
+  }
   if (opts.replayStore !== null && opts.mode !== 'execute-plan') {
     throw new Error('--replay-store requires --execute-plan');
   }
@@ -969,6 +980,8 @@ export function parseCliArgs(argv, env = process.env) {
     }
   } else if (opts.argsFile !== null) {
     throw new Error('--args-file requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
+  } else if (opts.compact) {
+    throw new Error('--compact requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
   }
 
   return opts;
@@ -1094,6 +1107,7 @@ function usageShortText() {
     '  --mcp-config <file> | --mcp "alias=cmd|url"           Connect stdio or Streamable HTTP/SSE MCP servers',
     '  --plugins <csv> | --manifest <file>                   Enable built-in CLI plugins (gh,engram,moli,obscura) or custom CLI manifest',
     '  --always-spill | --spill-dir <dir>                    Spill full output to 0600 disk file for spill.grep() / spill.read()',
+    '  --compact                                             Minified 1-line JSON envelope (omits version/timestamps/stats)',
     '  --cache <dir> [--cache-ttl <s>] | --no-cache          Reuse readOnlyHint tool results across runs',
     '  --policy <default|readonly> | --deny-tools|--deny-servers <csv>  Block destructive tools (default), enforce readonly, or deny patterns/servers',
     '  --sandbox <none|quickjs>                              Optional QuickJS-WASM sandbox (fail-closed if peers missing)',
@@ -1108,10 +1122,10 @@ function usageShortText() {
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --body-file <file> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--compact] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode --body-file <file> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--compact] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--compact] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--compact] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
     '  mcp-code-mode --list-tools [filter] [--filter <str>] [--limit <n>] [--offset <n>] [--all] [--raw-schemas] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>]',
     `      Paginates by default (up to ${DEFAULT_CLI_LIST_TOOLS_LIMIT} tools / ~32 KB when unfiltered; pass --filter, --limit/--offset, or --all). Omits raw upstream outputSchema by default in favor of compact TypeScript signature; pass --raw-schemas to include raw outputSchema.`,
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
@@ -1145,6 +1159,7 @@ function usageText() {
     'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED. --deny-servers <csv> excludes entire MCP server aliases (equivalent to --deny-tools mcp.<alias>.*); any 100%-denied MCP server is never spawned.',
     'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
+    'compact: --compact emits minified single-line JSON on stdout (program modes only; exit 2 on non-program modes or --validate). Keeps ok, result/error, spill.path, non-empty logs/unavailable, timedOut, cancelled, quota, sandbox (when non-none), truncation fields, and redacted count when secrets were scrubbed; omits version, program, startedAt, finishedAt, empty logs, and stats. Disk spills still store the full canonical envelope for spill.read()/spill.grep().',
     'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, AKIA/ASIA), PEM private keys, URL user:pass@ and high-entropy long tokens to [redacted], counted in stats.redaction.count. Pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
     'runtime: inside -e / - (stdin) / --body-file plain JavaScript async bodies (no TypeScript annotations), helpers are globals: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args (from jsonArgs or --args-file <file>), await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } for per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never written to disk; persists per MCP session in --serve-mcp/--http), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }; opts: { timeout?, signal?, cwd? }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON; opts: { timeout?, signal?, cwd? }), signal (AbortSignal), spill.read(pathOrName) (always pass spill.path from the current envelope; returns parsed envelope object) / spill.read({ path, offset?, maxChars? }), spill.grep({ pattern, path, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input, opts?).',
@@ -1987,6 +2002,7 @@ async function main() {
 
     const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
     const { text: shown, truncated } = formatBoundedEnvelope(outcome, {
+      compact: opts.compact,
       hint: spillBasename
         ? `Truncated; always pass spill.path: spill.read("${spillBasename}") or spill.grep({ pattern, path }).`
         : 'Truncated; output exceeded limit.',
@@ -1999,11 +2015,13 @@ async function main() {
         : '';
     const outBytes = Buffer.byteLength(outcome.text, 'utf8');
     const overBytes = maxBytes !== null && outBytes > maxBytes;
-    const diagLine = truncated || outcome.truncated
+    const diagTruncated = opts.compact ? truncated : (truncated || outcome.truncated);
+    const diagChars = opts.compact ? shown.length : outcome.text.length;
+    const diagLine = diagTruncated
       ? (overBytes && outcome.text.length <= maxChars
         ? `[codemode] v${VERSION} output-limit: ${outBytes} bytes > ${maxBytes}${spillNote}\n`
         : `[codemode] v${VERSION} output-limit: ${outcome.text.length} chars > ${maxChars}${spillNote}\n`)
-      : `[codemode] v${VERSION} ${outcome.text.length} chars${spillNote}\n`;
+      : `[codemode] v${VERSION} ${diagChars} chars${spillNote}\n`;
 
     const exitCode = outcome.ok
       ? EXIT_CODES.OK

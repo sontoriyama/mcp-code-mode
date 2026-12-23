@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-12-23
+
+### Added
+
+- **Opt-in `--compact` single-line JSON envelope mode (`src/executor.mjs`, `src/run.mjs`, `src/skills-source.mjs`, `test/compact.test.mjs`, `README.md`, `SKILL.md`):**
+  - Added `--compact` for CLI program modes (`<program.mjs>`, `--body-file`, `--code`/`-e`, `-`/`--stdin`), emitting minified single-line JSON on `stdout` (`projectCompactEnvelope()`) that keeps `ok`, `result` (or redacted `error`), `spill.path`, non-empty `logs` and `unavailable`, `timedOut`, `cancelled`, `quota`, non-`none` `sandbox`, truncation metadata, and `redacted` count while omitting `version`, `program`, `startedAt`, `finishedAt`, empty `logs`, and `stats`. Default behavior without `--compact` is unchanged.
+  - Measured stdout character savings (`CODEMODE_QUIET=1`): `-89.3%` on `{ a: 1 }` (`272 -> 29` chars), `-91.7%` with `execJson`/`stats.context` (`531 -> 44` chars), and `-98.1%` on a 4x MCP batch with `stats.calls` (`1,403 -> 27` chars).
+  - Preserves default secret redaction across `logs`, `result`, and `error` (reporting `redacted` count, guarding missing/`null` `stats` in `applyEnvelopeRedaction()`, and respecting `--redact=off`).
+  - Keeps disk spills as full canonical JSON envelopes so `spill.read()` and `spill.grep()` stay 100% compatible (including `--always-spill`, truncated outputs, and `--no-spill`).
+  - Fails closed (`exit 2`) when combined with non-program modes or `--validate` / `--dry-run`.
+
 ## [2.7.2] - 2026-12-23
 
 ### Fixed
