@@ -442,6 +442,11 @@ test('P0.2: detectPathShadowing covers empty PATH, duplicate dirs, win32 PATHEXT
     assert.equal(readPackageVersionForBin(cmdShim).version, '2.7.1');
     assert.equal(readPackageVersionForBin(posixShim).version, '2.7.1');
 
+    // Windows drive-letter absolute path inside a .cmd shim must not be joined against binDir on POSIX
+    const winDriveShim = join(pnpmBin, 'mcp-code-mode-drive.cmd');
+    writeFileSync(winDriveShim, '@ECHO off\r\nnode "C:\\nonexistent\\node_modules\\@sontoriyama\\mcp-code-mode\\src\\run.mjs" %*\r\n', 'utf8');
+    assert.equal(readPackageVersionForBin(winDriveShim).version, null);
+
     // 3. Second global bin directory with newer v2.8.2 + same-dir .exe vs .cmd precedence on win32
     const npmBin = join(dir, 'npm-bin');
     const npmPkg = join(npmBin, 'node_modules', '@sontoriyama', 'mcp-code-mode');

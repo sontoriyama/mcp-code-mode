@@ -98,7 +98,16 @@ test('binary: --serve-mcp answers initialize, tools/list and run_code against th
     const envelope = JSON.parse(ran.result.content[0].text);
     assert.equal(envelope.ok, true);
     assert.deepEqual(envelope.result, { echoed: 7, tag: 'a' });
-    assert.equal(envelope.stats.toolCalls, 1);
+    assert.equal(envelope.stats, undefined);
+    const ranVerbose = await call(4, 'tools/call', {
+      name: 'run_code',
+      arguments: { code: 'const r = await tools.mcp.mock.echo_item({ id: 8, tag: "b" }); return r;', verbose: true },
+    });
+    assert.ok(!ranVerbose.error, JSON.stringify(ranVerbose.error));
+    const verboseEnvelope = JSON.parse(ranVerbose.result.content[0].text);
+    assert.equal(verboseEnvelope.ok, true);
+    assert.deepEqual(verboseEnvelope.result, { echoed: 8, tag: 'b' });
+    assert.equal(verboseEnvelope.stats.toolCalls, 1);
   } finally {
     const exited = new Promise((r) => child.once('exit', r));
     child.kill();

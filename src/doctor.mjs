@@ -625,15 +625,21 @@ function extractShimTargetPaths(binPath) {
     const text = buf.toString('utf8');
     const binDir = dirname(resolve(binPath));
     const targets = [];
+    const isWinShim = /\.(?:cmd|bat)$/i.test(binPath);
     const tokenRe = /["']([^"'\r\n]*mcp-code-mode[^"'\r\n]*)["']|([^\s"'\r\n]*mcp-code-mode[^\s"'\r\n]*)/gi;
     for (const match of text.matchAll(tokenRe)) {
       let raw = (match[1] ?? match[2] ?? '').trim();
       if (!raw) continue;
+      const hadWinVar = /^%~dp0[\\/]?/i.test(raw);
       raw = raw
         .replace(/^%~dp0[\\/]?/i, `${binDir}/`)
         .replace(/^\$dp0[\\/]?/i, `${binDir}/`)
         .replace(/^\$basedir[\\/]?/i, `${binDir}/`)
         .replace(/^\$\{basedir\}[\\/]?/i, `${binDir}/`);
+      if (isWinShim || hadWinVar) {
+        raw = raw.replace(/\\/g, '/');
+        if (process.platform !== 'win32' && /^[A-Za-z]:\//.test(raw)) continue;
+      }
       const resolved = isAbsolute(raw) ? resolve(raw) : resolve(binDir, raw);
       targets.push(resolved);
     }
@@ -702,7 +708,16 @@ export function detectPathShadowing(currentVersion, envOrOpts = process.env) {
       : fileURLToPath(new URL('../package.json', import.meta.url)),
   );
   const normalizePathKey = (p) => (isWin ? resolve(p).toLowerCase() : resolve(p));
-  const ownPkgKey = normalizePathKey(ownPkgPath);
+  const normalizeCanonicalKey = (p) => {
+    let canonical = resolve(p);
+    try {
+      if (existsSync(canonical)) canonical = safeRealpath(canonical);
+    } catch {
+      // Keep lexical resolution when path cannot be realpathed.
+    }
+    return isWin ? canonical.toLowerCase() : canonical;
+  };
+  const ownPkgKey = normalizeCanonicalKey(ownPkgPath);
 
   const rawPathext = isWin
     ? ((isWin === (process.platform === 'win32') ? getEnvVarCaseInsensitive(env, 'PATHEXT') : (env.PATHEXT ?? env.Pathext ?? env.pathext)) || '.COM;.EXE;.BAT;.CMD')
@@ -756,7 +771,7 @@ export function detectPathShadowing(currentVersion, envOrOpts = process.env) {
   }
 
   const active = entries[0] ?? null;
-  const matchingIndex = entries.findIndex((e) => e.packagePath && normalizePathKey(e.packagePath) === ownPkgKey);
+  const matchingIndex = entries.findIndex((e) => e.packagePath && normalizeCanonicalKey(e.packagePath) === ownPkgKey);
   const runningFrom = entries.length === 0
     ? 'unlisted'
     : matchingIndex === 0
