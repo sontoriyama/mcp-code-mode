@@ -28,7 +28,7 @@ Not just an MCP proxy: portable JS code mode (`Node.js >= 20` & `Bun`, `0` core 
 > **Doesn't Claude Code or `pi` already do this?**
 > - **Use `mcp-code-mode` for:** **Cursor, Claude Desktop, Windsurf, Codex CLI** (MCP hosts without native Code Mode), **Claude Code** when you want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only harnesses (e.g. **Command Code**, which also has a native `codemode` for MCP-only batches — see the Harness Fit row), harnesses with lazy MCP loading (e.g. **Antigravity**) needing 1-turn batched `gh`/CLI/API/MCP fan-outs with `mapBounded` + `spill.read()`, and zero-dep CI/cron scripts.
 > - **Skip it if:** your harness already has full native Code Mode **enabled** with deferred MCP catalogs (e.g., `pi`, `pig` 1.7+ with `+codemode` turned on) and you do not need Node APIs or portable `.mjs` scripts — or if you only connect one tiny server (< 8 simple tools). Even alongside native Code Mode, `mcp-code-mode` still adds a context firewall for arbitrary verbose CLIs (`git`, `gh`, `docker`, `kubectl`) without blind stdout truncation plus searchable cross-call `spill.read()` / `spill.grep()`.
-> - **Stability:** CLI flags, envelope schema, `@sontoriyama/mcp-code-mode/lib`, and defaults follow Semantic Versioning from `1.0.0` onward (verified on every push and PR by 15 CI jobs: Ubuntu and Windows × Node 20, 22, and 24, macOS × Node 24, Bun on Ubuntu and Windows, packed-tarball smoke, standalone-binary smokes, and dedicated QuickJS-WASM sandbox jobs on Ubuntu and Windows).
+> - **Stability:** CLI flags, envelope schema, `@sontoriyama/mcp-code-mode/lib`, and defaults follow Semantic Versioning from `1.0.0` onward (verified on every push and PR by 14 CI jobs: Ubuntu and Windows × Node 20, 22, and 24, macOS × Node 24 including standalone-binary smoke, Bun on Ubuntu and Windows, packed-tarball smoke, Ubuntu/Windows standalone-binary smokes, and dedicated QuickJS-WASM sandbox jobs on Ubuntu and Windows).
 
 ![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-90% schema tokens), 10x MCP calls batched in 1 turn (-98.3%), and searchable disk spill](https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/assets/demo.gif)
 
@@ -192,7 +192,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.8.2",
+  "version": "2.8.3",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -365,7 +365,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.8.2",
+  "version": "2.8.3",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",

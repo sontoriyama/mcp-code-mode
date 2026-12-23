@@ -5,6 +5,35 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.3] - 2026-12-23
+
+### Added
+
+- **Compact-by-default read & MCP `run_code` envelopes (`src/executor.mjs`, `src/run.mjs`, `src/mcp-server.mjs`, `schemas/compact-envelope.schema.json`, `schemas/spill-result.schema.json`, `types.d.ts`, `test/compact.test.mjs`):**
+  - Enabled compact single-line JSON output by default in read-only CLI modes (`--policy readonly`, `--preset read`) and in `--serve-mcp` `run_code` (pass `--full` or `run_code({ verbose: true })` to restore the full debug envelope).
+  - Published formal JSON Schemas (`schemas/compact-envelope.schema.json`, `schemas/spill-result.schema.json`) and updated `types.d.ts`.
+- **`PATH` shadowing detection in `--doctor` (`src/doctor.mjs`, `test/ts-types-and-doctor.test.mjs`):**
+  - Scans every `PATH` directory (`pathShadowing`) to flag duplicate global installs, `.cmd`/`.bat` shims, and local-checkout vs global mismatches (`PATH_SHADOWING`), with POSIX `.cmd` shim normalization and `safeRealpath` key canonicalization for Windows `RUNNER~1` short paths and macOS `/var` -> `/private/var`.
+- **Audit chain verification & local savings telemetry (`src/audit.mjs`, `src/telemetry.mjs`, `test/v190-audit.test.mjs`, `test/telemetry-savings.test.mjs`):**
+  - Added cryptographic HMAC audit-log verification and local opt-in savings telemetry summaries.
+- **Supply-chain pack hygiene gate & security threat model (`scripts/verify-pack.mjs`, `test/pack-hygiene.test.mjs`, `docs/security-threat-model.md`, `docs/adr/0001-coexistence-with-native-codemode.md`, `CONTRIBUTING.md`):**
+  - Added `npm run pack:check` to enforce strict `engines.node`, zero runtime dependencies, zero lifecycle hooks, provenance config, and clean tarball contents in both CI and `publish.yml`.
+- **Star-case & `O(N²)` context-bloat benchmarks (`bench/benchmark.mjs`, `bench/results/benchmark-2026-12-23-v2.8.md`):**
+  - Added reproducible star cases (warm fan-out latency, `--compact` on `gh`/CLI, `read_spill` vs individual MCP calls, and noisy `node --test` triage).
+
+### Fixed
+
+- **Cross-platform CI & demo alignment (`src/doctor.mjs`, `test/binary.test.mjs`, `examples/serve-mcp-demo.mjs`, `.github/workflows/ci.yml`):**
+  - Canonicalized `PATH` shadowing keys across Windows/macOS/Linux, added explicit compact + `verbose: true` coverage in `test/binary.test.mjs`, lowered `examples/serve-mcp-demo.mjs` spill cap to `3000` chars for compact `run_code`, and consolidated macOS standalone binary smoke into `test (macos-latest, 24)`.
+- **MCP registry metadata (`server.json`):** aligned `server.json` versions to `2.8.3`.
+
+## [2.8.2] - 2026-12-23
+
+### Changed
+
+- **Skill bundle v10 (`src/skills-source.mjs`, `SKILL.md`, `skills/*/SKILL.md`, `test/v010.test.mjs`, `test/v22-d6.test.mjs`):**
+  - Updated bundled skills to `v10` with `--compact` guidance and turn-1 trigger rules.
+
 ## [2.8.1] - 2026-12-23
 
 ### Fixed
