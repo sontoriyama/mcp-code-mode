@@ -192,7 +192,7 @@ async function main() {
     [RUNNER, '--serve-mcp', '--catalog-limit', '0', '--mcp-config', mcpConfigPath],
     {
       CODEMODE_OUT_DIR: outDir,
-      CODEMODE_MAX_OUTPUT_CHARS: '4200',
+      CODEMODE_MAX_OUTPUT_CHARS: '3000',
       CODEMODE_PLUGINS: '',
       CODEMODE_ALWAYS_SPILL: '',
     },
