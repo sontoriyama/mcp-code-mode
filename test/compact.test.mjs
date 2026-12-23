@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -436,14 +436,61 @@ test('--compact --no-spill avoids unnecessary truncation when compact JSON fits 
   assert.equal(fitRes.stdout.trim(), '{"ok":true,"result":{"a":1}}');
   assert.equal(fitRes.stderr.includes('output-limit:'), false, `unexpected output-limit warning: ${fitRes.stderr}`);
 
-  // When even compact projection exceeds maxChars with --no-spill, boundOutput truncates it.
+  // When even compact projection exceeds maxChars with --no-spill, stdout must still be valid single-line JSON.
   const overRes = await runCli(
     ['--compact', '--no-spill', '-e', 'return "z".repeat(600);'],
     { env: { CODEMODE_MAX_OUTPUT_CHARS: '250' } },
   );
   assert.equal(overRes.code, 0, overRes.stderr);
   assert.ok(overRes.stderr.includes('output-limit:'), `expected output-limit warning, got: ${overRes.stderr}`);
-  assert.ok(overRes.stdout.includes('truncated'));
+  const overLine = overRes.stdout.trim();
+  assert.equal(overLine.includes('\n'), false, 'truncated --compact --no-spill must remain single-line JSON');
+  const overParsed = JSON.parse(overLine);
+  assert.equal(overParsed.ok, true);
+  assert.equal(overParsed.truncated, true);
+  assert.equal(overParsed.spill, undefined);
+
+  // Error truncation under --compact --no-spill also emits valid single-line JSON.
+  const errRes = await runCli(
+    ['--compact', '--no-spill', '-e', 'throw new Error("E".repeat(600));'],
+    { env: { CODEMODE_MAX_OUTPUT_CHARS: '250' } },
+  );
+  assert.equal(errRes.code, 1, errRes.stderr);
+  const errLine = errRes.stdout.trim();
+  assert.equal(errLine.includes('\n'), false, 'truncated error under --compact --no-spill must stay single-line JSON');
+  const errParsed = JSON.parse(errLine);
+  assert.equal(errParsed.ok, false);
+  assert.equal(errParsed.truncated, true);
+  assert.equal(errParsed.spill, undefined);
+  assert.ok(typeof errParsed.error?.message === 'string' && errParsed.error.message.length > 0);
+});
+
+test('--compact --help and --compact --version take precedence and exit 0', async () => {
+  const helpRes = await runCli(['--compact', '--help']);
+  assert.equal(helpRes.code, 0, helpRes.stderr);
+  assert.match(helpRes.stdout, /--compact/);
+
+  const verRes = await runCli(['--compact', '--version']);
+  assert.equal(verRes.code, 0, verRes.stderr);
+  assert.match(verRes.stdout.trim(), /^\d+\.\d+\.\d+/);
+});
+
+test('--compact does not spill to disk when compact JSON fits maxChars even if canonical envelope exceeds it', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-compact-nospill-fit-'));
+  try {
+    const res = await runCli(
+      ['--compact', '--spill-dir', outDir, '-e', 'return { items: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] };'],
+      { env: { CODEMODE_MAX_OUTPUT_CHARS: '240' } },
+    );
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.spill, undefined);
+    assert.equal(parsed.truncated, undefined);
+    assert.equal(readdirSync(outDir).length, 0, 'compact output that fits maxChars must not write a spill file');
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
 });
 
 test('--compact rejects invalid mode combinations with exit 2 and no spill', async () => {

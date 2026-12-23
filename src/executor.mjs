@@ -664,11 +664,9 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     if (!exceedsOutputLimit(compactText, outcome.maxChars, outcome.maxBytes)) {
       return { text: compactText, truncated: false };
     }
-    if (!outcome.spillPath) {
-      return boundOutput(compactText, outcome.maxChars, outcome.maxBytes);
-    }
 
     const { envelope } = outcome;
+    const spillField = outcome.spillPath ? { spill: { path: outcome.spillPath } } : {};
     const sandboxField = envelope.sandbox && envelope.sandbox !== 'none'
       ? { sandbox: envelope.sandbox }
       : {};
@@ -694,10 +692,10 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ...(errorSummary?.name ? { name: errorSummary.name } : {}),
       ...(errorSummary?.code ? { code: errorSummary.code } : {}),
       ...(errorSummary?.toolName ? { toolName: errorSummary.toolName } : {}),
-      message: 'Error truncated; see spill.path',
+      message: outcome.spillPath ? 'Error truncated; see spill.path' : 'Error truncated; output exceeded limit',
     };
     const bare = {
-      spill: { path: outcome.spillPath },
+      ...spillField,
       ok: outcome.ok,
       ...(outcome.ok ? {} : { error: bareError }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
@@ -707,7 +705,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       totalChars: outcome.text.length,
     };
     const coreMinimal = {
-      spill: { path: outcome.spillPath },
+      ...spillField,
       ok: outcome.ok,
       ...(outcome.ok ? {} : { error: errorSummary }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
@@ -717,7 +715,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       totalChars: outcome.text.length,
     };
     const core = {
-      spill: { path: outcome.spillPath },
+      ...spillField,
       ok: outcome.ok,
       ...(outcome.ok ? {} : { error: errorSummary }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
@@ -730,7 +728,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     };
     const coreWithHint = outcome.ok && hint ? { ...core, hint } : null;
     const compactNoLogs = {
-      spill: { path: outcome.spillPath },
+      ...spillField,
       ok: outcome.ok,
       ...sandboxField,
       ...(outcome.ok ? {} : { error: errorSummary }),
@@ -747,7 +745,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     };
     const compactFull = Object.hasOwn(logsField, 'logs')
       ? {
-        spill: { path: outcome.spillPath },
+        ...spillField,
         ok: outcome.ok,
         ...sandboxField,
         ...logsField,
@@ -2050,6 +2048,7 @@ export async function executeProgram({
   sessionState = null,
   outDir = resolveOutDirConfig(),
   alwaysSpill = false,
+  compact = false,
   includeStack = false,
   label = 'inline',
   spillStem = label,
@@ -2406,11 +2405,15 @@ export async function executeProgram({
     }
   };
 
+  const measureEnvelopeText = (entry) => (
+    compact ? safeJsonStringify(projectCompactEnvelope(entry.envelope), 0) : entry.text
+  );
   const forceSpill = !isNoSpill && Boolean(alwaysSpill);
   let serialized = forceSpill ? null : serialize(null);
+  let measuredText = serialized ? measureEnvelopeText(serialized) : null;
   // Se define dentro del bloque que mide; el camino del volcado lo reutiliza después.
   let refineAgainst = null;
-  let truncated = serialized ? exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes) : false;
+  let truncated = measuredText !== null ? exceedsOutputLimit(measuredText, maxChars, normalizedMaxBytes) : false;
   if (upstreamChars > 0) {
     // Measured context reduction. `returnedChars` describes the envelope that is actually written,
     // and that envelope carries `returnedChars`: iterate to a fixed point instead of reporting a
@@ -2471,13 +2474,14 @@ export async function executeProgram({
     // without the very fields it had just computed.
     if (!forceSpill) {
       serialized = serialize(null);
-      truncated = exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes);
+      measuredText = measureEnvelopeText(serialized);
+      truncated = exceedsOutputLimit(measuredText, maxChars, normalizedMaxBytes);
     }
   }
   const exceedsSpillThreshold = !isNoSpill
     && normalizedSpillThresholdBytes !== null
-    && serialized !== null
-    && Buffer.byteLength(serialized.text, 'utf8') > normalizedSpillThresholdBytes;
+    && measuredText !== null
+    && Buffer.byteLength(measuredText, 'utf8') > normalizedSpillThresholdBytes;
   const shouldSpill = !isNoSpill && (forceSpill || truncated || exceedsSpillThreshold);
 
   let outPath = null;
