@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.1] - 2026-12-23
+
+### Fixed
+
+- **Compact truncation & `--no-spill` edge cases (`src/executor.mjs`, `test/compact.test.mjs`):**
+  - Preserved valid single-line JSON in `formatBoundedEnvelope()` (`--compact --no-spill`) when truncation occurs, measuring spill thresholds against the compact payload size so outputs that fit compactly do not spill unnecessarily.
+  - Summarized overflowing `unavailable` metadata to `unavailableCount` in the `bare` fallback instead of slicing JSON via `boundOutput()`, guaranteeing valid single-line JSON even under tight `maxChars`/`maxBytes` or long Windows `spill.path` values.
+  - Added `compactResultNoLogs` / `compactResultNoLogsCore` candidates with a multibyte-aware `resultFitsBudget` pre-filter so a small `result` (including falsy values like `false`) survives when `logs` exceed the output budget.
+
 ## [2.8.0] - 2026-12-23
 
 ### Added
