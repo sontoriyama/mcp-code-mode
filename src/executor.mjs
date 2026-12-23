@@ -1946,10 +1946,10 @@ export async function executeProgram({
     // it before dispatch or counter updates. In default mode this check is a no-op.
     policy?.check(name, null);
     const baseOpts = withRunSignal(opts);
-    directExecCalls += 1;
     // Direct CLI helpers are dispatched through the same host boundary as registry tools,
     // so an audited run cannot execute a subprocess without a receipt.
     const invoke = (snapshot, extraSignal, budget) => {
+      directExecCalls += 1;
       let callOpts = baseOpts;
       if (extraSignal) {
         const isObject = callOpts !== undefined && callOpts !== null && typeof callOpts === 'object' && !Array.isArray(callOpts);

@@ -11,7 +11,8 @@ import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
 import { mergeSignals } from './core.mjs';
-import { createAuditor, createRunDispatch, stripInheritedAuditKey } from './audit.mjs';
+import { createAuditor, createRunDispatch, resolveAuditKey, stripInheritedAuditKey } from './audit.mjs';
+import { redactDeep } from './redact.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { cacheKey, createCallCache } from './cache.mjs';
 import { VERSION } from './version.mjs';
@@ -779,6 +780,21 @@ export function parseCliArgs(argv, env = process.env) {
   if (opts.argsFile !== null && opts.mode !== null && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode)) {
     throw new Error('--args-file requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
   }
+  if (opts.replayStore !== null && opts.mode !== 'execute-plan') {
+    throw new Error('--replay-store requires --execute-plan');
+  }
+  if (opts.mode === 'verify-plan' || opts.mode === 'execute-plan') {
+    if (opts.validate) {
+      throw new Error(`--validate / --dry-run cannot be combined with --${opts.mode}`);
+    }
+    if (opts.allowTools !== null) {
+      throw new Error(`--allow-tools cannot be combined with --${opts.mode} (use --deny-tools / --deny-servers)`);
+    }
+    if (positional.length > 0) {
+      throw new Error(`--${opts.mode} does not take positional arguments`);
+    }
+    return opts;
+  }
   if (opts.mode === 'print-skill') {
     if (positional.length > 0) {
       throw new Error(`--print-skill takes at most one target (${Object.keys(SKILL_FILES).join(', ')}, generic)`);
@@ -1068,6 +1084,7 @@ function usageShortText() {
     '  mcp-code-mode --list-tools [filter] [options]         List compact MCP + CLI tool signatures (paginated)',
     '  mcp-code-mode --serve-mcp [--catalog-limit 0] [...]   Run as stdio MCP proxy (5 static tools, ~1.9k tok, 0 spawns until use)',
     '  mcp-code-mode --serve-mcp --http [--port 8787] [...]  Run as Streamable HTTP MCP gateway (127.0.0.1 default)',
+    '  mcp-code-mode --verify-plan <file> | --execute-plan <file> [--replay-store <dir>]  Verify or execute a signed WritePlan',
     '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run] Wire codemode MCP into detected agents (+20 hosts)',
     '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync agent SKILL.md (antigravity, commandcode, pig, muse, generic)',
     '  mcp-code-mode --doctor [--mcp-config <file>]          Verify environment, direct node command, and skill drift',
@@ -1075,10 +1092,10 @@ function usageShortText() {
     '',
     'key options:',
     '  --mcp-config <file> | --mcp "alias=cmd|url"           Connect stdio or Streamable HTTP/SSE MCP servers',
-    '  --plugins <csv> | --manifest <file>                   Enable built-in CLI plugins (gh,engram) or custom CLI manifest',
+    '  --plugins <csv> | --manifest <file>                   Enable built-in CLI plugins (gh,engram,moli,obscura) or custom CLI manifest',
     '  --always-spill | --spill-dir <dir>                    Spill full output to 0600 disk file for spill.grep() / spill.read()',
     '  --cache <dir> [--cache-ttl <s>] | --no-cache          Reuse readOnlyHint tool results across runs',
-    '  --policy <default|readonly> | --deny-tools <csv>      Block destructive tools (default), enforce readonly, or deny patterns',
+    '  --policy <default|readonly> | --deny-tools|--deny-servers <csv>  Block destructive tools (default), enforce readonly, or deny patterns/servers',
     '  --sandbox <none|quickjs>                              Optional QuickJS-WASM sandbox (fail-closed if peers missing)',
     '  --audit-log <file> | --max-tool-calls <n>             HMAC NDJSON receipts (no payloads) and pre-dispatch quotas',
     '  --validate | --dry-run                                Check syntax/flags without executing',
@@ -1091,21 +1108,25 @@ function usageShortText() {
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --body-file <file> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
-    '  mcp-code-mode --list-tools [filter] [--filter <str>] [--limit <n>] [--offset <n>] [--all] [--raw-schemas] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode --body-file <file> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--args-file <file>] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>] [--validate|--dry-run]',
+    '  mcp-code-mode --list-tools [filter] [--filter <str>] [--limit <n>] [--offset <n>] [--all] [--raw-schemas] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>]',
     `      Paginates by default (up to ${DEFAULT_CLI_LIST_TOOLS_LIMIT} tools / ~32 KB when unfiltered; pass --filter, --limit/--offset, or --all). Omits raw upstream outputSchema by default in favor of compact TypeScript signature; pass --raw-schemas to include raw outputSchema.`,
-    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
+    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
     '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.9k static schema tokens, 0 upstream spawns until first use).',
+    '  mcp-code-mode --verify-plan <file> [--redact=on|off]',
+    '      Validates WritePlan schema, TTL, and HMAC signature offline (no upstream calls; uses MCP_AUDIT_HMAC_KEY).',
+    '  mcp-code-mode --execute-plan <file> [--mcp-config <file>] [--mcp "alias=cmd|url"] [--replay-store <dir>] [--policy <default|readonly>] [--allow-destructive] [--deny-tools <csv>] [--deny-servers <csv>] [--audit-log <file>] [--audit-actor <id>] [--timeout-ms <n>] [--redact=on|off]',
+    '      Revalidates readOnlyHint preconditions with noCache: true, enforces host policy + anti-replay (--replay-store), executes once, and emits an out-of-band host receipt.',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
     `  mcp-code-mode --print-hook <${VALID_HOOK_TARGETS.join('|')}>`,
     '      Prints a minimal, advisory-only PreToolUse hook JSON snippet recommending Code Mode for fan-outs and verbose CLI/MCP outputs.',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
     '      With "all", installs/updates only detected harnesses (commandcode, antigravity, pig, muse) without creating folders for uninstalled agents; pass an explicit target (or "generic --dir <dir>" for Claude Code, Codex, etc.) to install into a new location.',
-    '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
+    '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
     '      Without --agents it touches only agents detected on this machine; every write is atomic, backs up the previous file, and never removes an entry it did not write.',
@@ -1115,7 +1136,7 @@ function usageText() {
     '  mcp-code-mode --help|-h',
     '',
     'exit codes: 0 ok | 1 program/runtime error | 2 CLI/config error | 3 process.exit() blocked | 124 timeout',
-    'plugins: opt-in since 0.5.0 via --plugins gh,engram or CODEMODE_PLUGINS=gh,engram (--no-default-plugins is a deprecated alias for --plugins=).',
+    'plugins: opt-in since 0.5.0 via --plugins gh,engram,moli,obscura or CODEMODE_PLUGINS=gh,engram,moli,obscura (--no-default-plugins is a deprecated alias for --plugins=).',
     'sandbox: --sandbox none (default) runs in host Node.js/Bun with full OS access (NOT a sandbox). --sandbox quickjs (or CODEMODE_SANDBOX=quickjs) is the recommended default for hosts letting the model write code without review: QuickJS-WASM with no fs/child_process/network/imports (escape attempts fail with SANDBOX_ESCAPE_BLOCKED; missing peers fail closed with SANDBOX_UNAVAILABLE), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
     'cache: --cache <dir> reuses read-only tool results across runs (built-in gh/engram plugins with 60s default TTL, and MCP tools declaring readOnlyHint: true); --cache-ttl <s> overrides TTL; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. --no-cache also bypasses the cache per run.',
@@ -1236,50 +1257,60 @@ async function main() {
       console.error(`[codemode] failed to read plan file: ${e instanceof Error ? e.message : String(e)}`);
       process.exit(EXIT_CODES.USAGE_ERROR);
     }
+    const emitPlanJson = (payload) => {
+      const finalPayload = opts.redact ? redactDeep(payload).value : payload;
+      console.log(safeJsonStringify(finalPayload));
+    };
     if (opts.mode === 'verify-plan') {
       try {
         const info = validateWritePlan(plan);
-        console.log(JSON.stringify({ ok: true, ...info }));
+        emitPlanJson({ ok: true, ...info });
         return;
       } catch (e) {
-        console.log(JSON.stringify({
+        emitPlanJson({
           ok: false,
           error: { code: e?.code ?? WRITE_PLAN_CODES.INVALID, message: e instanceof Error ? e.message : String(e) },
-        }));
-        process.exit(EXIT_CODES.EXIT_BLOCKED);
+        });
+        process.exitCode = EXIT_CODES.PROGRAM_ERROR;
+        return;
       }
     }
     // --execute-plan: revalidate with noCache: true, enforce policies + anti-replay, execute once, audit
     const isDenied = makeDenyMatcher(opts.denyTools);
-    const auditor = opts.auditLog ? createAuditor({ logPath: opts.auditLog, actor: opts.auditActor }) : null;
-    const auditRun = auditor ? auditor.forRun({ noCache: true }) : null;
-    const replayGuard = opts.replayStore ? createReplayGuard({ storeDir: resolve(opts.replayStore) }) : null;
+    const isAliasDenied = Array.isArray(opts.denyTools) && opts.denyTools.length > 0
+      ? (alias) => isAliasFullyDenied(alias, opts.denyTools)
+      : undefined;
+    let auditor = null;
     let mcpBridge = null;
     try {
-      const mcpServers = {};
-      if (opts.mcpConfig) Object.assign(mcpServers, loadMcpConfig(opts.mcpConfig));
-      for (const spec of opts.mcpInline) {
-        const parsed = parseMcpInlineSpec(spec);
-        mcpServers[parsed.alias] = parsed.server;
+      const hmacKey = resolveAuditKey({ env: process.env });
+      auditor = opts.auditLog ? createAuditor({ logPath: opts.auditLog, actor: opts.auditActor, hmacKey }) : null;
+      // Strip host HMAC key before spawning any upstream MCP process.
+      stripInheritedAuditKey(process.env);
+      const auditRun = auditor ? auditor.forRun({ noCache: true }) : null;
+      const replayGuard = opts.replayStore ? createReplayGuard({ storeDir: resolve(opts.replayStore) }) : null;
+      const mcpServers = Object.create(null);
+      if (opts.mcpConfigPath) Object.assign(mcpServers, loadMcpConfig(opts.mcpConfigPath));
+      for (const spec of opts.mcpSpecs) {
+        const { alias, config } = parseMcpInlineSpec(spec);
+        mcpServers[alias] = config;
       }
       if (Object.keys(mcpServers).length > 0) {
-        mcpBridge = createMcpBridge(mcpServers, { timeoutMs: opts.timeoutMs });
+        mcpBridge = createMcpBridge(mcpServers, isAliasDenied ? { isAliasDenied } : undefined);
       }
-      const annotationsCache = new Map();
+      const listedAliases = new Set();
       const getAnnotations = async (toolName) => {
         if (!toolName.startsWith('mcp.') || !mcpBridge) return undefined;
         const rest = toolName.slice(4);
         const dot = rest.indexOf('.');
-        if (dot <= 0) return undefined;
+        if (dot <= 0 || dot >= rest.length - 1) return undefined;
         const alias = rest.slice(0, dot);
-        const rawTool = rest.slice(dot + 1);
-        if (!annotationsCache.has(alias)) {
-          const listed = await mcpBridge.listToolsForAlias(alias);
-          const byName = new Map();
-          for (const t of listed ?? []) byName.set(t.name, t.annotations);
-          annotationsCache.set(alias, byName);
+        if (isAliasDenied?.(alias) || !Object.hasOwn(mcpBridge.namespace, alias)) return undefined;
+        if (!listedAliases.has(alias)) {
+          await mcpBridge.listTools(alias, { timeout: parseCatalogTimeoutMs() });
+          listedAliases.add(alias);
         }
-        return annotationsCache.get(alias)?.get(rawTool);
+        return mcpBridge.annotationsFor(toolName);
       };
       const invokeTool = async (toolName, toolArgs) => {
         if (!toolName.startsWith('mcp.') || !mcpBridge) {
@@ -1287,9 +1318,15 @@ async function main() {
         }
         const rest = toolName.slice(4);
         const dot = rest.indexOf('.');
+        if (dot <= 0 || dot >= rest.length - 1) {
+          throw new Error(`Unsupported WritePlan tool "${toolName}" (expected mcp.<alias>.<tool>)`);
+        }
         const alias = rest.slice(0, dot);
         const rawTool = rest.slice(dot + 1);
-        return mcpBridge.callTool(alias, rawTool, toolArgs ?? {});
+        if (!Object.hasOwn(mcpBridge.namespace, alias)) {
+          throw new Error(`Unknown MCP server alias "${alias}" for WritePlan tool "${toolName}"`);
+        }
+        return mcpBridge.namespace[alias].call(rawTool, toolArgs ?? {}, { timeout: opts.timeoutMs });
       };
       const outcome = await executeWritePlan(plan, {
         invokeTool,
@@ -1299,21 +1336,24 @@ async function main() {
         allowDestructive: opts.allowDestructive,
         replayGuard,
         auditRun,
+        hmacKey,
       });
-      console.log(JSON.stringify(outcome));
+      emitPlanJson(outcome);
       return;
     } catch (e) {
-      console.log(JSON.stringify({
+      emitPlanJson({
         ok: false,
         error: {
           code: e?.code ?? WRITE_PLAN_CODES.DISPATCH_ERROR,
           message: e instanceof Error ? e.message : String(e),
           ...(e?.details ? { details: e.details } : {}),
         },
-      }));
-      process.exit(EXIT_CODES.EXIT_BLOCKED);
+      });
+      process.exitCode = EXIT_CODES.PROGRAM_ERROR;
+      return;
     } finally {
-      try { await mcpBridge?.closeAll(); } finally { await auditor?.close(); }
+      try { await mcpBridge?.closeAll(); } catch {}
+      try { await auditor?.close(); } catch {}
     }
   }
 
@@ -1688,8 +1728,8 @@ async function main() {
       const allowPluginsHint = opts.sandbox !== 'quickjs' || opts.allowCliPlugins;
       const noSourcesHint = allowPluginsHint
         ? (opts.sandbox === 'quickjs'
-          ? 'no tool sources configured; pass --plugins gh,engram, --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>'
-          : 'no tool sources configured; pass --plugins gh,engram, --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>; or use execTool/execJson directly for arbitrary CLIs')
+          ? 'no tool sources configured; pass --plugins gh,engram,moli,obscura, --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>'
+          : 'no tool sources configured; pass --plugins gh,engram,moli,obscura, --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>; or use execTool/execJson directly for arbitrary CLIs')
         : 'no tool sources configured; pass --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>';
       const payload = {
         tools: page,
@@ -1874,9 +1914,9 @@ async function main() {
     // callTool dispatches on the unscoped registry, so this is the only policy check on this path.
     await gateUpstreamTool({ policy: cliPolicy, name: toolName, annotationsFor: cliAnnotationsFor, ensureAnnotations });
     const callSignal = mergeSignals(cliController.signal, callOpts?.signal);
-    cliToolCalls += 1;
-    cliTrace.begin(toolName, input);
     const invoke = (inp, extraSignal, budget) => {
+      cliToolCalls += 1;
+      cliTrace.begin(toolName, inp);
       const merged = { ...(callOpts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
       if (budget !== null && budget !== undefined) merged[QUOTA_BUDGET] = budget;
       return registry.call(toolName, inp, merged);

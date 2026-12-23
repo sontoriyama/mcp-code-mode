@@ -10,7 +10,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, unlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalizeJson, resolveAuditKey, runWithNoCache, snapshotArgs } from './audit.mjs';
-import { ToolCallError } from './core.mjs';
+import { ToolDeniedError } from './tools.mjs';
 import { isDestructiveAnnotations, isReadOnlyAnnotations, DestructivePolicyUnverifiedError, DestructiveToolBlockedError, ReadOnlyPolicyBlockedError } from './policy.mjs';
 
 export const WRITE_PLAN_SCHEMA_VERSION = 1;
@@ -405,7 +405,7 @@ export function createReplayGuard({ storeDir = null } = {}) {
 
 async function assertPreconditionReadOnly(toolName, { isDenied, getAnnotations }) {
   if (typeof isDenied === 'function' && isDenied(toolName)) {
-    throw new ToolCallError(toolName, `Precondition tool "${toolName}" is denied by host policy`);
+    throw new ToolDeniedError(toolName, `Precondition tool "${toolName}" is denied by host policy`);
   }
   if (typeof getAnnotations !== 'function') {
     throw new ReadOnlyPolicyBlockedError(
@@ -526,7 +526,7 @@ export async function executeWritePlan(plan, {
   // 1. Policy precedence: deny > readonly > destructiveHint
   if (typeof isDenied === 'function' && isDenied(actionTool)) {
     emitPlanReceipt({ decision: 'denied', status: 'denied', errorCode: 'TOOL_DENIED', preconditionStatus: 'skipped', preconditionsChecked: 0 });
-    throw new ToolCallError(actionTool, `WritePlan action tool "${actionTool}" is denied by host policy`);
+    throw new ToolDeniedError(actionTool, `WritePlan action tool "${actionTool}" is denied by host policy`);
   }
   if (policy === 'readonly') {
     emitPlanReceipt({ decision: 'denied', status: 'denied', errorCode: 'READONLY_POLICY_BLOCKED', preconditionStatus: 'skipped', preconditionsChecked: 0 });

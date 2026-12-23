@@ -429,8 +429,8 @@ export function createScopedTools(registry, {
     checkAccess(name, input, countable);
     const run = () => {
       const nextOpts = withSignal(opts);
-      if (countable && track) track(name, input);
       const invoke = (inp, extraSignal, budget) => {
+        if (countable && track) track(name, inp);
         const merged = withDispatchArgs(nextOpts, extraSignal, budget);
         return merged === undefined ? fn(inp) : fn(inp, merged);
       };
@@ -467,8 +467,8 @@ export function createScopedTools(registry, {
               checkAccess(full, input, true);
               return gate(full, () => {
                 const nextOpts = withSignal(opts);
-                if (track) track(full, input);
                 const invoke = (inp, extraSignal, budget) => {
+                  if (track) track(full, inp);
                   const merged = withDispatchArgs(nextOpts, extraSignal, budget);
                   return merged === undefined ? value(raw, inp) : value(raw, inp, merged);
                 };

@@ -265,9 +265,9 @@ export async function runProgram(options = {}) {
     // callTool dispatches on the unscoped registry, so this is the only policy check on this path.
     await gateUpstreamTool({ policy, name: toolName, annotationsFor, ensureAnnotations });
     const callSignal = mergeSignals(signal, callOpts?.signal);
-    toolCalls += 1;
-    callTrace.begin(toolName, input);
     const invoke = (inp, extraSignal, budget) => {
+      toolCalls += 1;
+      callTrace.begin(toolName, inp);
       const opts = { ...(callOpts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
       if (budget !== null && budget !== undefined) opts[QUOTA_BUDGET] = budget;
       return registry.call(toolName, inp, opts);

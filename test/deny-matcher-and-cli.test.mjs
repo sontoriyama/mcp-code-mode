@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import * as core from '../src/core.mjs';
 import { execJson, execTool } from '../src/core.mjs';
 import { EXIT_CODES, parseCliArgs } from '../src/run.mjs';
 import { detectedTargets, KNOWN_MCP_TARGETS, setupMcpEntries, targetPath } from '../src/setup.mjs';
@@ -289,5 +290,79 @@ test('Paso 8 P2: spill hint and skills reinforce passing spill.path, and command
     assert.ok(written.mcpServers?.codemode, 'expected codemode entry in ~/.commandcode/mcp.json');
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('CLI --help and --help-all document write-plan flags, all built-in plugins, and --deny-servers in usage lines', async () => {
+  const shortRes = await runCli(['--help']);
+  assert.equal(shortRes.code, 0, shortRes.stderr);
+  assert.ok(shortRes.stdout.length <= 2400, `expected compact --help (<=2400 chars), got ${shortRes.stdout.length}`);
+  for (const token of ['--verify-plan', '--execute-plan', '--replay-store', 'gh,engram,moli,obscura']) {
+    assert.ok(shortRes.stdout.includes(token), `expected --help to include ${token}`);
+  }
+
+  const fullRes = await runCli(['--help-all']);
+  assert.equal(fullRes.code, 0, fullRes.stderr);
+  for (const token of ['--verify-plan', '--execute-plan', '--replay-store', 'gh,engram,moli,obscura']) {
+    assert.ok(fullRes.stdout.includes(token), `expected --help-all to include ${token}`);
+  }
+
+  const usageLinesWithDenyTools = fullRes.stdout
+    .split(/\r?\n/)
+    .filter((line) => /^ {2}mcp-code-mode /.test(line) && line.includes('--deny-tools <csv>'));
+  assert.ok(usageLinesWithDenyTools.length >= 6, `expected >=6 usage lines with --deny-tools, got ${usageLinesWithDenyTools.length}`);
+  for (const line of usageLinesWithDenyTools) {
+    assert.ok(line.includes('--deny-servers <csv>'), `expected usage line to include --deny-servers <csv>: ${line}`);
+  }
+});
+
+test('execTool adds actionable Windows .cmd/.bat hint only on win32 ENOENT for extensionless commands', async () => {
+  assert.equal(typeof core.formatExecErrorDetail, 'function', 'expected formatExecErrorDetail helper export');
+
+  const enoent = Object.assign(new Error('spawn npm ENOENT'), { code: 'ENOENT' });
+  const winHint = core.formatExecErrorDetail(enoent, 'npm', 'win32');
+  assert.match(winHint, /code:ENOENT/);
+  assert.match(winHint, /\.cmd\/\.bat/i);
+  assert.match(winHint, /npm\.cmd/);
+
+  // Directory segment with dot, extensionless executable -> still gets hint
+  const dotDirHint = core.formatExecErrorDetail(enoent, 'C:\\tools.v1\\pnpm', 'win32');
+  assert.match(dotDirHint, /pnpm\.cmd/);
+
+  // Command already has extension -> no shim hint
+  const hasExt = core.formatExecErrorDetail(enoent, 'npm.cmd', 'win32');
+  assert.doesNotMatch(hasExt, /\.cmd\/\.bat/i);
+  const exeExt = core.formatExecErrorDetail(enoent, 'tool.exe', 'win32');
+  assert.doesNotMatch(exeExt, /\.cmd\/\.bat/i);
+
+  // Non-win32 platforms -> no Windows shim hint
+  const linuxMsg = core.formatExecErrorDetail(enoent, 'npm', 'linux');
+  assert.doesNotMatch(linuxMsg, /\.cmd\/\.bat/i);
+
+  // Non-ENOENT error on win32 -> no Windows shim hint
+  const eacces = Object.assign(new Error('spawn npm EACCES'), { code: 'EACCES' });
+  assert.doesNotMatch(core.formatExecErrorDetail(eacces, 'npm', 'win32'), /\.cmd\/\.bat/i);
+
+  // Live execTool check on Windows (no shell: true, real ENOENT)
+  if (process.platform === 'win32') {
+    await assert.rejects(
+      () => execTool('win.shim', '__codemode_missing_shim_xyz__', []),
+      (err) => {
+        assert.equal(err.name, 'ToolCallError');
+        assert.match(err.message, /code:ENOENT/);
+        assert.match(err.message, /\.cmd\/\.bat/i);
+        assert.match(err.message, /__codemode_missing_shim_xyz__\.cmd/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => execTool('win.exe', '__codemode_missing_bin_xyz__.exe', []),
+      (err) => {
+        assert.equal(err.name, 'ToolCallError');
+        assert.match(err.message, /code:ENOENT/);
+        assert.doesNotMatch(err.message, /\.cmd\/\.bat/i);
+        return true;
+      },
+    );
   }
 });

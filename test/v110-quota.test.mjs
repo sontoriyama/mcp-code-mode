@@ -426,3 +426,76 @@ test('subcallTimeoutMs preserves SUBCALL_TIMEOUT code, actionable message, and o
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('quota-rejected execTool, execJson, tools.mcp, and callTool calls do not inflate stats.toolCalls or turnsSaved', async () => {
+  // 1. CLI --max-tool-calls 1 with two execTool calls -> stats.toolCalls === 1, turnsSaved === 0
+  const cliExec = spawnSync(process.execPath, [
+    RUNNER,
+    '--max-tool-calls', '1',
+    '-e', `
+      const first = await execTool('node.ok', process.execPath, ['-e', 'process.stdout.write("ok")']);
+      let rejectedCode = null;
+      try {
+        await execTool('node.blocked', process.execPath, ['-e', 'process.stdout.write("no")']);
+      } catch (e) {
+        rejectedCode = e.code;
+      }
+      return { first, rejectedCode };
+    `,
+  ], {
+    encoding: 'utf8',
+    timeout: 20000,
+    env: { ...process.env, CODEMODE_QUIET: '1' },
+  });
+  assert.equal(cliExec.status, 0, cliExec.stderr);
+  const cliEnv = JSON.parse(cliExec.stdout);
+  assert.equal(cliEnv.ok, true);
+  assert.equal(cliEnv.result.first, 'ok');
+  assert.equal(cliEnv.result.rejectedCode, 'QUOTA_TOOL_CALLS');
+  assert.equal(cliEnv.quota.used.toolCalls, 1);
+  assert.equal(cliEnv.quota.rejected.toolCalls, 1);
+  assert.equal(cliEnv.stats.toolCalls, 1, 'quota-rejected execTool must not inflate stats.toolCalls');
+  assert.equal(cliEnv.stats.turnsSaved, 0, 'quota-rejected execTool must not inflate stats.turnsSaved');
+
+  // 2. maxInflight: 1 with two concurrent execJson calls -> only admitted call counted
+  const { envelope: inflightEnv } = await runProgram({
+    code: `
+      const slow = () => execJson('node.slow', process.execPath, ['-e', 'setTimeout(() => process.stdout.write(JSON.stringify({ ok: 1 })), 120)']);
+      const [a, b] = await Promise.allSettled([slow(), slow()]);
+      return {
+        fulfilled: [a, b].filter((r) => r.status === 'fulfilled').length,
+        rejectedCodes: [a, b].filter((r) => r.status === 'rejected').map((r) => r.reason?.code),
+      };
+    `,
+    config: { maxInflight: 1 },
+  });
+  assert.equal(inflightEnv.ok, true, JSON.stringify(inflightEnv.error));
+  assert.equal(inflightEnv.result.fulfilled, 1);
+  assert.deepEqual(inflightEnv.result.rejectedCodes, ['QUOTA_INFLIGHT']);
+  assert.equal(inflightEnv.quota.used.toolCalls, 1);
+  assert.equal(inflightEnv.quota.rejected.inflight, 1);
+  assert.equal(inflightEnv.stats.toolCalls, 1, 'inflight-rejected execJson must not inflate stats.toolCalls');
+  assert.equal(inflightEnv.stats.turnsSaved, 0);
+
+  // 3. tools.mcp.* and callTool() rejected by maxToolCalls: 1 -> stats.toolCalls stays aligned with quota.used.toolCalls
+  await withCountFile(async () => {
+    const { envelope: mcpEnv } = await runProgram({
+      code: `
+        await tools.mcp.cm.write_item({ id: 1 });
+        let mcpRejected = null;
+        let callToolRejected = null;
+        try { await tools.mcp.cm.write_item({ id: 2 }); } catch (e) { mcpRejected = e.code; }
+        try { await callTool('mcp.cm.write_item', { id: 3 }); } catch (e) { callToolRejected = e.code; }
+        return { mcpRejected, callToolRejected };
+      `,
+      config: { mcpServers: SERVERS, maxToolCalls: 1, allowDestructive: true },
+    });
+    assert.equal(mcpEnv.ok, true, JSON.stringify(mcpEnv.error));
+    assert.equal(mcpEnv.result.mcpRejected, 'QUOTA_TOOL_CALLS');
+    assert.equal(mcpEnv.result.callToolRejected, 'QUOTA_TOOL_CALLS');
+    assert.equal(mcpEnv.quota.used.toolCalls, 1);
+    assert.equal(mcpEnv.quota.rejected.toolCalls, 2);
+    assert.equal(mcpEnv.stats.toolCalls, 1, 'quota-rejected tools.mcp/callTool must not inflate stats.toolCalls');
+    assert.equal(mcpEnv.stats.turnsSaved, 0);
+  });
+});

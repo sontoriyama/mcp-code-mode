@@ -1,5 +1,6 @@
 // Core runtime primitives for local code-mode programs.
 import { execFile } from 'node:child_process';
+import { extname } from 'node:path';
 import { promisify } from 'node:util';
 import { stripInheritedAuditKey } from './audit.mjs';
 
@@ -121,7 +122,7 @@ export function assertHttpUrl(toolName, url) {
   return url;
 }
 
-function extractErrorDetail(err, cmd) {
+export function formatExecErrorDetail(err, cmd, platform = process.platform) {
   const candidates = [err?.stderr, err?.stdout, err?.message];
   let detail = '';
   for (const c of candidates) {
@@ -134,7 +135,15 @@ function extractErrorDetail(err, cmd) {
   if (err?.killed && err?.signal) meta.push(`killed:${err.signal}`);
   if (err?.code !== undefined && err?.code !== null) meta.push(`code:${err.code}`);
   const suffix = meta.length > 0 ? ` (${meta.join(', ')})` : '';
-  return (detail || `${cmd} failed`) + suffix;
+  let message = (detail || `${cmd} failed`) + suffix;
+  if (platform === 'win32' && err?.code === 'ENOENT' && typeof cmd === 'string') {
+    const trimmed = cmd.trim();
+    const base = trimmed.split(/[\\/]/).pop() || '';
+    if (base && !base.endsWith('.') && extname(base) === '') {
+      message += `. Hint: on Windows, execFile does not resolve .cmd/.bat shims automatically; try "${trimmed}.cmd" or pass an explicit executable path`;
+    }
+  }
+  return message;
 }
 
 export async function execTool(toolName, cmd, args, opts) {
@@ -176,7 +185,7 @@ export async function execTool(toolName, cmd, args, opts) {
     });
     return stdout;
   } catch (e) {
-    throw new ToolCallError(toolName, extractErrorDetail(e, cmd), { cause: e });
+    throw new ToolCallError(toolName, formatExecErrorDetail(e, cmd), { cause: e });
   }
 }
 

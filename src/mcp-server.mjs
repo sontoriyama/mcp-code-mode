@@ -1007,9 +1007,9 @@ export function createDispatcher({
               }
               await gateUpstreamTool({ policy: runPolicy, name: toolName, annotationsFor, ensureAnnotations });
               const callSignal = mergeSignals(controller.signal, opts?.signal);
-              runToolCalls += 1;
-              callTrace.begin(toolName, input);
               const invoke = (inp, extraSignal, budget) => {
+                runToolCalls += 1;
+                callTrace.begin(toolName, inp);
                 const merged = { ...(opts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
                 if (budget !== null && budget !== undefined) merged[QUOTA_BUDGET] = budget;
                 return registry.call(toolName, inp, merged);

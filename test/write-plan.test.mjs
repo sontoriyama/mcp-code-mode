@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createAuditor, currentCallScope } from '../src/audit.mjs';
+import { EXIT_CODES, parseCliArgs } from '../src/run.mjs';
 import {
   createReplayGuard,
   createWritePlan,
@@ -18,6 +21,7 @@ import {
   WRITE_PLAN_CODES,
 } from '../src/write-plan.mjs';
 
+const RUNNER = fileURLToPath(new URL('../src/run.mjs', import.meta.url));
 const TEST_KEY = randomBytes(32);
 
 function makeFixture() {
@@ -484,5 +488,265 @@ describe('write-plan (TOCTOU revalidation + host receipts)', () => {
       () => validateWritePlan(tampered, { hmacKey: TEST_KEY }),
       (e) => e.code === WRITE_PLAN_CODES.TAMPERED,
     );
+  });
+
+  it('denied action and denied precondition throw ToolDeniedError with code TOOL_DENIED', async () => {
+    const fx = makeFixture();
+    const read = await fx.invokeTool('mcp.erp.get', { id: 'ORD-1' });
+    const hash = hashMcpResponse(read);
+    const plan = createWritePlan({
+      preconditions: [{ tool: 'mcp.erp.get', args: { id: 'ORD-1' }, expectedSha256: hash }],
+      action: { tool: 'mcp.erp.update', args: { id: 'ORD-1', status: 'approved' } },
+    });
+
+    await assert.rejects(
+      () => executeWritePlan(plan, {
+        invokeTool: fx.invokeTool,
+        getAnnotations: (t) => fx.annotations[t],
+        isDenied: (t) => t === 'mcp.erp.update',
+        requireSignature: false,
+      }),
+      (err) => err.code === 'TOOL_DENIED' && err.name === 'ToolDeniedError' && /denied by host policy/.test(err.message),
+    );
+
+    await assert.rejects(
+      () => verifyWritePlan(plan, {
+        invokeTool: fx.invokeTool,
+        getAnnotations: (t) => fx.annotations[t],
+        isDenied: (t) => t === 'mcp.erp.get',
+        requireSignature: false,
+      }),
+      (err) => err.code === 'TOOL_DENIED' && err.name === 'ToolDeniedError' && /denied by host policy/.test(err.message),
+    );
+  });
+
+  it('CLI --verify-plan and --execute-plan: redaction, TOOL_DENIED, zero-spawn --deny-servers, and exit code 1', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wp-cli-'));
+    const keyHex = TEST_KEY.toString('hex');
+    const secretToken = ['sk', 'live', 'WritePlanSecretToken987654321'].join('_');
+    const spawnMarker = join(dir, 'spawned.marker');
+    const mockServer = join(dir, 'erp-mock.mjs');
+    writeFileSync(mockServer, `
+      import { writeFileSync } from 'node:fs';
+      import readline from 'node:readline';
+      if (process.env.WP_SPAWN_MARKER) writeFileSync(process.env.WP_SPAWN_MARKER, 'spawned');
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n');
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: '2026-07-28', capabilities: { tools: {} }, serverInfo: { name: 'erp-mock', version: '1.0.0' } },
+          });
+        } else if (msg.method === 'tools/list') {
+          if (process.env.WP_LIST_FAIL_SECRET) {
+            send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'catalog failed with ${secretToken}' } });
+            return;
+          }
+          send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              tools: [
+                { name: 'get', description: 'Read order', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
+                { name: 'update', description: 'Update order', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: false, destructiveHint: false } },
+              ],
+            },
+          });
+        } else if (msg.method === 'tools/call') {
+          const name = msg.params?.name;
+          if (name === 'get') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { structuredContent: { id: 'ORD-1', version: 1 } } });
+          } else if (name === 'update') {
+            if (msg.params?.arguments?.failWithSecret) {
+              send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'upstream failed with ${secretToken}' } });
+            } else {
+              send({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  structuredContent: {
+                    updated: true,
+                    apiKey: '${secretToken}',
+                    leakedAuditKey: Boolean(process.env.MCP_AUDIT_HMAC_KEY),
+                  },
+                },
+              });
+            }
+          }
+        }
+      });
+    `);
+
+    try {
+      const readHash = hashMcpResponse({ structuredContent: { id: 'ORD-1', version: 1 } });
+      const plan = sealWritePlan(
+        createWritePlan({
+          planId: 'plan-cli-e2e-1',
+          preconditions: [{ tool: 'mcp.erp.get', args: { id: 'ORD-1' }, expectedSha256: readHash }],
+          action: { tool: 'mcp.erp.update', args: { id: 'ORD-1', status: 'approved' } },
+        }),
+        { hmacKey: TEST_KEY },
+      );
+      const planPath = join(dir, 'plan.json');
+      writeFileSync(planPath, JSON.stringify(plan, null, 2));
+
+      const mcpConfigPath = join(dir, 'mcp.json');
+      writeFileSync(mcpConfigPath, JSON.stringify({
+        mcpServers: {
+          erp: { command: process.execPath, args: [mockServer] },
+        },
+      }));
+
+      // 1. --verify-plan valid -> exit 0; tampered -> exit PROGRAM_ERROR (1), never EXIT_BLOCKED (3)
+      const verifyOk = spawnSync(process.execPath, [RUNNER, '--verify-plan', planPath], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex },
+      });
+      assert.equal(verifyOk.status, EXIT_CODES.OK, verifyOk.stderr);
+      assert.equal(JSON.parse(verifyOk.stdout).ok, true);
+
+      const tamperedPath = join(dir, 'tampered.json');
+      writeFileSync(tamperedPath, JSON.stringify({ ...plan, action: { tool: 'mcp.erp.update', args: { id: 'ORD-1', status: 'tampered' } } }));
+      const verifyBad = spawnSync(process.execPath, [RUNNER, '--verify-plan', tamperedPath], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex },
+      });
+      assert.equal(verifyBad.status, EXIT_CODES.PROGRAM_ERROR, `expected exit 1, got ${verifyBad.status}: ${verifyBad.stdout} ${verifyBad.stderr}`);
+      assert.equal(JSON.parse(verifyBad.stdout).error.code, WRITE_PLAN_CODES.TAMPERED);
+
+      // 2. --execute-plan with --deny-servers erp -> TOOL_DENIED, exit 1, ZERO server spawns, and denied audit receipt flushed
+      const deniedAuditLog = join(dir, 'denied-audit.ndjson');
+      const denied = spawnSync(process.execPath, [
+        RUNNER, '--execute-plan', planPath, '--mcp-config', mcpConfigPath, '--deny-servers', 'erp', '--audit-log', deniedAuditLog,
+      ], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex, WP_SPAWN_MARKER: spawnMarker },
+      });
+      assert.equal(denied.status, EXIT_CODES.PROGRAM_ERROR, `expected exit 1, got ${denied.status}: ${denied.stdout} ${denied.stderr}`);
+      const deniedOut = JSON.parse(denied.stdout);
+      assert.equal(deniedOut.ok, false);
+      assert.equal(deniedOut.error.code, 'TOOL_DENIED');
+      assert.equal(existsSync(spawnMarker), false, 'fully denied MCP server must not be spawned during --execute-plan');
+      const deniedReceipts = readFileSync(deniedAuditLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.equal(deniedReceipts.length, 1);
+      assert.equal(deniedReceipts[0].decision, 'denied');
+      assert.equal(deniedReceipts[0].errorCode, 'TOOL_DENIED');
+
+      // 3. --execute-plan happy path (inline --mcp) -> redacts secret by default, strips MCP_AUDIT_HMAC_KEY from child, writes audit + replay lock
+      const replayDir = join(dir, 'replay');
+      const auditLog = join(dir, 'audit.ndjson');
+      const execOk = spawnSync(process.execPath, [
+        RUNNER, '--execute-plan', planPath,
+        '--mcp', `erp='${process.execPath}' '${mockServer}'`,
+        '--replay-store', replayDir,
+        '--audit-log', auditLog,
+      ], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex },
+      });
+      assert.equal(execOk.status, EXIT_CODES.OK, `expected exit 0, got ${execOk.status}: ${execOk.stdout} ${execOk.stderr}`);
+      assert.equal(execOk.stdout.includes(secretToken), false, 'raw secret must be redacted from --execute-plan stdout by default');
+      const execOut = JSON.parse(execOk.stdout);
+      assert.equal(execOut.ok, true);
+      assert.equal(execOut.preconditionStatus, 'matched');
+      assert.equal(execOut.result.apiKey, '[redacted]');
+      assert.equal(execOut.result.leakedAuditKey, false, 'child MCP process must not inherit MCP_AUDIT_HMAC_KEY');
+
+      // 4. Replay of same planId fails with WRITE_PLAN_ALREADY_EXECUTED and exit 1
+      const replayed = spawnSync(process.execPath, [
+        RUNNER, '--execute-plan', planPath,
+        '--mcp-config', mcpConfigPath,
+        '--replay-store', replayDir,
+      ], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex },
+      });
+      assert.equal(replayed.status, EXIT_CODES.PROGRAM_ERROR);
+      assert.equal(JSON.parse(replayed.stdout).error.code, WRITE_PLAN_CODES.ALREADY_EXECUTED);
+
+      // 5. --execute-plan with --redact=off preserves raw result; default redacts secrets in error payload too
+      const planUnredacted = sealWritePlan(
+        createWritePlan({
+          planId: 'plan-cli-e2e-2',
+          preconditions: [{ tool: 'mcp.erp.get', args: { id: 'ORD-1' }, expectedSha256: readHash }],
+          action: { tool: 'mcp.erp.update', args: { id: 'ORD-1', status: 'approved' } },
+        }),
+        { hmacKey: TEST_KEY },
+      );
+      const plan2Path = join(dir, 'plan2.json');
+      writeFileSync(plan2Path, JSON.stringify(planUnredacted));
+      const execNoRedact = spawnSync(process.execPath, [
+        RUNNER, '--execute-plan', plan2Path, '--mcp-config', mcpConfigPath, '--redact=off',
+      ], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex },
+      });
+      assert.equal(execNoRedact.status, EXIT_CODES.OK, execNoRedact.stdout + execNoRedact.stderr);
+      assert.equal(JSON.parse(execNoRedact.stdout).result.apiKey, secretToken);
+
+      // Non-vacuous error redaction: tools/list failure message carries secretToken all the way to emitPlanJson
+      const execErr = spawnSync(process.execPath, [
+        RUNNER, '--execute-plan', plan2Path, '--mcp-config', mcpConfigPath,
+      ], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex, WP_LIST_FAIL_SECRET: '1' },
+      });
+      assert.equal(execErr.status, EXIT_CODES.PROGRAM_ERROR);
+      assert.equal(execErr.stdout.includes(secretToken), false, 'raw secret must be redacted from --execute-plan error stdout');
+      const execErrJson = JSON.parse(execErr.stdout);
+      assert.equal(execErrJson.ok, false);
+      assert.match(execErrJson.error.message, /\[redacted\]/, 'error message must visibly replace secret with [redacted]');
+
+      const execErrUnredacted = spawnSync(process.execPath, [
+        RUNNER, '--execute-plan', plan2Path, '--mcp-config', mcpConfigPath, '--redact=off',
+      ], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex, WP_LIST_FAIL_SECRET: '1' },
+      });
+      assert.equal(execErrUnredacted.status, EXIT_CODES.PROGRAM_ERROR);
+      assert.equal(execErrUnredacted.stdout.includes(secretToken), true, '--redact=off must preserve raw error detail');
+
+      // 6. CLI flag hygiene: --allow-tools fails closed on plan modes, --replay-store requires --execute-plan, positional args & --validate rejected
+      assert.throws(() => parseCliArgs(['--execute-plan', planPath, '--allow-tools', 'mcp.erp.get'], {}), /--allow-tools cannot be combined with --execute-plan/);
+      assert.throws(() => parseCliArgs(['--verify-plan', planPath, '--allow-tools', 'mcp.erp.get'], {}), /--allow-tools cannot be combined with --verify-plan/);
+      assert.throws(() => parseCliArgs(['-e', 'return 1', '--replay-store', replayDir], {}), /--replay-store requires --execute-plan/);
+      assert.throws(() => parseCliArgs(['--verify-plan', planPath, 'extra'], {}), /does not take positional/);
+      assert.throws(() => parseCliArgs(['--execute-plan', planPath, '--validate'], {}), /cannot be combined/);
+
+      // 7. Trailing-dot malformed tool name ("mcp.erp.") rejected cleanly without calling empty tool name
+      const badToolPlan = sealWritePlan(
+        createWritePlan({
+          planId: 'plan-cli-trailing-dot',
+          preconditions: [{ tool: 'mcp.erp.', args: {}, expectedSha256: readHash }],
+          action: { tool: 'mcp.erp.update', args: { id: 'ORD-1' } },
+        }),
+        { hmacKey: TEST_KEY },
+      );
+      const badToolPath = join(dir, 'bad-tool.json');
+      writeFileSync(badToolPath, JSON.stringify(badToolPlan));
+      const badToolRes = spawnSync(process.execPath, [
+        RUNNER, '--execute-plan', badToolPath, '--mcp-config', mcpConfigPath,
+      ], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: { ...process.env, MCP_AUDIT_HMAC_KEY: keyHex },
+      });
+      assert.equal(badToolRes.status, EXIT_CODES.PROGRAM_ERROR);
+      assert.equal(JSON.parse(badToolRes.stdout).error.code, 'READONLY_POLICY_BLOCKED');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

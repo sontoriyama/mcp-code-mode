@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.2] - 2026-12-23
+
+### Fixed
+
+- **Hardened `--verify-plan` / `--execute-plan` CLI execution (`src/run.mjs`, `src/write-plan.mjs`, `test/write-plan.test.mjs`):**
+  - Fixed CLI MCP bridge wiring in `--execute-plan` (`opts.mcpConfigPath`, `opts.mcpSpecs`, `parseMcpInlineSpec().config`, `mcpBridge.listTools(alias)` + `annotationsFor()`, and `mcpBridge.namespace[alias].call()`).
+  - Enabled default `redactDeep()` scrubbing across `--verify-plan` and `--execute-plan` JSON outputs (including `outcome.result` and error payloads), respecting `--redact=off`.
+  - Standardized denied WritePlan actions and preconditions on `ToolDeniedError` (`code: 'TOOL_DENIED'`), enforced zero-spawn for `--deny-servers` via `isAliasDenied` before listing tools, stripped `MCP_AUDIT_HMAC_KEY` from `process.env` before spawning MCP children, failed closed (`exit 2`) on `--allow-tools` / `--validate` / `--replay-store` misuse, guarded malformed `mcp.<alias>.` tool names, and aligned failure exit codes to `1` (`EXIT_CODES.PROGRAM_ERROR`) using `process.exitCode` so `finally` always closes `mcpBridge` and `auditor`.
+- **Accurate pre-dispatch quota telemetry (`src/executor.mjs`, `src/tools.mjs`, `src/run.mjs`, `src/lib.mjs`, `src/mcp-server.mjs`, `test/v110-quota.test.mjs`):** moved `toolCalls` / `directExecCalls` increments and `callTrace.begin()` inside `invoke` across all 6 dispatch sites (`execTool`, `execJson`, `tools.mcp.*`, and `callTool` in CLI, library, and `--serve-mcp`) so calls rejected by quota before dispatch never inflate `stats.toolCalls` or `stats.turnsSaved`.
+- **Actionable Windows `ENOENT` hint in `execTool` / `execJson` (`src/core.mjs`, `test/deny-matcher-and-cli.test.mjs`):** added `formatExecErrorDetail()` to append a `.cmd`/`.bat` shim hint exclusively on `win32` + `ENOENT` for extensionless commands, keeping `execFile` without `shell: true`.
+
+### Changed
+
+- **CLI `--help` / `--help-all` surface alignment (`src/run.mjs`, `test/deny-matcher-and-cli.test.mjs`):** documented `--verify-plan`, `--execute-plan`, and `--replay-store`, updated built-in plugin hints to `gh,engram,moli,obscura`, and added `--deny-servers <csv>` across all `--help-all` usage lines while keeping `--help` compact (~2.2 KB).
+
 ## [2.7.1] - 2026-12-22
 
 ### Added
