@@ -694,13 +694,16 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ...(errorSummary?.toolName ? { toolName: errorSummary.toolName } : {}),
       message: outcome.spillPath ? 'Error truncated; see spill.path' : 'Error truncated; output exceeded limit',
     };
+    const unavailableCountField = Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
+      ? { unavailableCount: envelope.unavailable.length }
+      : {};
     const bare = {
       ...spillField,
       ok: outcome.ok,
       ...(outcome.ok ? {} : { error: bareError }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
       ...(envelope.cancelled ? { cancelled: true } : {}),
-      ...unavailableField,
+      ...unavailableCountField,
       truncated: true,
       totalChars: outcome.text.length,
     };
@@ -782,7 +785,45 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ? { ...compactNoLogs, ...shapeField }
       : null;
 
+    const hasOwnResult = outcome.ok && Object.hasOwn(envelope, 'result');
+    let resultFitsBudget = false;
+    if (hasOwnResult && Object.hasOwn(logsField, 'logs')) {
+      const r = envelope.result;
+      if (typeof r === 'string') {
+        resultFitsBudget = !exceedsOutputLimit(r, outcome.maxChars, outcome.maxBytes);
+      } else {
+        const serializedResult = safeJsonStringify(r, 0);
+        resultFitsBudget = typeof serializedResult === 'string'
+          && !exceedsOutputLimit(serializedResult, outcome.maxChars, outcome.maxBytes);
+      }
+    }
+    const compactResultNoLogs = resultFitsBudget
+      ? {
+        ...spillField,
+        ok: true,
+        ...sandboxField,
+        result: envelope.result,
+        ...unavailableField,
+        ...quotaField,
+        ...redactedField,
+        truncated: true,
+        totalChars: outcome.text.length,
+      }
+      : null;
+    const compactResultNoLogsCore = resultFitsBudget
+      ? {
+        ...spillField,
+        ok: true,
+        result: envelope.result,
+        ...unavailableCountField,
+        truncated: true,
+        totalChars: outcome.text.length,
+      }
+      : null;
+
     for (const candidate of [
+      compactResultNoLogs,
+      compactResultNoLogsCore,
       compactFullWithPreview,
       compactFullWithShape,
       compactFull,
@@ -800,12 +841,9 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
         return { text, truncated: true };
       }
     }
-    const bareText = safeJsonStringify(bare, 0);
-    if (Number.isFinite(outcome.maxBytes) && outcome.maxBytes > 0
-      && Buffer.byteLength(bareText, 'utf8') > outcome.maxBytes) {
-      return boundOutput(bareText, outcome.maxChars, outcome.maxBytes);
-    }
-    return { text: bareText, truncated: true };
+    // In --compact mode, valid single-line JSON and an intact spill.path take precedence over
+    // hard slicing: maxChars/maxBytes act as a target if bare still exceeds them (e.g. long Windows path).
+    return { text: safeJsonStringify(bare, 0), truncated: true };
   }
 
   if (!exceedsOutputLimit(outcome.text, outcome.maxChars, outcome.maxBytes)) {

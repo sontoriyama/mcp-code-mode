@@ -465,6 +465,80 @@ test('--compact --no-spill avoids unnecessary truncation when compact JSON fits 
   assert.ok(typeof errParsed.error?.message === 'string' && errParsed.error.message.length > 0);
 });
 
+test('--compact --no-spill preserves small result when logs exceed maxChars', async () => {
+  const res = await runCli(
+    ['--compact', '--no-spill', '-e', 'console.log("L".repeat(1200)); return false;'],
+    { env: { CODEMODE_MAX_OUTPUT_CHARS: '500', CODEMODE_QUIET: '1' } },
+  );
+  assert.equal(res.code, 0, res.stderr);
+  const line = res.stdout.trim();
+  assert.equal(line.includes('\n'), false, 'must remain single-line JSON');
+  assert.ok(line.length <= 500, `expected <=500 chars, got ${line.length}: ${line}`);
+  const parsed = JSON.parse(line);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.truncated, true);
+  assert.equal(Object.hasOwn(parsed, 'result'), true, 'small result must survive large logs');
+  assert.equal(parsed.result, false);
+  assert.equal(Object.hasOwn(parsed, 'logs'), false, 'oversized logs should be dropped before result');
+  assert.equal(parsed.spill, undefined);
+});
+
+test('--compact --no-spill always emits valid JSON even when unavailable metadata exceeds maxChars and maxBytes', async () => {
+  const longAliases = Array.from({ length: 4 }, (_, i) => `unavailable_mcp_server_alias_${i}_${'x'.repeat(2500)}`);
+  const canonical = {
+    ok: true,
+    version: '2.8.0',
+    program: 'inline',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    finishedAt: '2026-01-01T00:00:00.001Z',
+    logs: [],
+    result: [],
+    unavailable: longAliases,
+    stats: { toolCalls: 0, turnsSaved: 0, durationMs: 1 },
+  };
+  const formatted = formatBoundedEnvelope(
+    {
+      ok: true,
+      envelope: canonical,
+      text: JSON.stringify(canonical, null, 2),
+      maxChars: 500,
+      maxBytes: 512,
+      spillPath: null,
+    },
+    { compact: true },
+  );
+  assert.equal(formatted.truncated, true);
+  assert.equal(formatted.text.includes('\n'), false, 'must remain single-line JSON');
+  assert.ok(formatted.text.length <= 500, `expected <=500 chars, got ${formatted.text.length}`);
+  assert.ok(Buffer.byteLength(formatted.text, 'utf8') <= 512, `expected <=512 bytes, got ${Buffer.byteLength(formatted.text, 'utf8')}`);
+  const parsed = JSON.parse(formatted.text);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.truncated, true);
+  assert.equal(parsed.unavailableCount, 4);
+  assert.equal(parsed.spill, undefined);
+
+  // Long Windows-style spill.path with tight maxChars (200) must still emit valid single-line JSON preserving spill.path.
+  // Upper size limit is intentionally not asserted here because preserving an intact spill.path takes precedence over maxChars.
+  const longSpillPath = `C:\\Users\\example\\AppData\\Local\\Temp\\${'nested-dir\\'.repeat(18)}run-123456.json`;
+  const spillFormatted = formatBoundedEnvelope(
+    {
+      ok: true,
+      envelope: { ...canonical, unavailable: [] },
+      text: JSON.stringify(canonical, null, 2),
+      maxChars: 200,
+      maxBytes: 256,
+      spillPath: longSpillPath,
+    },
+    { compact: true },
+  );
+  assert.equal(spillFormatted.truncated, true);
+  assert.equal(spillFormatted.text.includes('\n'), false);
+  const spillParsed = JSON.parse(spillFormatted.text);
+  assert.equal(spillParsed.ok, true);
+  assert.equal(spillParsed.truncated, true);
+  assert.equal(spillParsed.spill?.path, longSpillPath);
+});
+
 test('--compact --help and --compact --version take precedence and exit 0', async () => {
   const helpRes = await runCli(['--compact', '--help']);
   assert.equal(helpRes.code, 0, helpRes.stderr);
