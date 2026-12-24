@@ -4,12 +4,14 @@
 // host-side. Uncaught exceptions and unhandled rejections end the run with an error result
 // instead of killing the host process.
 import { parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads';
+import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { mapBounded } from './core.mjs';
 import { applyErrorExtras, serializeErrorPayload } from './inline-worker-errors.mjs';
 
 const {
   source,
+  programPath,
   args,
   label,
   moduleSyntaxRe,
@@ -244,6 +246,13 @@ const scope = {
 };
 
 async function runProgram() {
+  if (programPath) {
+    const url = `${pathToFileURL(programPath).href}?t=${Date.now()}`;
+    const mod = await import(url);
+    const run = mod.run ?? mod.default;
+    if (typeof run !== 'function') throw new Error('program must export run({ tools, args }) or a default function');
+    return run(scope);
+  }
   let fn;
   try {
     fn = new AsyncFunction(

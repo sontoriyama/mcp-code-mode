@@ -62,12 +62,13 @@ export function canCloneArgs(args) {
 }
 
 /**
- * Run `source` (code mode) in a fresh worker.
+ * Run `source` (code mode) or `programPath` (file mode) in a fresh worker.
  * Resolves with the program result; rejects with a revived error (via `reviveError`),
  * or with `signal.reason` when the run signal aborts (timeout or caller cancel).
  */
 export function runInWorker({
   source,
+  programPath,
   args,
   label,
   moduleSyntaxRe,
@@ -97,6 +98,7 @@ export function runInWorker({
     const worker = new Worker(WORKER_URL, {
       workerData: {
         source: String(source ?? ''),
+        programPath,
         args,
         label,
         moduleSyntaxRe: { source: moduleSyntaxRe.source, flags: moduleSyntaxRe.flags },

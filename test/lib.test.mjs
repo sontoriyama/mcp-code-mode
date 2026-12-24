@@ -1,10 +1,11 @@
 // M6 · library API. Contract: odd/tasks/sprint-3-final.md, S3.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { runProgram } from '../src/lib.mjs';
 
@@ -57,25 +58,34 @@ function stable(envelope) {
 }
 
 test('M6: runProgram returns { envelope } and writes nothing to stdout or stderr', { timeout: 120000 }, async () => {
-  let out = '';
-  let err = '';
-  const originalOut = process.stdout.write.bind(process.stdout);
-  const originalErr = process.stderr.write.bind(process.stderr);
-  process.stdout.write = (chunk) => { out += String(chunk); return true; };
-  process.stderr.write = (chunk) => { err += String(chunk); return true; };
-  let result;
-  try {
-    result = await runProgram({ code: 'console.log("inside"); return 1;' });
-  } finally {
-    process.stdout.write = originalOut;
-    process.stderr.write = originalErr;
-  }
-  assert.deepEqual(out, '');
-  assert.deepEqual(err, '');
-  assert.ok(result && result.envelope, 'must return { envelope }');
-  assert.equal(result.envelope.ok, true);
-  assert.equal(result.envelope.result, 1);
-  assert.deepEqual(result.envelope.logs, ['inside']);
+  // The program runs in a worker, so the call now waits on real I/O; capture the streams in a
+  // child process where the node:test reporter cannot write into them while we await.
+  const libUrl = pathToFileURL(resolve('src/lib.mjs')).href;
+  const script = [
+    `import { runProgram } from ${JSON.stringify(libUrl)};`,
+    "let out = ''; let err = '';",
+    'const origOut = process.stdout.write.bind(process.stdout);',
+    'const origErr = process.stderr.write.bind(process.stderr);',
+    'process.stdout.write = (c) => { out += String(c); return true; };',
+    'process.stderr.write = (c) => { err += String(c); return true; };',
+    'const result = await runProgram({ code: `console.log("inside"); return 1;` });',
+    'process.stdout.write = origOut;',
+    'process.stderr.write = origErr;',
+    'origOut(JSON.stringify({ out, err, result }));',
+  ].join('\n');
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 60000,
+    windowsHide: true,
+  });
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.deepEqual(parsed.out, '');
+  assert.deepEqual(parsed.err, '');
+  assert.ok(parsed.result && parsed.result.envelope, 'must return { envelope }');
+  assert.equal(parsed.result.envelope.ok, true);
+  assert.equal(parsed.result.envelope.result, 1);
+  assert.deepEqual(parsed.result.envelope.logs, ['inside']);
 });
 
 test('M6: the library envelope matches the CLI envelope for the same program and mock', { timeout: 120000 }, async () => {

@@ -2227,11 +2227,12 @@ function releaseGlobalHooks(isolateProcess) {
 
 const INLINE_WORKER_ERRORS = { Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError };
 
-// Worker isolation covers inline code on the CLI and the gateway (isolateProcess). File mode,
-// the library API and non-cloneable args stay in-process until round 1 part 2.
+// Worker isolation covers inline code and program files on the CLI, the gateway (isolateProcess)
+// and the library API (inlineWorker). Args that cannot be cloned stay in-process.
 // CODEMODE_INPROCESS=1 is the escape hatch back to the 2.9 in-process runner.
-function shouldUseInlineWorker({ mode, isolateProcess, args }) {
-  if (mode !== 'code' || !isolateProcess) return false;
+function shouldUseInlineWorker({ mode, enabled, args }) {
+  if (mode !== 'code' && mode !== 'file') return false;
+  if (!enabled) return false;
   const flag = String(process.env.CODEMODE_INPROCESS ?? '').trim().toLowerCase();
   if (flag === '1' || flag === 'true' || flag === 'yes') return false;
   try {
@@ -2312,6 +2313,8 @@ export async function executeProgram({
   getCallTrace,
   getPolicyStats,
   isolateProcess = false,
+  // Library callers want the worker but must not let a fallback hijack host globals.
+  inlineWorker = isolateProcess,
   sandbox = 'none',
   sandboxOptions = {},
   emptySourceMessage,
@@ -2337,6 +2340,7 @@ export async function executeProgram({
   const ctx = {
     logs,
     isolateProcess: Boolean(isolateProcess),
+    inlineWorker: Boolean(inlineWorker),
     label,
     finished: false,
   };
@@ -2449,11 +2453,11 @@ export async function executeProgram({
         maxChars,
         sandboxOptions,
       });
-    } else if (shouldUseInlineWorker({ mode, isolateProcess: ctx.isolateProcess, args })) {
+    } else if (shouldUseInlineWorker({ mode, enabled: ctx.inlineWorker, args })) {
       // Round 1 (v2.10.0): run the program in a killable worker so the host timeout can stop a
       // synchronous loop and an uncaught timer error cannot crash the CLI or the gateway.
       if (sourceError) throw sourceError;
-      if (emptySourceMessage && String(source ?? '').trim().length === 0) {
+      if (mode === 'code' && emptySourceMessage && String(source ?? '').trim().length === 0) {
         throw new Error(emptySourceMessage);
       }
       if (signal) {
@@ -2476,6 +2480,7 @@ export async function executeProgram({
       reviveExtras = applyErrorExtras;
       result = await runInWorker({
         source,
+        programPath: mode === 'file' ? resolve(programPath) : undefined,
         args,
         label,
         moduleSyntaxRe: MODULE_SYNTAX_RE,
