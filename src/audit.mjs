@@ -240,6 +240,13 @@ export function runWithNoCache(fn) {
   return callScope.run({ noCache: true, cacheHit: false }, fn);
 }
 
+// Capture the active call scope so a deferred host callback (a worker RPC) keeps the
+// run's noCache/cacheHit flags even when the runtime drops the async context.
+export function captureCallScope() {
+  const store = callScope.getStore();
+  return (fn) => (store ? callScope.run(store, fn) : fn());
+}
+
 export function noteCacheHit() {
   const store = callScope.getStore();
   if (store) store.cacheHit = true;

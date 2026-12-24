@@ -3,6 +3,8 @@
 // registry, state, spill and exec helpers, and terminates it on timeout or abort so a
 // synchronous infinite loop or a crashing timer can never take the host down.
 import { MessageChannel, Worker } from 'node:worker_threads';
+import { captureCallScope } from './audit.mjs';
+import { captureCacheStatsScope } from './cache.mjs';
 import { ToolCallError } from './core.mjs';
 import { serializeErrorPayload } from './inline-worker-errors.mjs';
 
@@ -106,6 +108,12 @@ export function runInWorker({
     const spillMethods = spill ? collectMethods(spill) : [];
     const stateMethods = state ? ['get', 'set', 'delete', 'keys', 'clear', 'has'].filter((k) => typeof state[k] === 'function') : [];
 
+    // Worker events can land outside the caller's async context (observed on Bun 1.4.5), which
+    // would hide cache stats and noCache flags from the host helpers, so re-enter the scopes.
+    const runCacheScope = captureCacheStatsScope();
+    const runCallScope = captureCallScope();
+    const inRunScope = (fn) => runCallScope(() => runCacheScope(fn));
+
     const worker = new Worker(WORKER_URL, {
       workerData: {
         source: String(source ?? ''),
@@ -197,7 +205,7 @@ export function runInWorker({
     port1.on('message', (req) => {
       let value;
       try {
-        value = handleSync(req);
+        value = inRunScope(() => handleSync(req));
       } catch (err) {
         replySync({ ok: false, error: serializeHostError(err) });
         return;
@@ -239,7 +247,7 @@ export function runInWorker({
       } else if (msg.type === 'meta') {
         onMeta?.(msg);
       } else if (msg.type === 'rpc') {
-        handleAsync(msg).then(
+        inRunScope(() => handleAsync(msg)).then(
           (value) => ({ type: 'rpcResult', id: msg.id, ok: true, value: cloneable(value) }),
           (err) => ({ type: 'rpcResult', id: msg.id, ok: false, error: serializeHostError(err) }),
         ).then((reply) => {

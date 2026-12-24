@@ -4,10 +4,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rename as renameAsync } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
 import vm from 'node:vm';
@@ -2230,11 +2230,23 @@ const INLINE_WORKER_ERRORS = { Error, TypeError, RangeError, SyntaxError, Refere
 // Worker isolation covers inline code and program files on the CLI, the gateway (isolateProcess)
 // and the library API (inlineWorker). Args that cannot be cloned stay in-process.
 // CODEMODE_INPROCESS=1 is the escape hatch back to the 2.9 in-process runner.
+// A compiled standalone binary (bun build --compile) bundles the host but not the worker
+// script as a real file, so the worker URL resolves inside the virtual B:~BUN root and the
+// Worker constructor fails. Fall back to in-process execution there.
+function inlineWorkerScriptAvailable() {
+  try {
+    return existsSync(fileURLToPath(new URL('./inline-worker.mjs', import.meta.url)));
+  } catch {
+    return false;
+  }
+}
+
 function shouldUseInlineWorker({ mode, enabled, args }) {
   if (mode !== 'code' && mode !== 'file') return false;
   if (!enabled) return false;
   const flag = String(process.env.CODEMODE_INPROCESS ?? '').trim().toLowerCase();
   if (flag === '1' || flag === 'true' || flag === 'yes') return false;
+  if (!inlineWorkerScriptAvailable()) return false;
   try {
     structuredClone(args);
     return true;

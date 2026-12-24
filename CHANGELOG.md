@@ -16,6 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - New error bridge preserves `cause`, `code`, `exitCode`, `toolName`, `stdout`/`stderr` and `ToolCallError` subclasses (`TOOL_DENIED`, `READONLY_POLICY_BLOCKED`, ...) across the boundary in both directions.
   - `CODEMODE_INPROCESS=1` (`true`/`yes`) restores the in-process runner for cloneable-args programs.
 
+### Fixed
+
+- **Standalone binary and Bun parity:** the compiled binary (`bun build --compile`) keeps the worker script inside its virtual `B:~BUN` root, so `new Worker()` failed there; the executor now falls back to the in-process runner when the worker file is not a real file (`src/executor.mjs`), restoring the binary smokes. The worker's host RPC re-enters the captured cache-stats and call scopes (`src/cache.mjs`, `src/audit.mjs`, `src/inline-worker-host.mjs`), so `stats.cache` and `noCache` stay correct on runtimes that drop the async context on worker events (Bun 1.4.5).
+
 ### Changed
 
 - **Worker startup and host flags:** the worker starts with `execArgv: []`, so flags inherited from the host (`--test`, `--input-file`, `--input-type`, `--inspect`, ...) no longer abort it with `ERR_WORKER_INVALID_EXEC_ARGV`. Measured startup: ~44 ms median per run on Node 24 / Windows (in-process ~0.1 ms); under the ~50 ms budget, so no worker pool is used between runs.

@@ -20,6 +20,13 @@ export function runWithCacheStatsScope(fn) {
   return cacheStatsStorage.run(new WeakMap(), fn);
 }
 
+// Capture the active stats scope so a later callback (a worker RPC handler, whose event
+// emitter may not inherit the async context on every runtime) records into the same run.
+export function captureCacheStatsScope() {
+  const map = cacheStatsStorage.getStore();
+  return (fn) => (map ? cacheStatsStorage.run(map, fn) : fn());
+}
+
 // Deterministic JSON: object keys sorted at every depth, cycles and unsupported
 // values collapsed to null. Two programs that pass the same arguments in a
 // different key order must produce the same cache key.
