@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createSpillHelper, executeProgram, resolveOutDirConfig } from '../src/executor.mjs';
@@ -94,7 +94,7 @@ test('spill.save serializes objects, defaults the label and sanitizes unsafe lab
   assert.deepEqual(JSON.parse(readFileSync(a.path, 'utf8')).payload, { rows: [1, 2] });
   const b = spill.save('x', '../../etc/passwd');
   assert.equal(b.label, 'etc-passwd');
-  assert.equal(dir.toLowerCase(), join(b.path, '..').toLowerCase());
+  assert.equal(realpathSync(dir).toLowerCase(), realpathSync(join(b.path, '..')).toLowerCase());
 }));
 
 test('spill.save redacts secrets by default and keeps them with redact: false', withOutDir(async (dir, outConfig) => {
@@ -140,7 +140,7 @@ test('spill.save rejects payloads over the size limit and invalid arguments', wi
   try {
     const spill = createSpillHelper(outConfig);
     assert.throws(() => spill.save('x'.repeat(2048), 'big'), (err) => err instanceof RangeError
-      && /spill\.save: payload is \d+ bytes, over the 1024-byte limit \(CODEMODE_SPILL_SAVE_MAX_BYTES\)/.test(err.message));
+      && /spill\.save: payload is (at least )?\d+ bytes, over the 1024-byte limit \(CODEMODE_SPILL_SAVE_MAX_BYTES\)/.test(err.message));
     assert.throws(() => spill.save(undefined), /spill\.save\(payload, label\?\) expects a JSON-serializable payload/);
     assert.throws(() => spill.save(() => 1), /spill\.save\(payload, label\?\) expects a JSON-serializable payload/);
     assert.throws(() => spill.save('x', 42), /spill\.save: label must be a string/);
@@ -203,7 +203,7 @@ test('spill.save never escapes the spill dir via hostile labels', withOutDir(asy
   const spill = createSpillHelper(outConfig);
   for (const label of ['../../evil', '..\\..\\evil', 'C:\\Windows\\x', '/etc/passwd', 'CON', 'aux:1', '..', 'a/../../b', '\u202e\u0000日本', '::$DATA']) {
     const saved = spill.save('x', label);
-    assert.equal(dirname(resolve(saved.path)).toLowerCase(), resolve(dir).toLowerCase());
+    assert.equal(realpathSync(dirname(resolve(saved.path))).toLowerCase(), realpathSync(dir).toLowerCase());
     assert.match(saved.name, /^save-[A-Za-z0-9._-]+-\d{4}-/);
   }
 }));

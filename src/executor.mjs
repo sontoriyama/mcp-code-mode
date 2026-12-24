@@ -23,6 +23,7 @@ import {
   pruneSpillDir,
   resolveOutDirConfig,
   resolveSpillTarget,
+  parseSpillSaveMaxBytes,
   sanitizeSpillLabel,
   SpillSecurityError,
   writeSpillArtifact,
@@ -1358,8 +1359,16 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       if (!isText && (payload === undefined || typeof payload === 'function' || typeof payload === 'symbol')) {
         throw new TypeError('spill.save(payload, label?) expects a JSON-serializable payload (string, number, boolean, null, array or plain object)');
       }
+      // Reject an oversized string before redacting or serializing it (both copy the payload).
+      if (isText) {
+        const maxBytes = parseSpillSaveMaxBytes();
+        if (payload.length > maxBytes) {
+          throw new RangeError(`spill.save: payload is at least ${payload.length} bytes, over the ${maxBytes}-byte limit (CODEMODE_SPILL_SAVE_MAX_BYTES)`);
+        }
+      }
       let text;
       let redacted;
+      let payloadText;
       try {
         redacted = policy.redact ? redactDeep(payload) : { value: payload, count: 0 };
         text = JSON.stringify({
@@ -1369,13 +1378,13 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
           savedAt: new Date().toISOString(),
           payload: redacted.value,
         }, null, isText ? 0 : 2);
+        payloadText = isText ? redacted.value : JSON.stringify(redacted.value);
       } catch (err) {
         throw new TypeError(`spill.save(payload, label?) expects a JSON-serializable payload: ${err instanceof Error ? err.message : String(err)}`);
       }
       if (text === undefined) {
         throw new TypeError('spill.save(payload, label?) expects a JSON-serializable payload');
       }
-      const payloadText = isText ? redacted.value : JSON.stringify(redacted.value);
       const written = writeSpillArtifact(config, { label: safeLabel, text });
       saveCount += 1;
       return {
