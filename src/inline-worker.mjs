@@ -124,8 +124,10 @@ function syncCall(op, payload) {
     Atomics.wait(syncFlag, 0, 0, 50);
   }
   let received = receiveMessageOnPort(syncPort);
+  // The flag is already 1 here, so waiting on value 1 would return immediately and busy-spin.
+  // Wait on the current value instead: the thread sleeps up to 1ms per attempt.
   for (let spin = 0; received === undefined && spin < 200; spin += 1) {
-    Atomics.wait(syncFlag, 0, 1, 1);
+    Atomics.wait(syncFlag, 0, Atomics.load(syncFlag, 0), 1);
     received = receiveMessageOnPort(syncPort);
   }
   if (received === undefined) throw new Error(`codemode: host reply lost for ${op}`);
