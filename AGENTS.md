@@ -26,6 +26,12 @@ CI (`.github/workflows/ci.yml`) runs 13 jobs on every push to `main` and every P
 
 ## Releasing
 
+**Shipping a change means releasing it.** Every change merged into `main` ends with a published,
+verified version (bump, tag, `Publish` workflow, `npm run release:verify`) in the same flow, unless
+the user explicitly says not to release it. Do the version bump in the PR branch (plus `server.json`
+and any doc that quotes the version) so the merged `main` commit already carries the released
+version; never leave a change uploaded but unreleased. Full checklist: [`docs/release-runbook.md`](./docs/release-runbook.md).
+
 1. Bump `version` in `package.json` and add the matching `CHANGELOG.md` entry in the same change.
 2. Run `npm test`, `node bench/benchmark.mjs` and `npm pack --dry-run` from a clean tree.
 3. Push `main` and create the GitHub Release for the tag (`gh release create vX.Y.Z --notes-file ...`).

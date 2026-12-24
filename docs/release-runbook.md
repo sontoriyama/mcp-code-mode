@@ -3,10 +3,17 @@
 The order below is the only one that has produced green, verifiable releases in this repository.
 Skipping a step is what makes a release look done when it is not.
 
+**A merged PR is released, not parked.** Unless the user explicitly says not to release, the flow
+ends at step 7 with a published, verified version. Never stop after the merge saying the change is
+pushed but unreleased, and never ask whether to release: bump the version (`package.json`,
+`CHANGELOG.md`, `server.json`, and any doc quoting the version) on the PR branch so the merged
+`main` commit already carries it.
+
 ## Steps
 
 1. **Branch work is pushed, then a PR is opened.** CI (`ci.yml`) only triggers on `pull_request`
-   and `push` to `main`; pushing a branch alone produces no CI run.
+   and `push` to `main`; pushing a branch alone produces no CI run. The version bump for the release
+   belongs to this branch, so the merge lands a `main` that is already releasable.
 2. **Wait for every PR check to be green.** Branch protection refuses the merge while any check
    is not `pass`. Auto-merge is disabled in this repo (`enablePullRequestAutoMerge`), so the merge
    has to be issued after the checks finish.
