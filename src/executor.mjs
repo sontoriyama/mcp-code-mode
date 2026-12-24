@@ -2489,6 +2489,7 @@ export async function executeProgram({
         callTool,
         signal: runSignal,
         logs,
+        timeoutMs,
         reviveError: (payload) => reviveInlineWorkerError(payload, label, applyErrorExtras),
         onMeta: (meta) => { if (meta.isModuleSyntax) execMeta.isModuleSyntax = true; },
       });

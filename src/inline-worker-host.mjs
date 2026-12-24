@@ -90,6 +90,7 @@ export function runInWorker({
   callTool,
   signal,
   logs,
+  timeoutMs,
   reviveError,
   onMeta,
 }) {
@@ -116,6 +117,7 @@ export function runInWorker({
         spillDir: typeof spill?.dir === 'string' ? spill.dir : undefined,
         spillMethods,
         stateMethods,
+        timeoutMs: Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120_000,
         hasListTools: typeof listTools === 'function',
         hasCallTool: typeof callTool === 'function',
       },
@@ -132,6 +134,8 @@ export function runInWorker({
       if (settled) return;
       settled = true;
       signal?.removeEventListener('abort', onAbort);
+      port1.removeAllListeners();
+      worker.removeAllListeners('message');
       port1.close();
       worker.terminate().catch(() => {});
       fn(value);
@@ -176,8 +180,13 @@ export function runInWorker({
       try {
         port1.postMessage(reply);
       } catch (err) {
-        port1.postMessage({ ok: false, error: serializeHostError(err) });
+        try {
+          port1.postMessage({ ok: false, error: serializeHostError(err) });
+        } catch {
+          // The payload itself cannot cross the port; the worker still has to be released below.
+        }
       }
+      // Always release the worker: a lost notify would leave its syncCall waiting for the deadline.
       Atomics.store(syncFlag, 0, 1);
       Atomics.notify(syncFlag, 0);
     };
