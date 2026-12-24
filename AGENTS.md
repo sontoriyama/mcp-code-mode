@@ -27,7 +27,7 @@ CI (`.github/workflows/ci.yml`) runs 13 jobs on every push to `main` and every P
 ## Cómo ejecutar los tests (obligatorio)
 
 - El `mcp-code-mode` global está enlazado a esta carpeta en desarrollo: **no** lo uses para lanzar los tests del repo. Nunca la herramienta en prueba se prueba a sí misma (bootstrap, como los compiladores).
-- Si no existe la copia estable fuera del repo, créala extrayendo el último tag publicado con `git archive`, sin `npm install` ni enlaces; no la modifiques y actualízala solo tras publicar con CI y publish en verde. En esta máquina: `C:\proves\.tools\mcp-code-mode-stable` (ajusta la ruta en otro entorno).
+- Si no existe la copia estable fuera del repo, créala extrayendo un tag publicado concreto (`vX.Y.Z`, verificado con `git rev-parse vX.Y.Z`) mediante `git archive`, sin `npm install` ni enlaces; no la modifiques y actualízala solo tras publicar con CI y publish en verde, fijando siempre el tag exacto de la release. En esta máquina: `C:\proves\.tools\mcp-code-mode-stable` (ajusta la ruta en otro entorno).
 - Lanza los tests con el runner de la copia estable vía `execTool`, `--compact` y `--always-spill`, guardando el log crudo con `spill.save()`; devuelve solo `exitCode` (el de `npm test`, no el de un `grep`), `pass`, `fail`, `skipped`, nombres de tests fallidos y la ruta del log. Para el detalle, usa `spill.grep()` sobre el log sin repetir la ejecución.
 
 ## Releasing
