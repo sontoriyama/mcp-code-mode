@@ -77,7 +77,8 @@
     "bench": "node bench/benchmark.mjs",
     "bench:compare": "node bench/compare.mjs",
     "demo": "node examples/serve-mcp-demo.mjs",
-    "prepublishOnly": "npm test"
+    "prepublishOnly": "npm test",
+    "release:verify": "node scripts/release-verify.mjs"
   },
   "publishConfig": {
     "access": "public",

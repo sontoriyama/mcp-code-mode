@@ -9,6 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Release runbook and verifier (`docs/release-runbook.md`, `scripts/release-verify.mjs`, `npm run release:verify`):**
+  - Documents the merge-then-tag order and verifies the three evidences (main version, Publish run, npm registry) before a release is called done.
 - **CI portability of skill v11 recipes and spill.save tests (`src/skills-source.mjs`, `SKILL.md`, `skills/*/SKILL.md`, `test/spill-save.test.mjs`):**
   - Skill recipe comments are now ASCII-only, and the Node test triage recipe calls `node` explicitly instead of `process.execPath` (Bun’s `String.raw` mangled the em dash and `process.execPath` points at Bun, which has no Node TAP totals).
   - `spill.save` path assertions compare directories through `realpathSync.native` with a `stat` dev/inode fallback, fixing Windows 8.3 short-name (`RUNNER~1`) mismatches.
