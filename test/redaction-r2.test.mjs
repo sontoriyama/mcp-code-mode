@@ -382,3 +382,84 @@ test('Muse nit 2: --deny-tools gates bridge/MCP tools only, not execTool command
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CodeRabbit fix a: decoded base64 word check is linear (no ReDoS on long letter runs)', () => {
+  // 64k letters: quadratic retries would take many seconds; a linear scan is a few ms.
+  const token = Buffer.from('A'.repeat(65536)).toString('base64');
+  const started = Date.now();
+  const res = redactText(token);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, `expected linear scan, took ${elapsed} ms`);
+  assert.equal(typeof res.text, 'string');
+});
+
+test('CodeRabbit fix b: custom pattern validator rejects ambiguous bounded quantifier combinations', () => {
+  assert.throws(
+    () => parseRedactPatterns(['a{0,1000}a{0,1000}a{0,1000}a{0,1000}b']),
+    (e) => e instanceof TypeError && /variable bounded quantifier/.test(e.message),
+  );
+  assert.throws(
+    () => parseRedactPatterns(['a{0,1000}a{0,1000}']),
+    (e) => e instanceof TypeError && /variable bounded quantifier/.test(e.message),
+  );
+  assert.throws(
+    () => parseRedactPatterns([/A{0,1000}a{0,1000}/i]),
+    (e) => e instanceof TypeError && /variable bounded quantifier/.test(e.message),
+  );
+  assert.throws(
+    () => parseRedactPatterns(['a{0,10}[a-z]{0,10}']),
+    (e) => e instanceof TypeError && /variable bounded quantifier/.test(e.message),
+  );
+  assert.doesNotThrow(() => parseRedactPatterns(['ACME-[A-Z]{2,6}']));
+  assert.doesNotThrow(() => parseRedactPatterns(['[0-9]{4}-[0-9]{2}-[0-9]{2}']));
+  assert.doesNotThrow(() => parseRedactPatterns(['[0-9]{1,3}\\.[0-9]{1,3}']));
+  assert.doesNotThrow(() => parseRedactPatterns(['id{0,3}:{0,3}']));
+  assert.doesNotThrow(() => parseRedactPatterns(['v{0,2}-{0,2}']));
+});
+
+test('CodeRabbit fix c: nested structured value after a sensitive text key is redacted as a whole', () => {
+  const obj = redactText('password={"value":"short"}');
+  assert.equal(obj.text, 'password=[redacted]');
+  assert.equal(obj.count, 1);
+  const mixed = redactText('password={"a":1]secret}');
+  assert.equal(mixed.text, 'password=[redacted]');
+  const arr = redactText('token=[1,2,3]');
+  assert.equal(arr.text, 'token=[redacted]');
+  assert.equal(arr.count, 1);
+});
+
+test('CodeRabbit fix c2: unbalanced structured value is bounded, balanced large block is redacted whole', () => {
+  const tail = 'x'.repeat(70000);
+  const unbalanced = redactText(`password={"a":"b" ${tail}`);
+  assert.ok(unbalanced.text.endsWith(tail.slice(-50)), 'the long tail must not be absorbed into one redaction');
+  assert.ok(unbalanced.text.length > 400, 'only the bounded prefix is collapsed');
+  assert.ok(!unbalanced.text.includes('"b"'));
+
+  const bigJson = JSON.stringify({ value: 'short', pad: 'a'.repeat(70000) });
+  const balanced = redactText(`password=${bigJson} tail`);
+  assert.equal(balanced.text, 'password=[redacted] tail');
+  assert.equal(balanced.count, 1);
+  const again = redactText(balanced.text, { patterns: ['SECRET-[0-9]+'] });
+  assert.equal(again.text, balanced.text);
+  assert.equal(again.count, 0);
+});
+
+test('CodeRabbit fix d: types.d.ts declares RunProgramConfig.redactPatterns', () => {
+  const dts = readFileSync(resolve(HERE, '../types.d.ts'), 'utf8');
+  assert.ok(dts.includes('redactPatterns?: Array<string | RegExp>;'));
+});
+
+test('CodeRabbit fix f: runMcpServer rejects invalid redactPatterns before diverting stdout', async () => {
+  const originalWrite = process.stdout.write;
+  const { runMcpServer } = await import('../src/mcp-server.mjs');
+  await assert.rejects(
+    () => runMcpServer({ version: '0.0.0', registry: {}, redactPatterns: ['['] }),
+    /redactPatterns/,
+  );
+  assert.equal(process.stdout.write, originalWrite);
+});
+
+test('CodeRabbit fix g: custom patterns do not re-redact markers inserted by earlier patterns', () => {
+  const res = redactText('ACME-123', { patterns: ['ACME-[0-9]+', 'red'] });
+  assert.deepEqual(res, { text: '[redacted]', count: 1 });
+});

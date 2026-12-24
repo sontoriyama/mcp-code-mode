@@ -1559,6 +1559,12 @@ export async function runMcpServer({
   const quotaLimits = normalizeQuotaLimits(quotas);
   const policyMode = validatePolicyConfig({ policy, allowDestructive });
   makeDenyMatcher(denyTools);
+  let compiledRedactPatterns;
+  try {
+    compiledRedactPatterns = parseRedactPatterns(redactPatterns);
+  } catch (e) {
+    throw new TypeError(`redactPatterns: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+  }
   const stderrWrite = process.stderr.write.bind(process.stderr);
   const restoreStdio = guardStdout();
   let ownedWorkerPool = null;
@@ -1600,7 +1606,7 @@ export async function runMcpServer({
     noSpill,
     compact,
     redact,
-    redactPatterns,
+    redactPatterns: compiledRedactPatterns,
     includeStack,
     allowTools,
     denyTools,

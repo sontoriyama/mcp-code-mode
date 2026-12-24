@@ -107,6 +107,8 @@ export interface RunProgramConfig {
   verbose?: boolean;
   /** Scrub secrets from spills and bounded previews (`--redact=off` disables; default on). */
   redact?: boolean;
+  /** Project-specific redaction patterns (repeatable `--redact-pattern <regex>`); each match becomes `[redacted]`. */
+  redactPatterns?: Array<string | RegExp>;
   /** Rows kept in `stats.calls` (top-N by duration; default 20, `0` disables `stats.calls`/`stats.callsSummary`, `--call-trace-limit`). Host-owned: never a `run_code` argument. */
   callTraceLimit?: number;
   /** Execution policy (`--policy`): `'default'` blocks `destructiveHint: true` unless `allowDestructive` is true; `'readonly'` allows only tools declaring `annotations.readOnlyHint: true` (incompatible with `allowDestructive: true`). Host-owned. */

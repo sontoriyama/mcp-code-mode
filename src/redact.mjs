@@ -118,7 +118,44 @@ function isPrintableBase64(token) {
   }
   if (printable / buf.length < 0.95) return false;
   const decoded = buf.toString('utf8');
-  return /[A-Za-z]{2,}\s+[A-Za-z]{2,}/.test(decoded);
+  return hasTwoWhitespaceSeparatedWords(decoded);
+}
+
+function isAsciiLetterCode(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+// Matches exactly the code points JS `\s` matches (ASCII controls plus Unicode spaces).
+function isWhitespaceChar(ch) {
+  const code = ch.charCodeAt(0);
+  if (code === 32 || (code >= 9 && code <= 13)) return true;
+  return code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a)
+    || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f
+    || code === 0x3000 || code === 0xfeff;
+}
+
+// Linear replacement for `/[A-Za-z]{2,}\s+[A-Za-z]{2,}/`: each character is visited at
+// most once, so a long run of letters with no whitespace cannot trigger quadratic
+// retries at every offset. Whitespace keeps JS `\s` semantics.
+function hasTwoWhitespaceSeparatedWords(text) {
+  const length = text.length;
+  let i = 0;
+  while (i < length) {
+    const start = i;
+    while (i < length && isAsciiLetterCode(text.charCodeAt(i))) i += 1;
+    const runLength = i - start;
+    if (runLength >= 2) {
+      let j = i;
+      while (j < length && isWhitespaceChar(text[j])) j += 1;
+      if (j > i && j < length) {
+        let k = j;
+        while (k < length && isAsciiLetterCode(text.charCodeAt(k))) k += 1;
+        if (k - j >= 2) return true;
+      }
+    }
+    if (i === start) i += 1;
+  }
+  return false;
 }
 
 function isSafeNonSecretToken(token, offset = 0, fullText = '') {
@@ -181,13 +218,23 @@ const MAX_QUANTIFIER_BOUND = 1000;
 // bounded quantifiers and at most one unbounded quantifier. Groups, alternation,
 // wildcard `.`, backreferences and nested quantifiers are rejected (all of them are
 // classic catastrophic-backtracking shapes).
-function validateCustomPatternSource(source) {
+function validateCustomPatternSource(source, ignoreCase = false) {
   if (source.length > MAX_REDACT_PATTERN_LENGTH) {
     throw new TypeError(`redact pattern too long (${source.length} chars; max ${MAX_REDACT_PATTERN_LENGTH})`);
   }
   let inClass = false;
   let atoms = 0;
   let unbounded = 0;
+  let separatorSinceVariable = true;
+  let pendingPlainAtom = false;
+  let currentAtomChar = null;
+  let lastVariableAtomChar = null;
+  const beginAtom = (literalChar = null) => {
+    if (pendingPlainAtom) separatorSinceVariable = true;
+    atoms += 1;
+    pendingPlainAtom = true;
+    currentAtomChar = literalChar;
+  };
   const reject = (reason) => {
     throw new TypeError(`redact pattern rejected: ${reason} (ReDoS risk)`);
   };
@@ -198,7 +245,7 @@ function validateCustomPatternSource(source) {
       if (next === undefined) reject('trailing backslash');
       if (/[1-9]/.test(next)) reject('backreferences are not allowed');
       i += 1;
-      if (!inClass) atoms += 1;
+      if (!inClass) beginAtom(null);
       continue;
     }
     if (inClass) {
@@ -208,7 +255,7 @@ function validateCustomPatternSource(source) {
     }
     if (ch === '[') {
       inClass = true;
-      atoms += 1;
+      beginAtom(null);
       continue;
     }
     if (ch === ']') reject('unbalanced ]');
@@ -220,6 +267,7 @@ function validateCustomPatternSource(source) {
       if (atoms === 0) reject('quantifier without atom');
       const prev = source[i - 1];
       if (prev === '*' || prev === '+' || prev === '?' || prev === '}') reject('nested quantifier');
+      pendingPlainAtom = false;
       if (ch === '*' || ch === '+') {
         unbounded += 1;
         if (unbounded > 1) reject('at most one unbounded quantifier is allowed');
@@ -243,11 +291,29 @@ function validateCustomPatternSource(source) {
       if (max === Infinity) {
         unbounded += 1;
         if (unbounded > 1) reject('at most one unbounded quantifier is allowed');
+      } else if (min !== max) {
+        // Variable bounded repetitions without a mandatory plain atom between them can
+        // partition the same run of characters in many ways (`a{0,1000}a{0,1000}...b`,
+        // even through an optional `a?`), reintroducing catastrophic backtracking even
+        // though each bound is within range. A mandatory literal or other plain atom
+        // between them (`[0-9]{1,3}\.[0-9]{1,3}`), or two quantified single literal
+        // characters that are disjoint (`v{0,2}-{0,2}`), keeps it unambiguous.
+        const sameLiteralChar = lastVariableAtomChar !== null && currentAtomChar !== null
+          && (ignoreCase
+            ? lastVariableAtomChar.toLowerCase() === currentAtomChar.toLowerCase()
+            : lastVariableAtomChar === currentAtomChar);
+        const disjointLiterals = lastVariableAtomChar !== null && currentAtomChar !== null && !sameLiteralChar;
+        if (!separatorSinceVariable && !disjointLiterals) {
+          reject('adjacent variable bounded quantifiers are not allowed');
+        }
+        separatorSinceVariable = false;
+        lastVariableAtomChar = currentAtomChar;
       }
+      pendingPlainAtom = false;
       i = close;
       continue;
     }
-    atoms += 1;
+    beginAtom(ch);
   }
   if (inClass) reject('unterminated character class');
 }
@@ -261,7 +327,7 @@ export function parseRedactPatterns(patterns) {
     if (entry instanceof RegExp) {
       // Always clone: a caller-owned RegExp (and its lastIndex) is never shared or mutated,
       // and sticky /y is dropped so every redaction pass scans the whole string.
-      validateCustomPatternSource(entry.source);
+      validateCustomPatternSource(entry.source, entry.flags.includes('i'));
       if (/[dsuv]/i.test(entry.flags)) {
         throw new TypeError(`redact pattern flags are restricted to i, m, g (got ${JSON.stringify(entry.flags)})`);
       }
@@ -286,6 +352,52 @@ export function parseRedactPatterns(patterns) {
   }
   Object.defineProperty(compiled, PARSED_PATTERNS, { value: true });
   return compiled;
+}
+
+// Fallback window for a malformed (unbalanced) `{`/`[` value so it cannot swallow a
+// whole large message. A balanced block of any size is redacted as a whole; the
+// scan itself is a single linear pass (same order as the surrounding redaction
+// passes), the fallback only bounds how much of an unbalanced tail is replaced.
+const MAX_UNBALANCED_VALUE_CHARS = 4096;
+const MAX_STRUCTURED_NESTING = 256;
+
+// Find the end of the `{...}`/`[...]` block that follows a sensitive key, so nested
+// shapes such as `password={"value":"short"}` are redacted as a whole.
+function scanStructuredValue(text, startIndex) {
+  const stack = [];
+  let quote = '';
+  let i = startIndex;
+  const length = text.length;
+  const fallbackCap = Math.min(length, startIndex + MAX_UNBALANCED_VALUE_CHARS);
+  let fallback = -1;
+  while (i < length) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') { i = Math.min(length, i + 2); continue; }
+      if (ch === quote) quote = '';
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; i += 1; continue; }
+    if (ch === '{' || ch === '[') {
+      if (stack.length >= MAX_STRUCTURED_NESTING) return fallback !== -1 ? fallback : fallbackCap;
+      stack.push(ch === '{' ? '}' : ']');
+      i += 1;
+      continue;
+    }
+    if (ch === '}' || ch === ']') {
+      // Only the matching closer pops the stack; a mismatched delimiter in a
+      // malformed payload cannot close the block early and leak the rest.
+      if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
+      i += 1;
+      if (stack.length === 0) return i;
+      continue;
+    }
+    if (fallback === -1 && ch === '\n') fallback = i;
+    i += 1;
+  }
+  if (fallback !== -1) return fallback;
+  return fallbackCap;
 }
 
 // Linear scanner for sensitive `key=value` / `key: value` fields. Each character is
@@ -354,12 +466,17 @@ function redactTextFieldValues(text) {
       }
       valueEnd = closedQuote ? i : text.length;
       if (closedQuote) closeToken = quoted;
-    } else if (first === '[') {
-      let i = valueStart + 1;
-      while (i < text.length && text[i] !== ']' && !BARE_VALUE_STOP_RE.test(text[i])) i += 1;
-      if (i < text.length && text[i] === ']') i += 1;
-      while (i < text.length && !BARE_VALUE_STOP_RE.test(text[i])) i += 1;
-      valueEnd = i;
+    } else if (first === '{' || first === '[') {
+      // Normalize a pre-existing marker followed by junk (`[redacted]foo`) into one
+      // marker (counted once because the value changed); an exact `[redacted]` value
+      // is left untouched and not recounted below.
+      if (first === '[' && text.startsWith(REDACTED, valueStart)) {
+        let i = valueStart + REDACTED.length;
+        while (i < text.length && !BARE_VALUE_STOP_RE.test(text[i])) i += 1;
+        valueEnd = i;
+      } else {
+        valueEnd = scanStructuredValue(text, valueStart);
+      }
     } else {
       let i = valueStart;
       while (i < text.length && !BARE_VALUE_STOP_RE.test(text[i])) i += 1;
@@ -432,29 +549,24 @@ export function redactText(input, options = {}) {
   text = fieldResult.text;
   count += fieldResult.count;
 
-  // Custom patterns run only outside already-redacted markers, so a second pass is
-  // idempotent and a pattern matching inside `[redacted]` cannot re-inflate the count.
-  if (patterns.length > 0) {
-    const replaceInSegment = (segment) => {
-      let out = segment;
-      for (const re of patterns) {
-        out = out.replace(re, (match) => {
-          if (!match) return match;
-          count += 1;
-          return REDACTED;
-        });
-      }
-      return out;
+  // Each custom pattern runs only outside `[redacted]` markers, including markers
+  // created by an earlier pattern in this same list, so a pattern matching inside a
+  // fresh marker cannot produce nested `[[redacted]acted]` or double-count it.
+  for (const re of patterns) {
+    const replacer = (match) => {
+      if (!match) return match;
+      count += 1;
+      return REDACTED;
     };
     if (!text.includes(REDACTED)) {
-      text = replaceInSegment(text);
-    } else {
-      const segments = text.split(/(\[redacted\])/g);
-      for (let i = 0; i < segments.length; i += 2) {
-        segments[i] = replaceInSegment(segments[i]);
-      }
-      text = segments.join('');
+      text = text.replace(re, replacer);
+      continue;
     }
+    const segments = text.split(/(\[redacted\])/g);
+    for (let i = 0; i < segments.length; i += 2) {
+      segments[i] = segments[i].replace(re, replacer);
+    }
+    text = segments.join('');
   }
 
   text = text.replace(LONG_TOKEN_RE, (match, offset, fullText) => {
