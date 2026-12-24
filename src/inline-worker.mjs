@@ -3,6 +3,7 @@
 // spill, listTools, callTool) is a message to the parent, so quotas, audit and redaction stay
 // host-side. Uncaught exceptions and unhandled rejections end the run with an error result
 // instead of killing the host process.
+import { statSync } from 'node:fs';
 import { parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
@@ -76,7 +77,16 @@ function post(message) {
 function finish(message) {
   if (finished) return;
   finished = true;
-  post({ type: 'done', ...message });
+  try {
+    post({ type: 'done', ...message });
+  } catch {
+    // Last resort: a done message must reach the host even when the payload cannot be cloned.
+    parentPort.postMessage({
+      type: 'done',
+      ok: false,
+      error: { name: 'Error', message: 'codemode: worker result could not be sent to the host', serializationError: true },
+    });
+  }
 }
 
 // Strip real AbortSignals: the parent applies its own run signal to every call. Any other
@@ -247,7 +257,15 @@ const scope = {
 
 async function runProgram() {
   if (programPath) {
-    const url = `${pathToFileURL(programPath).href}?t=${Date.now()}`;
+    // Cache-bust by mtime, not by wall clock: a long-running gateway re-running an unchanged
+    // file must reuse the cached module instead of piling up a new entry per run.
+    let stamp = '0';
+    try {
+      stamp = String(statSync(programPath).mtimeMs);
+    } catch {
+      // Unreadable file: the import below reports the real error.
+    }
+    const url = `${pathToFileURL(programPath).href}?t=${stamp}`;
     const mod = await import(url);
     const run = mod.run ?? mod.default;
     if (typeof run !== 'function') throw new Error('program must export run({ tools, args }) or a default function');
