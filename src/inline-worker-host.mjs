@@ -21,7 +21,16 @@ export function serializeHostError(err) {
 function collectMethods(obj) {
   const names = new Set();
   for (let o = obj; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
-    for (const k of Object.getOwnPropertyNames(o)) if (k !== 'constructor' && typeof obj[k] === 'function') names.add(k);
+    for (const k of Object.getOwnPropertyNames(o)) {
+      if (k === 'constructor') continue;
+      let value;
+      try {
+        value = obj[k]; // a helper with a throwing getter must not stop the worker from starting
+      } catch {
+        continue;
+      }
+      if (typeof value === 'function') names.add(k);
+    }
   }
   return [...names];
 }

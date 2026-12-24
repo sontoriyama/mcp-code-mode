@@ -117,7 +117,12 @@ function asyncCall(op, payload) {
 function syncCall(op, payload) {
   Atomics.store(syncFlag, 0, 0);
   syncPort.postMessage({ op, ...payload });
-  while (Atomics.load(syncFlag, 0) === 0) Atomics.wait(syncFlag, 0, 0, 50);
+  // The host timeout terminates this worker; this deadline keeps a lost reply from spinning forever.
+  const deadline = Date.now() + 120_000;
+  while (Atomics.load(syncFlag, 0) === 0) {
+    if (Date.now() > deadline) throw new Error(`codemode: host did not answer ${op}`);
+    Atomics.wait(syncFlag, 0, 0, 50);
+  }
   let received = receiveMessageOnPort(syncPort);
   for (let spin = 0; received === undefined && spin < 200; spin += 1) {
     Atomics.wait(syncFlag, 0, 1, 1);
@@ -191,7 +196,7 @@ const callTool = hasCallTool ? (...callArgs) => asyncCall('callTool', { args: st
 const scopedMapBounded = (items, concurrency, fn, opts) => mapBounded(items, concurrency, fn, opts ?? { signal: controller.signal });
 
 // Console and process: logs go to the host buffer; process.exit is refused like in-process.
-const sendLog = (line) => post({ type: 'log', line });
+const sendLog = (line) => { if (!finished) post({ type: 'log', line }); };
 const formatPart = (part) => {
   if (typeof part === 'string') return part;
   try {
