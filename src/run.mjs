@@ -10,7 +10,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync } 
 import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
-import { mergeSignals } from './core.mjs';
+import { findClosestMatch, mergeSignals } from './core.mjs';
 import { createAuditor, createRunDispatch, resolveAuditKey, stripInheritedAuditKey, verifyAuditLog } from './audit.mjs';
 import { redactDeep } from './redact.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
@@ -95,6 +95,76 @@ export const EXIT_CODES = Object.freeze({
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 export const DEFAULT_CLI_LIST_TOOLS_LIMIT = 50;
+const SUPPORTED_CLI_FLAGS = [
+  '--agents', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-remote', '--allow-tools',
+  '--always-spill', '--args-file', '--audit-actor', '--audit-log', '--body-file', '--cache', '--cache-ttl',
+  '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-servers', '--deny-tools', '--dir',
+  '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--help',
+  '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--limit', '--list-tools', '--manifest',
+  '--max-inflight', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
+  '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset',
+  '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--redact',
+  '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
+  '--setup', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
+  '--subcall-timeout-ms', '--target', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
+  '-e', '-h', '-v',
+];
+
+// Knobs that can only be set through the environment; used to steer a near-miss flag to the real control.
+const CLI_ENV_KNOBS = [
+  'CODEMODE_MAX_OUTPUT_CHARS', 'CODEMODE_MAX_STDIN_BYTES', 'CODEMODE_CATALOG_LIMIT', 'CODEMODE_OUT_DIR',
+  'CODEMODE_SANDBOX_MEMORY_MB', 'CODEMODE_SANDBOX_STACK_KB', 'CODEMODE_QUIET',
+];
+
+function normalizeFlagName(name) {
+  return String(name).toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+// Only suggest near-misses that share a real prefix or sit one edit apart, so junk flags stay unsuggested.
+function isSimilarFlag(flagName, candidate) {
+  const a = normalizeFlagName(flagName);
+  const b = normalizeFlagName(candidate);
+  if (a.length < 3 || b.length < 3) return false;
+  if (a.startsWith(b) || b.startsWith(a)) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  const mismatches = [];
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) mismatches.push(i);
+  if (mismatches.length <= 1) return true;
+  if (a.length === b.length && mismatches.length === 2) {
+    const [i, j] = mismatches;
+    return j === i + 1 && a[i] === b[j] && a[j] === b[i];
+  }
+  return false;
+}
+
+function suggestUnknownFlag(arg) {
+  const flagName = arg.split('=')[0];
+  const nearMisses = SUPPORTED_CLI_FLAGS.filter((flag) => isSimilarFlag(flagName, flag));
+  const closest = findClosestMatch(flagName, nearMisses);
+  if (closest) return ` (did you mean "${closest}"?)`;
+  const key = flagName.replace(/^--?/, '').replace(/-/g, '_').toUpperCase();
+  const envMatch = key.length >= 3 ? matchEnvKnob(key) : null;
+  if (envMatch) return ` (use the environment variable ${envMatch})`;
+  return '';
+}
+
+// Env hints must match whole underscore segments (so --out reaches CODEMODE_OUT_DIR, not MAX_OUTPUT_CHARS).
+function matchEnvKnob(key) {
+  const keyParts = key.split('_').filter(Boolean);
+  if (keyParts.length === 0) return null;
+  return CLI_ENV_KNOBS.find((name) => {
+    const knobParts = name.replace(/^CODEMODE_/, '').split('_').filter(Boolean);
+    for (let i = 0; i + keyParts.length <= knobParts.length; i++) {
+      let match = true;
+      for (let j = 0; j < keyParts.length; j++) {
+        if (knobParts[i + j] !== keyParts[j]) { match = false; break; }
+      }
+      if (match) return true;
+    }
+    return false;
+  }) ?? null;
+}
+
 const DEFAULT_CLI_LIST_TOOLS_MAX_CHARS = 32_000;
 const LIST_TOOLS_NARROW_HINT_THRESHOLD = 20;
 
@@ -800,7 +870,7 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--help-all') {
       opts.mode = 'help-all';
     } else if (arg.startsWith('--')) {
-      const unknownErr = new Error(`unknown flag: ${arg}`);
+      const unknownErr = new Error(`unknown flag: ${arg}${suggestUnknownFlag(arg)}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
       throw unknownErr;
     } else {

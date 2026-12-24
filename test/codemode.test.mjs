@@ -684,6 +684,55 @@ test('unknown long flags are usage errors (exit 2) instead of being imported as 
   );
 });
 
+test('unknown long flags suggest the closest supported flag or environment knob', async () => {
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [RUNNER, '--timeout', '5000']),
+    (err) => {
+      assert.equal(err.code, 2);
+      assert.match(err.stderr, /unknown flag: --timeout \(did you mean "--timeout-ms"\?\)/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [RUNNER, '--max-output', '4000']),
+    (err) => {
+      assert.equal(err.code, 2);
+      assert.match(err.stderr, /unknown flag: --max-output \(use the environment variable CODEMODE_MAX_OUTPUT_CHARS\)/);
+      return true;
+    },
+  );
+});
+
+test('unknown junk flags stay unsuggested and env hints match whole knob segments', async () => {
+  for (const flag of ['--nope', '--a', '--e', '--x', '--abc', '--zzzzzzzzzz']) {
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, flag]),
+      (err) => {
+        assert.equal(err.code, 2);
+        assert.match(err.stderr, new RegExp(`unknown flag: ${flag}\\s*$`, 'm'));
+        assert.doesNotMatch(err.stderr, /did you mean|use the environment variable/);
+        return true;
+      },
+    );
+  }
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [RUNNER, '--comapct']),
+    (err) => {
+      assert.equal(err.code, 2);
+      assert.match(err.stderr, /unknown flag: --comapct \(did you mean "--compact"\?\)/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [RUNNER, '--quiet']),
+    (err) => {
+      assert.equal(err.code, 2);
+      assert.match(err.stderr, /unknown flag: --quiet \(use the environment variable CODEMODE_QUIET\)/);
+      return true;
+    },
+  );
+});
+
 test('value and combination usage errors (exit 2) print concise error without dumping full usage', async () => {
   for (const args of [
     ['--sandbox-memory-mb', '4'],
