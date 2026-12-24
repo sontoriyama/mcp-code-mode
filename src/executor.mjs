@@ -4,10 +4,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rename as renameAsync } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
 import vm from 'node:vm';
@@ -2225,6 +2225,57 @@ function releaseGlobalHooks(isolateProcess) {
   }
 }
 
+const INLINE_WORKER_ERRORS = { Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError };
+
+// Worker isolation covers inline code and program files on the CLI, the gateway (isolateProcess)
+// and the library API (inlineWorker). Args that cannot be cloned stay in-process.
+// CODEMODE_INPROCESS=1 is the escape hatch back to the 2.9 in-process runner.
+// A compiled standalone binary (bun build --compile) bundles the host but not the worker
+// script as a real file, so the worker URL resolves inside the virtual B:~BUN root and the
+// Worker constructor fails. Fall back to in-process execution there.
+function inlineWorkerScriptAvailable() {
+  try {
+    return existsSync(fileURLToPath(new URL('./inline-worker.mjs', import.meta.url)));
+  } catch {
+    return false;
+  }
+}
+
+function shouldUseInlineWorker({ mode, enabled, args }) {
+  if (mode !== 'code' && mode !== 'file') return false;
+  if (!enabled) return false;
+  const flag = String(process.env.CODEMODE_INPROCESS ?? '').trim().toLowerCase();
+  if (flag === '1' || flag === 'true' || flag === 'yes') return false;
+  if (!inlineWorkerScriptAvailable()) return false;
+  try {
+    structuredClone(args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function reviveInlineWorkerError(payload, label, revive) {
+  if (!payload || payload.nonError) return payload?.value;
+  let err;
+  if (payload.isToolCallError) {
+    err = new ToolCallError(payload.toolName ?? 'unknown', payload.message);
+  } else if (payload.name === 'ProcessExitBlockedError') {
+    err = new ProcessExitBlockedError(payload.exitCode, label);
+  } else {
+    const Ctor = INLINE_WORKER_ERRORS[payload.name] ?? Error;
+    err = new Ctor(payload.message);
+  }
+  if (err.name !== payload.name) {
+    Object.defineProperty(err, 'name', { value: payload.name, configurable: true, writable: true });
+  }
+  if (payload.stack) err.stack = payload.stack;
+  if (payload.code !== undefined) err.code = payload.code;
+  if (payload.toolName !== undefined && err.toolName === undefined) err.toolName = payload.toolName;
+  if (payload.exitCode !== undefined && err.exitCode === undefined) err.exitCode = payload.exitCode;
+  return revive ? revive(err, payload, (p) => reviveInlineWorkerError(p, label, revive)) : err;
+}
+
 export function measurePayloadChars(value) {
   if (value === undefined || value === null) return 0;
   if (typeof value === 'string') return value.length;
@@ -2271,6 +2322,8 @@ export async function executeProgram({
   getCallTrace,
   getPolicyStats,
   isolateProcess = false,
+  // Library callers want the worker but must not let a fallback hijack host globals.
+  inlineWorker = isolateProcess,
   sandbox = 'none',
   sandboxOptions = {},
   emptySourceMessage,
@@ -2296,6 +2349,7 @@ export async function executeProgram({
   const ctx = {
     logs,
     isolateProcess: Boolean(isolateProcess),
+    inlineWorker: Boolean(inlineWorker),
     label,
     finished: false,
   };
@@ -2407,6 +2461,49 @@ export async function executeProgram({
         label,
         maxChars,
         sandboxOptions,
+      });
+    } else if (shouldUseInlineWorker({ mode, enabled: ctx.inlineWorker, args })) {
+      // Round 1 (v2.10.0): run the program in a killable worker so the host timeout can stop a
+      // synchronous loop and an uncaught timer error cannot crash the CLI or the gateway.
+      if (sourceError) throw sourceError;
+      if (mode === 'code' && emptySourceMessage && String(source ?? '').trim().length === 0) {
+        throw new Error(emptySourceMessage);
+      }
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort(signal.reason);
+        } else {
+          signal.addEventListener('abort', abortFromOutside, { once: true });
+          listenerAttached = true;
+        }
+      }
+      if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          controller.abort(new ExecutionTimeoutError(timeoutMs, label));
+        }, timeoutMs);
+      }
+      const [{ runInWorker }, { applyErrorExtras }] = await Promise.all([
+        import('./inline-worker-host.mjs'),
+        import('./inline-worker-errors.mjs'),
+      ]);
+      result = await runInWorker({
+        source,
+        programPath: mode === 'file' ? resolve(programPath) : undefined,
+        args,
+        label,
+        moduleSyntaxRe: MODULE_SYNTAX_RE,
+        registry,
+        state: runState,
+        spill: runSpill,
+        execTool: scopedExecTool,
+        execJson: scopedExecJson,
+        listTools,
+        callTool,
+        signal: runSignal,
+        logs,
+        timeoutMs,
+        reviveError: (payload) => reviveInlineWorkerError(payload, label, applyErrorExtras),
+        onMeta: (meta) => { if (meta.isModuleSyntax) execMeta.isModuleSyntax = true; },
       });
     } else {
       const originals = acquireGlobalHooks(ctx.isolateProcess);

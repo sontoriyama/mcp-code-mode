@@ -354,8 +354,10 @@ export async function runProgram(options = {}) {
           };
         }
         : undefined,
-      // An embedding must not hijack the host's process.stdout/process.exit.
+      // An embedding must not hijack the host's process.stdout/process.exit: the worker
+      // isolates user code, and a non-cloneable fallback stays hook-free in-process.
       isolateProcess: false,
+      inlineWorker: true,
       sandbox,
       sandboxOptions: cfg.sandboxOptions ?? {},
       emptySourceMessage: hasFile ? 'program file is empty' : 'inline program is empty',

@@ -589,7 +589,43 @@ test('--allow-tools filters the catalog and blocks denied tools at execution tim
   }
 });
 
-test('serve-mcp diverts post-run stdout writes to stderr so the transport stays clean', async () => {
+test('serve-mcp survives while(true) and a crashing timer, then serves the next call (v2.10 round 1)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-isolated-'));
+  const srv = startServer([], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const started = Date.now();
+    const looped = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'while (true) {}', timeoutMs: 1000 },
+    }).promise;
+    const loopEnvelope = JSON.parse(looped.result.content[0].text);
+    assert.equal(loopEnvelope.ok, false);
+    assert.equal(loopEnvelope.error.kind, 'timeout');
+    assert.ok(Date.now() - started < 8000);
+
+    const crashed = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'setTimeout(() => { throw new Error("x") }, 0)' },
+    }).promise;
+    const crashEnvelope = JSON.parse(crashed.result.content[0].text);
+    assert.equal(crashEnvelope.ok, false);
+    assert.equal(crashEnvelope.error.message, 'x');
+
+    const next = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return 1 + 1' },
+    }).promise;
+    assert.equal(JSON.parse(next.result.content[0].text).result, 2);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('serve-mcp drops post-run writes with the worker so the transport stays clean', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-leak-'));
   const srv = startServer([], { CODEMODE_OUT_DIR: join(dir, 'out') });
   try {
@@ -610,11 +646,9 @@ test('serve-mcp diverts post-run stdout writes to stderr so the transport stays 
     const envelope = JSON.parse(ran.result.content[0].text);
     assert.equal(envelope.ok, true);
 
-    const leaked = await waitFor(() => /LEAK_RAW/.test(srv.stderr()), 5000);
-    assert.equal(leaked, true, 'late writes must be diverted to stderr');
+    // Since v2.10 the program runs in a worker that ends with the run, so late timers never fire.
+    await new Promise((r) => setTimeout(r, 200));
     assert.doesNotMatch(srv.stdout(), /LEAK_LOG|LEAK_INFO|LEAK_RAW/);
-    assert.match(srv.stderr(), /LEAK_LOG/);
-    assert.match(srv.stderr(), /LEAK_INFO/);
 
     // The transport is still usable and every stdout line still parses as JSON-RPC.
     const listed = await srv.call('tools/list', { _meta: meta() }).promise;

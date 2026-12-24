@@ -14,7 +14,11 @@ const { envelope } = await runProgram({
 ```
 
 - It never writes to stdout or stderr, and it never touches `process.exit` or the
-  host's stdio. Program `console.log` calls are captured into `envelope.logs`.
+  host's stdio. Program `console.log` calls are captured into `envelope.logs`. Each run
+  executes in a fresh killable `worker_threads` Worker with the timeout enforced by the
+  host (`worker.terminate()`), so a runaway loop or a throw inside a timer comes back as
+  an error envelope; `args` that cannot be cloned fall back to the in-process runner, and
+  `CODEMODE_INPROCESS=1` forces that path.
 - `{ code }` is inline source, `{ file }` is a path. Passing both, or neither, throws a
   `TypeError`.
 - `config` uses the same names and defaults as the CLI flags: `mcpConfigPath`,
@@ -74,11 +78,12 @@ carries `"types"` so TypeScript resolves it without configuration.
 
 ## What is deliberately not here
 
-- **No process isolation by default.** With the default `--sandbox none` (and no
-  `config.sandbox`), a program can `import('node:fs')`: host execution is not a
-  sandbox. `config.sandbox: 'quickjs'` opts into the optional QuickJS-ng WASM
-  isolation (fail-closed without the optional peers; see [`sandbox.md`](./sandbox.md)).
+- **No OS-level sandbox by default.** With the default `--sandbox none` (and no
+  `config.sandbox`), a program can `import('node:fs')`: the worker thread isolates
+  crashes, runaway loops and the host's stdout/exit, but it is not a security sandbox.
+  `config.sandbox: 'quickjs'` opts into the optional QuickJS-ng WASM isolation
+  (fail-closed without the optional peers; see [`sandbox.md`](./sandbox.md)).
   `isolateProcess` stays `false` in the library path so an embedding never loses
-  control of its own process.
+  control of its own process, even on the in-process fallback.
 - **No `catalogLimit`.** That option sizes the MCP *server's* tool catalog; the
   embedding exposes tools through `tools.*` and does not build a catalog prompt.

@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.10.0] - 2026-12-24
+
+### Added
+
+- **Killable worker for non-sandbox programs (`src/inline-worker.mjs`, `src/inline-worker-host.mjs`, `src/inline-worker-errors.mjs`, `src/executor.mjs`, `src/lib.mjs`):**
+  - Inline code, file mode and library `runProgram()` now execute in a fresh `worker_threads` Worker (CLI, `--serve-mcp`, `--http`). The host enforces `--timeout-ms`/`timeoutMs` with `worker.terminate()`, so `while (true) {}` returns `{ ok: false, timedOut: true, error: { kind: "timeout" } }` (CLI exit `124`) and the gateway keeps serving later calls.
+  - Uncaught exceptions and unhandled rejections in the worker (for example a `throw` inside `setTimeout`) become normal error envelopes; both cases print valid JSON in the CLI and never kill the MCP server.
+  - Tool calls (`tools.*`, `execTool`, `execJson`, `callTool`, `state`, `spill`, `listTools`) stay host-side over messages, so quotas (`--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`), `--audit-log` receipts, policy and redaction behave as in 2.9.1.
+  - New error bridge preserves `cause`, `code`, `exitCode`, `toolName`, `stdout`/`stderr` and `ToolCallError` subclasses (`TOOL_DENIED`, `READONLY_POLICY_BLOCKED`, ...) across the boundary in both directions.
+  - `CODEMODE_INPROCESS=1` (`true`/`yes`) restores the in-process runner for cloneable-args programs.
+
+### Fixed
+
+- **Standalone binary and Bun parity:** the compiled binary (`bun build --compile`) keeps the worker script inside its virtual `B:~BUN` root, so `new Worker()` failed there; the executor now falls back to the in-process runner when the worker file is not a real file (`src/executor.mjs`), restoring the binary smokes. The worker's host RPC re-enters the captured cache-stats and call scopes (`src/cache.mjs`, `src/audit.mjs`, `src/inline-worker-host.mjs`), so `stats.cache` and `noCache` stay correct on runtimes that drop the async context on worker events (Bun 1.4.5). Redaction keeps hyphen-segmented artifact names such as `spill.save` files (`src/redact.mjs`): their entropy can cross `4.2` by chance, which used to scrub the name in the envelope.
+
+### Changed
+
+- **Worker startup and host flags:** the worker starts with `execArgv: []`, so flags inherited from the host (`--test`, `--input-file`, `--input-type`, `--inspect`, ...) no longer abort it with `ERR_WORKER_INVALID_EXEC_ARGV`. Measured startup: ~44 ms median per run on Node 24 / Windows (in-process ~0.1 ms); under the ~50 ms budget, so no worker pool is used between runs.
+- **Synchronous shape lookups kept:** `tools.describe()` and `tools.mcp.<alias>.list/close/describe` go over the synchronous channel and stay synchronous, and `spill` methods declared on a caller helper's prototype chain reach the program.
+- **Late writes and late blocked exits:** console/`process.stdout` writes from a program that already finished are dropped instead of being re-emitted on the host's `stderr`, and a blocked `process.exit()` in a late timer no longer fails the run. `process.exit(<weird value>)` (e.g. a `Symbol`) keeps the in-process normalisation, and a `toJSON` that throws is reported as a `serialization` error instead of a successful result.
+- **Library API isolation:** `runProgram()` runs cloneable-args calls in the worker (still without touching host `stdout`/`stderr`/`process.exit`); non-cloneable `args` keep the in-process path.
+
 ## [2.9.1] - 2026-12-24
 
 ### Fixed
