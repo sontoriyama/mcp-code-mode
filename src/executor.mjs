@@ -2225,6 +2225,47 @@ function releaseGlobalHooks(isolateProcess) {
   }
 }
 
+const INLINE_WORKER_ERRORS = { Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError };
+
+// Worker isolation covers inline code on the CLI and the gateway (isolateProcess). File mode,
+// the library API and non-cloneable args stay in-process until round 1 part 2.
+// CODEMODE_INPROCESS=1 is the escape hatch back to the 2.9 in-process runner.
+function shouldUseInlineWorker({ mode, isolateProcess, args }) {
+  if (mode !== 'code' || !isolateProcess) return false;
+  const flag = String(process.env.CODEMODE_INPROCESS ?? '').trim().toLowerCase();
+  if (flag === '1' || flag === 'true' || flag === 'yes') return false;
+  try {
+    structuredClone(args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function reviveInlineWorkerError(payload, label) {
+  if (!payload || payload.nonError) return payload?.value;
+  let err;
+  if (payload.isToolCallError) {
+    err = new ToolCallError(payload.toolName ?? 'unknown', payload.message);
+  } else if (payload.name === 'ProcessExitBlockedError') {
+    err = new ProcessExitBlockedError(payload.exitCode, label);
+  } else {
+    const Ctor = INLINE_WORKER_ERRORS[payload.name] ?? Error;
+    err = new Ctor(payload.message);
+  }
+  if (err.name !== payload.name) {
+    Object.defineProperty(err, 'name', { value: payload.name, configurable: true, writable: true });
+  }
+  if (payload.stack) err.stack = payload.stack;
+  if (payload.code !== undefined) err.code = payload.code;
+  if (payload.toolName !== undefined && err.toolName === undefined) err.toolName = payload.toolName;
+  if (payload.exitCode !== undefined && err.exitCode === undefined) err.exitCode = payload.exitCode;
+  return reviveExtras ? reviveExtras(err, payload, (p) => reviveInlineWorkerError(p, label)) : err;
+}
+
+// Set on first worker run (lazy import keeps the in-process path free of worker modules).
+let reviveExtras = null;
+
 export function measurePayloadChars(value) {
   if (value === undefined || value === null) return 0;
   if (typeof value === 'string') return value.length;
@@ -2407,6 +2448,48 @@ export async function executeProgram({
         label,
         maxChars,
         sandboxOptions,
+      });
+    } else if (shouldUseInlineWorker({ mode, isolateProcess: ctx.isolateProcess, args })) {
+      // Round 1 (v2.10.0): run the program in a killable worker so the host timeout can stop a
+      // synchronous loop and an uncaught timer error cannot crash the CLI or the gateway.
+      if (sourceError) throw sourceError;
+      if (emptySourceMessage && String(source ?? '').trim().length === 0) {
+        throw new Error(emptySourceMessage);
+      }
+      if (signal) {
+        if (signal.aborted) {
+          controller.abort(signal.reason);
+        } else {
+          signal.addEventListener('abort', abortFromOutside, { once: true });
+          listenerAttached = true;
+        }
+      }
+      if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          controller.abort(new ExecutionTimeoutError(timeoutMs, label));
+        }, timeoutMs);
+      }
+      const [{ runInWorker }, { applyErrorExtras }] = await Promise.all([
+        import('./inline-worker-host.mjs'),
+        import('./inline-worker-errors.mjs'),
+      ]);
+      reviveExtras = applyErrorExtras;
+      result = await runInWorker({
+        source,
+        args,
+        label,
+        moduleSyntaxRe: MODULE_SYNTAX_RE,
+        registry,
+        state: runState,
+        spill: runSpill,
+        execTool: scopedExecTool,
+        execJson: scopedExecJson,
+        listTools,
+        callTool,
+        signal: runSignal,
+        logs,
+        reviveError: (payload) => reviveInlineWorkerError(payload, label),
+        onMeta: (meta) => { if (meta.isModuleSyntax) execMeta.isModuleSyntax = true; },
       });
     } else {
       const originals = acquireGlobalHooks(ctx.isolateProcess);
