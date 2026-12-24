@@ -238,6 +238,21 @@ export interface EnvelopeError {
   toolName?: string;
   message: string;
   stack?: string;
+  /** 1-based line in the user program (runtime/syntax errors, when determinable). */
+  line?: number;
+  /** 1-based column in the user program (runtime/syntax errors, when determinable). */
+  column?: number;
+}
+
+export interface TruncationPreview {
+  /** Beginning of the truncated payload. */
+  head: string;
+  /** End of the truncated payload. */
+  tail: string;
+  /** UTF-16 code units omitted between head and tail of the preview source (result string or serialized result/error message). */
+  omittedChars: number;
+  /** UTF-8 bytes omitted between head and tail of that preview source (not the outer envelope JSON). */
+  omittedBytes: number;
 }
 
 export interface ResultShape {
@@ -287,6 +302,8 @@ export interface CodeModeEnvelope {
   spill?: { path: string };
   /** Present when the envelope was bounded to `maxChars`. */
   truncated?: boolean;
+  /** Head/tail preview and omitted counts when the output was truncated. */
+  truncation?: TruncationPreview;
   /** How to page the spilled output, when truncated. */
   hint?: string;
 }
@@ -311,6 +328,7 @@ export interface CompactEnvelope {
   redacted?: number;
   spill?: { path: string };
   truncated?: boolean;
+  truncation?: TruncationPreview;
   totalChars?: number;
   maxChars?: number;
   totalBytes?: number;

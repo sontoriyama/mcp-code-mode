@@ -181,7 +181,7 @@ test('--compact preserves error, timedOut, cancelled, unavailable, and quota sig
   const errEnv = JSON.parse(errRes.stdout.trim());
   assert.deepEqual(errEnv, {
     ok: false,
-    error: { kind: 'exception', name: 'Error', message: 'boom' },
+    error: { kind: 'exception', name: 'Error', message: 'boom', line: 1, column: 7 },
   });
   assertNoVerboseTelemetry(errEnv);
 

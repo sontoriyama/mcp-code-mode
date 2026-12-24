@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.12.0] - 2026-12-25
+
+### Changed (visible output contract — Risk item 3)
+
+- **Readable result serialization (`src/serializer.mjs`, `src/executor.mjs`, `src/inline-worker.mjs`, `src/redact.mjs`):** every result/log is serialized by a dedicated serializer instead of `JSON.stringify`, so values that used to collapse to `{}` or throw keep their content:
+  - `Map` → `{"$type":"Map","entries":[[key, value], ...]}`, `Set` → `{"$type":"Set","values":[value, ...]}`.
+  - `Error` → `{"name", "message", "stack"}` (stack always kept as a string).
+  - `BigInt` → decimal string with the existing `"42n"` notation.
+  - Circular references → `"[Circular]"` (shared non-circular references are still duplicated, never marked circular) without overflowing the stack; cycle tracking uses O(1) `Set` lookups, a depth guard (256) yields `"[MaxDepth]"` instead of a `RangeError`, hostile throwing getters are skipped in serialization/redaction, and a throwing `toJSON` still surfaces as the documented serialization error. Redaction (`redactDeep`) is cycle-safe and also redacts Map keys (including non-string object keys), Set values, Error message/stack, Error `cause` and own enumerable extras (the serialized Error shape stays `{ name, message, stack }`).
+  - Worker logs and non-cloneable-result fallback use the same serializer.
+- **Error locations relative to the user program (`src/executor.mjs`, `src/inline-worker.mjs`, `src/program-wrapper.mjs`):** runtime and syntax errors now include 1-based `error.line` and `error.column` measured against the user program (shared wrapper constants subtract the wrapper lines and `"use strict"` prefix; code bodies are compiled with a `codemode-program.js` source URL so Node and Bun stacks are identifiable, and parser stacks strip ANSI codes, ignore indented frames, handle CRLF and special characters in file paths; the synchronous syntax probe is bounded to 256 KiB of source). `throw new Error("x")` on program line 3 reports `line: 3`; a syntax error on line 2 `const b = ;` reports `line: 2, column: 11`. `--validate`/`--dry-run` and execution errors report the same location.
+- **Truncation preview with head, tail, omitted counts and spill path (`src/executor.mjs`, `schemas/compact-envelope.schema.json`, `types.d.ts`):** truncated envelopes (CLI and `--serve-mcp` `run_code`, compact or full) now carry `truncation: { head, tail, omittedChars, omittedBytes }` alongside the existing `truncated: true`, `totalChars` and `spill.path` (read the full payload with `spill.read`/`read_spill`). The preview source is the raw result string or serialized result (or the error message on failure); `omittedChars` counts UTF-16 code units and `omittedBytes` counts UTF-8 bytes of that preview source, not the outer envelope JSON. The preview source is computed once per truncated envelope and reused for `resultHead`; slicing is UTF-8/surrogate-safe, sized to the budget and degrades gracefully on very tight limits so existing `hint`/`resultShape`/`resultHead` priorities are preserved; the last-resort non-compact fallback keeps valid JSON instead of slicing JSON mid-token. `--no-spill` raw bounded text keeps the `code mode output truncated` marker with the exact omitted character count between head and tail, converging the marker/byte budget on the final preview.
+- **Docs and contracts:** `README.md`, `docs/lib.md`, `SKILL.md` and generated skills (`src/skills-source.mjs`) document the new result shapes, `error.line`/`error.column`, and `truncation`; `schemas/compact-envelope.schema.json` adds additive `truncation` and error `line`/`column` properties (still strict `additionalProperties: false`); `types.d.ts` adds `TruncationPreview`, `EnvelopeError.line/column`, and envelope `truncation`.
+
+### Added
+
+- **Round 3 tests (`test/round3-legible.test.mjs`):** exact serialization output per type (Map, Set, Error, BigInt, circular), runtime line 3 and syntax line/column relative to the user program (execution and `--validate`), and truncation head/tail/omittedChars/omittedBytes/spill path in both CLI and `--serve-mcp` `run_code` with `read_spill` recovery.
+
 ## [2.11.1] - 2026-12-24
 
 ### Fixed

@@ -9,6 +9,8 @@ import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { mapBounded } from './core.mjs';
 import { applyErrorExtras, serializeErrorPayload } from './inline-worker-errors.mjs';
+import { safeJsonStringify } from './serializer.mjs';
+import { buildUserProgramBody } from './program-wrapper.mjs';
 
 const {
   source,
@@ -65,7 +67,7 @@ function post(message) {
     // serialize (throwing toJSON, cycles) is reported as a serialization error by the host.
     let value;
     try {
-      const text = JSON.stringify(message.value, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v));
+      const text = safeJsonStringify(message.value);
       value = text === undefined ? undefined : JSON.parse(text);
     } catch (err) {
       parentPort.postMessage({ ...message, value: undefined, serializationError: serializeError(err) });
@@ -203,15 +205,7 @@ const sendLog = (line) => { if (!finished) post({ type: 'log', line }); };
 const formatPart = (part) => {
   if (typeof part === 'string') return part;
   try {
-    const ancestors = [];
-    const text = JSON.stringify(part, function (_k, v) {
-      if (typeof v === 'bigint') return `${v}n`;
-      if (typeof v !== 'object' || v === null) return v;
-      while (ancestors.length > 0 && ancestors.at(-1) !== this) ancestors.pop();
-      if (ancestors.includes(v)) return '[Circular]';
-      ancestors.push(v);
-      return v;
-    });
+    const text = safeJsonStringify(part);
     return text ?? String(part);
   } catch {
     return inspect(part, { depth: 4, breakLength: Infinity });
@@ -284,7 +278,7 @@ async function runProgram() {
     fn = new AsyncFunction(
       'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'state',
       'listTools', 'callTool', 'signal', 'console',
-      `"use strict"; ${source}`,
+      buildUserProgramBody(source),
     );
   } catch (err) {
     if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;

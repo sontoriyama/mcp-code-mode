@@ -588,7 +588,17 @@ export function redactText(input, options = {}) {
   return { text, count };
 }
 
-function redactDeepWithPatterns(value, patterns, forceRedact = false) {
+const MAX_REDACT_DEPTH = 256;
+
+function safeReadProperty(obj, key) {
+  try {
+    return { ok: true, value: obj[key] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors = null, depth = 0) {
   if (typeof value === 'string') {
     if (forceRedact) {
       if (value === REDACTED || value === '') return { value, count: 0 };
@@ -601,24 +611,182 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false) {
     if (forceRedact) return { value: REDACTED, count: 1 };
     return { value, count: 0 };
   }
-  if (Array.isArray(value)) {
-    let count = 0;
-    let changed = false;
-    const out = value.map((item) => {
-      const res = redactDeepWithPatterns(item, patterns, forceRedact);
-      if (res.count > 0) {
-        count += res.count;
-        changed = true;
+  if (value === null || typeof value !== 'object') return { value, count: 0 };
+  const stack = ancestors ?? new Set();
+  if (stack.has(value)) return { value: '[Circular]', count: 0 };
+  if (depth > MAX_REDACT_DEPTH) return { value: '[MaxDepth]', count: 0 };
+
+  if (value instanceof Error) {
+    const nameRead = safeReadProperty(value, 'name');
+    const messageRead = safeReadProperty(value, 'message');
+    const stackRead = safeReadProperty(value, 'stack');
+    const name = typeof nameRead.value === 'string' && nameRead.value ? nameRead.value : 'Error';
+    const rawMessage = messageRead.ok
+      ? (typeof messageRead.value === 'string' ? messageRead.value : String(messageRead.value ?? ''))
+      : '';
+    const rawStack = stackRead.ok && typeof stackRead.value === 'string'
+      ? stackRead.value
+      : `${name}: ${rawMessage}`;
+    if (forceRedact) {
+      return { value: { name, message: REDACTED, stack: REDACTED }, count: 1 };
+    }
+    stack.add(value);
+    try {
+      const msgRes = redactText(rawMessage, { patterns });
+      const stackRes = redactText(rawStack, { patterns });
+      let count = msgRes.count + stackRes.count;
+      let changed = count > 0;
+      // Traverse cause and own enumerable extras so secrets in them are counted and never
+      // survive a later serializer/spill step; the serialized Error shape stays name/message/stack.
+      if (Object.hasOwn(value, 'cause')) {
+        const causeRead = safeReadProperty(value, 'cause');
+        if (causeRead.ok && causeRead.value !== undefined) {
+          const causeRes = redactDeepWithPatterns(causeRead.value, patterns, forceRedact, stack, depth + 1);
+          if (causeRes.count > 0) {
+            count += causeRes.count;
+            changed = true;
+          }
+        }
       }
-      return res.value;
-    });
-    return { value: changed ? out : value, count };
+      let extraKeys = [];
+      try {
+        extraKeys = Object.keys(value);
+      } catch {
+        extraKeys = [];
+      }
+      for (const key of extraKeys) {
+        if (key === 'name' || key === 'message' || key === 'stack' || key === 'cause') continue;
+        const itemRead = safeReadProperty(value, key);
+        if (!itemRead.ok) continue;
+        const item = itemRead.value;
+        const sensitive = isSensitiveFieldName(key);
+        if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
+          if (item !== REDACTED && item !== '') {
+            count += 1;
+            changed = true;
+          }
+          continue;
+        }
+        const extraRes = redactDeepWithPatterns(item, patterns, forceRedact || sensitive, stack, depth + 1);
+        if (extraRes.count > 0) {
+          count += extraRes.count;
+          changed = true;
+        }
+      }
+      if (!changed) return { value, count: 0 };
+      return { value: { name, message: msgRes.text, stack: stackRes.text }, count };
+    } finally {
+      stack.delete(value);
+    }
   }
-  if (value && typeof value === 'object') {
+
+  if (value instanceof Map) {
+    stack.add(value);
+    try {
+      let count = 0;
+      let changed = false;
+      const out = new Map();
+      for (const [rawKey, item] of value.entries()) {
+        let key = rawKey;
+        if (typeof rawKey === 'string') {
+          const keyRes = redactText(rawKey, { patterns });
+          key = keyRes.text;
+          if (keyRes.count > 0) {
+            count += keyRes.count;
+            changed = true;
+          }
+        } else {
+          const keyRes = redactDeepWithPatterns(rawKey, patterns, forceRedact, stack, depth + 1);
+          key = keyRes.value;
+          if (keyRes.count > 0) {
+            count += keyRes.count;
+            changed = true;
+          }
+        }
+        const sensitive = typeof key === 'string' && isSensitiveFieldName(key);
+        if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
+          if (item === REDACTED || item === '') {
+            out.set(key, item);
+            continue;
+          }
+          out.set(key, REDACTED);
+          count += 1;
+          changed = true;
+          continue;
+        }
+        const res = redactDeepWithPatterns(item, patterns, forceRedact || sensitive, stack, depth + 1);
+        if (res.count > 0) {
+          count += res.count;
+          changed = true;
+        }
+        out.set(key, res.value);
+      }
+      return { value: changed ? out : value, count };
+    } finally {
+      stack.delete(value);
+    }
+  }
+
+  if (value instanceof Set) {
+    stack.add(value);
+    try {
+      let count = 0;
+      let changed = false;
+      const out = new Set();
+      for (const item of value.values()) {
+        const res = redactDeepWithPatterns(item, patterns, forceRedact, stack, depth + 1);
+        if (res.count > 0) {
+          count += res.count;
+          changed = true;
+        }
+        out.add(res.value);
+      }
+      return { value: changed ? out : value, count };
+    } finally {
+      stack.delete(value);
+    }
+  }
+
+  if (Array.isArray(value)) {
+    stack.add(value);
+    try {
+      let count = 0;
+      let changed = false;
+      const out = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const itemRead = safeReadProperty(value, i);
+        if (!itemRead.ok) {
+          out.push(undefined);
+          continue;
+        }
+        const res = redactDeepWithPatterns(itemRead.value, patterns, forceRedact, stack, depth + 1);
+        if (res.count > 0) {
+          count += res.count;
+          changed = true;
+        }
+        out.push(res.value);
+      }
+      return { value: changed ? out : value, count };
+    } finally {
+      stack.delete(value);
+    }
+  }
+
+  stack.add(value);
+  try {
     let count = 0;
     let changed = false;
     const out = {};
-    for (const [key, item] of Object.entries(value)) {
+    let keys = [];
+    try {
+      keys = Object.keys(value);
+    } catch {
+      keys = [];
+    }
+    for (const key of keys) {
+      const itemRead = safeReadProperty(value, key);
+      if (!itemRead.ok) continue;
+      const item = itemRead.value;
       const sensitive = isSensitiveFieldName(key);
       if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
         if (item === REDACTED || item === '') {
@@ -631,7 +799,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false) {
         continue;
       }
       // A sensitive key hides every scalar leaf under it, whatever its shape.
-      const res = redactDeepWithPatterns(item, patterns, forceRedact || sensitive);
+      const res = redactDeepWithPatterns(item, patterns, forceRedact || sensitive, stack, depth + 1);
       if (res.count > 0) {
         count += res.count;
         changed = true;
@@ -639,8 +807,9 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false) {
       out[key] = res.value;
     }
     return { value: changed ? out : value, count };
+  } finally {
+    stack.delete(value);
   }
-  return { value, count: 0 };
 }
 
 export function redactDeep(value, options = {}) {

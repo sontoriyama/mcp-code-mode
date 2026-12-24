@@ -1,0 +1,417 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { safeJsonStringify } from '../src/serializer.mjs';
+import { formatBoundedEnvelope, safeJsonStringify as executorSafeJsonStringify } from '../src/executor.mjs';
+
+const RUNNER = resolve('src/run.mjs');
+
+function runCli(args, { env = {}, input } = {}) {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [RUNNER, ...args], {
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    if (input !== undefined) child.stdin.write(input);
+    child.stdin.end();
+    child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+  });
+}
+
+function startMcpServer(extraArgs = [], env = {}) {
+  const child = spawn(process.execPath, [RUNNER, '--serve-mcp', ...extraArgs], {
+    env: { ...process.env, CODEMODE_QUIET: '1', ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const pending = new Map();
+  let nextId = 1;
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    const entry = pending.get(msg.id);
+    if (entry) {
+      pending.delete(msg.id);
+      entry.resolve(msg);
+    }
+  });
+  child.on('close', () => {
+    try { rl.close(); } catch {}
+    for (const entry of pending.values()) entry.resolve({ closed: true });
+    pending.clear();
+  });
+  return {
+    request(method, params) {
+      const id = nextId++;
+      return new Promise((resolveReq) => {
+        pending.set(id, { resolve: resolveReq });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    },
+    close() {
+      return new Promise((resolveClose) => {
+        if (child.exitCode !== null) {
+          resolveClose();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try { rl.close(); } catch {}
+          resolveClose();
+        };
+        const timer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+          finish();
+        }, 2000);
+        timer.unref?.();
+        child.once('close', finish);
+        try { child.stdin.end(); } catch {}
+        try { child.kill(); } catch { finish(); }
+      });
+    },
+  };
+}
+
+// Redaction is on by default; these construct synthetic values so nothing real is scrubbed.
+test('S4/S1: Map result exact serialized output', async () => {
+  assert.equal(
+    safeJsonStringify(new Map([['a', 1], ['b', [2, 3]]])),
+    '{"$type":"Map","entries":[["a",1],["b",[2,3]]]}',
+  );
+  assert.equal(safeJsonStringify, executorSafeJsonStringify);
+
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-map-'));
+  try {
+    const res = await runCli(['--compact', '-e', 'return new Map([["a", 1], ["b", [2, 3]]]);'], {
+      env: { CODEMODE_OUT_DIR: outDir },
+    });
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.deepEqual(parsed.result, { $type: 'Map', entries: [['a', 1], ['b', [2, 3]]] });
+    assert.equal(JSON.stringify(parsed.result), '{"$type":"Map","entries":[["a",1],["b",[2,3]]]}');
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S4/S1: Set result exact serialized output', async () => {
+  assert.equal(safeJsonStringify(new Set([1, 'two', 3n])), '{"$type":"Set","values":[1,"two","3n"]}');
+
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-set-'));
+  try {
+    const res = await runCli(['--compact', '-e', 'return new Set([1, "two", 3n]);'], {
+      env: { CODEMODE_OUT_DIR: outDir },
+    });
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(JSON.stringify(parsed.result), '{"$type":"Set","values":[1,"two","3n"]}');
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S4/S1: Error result exact serialized output', async () => {
+  const err = new Error('boom');
+  err.stack = 'Error: boom\n    at x';
+  assert.equal(
+    safeJsonStringify(err),
+    '{"name":"Error","message":"boom","stack":"Error: boom\\n    at x"}',
+  );
+
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-err-'));
+  try {
+    const res = await runCli(['--compact', '-e', 'const e = new Error("boom"); e.stack = "Error: boom\\n    at x"; return e;'], {
+      env: { CODEMODE_OUT_DIR: outDir },
+    });
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.deepEqual(parsed.result, { name: 'Error', message: 'boom', stack: 'Error: boom\n    at x' });
+    assert.equal(JSON.stringify(parsed.result), '{"name":"Error","message":"boom","stack":"Error: boom\\n    at x"}');
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S4/S1: BigInt result exact serialized output', async () => {
+  assert.equal(safeJsonStringify({ n: 42n }), '{"n":"42n"}');
+
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-bigint-'));
+  try {
+    const res = await runCli(['--compact', '-e', 'return { n: 42n };'], {
+      env: { CODEMODE_OUT_DIR: outDir },
+    });
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(JSON.stringify(parsed.result), '{"n":"42n"}');
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S4/S1: circular result is marked [Circular] without overflowing the stack', async () => {
+  const cyclic = { name: 'a' };
+  cyclic.self = cyclic;
+  assert.equal(safeJsonStringify(cyclic), '{"name":"a","self":"[Circular]"}');
+  const mapCycle = new Map();
+  mapCycle.set('self', mapCycle);
+  assert.equal(safeJsonStringify(mapCycle), '{"$type":"Map","entries":[["self","[Circular]"]]}');
+  const shared = { id: 1 };
+  assert.equal(safeJsonStringify({ a: shared, b: shared }), '{"a":{"id":1},"b":{"id":1}}');
+
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-cycle-'));
+  try {
+    const res = await runCli(['--compact', '-e', 'const o = { name: "a" }; o.self = o; return o;'], {
+      env: { CODEMODE_OUT_DIR: outDir },
+    });
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(JSON.stringify(parsed.result), '{"name":"a","self":"[Circular]"}');
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S4/S2: runtime error reports line 3 relative to the user program', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-line-'));
+  try {
+    const code = 'const a = 1;\nconst b = 2;\nthrow new Error("x");';
+    const res = await runCli(['--compact', '-e', code], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(res.code, 1);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.error.kind, 'exception');
+    assert.equal(parsed.error.message, 'x');
+    assert.equal(parsed.error.line, 3);
+    assert.ok(Number.isInteger(parsed.error.column) && parsed.error.column > 0, `column: ${parsed.error.column}`);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S4/S2: syntax error reports line and column relative to the user program', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-syntax-'));
+  try {
+    const code = 'const a = 1;\nconst b = ;';
+    const exec = await runCli(['-e', code], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(exec.code, 1);
+    const execEnv = JSON.parse(exec.stdout);
+    assert.equal(execEnv.ok, false);
+    assert.equal(execEnv.error.name, 'SyntaxError');
+    assert.equal(execEnv.error.line, 2);
+    assert.equal(execEnv.error.column, 11);
+
+    const validate = await runCli(['--validate', '-e', code], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(validate.code, 1);
+    const validateEnv = JSON.parse(validate.stdout);
+    assert.equal(validateEnv.error.kind, 'syntax');
+    assert.equal(validateEnv.error.line, 2);
+    assert.equal(validateEnv.error.column, 11);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S2: CRLF programs keep line/column relative to the user program', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-crlf-'));
+  try {
+    const runtimeCode = 'const a = 1;\r\nconst b = 2;\r\nthrow new Error("x");';
+    const runtimeRes = await runCli(['--compact', '-e', runtimeCode], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(runtimeRes.code, 1);
+    const runtimeEnv = JSON.parse(runtimeRes.stdout);
+    assert.equal(runtimeEnv.error.line, 3);
+    assert.ok(Number.isInteger(runtimeEnv.error.column) && runtimeEnv.error.column > 0);
+
+    const syntaxCode = 'const a = 1;\r\nconst b = ;';
+    const syntaxRes = await runCli(['-e', syntaxCode], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(syntaxRes.code, 1);
+    const syntaxEnv = JSON.parse(syntaxRes.stdout);
+    assert.equal(syntaxEnv.error.name, 'SyntaxError');
+    assert.equal(syntaxEnv.error.line, 2);
+    assert.equal(syntaxEnv.error.column, 11);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S4/S3: truncated CLI output shows head, tail, omitted count/bytes and spill path', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-trunc-cli-'));
+  try {
+    const payload = 'HEAD_' + 'x'.repeat(4000) + '_TAIL';
+    const res = await runCli(['--compact', '-e', `return ${JSON.stringify(payload)};`], {
+      env: { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '1000' },
+    });
+    assert.equal(res.code, 0, res.stderr);
+    assert.ok(res.stdout.trim().length <= 1000, `stdout ${res.stdout.trim().length} > 1000`);
+    const env = JSON.parse(res.stdout);
+    assert.equal(env.truncated, true);
+    assert.ok(typeof env.spill?.path === 'string');
+    assert.ok(env.truncation && typeof env.truncation === 'object', 'expected truncation object');
+    assert.equal(env.truncation.head, payload.slice(0, env.truncation.head.length));
+    assert.ok(env.truncation.head.startsWith('HEAD_'));
+    assert.ok(env.truncation.tail.endsWith('_TAIL'));
+    assert.equal(
+      env.truncation.omittedChars,
+      payload.length - env.truncation.head.length - env.truncation.tail.length,
+    );
+    assert.ok(env.truncation.omittedChars > 0);
+    assert.equal(env.truncation.omittedBytes, env.truncation.omittedChars);
+    const spilled = JSON.parse(readFileSync(env.spill.path, 'utf8'));
+    assert.equal(spilled.result, payload);
+
+    // --no-spill raw bounded text still reports the omitted count between head and tail.
+    const noSpill = await runCli(['--no-spill', '-e', `return ${JSON.stringify(payload)};`], {
+      env: { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '300' },
+    });
+    assert.equal(noSpill.code, 0, noSpill.stderr);
+    assert.ok(noSpill.stdout.includes('code mode output truncated'));
+    assert.match(noSpill.stdout, /\d+ chars omitted/);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S4/S3: gateway run_code truncated output uses the same format and read_spill recovers it', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-trunc-mcp-'));
+  const payload = 'HEAD_' + 'g'.repeat(4000) + '_TAIL';
+  const srv = startMcpServer([], {
+    CODEMODE_OUT_DIR: outDir,
+    CODEMODE_MAX_OUTPUT_CHARS: '1000',
+  });
+  try {
+    await srv.request('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'r3-test', version: '1.0.0' },
+    });
+    const res = await srv.request('tools/call', {
+      name: 'run_code',
+      arguments: { code: `return ${JSON.stringify(payload)};` },
+    });
+    assert.ok(res.result.content[0].text.length <= 1000, 'gateway text must respect maxChars');
+    const env = JSON.parse(res.result.content[0].text);
+    assert.equal(env.truncated, true);
+    assert.ok(typeof env.spill?.path === 'string');
+    assert.ok(env.truncation && typeof env.truncation === 'object');
+    assert.ok(env.truncation.head.startsWith('HEAD_'));
+    assert.ok(env.truncation.tail.endsWith('_TAIL'));
+    assert.equal(
+      env.truncation.omittedChars,
+      payload.length - env.truncation.head.length - env.truncation.tail.length,
+    );
+    assert.equal(env.truncation.omittedBytes, env.truncation.omittedChars);
+
+    const page = await srv.request('tools/call', {
+      name: 'read_spill',
+      arguments: { name: basename(env.spill.path), offset: 0, maxChars: 100000 },
+    });
+    const pageObj = page.result.structuredContent;
+    assert.equal(pageObj.text, readFileSync(env.spill.path, 'utf8'));
+    assert.equal(JSON.parse(pageObj.text).result, payload);
+  } finally {
+    await srv.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S1/S2: Map object keys and Error causes are redacted before serialization', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-redact-'));
+  const secret = 'tvly-FAKE_' + 'A'.repeat(24);
+  try {
+    const mapRes = await runCli(['--compact', '-e', `const k = { token: ${JSON.stringify(secret)} }; return { m: new Map([[k, 1]]) };`], {
+      env: { CODEMODE_OUT_DIR: outDir },
+    });
+    assert.equal(mapRes.code, 0, mapRes.stderr);
+    assert.equal(mapRes.stdout.includes(secret), false);
+    const mapEnv = JSON.parse(mapRes.stdout);
+    assert.equal(JSON.stringify(mapEnv.result), '{"m":{"$type":"Map","entries":[[{"token":"[redacted]"},1]]}}');
+
+    const errRes = await runCli(['--compact', '-e', `return new Error("boom", { cause: { token: ${JSON.stringify(secret)} } });`], {
+      env: { CODEMODE_OUT_DIR: outDir },
+    });
+    assert.equal(errRes.code, 0, errRes.stderr);
+    assert.equal(errRes.stdout.includes(secret), false);
+    const errEnv = JSON.parse(errRes.stdout);
+    assert.equal(errEnv.result.name, 'Error');
+    assert.equal(errEnv.result.message, 'boom');
+    assert.equal(typeof errEnv.result.stack, 'string');
+    assert.ok(errEnv.redacted >= 1);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S3: multibyte truncation counts UTF-8 bytes of the preview source accurately', () => {
+  const source = '\ud83d\ude00'.repeat(400);
+  const outcome = {
+    ok: true,
+    text: JSON.stringify({ ok: true, result: source }),
+    envelope: { ok: true, result: source },
+    maxChars: 400,
+    maxBytes: null,
+    spillPath: '/tmp/emoji.json',
+    truncated: true,
+  };
+  const parsed = JSON.parse(formatBoundedEnvelope(outcome).text);
+  assert.equal(parsed.truncation.omittedChars, source.length - parsed.truncation.head.length - parsed.truncation.tail.length);
+  assert.equal(
+    parsed.truncation.omittedBytes,
+    Buffer.byteLength(source, 'utf8')
+      - Buffer.byteLength(parsed.truncation.head, 'utf8')
+      - Buffer.byteLength(parsed.truncation.tail, 'utf8'),
+  );
+  assert.equal(/[\uD800-\uDBFF]$/.test(parsed.truncation.head), false);
+  assert.equal(/^[\uDC00-\uDFFF]/.test(parsed.truncation.tail), false);
+});
+
+test('S1: depth guard and hostile getters do not crash serialization or redaction', async () => {
+  let deep = {};
+  const root = deep;
+  for (let i = 0; i < 400; i += 1) {
+    deep.next = {};
+    deep = deep.next;
+  }
+  const deepText = safeJsonStringify(root);
+  assert.ok(deepText.includes('[MaxDepth]'));
+
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-hostile-'));
+  try {
+    const res = await runCli(['--compact', '-e', 'const o = {}; Object.defineProperty(o, "x", { enumerable: true, get() { throw new Error("nope"); } }); return o;'], {
+      env: { CODEMODE_OUT_DIR: outDir },
+    });
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(parsed.result, {});
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S1/S3: formatBoundedEnvelope no-spill truncation keeps the bounded length and omitted count', () => {
+  const outcome = {
+    ok: true,
+    text: 'A'.repeat(500) + 'B'.repeat(500),
+    envelope: { ok: true, result: 'A'.repeat(500) + 'B'.repeat(500) },
+    maxChars: 300,
+    maxBytes: null,
+    spillPath: null,
+    truncated: true,
+  };
+  const { text } = formatBoundedEnvelope(outcome);
+  assert.ok(text.includes('code mode output truncated'));
+  assert.match(text, /chars omitted/);
+});
