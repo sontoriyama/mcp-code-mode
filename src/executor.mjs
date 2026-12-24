@@ -1305,6 +1305,14 @@ export function normalizeError(err, { includeStack = false } = {}) {
 
 const SPILL_OUT_CONFIG = Symbol('codemode.spillOutConfig');
 
+const DEFAULT_SPILL_SAVE_MAX_COUNT = 20;
+
+function parseSpillSaveMaxCount(raw = process.env.CODEMODE_SPILL_SAVE_MAX_COUNT) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_SPILL_SAVE_MAX_COUNT;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_SPILL_SAVE_MAX_COUNT;
+}
+
 function normalizeSavePolicy(policy) {
   return {
     enabled: policy?.enabled !== false,
@@ -1331,6 +1339,7 @@ function assertKnownSpillOptions(fnName, opts, allowedKeys) {
 export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onImplicitRead, onExplicitRead, savePolicy } = {}) {
   const config = normalizeOutConfig(outDirOrConfig);
   const policy = normalizeSavePolicy(savePolicy ?? outDirOrConfig?.savePolicy);
+  let saveCount = 0;
   const helper = {
     dir: config.outDir,
     // spill.save(payload, label?)
@@ -1340,14 +1349,19 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       if (!policy.enabled) {
         throw new Error('spill.save is disabled by --no-spill (CODEMODE_NO_SPILL); return a summary instead');
       }
+      const maxCount = parseSpillSaveMaxCount();
+      if (saveCount >= maxCount) {
+        throw new RangeError(`spill.save: at most ${maxCount} saves per run (CODEMODE_SPILL_SAVE_MAX_COUNT); merge payloads into one artifact`);
+      }
       const safeLabel = sanitizeSpillLabel(label);
       const isText = typeof payload === 'string';
       if (!isText && (payload === undefined || typeof payload === 'function' || typeof payload === 'symbol')) {
         throw new TypeError('spill.save(payload, label?) expects a JSON-serializable payload (string, number, boolean, null, array or plain object)');
       }
-      const redacted = policy.redact ? redactDeep(payload) : { value: payload, count: 0 };
       let text;
+      let redacted;
       try {
+        redacted = policy.redact ? redactDeep(payload) : { value: payload, count: 0 };
         text = JSON.stringify({
           ok: true,
           kind: 'spill.save',
@@ -1363,6 +1377,7 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       }
       const payloadText = isText ? redacted.value : JSON.stringify(redacted.value);
       const written = writeSpillArtifact(config, { label: safeLabel, text });
+      saveCount += 1;
       return {
         path: written.path,
         name: written.name,

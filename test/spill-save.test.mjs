@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { createSpillHelper, executeProgram, resolveOutDirConfig } from '../src/executor.mjs';
 
 function withOutDir(fn) {
@@ -197,4 +197,40 @@ test('spill.save works inside --sandbox quickjs and honours --no-spill there', {
   });
   assert.equal(blocked.ok, false);
   assert.match(blocked.envelope.error.message, /spill\.save is disabled by --no-spill/);
+}));
+
+test('spill.save never escapes the spill dir via hostile labels', withOutDir(async (dir, outConfig) => {
+  const spill = createSpillHelper(outConfig);
+  for (const label of ['../../evil', '..\\..\\evil', 'C:\\Windows\\x', '/etc/passwd', 'CON', 'aux:1', '..', 'a/../../b', '\u202e\u0000日本', '::$DATA']) {
+    const saved = spill.save('x', label);
+    assert.equal(dirname(resolve(saved.path)).toLowerCase(), resolve(dir).toLowerCase());
+    assert.match(saved.name, /^save-[A-Za-z0-9._-]+-\d{4}-/);
+  }
+}));
+
+test('spill.save policy survives structuredClone (QuickJS worker path)', withOutDir(async (dir) => {
+  const blocked = createSpillHelper(structuredClone({ outDir: dir, savePolicy: { enabled: false, redact: true } }));
+  assert.throws(() => blocked.save('x'), /--no-spill/);
+  const allowed = createSpillHelper(structuredClone({ outDir: dir, savePolicy: { enabled: true, redact: true } }));
+  assert.equal(allowed.save('ghp_' + 'B'.repeat(36)).redactions, 1);
+}));
+
+test('spill.save caps saves per run and rejects cyclic payloads with a TypeError', withOutDir(async (dir, outConfig) => {
+  const previous = process.env.CODEMODE_SPILL_SAVE_MAX_COUNT;
+  process.env.CODEMODE_SPILL_SAVE_MAX_COUNT = '2';
+  try {
+    const spill = createSpillHelper(outConfig);
+    const cyclic = { a: 1 };
+    cyclic.self = cyclic;
+    assert.throws(() => spill.save(cyclic, 'cyclic'), (err) => err instanceof TypeError && /JSON-serializable/.test(err.message));
+    spill.save('one');
+    spill.save('two');
+    assert.throws(() => spill.save('three'), /at most 2 saves per run \(CODEMODE_SPILL_SAVE_MAX_COUNT\)/);
+    assert.equal(readdirSync(dir).filter((f) => f.startsWith('save-')).length, 2);
+    // A fresh helper (next run) starts a new budget.
+    createSpillHelper(outConfig).save('four');
+  } finally {
+    if (previous === undefined) delete process.env.CODEMODE_SPILL_SAVE_MAX_COUNT;
+    else process.env.CODEMODE_SPILL_SAVE_MAX_COUNT = previous;
+  }
 }));

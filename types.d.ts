@@ -341,8 +341,9 @@ export interface SpillSaveResult {
 }
 
 /**
- * Program-facing `spill` helper. `save` throws under --no-spill and when the payload is over
- * CODEMODE_SPILL_SAVE_MAX_BYTES (default 8 MiB). The saved file is `{ ok, kind: 'spill.save',
+ * Program-facing `spill` helper. `save` throws under --no-spill, when the payload is over
+ * CODEMODE_SPILL_SAVE_MAX_BYTES (default 8 MiB; under --sandbox quickjs the bridge limit
+ * max(64 KiB, maxChars*4) applies first) and after CODEMODE_SPILL_SAVE_MAX_COUNT saves per run (default 20). The saved file is `{ ok, kind: 'spill.save',
  * label, savedAt, payload }` and is listed, grepped, read and pruned like any other spill.
  */
 export interface SpillHelper {
