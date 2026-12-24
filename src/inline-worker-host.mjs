@@ -161,8 +161,10 @@ export function runInWorker({
           return Reflect.apply(node, parent, req.args);
         }
         case 'state':
+          if (!stateMethods.includes(req.method)) throw new TypeError(`codemode: unknown state method "${req.method}"`);
           return state[req.method](...req.args);
         case 'spill':
+          if (!spillMethods.includes(req.method)) throw new TypeError(`codemode: unknown spill method "${req.method}"`);
           return spill[req.method](...req.args);
         case 'listTools':
           return listTools(...req.args);
