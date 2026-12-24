@@ -116,7 +116,8 @@ test('CLI: missing tool keeps the not-a-function message', withOutDir(async (env
   assert.equal(res.code, EXIT_CODES.PROGRAM_ERROR, res.stderr);
   const json = JSON.parse(res.stdout);
   assert.equal(json.ok, false);
-  assert.match(json.error.message, /is not a function|Cannot read properties of undefined/);
+  // V8 and JavaScriptCore (Bun) word the missing-receiver TypeError differently.
+  assert.match(json.error.message, /is not a function|Cannot read properties of undefined|is not an object/);
 }));
 
 // The worker collects spill methods along the helper's prototype chain: a library caller may
