@@ -707,7 +707,7 @@ export function createDispatcher({
       ? [
         'Run a plain JavaScript program (no TypeScript annotations) inside an isolated QuickJS-WASM sandbox (no fs/child_process/network) and get one bounded envelope back.',
         'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
-        'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) ({ settle: true } collects per-item results), state.get/set/delete/keys/clear (RAM session scratchpad), spill.read()/grep()/list(), await listTools(filter), await callTool(name, args, opts).',
+        'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) ({ settle: true } collects per-item results), state.get/set/delete/keys/clear (RAM session scratchpad), spill.read()/grep()/list()/save(payload, label?) (save keeps a raw artifact on disk and returns its path, so return only a summary), await listTools(filter), await callTool(name, args, opts).',
         'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n')
       : [

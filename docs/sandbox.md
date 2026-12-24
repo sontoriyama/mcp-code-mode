@@ -77,7 +77,7 @@ mcp-code-mode --doctor
 |  - src/sandbox/quickjs-bootstrap.mjs                              |
 |  - Captures tamper-resistant intrinsics before user code runs     |
 |  - Exposes frozen globals: tools (Proxy), callTool, listTools,    |
-|    spill (read/grep/list), mapBounded (pure guest JS), args       |
+|    spill (read/grep/list/save), mapBounded (pure guest JS), args  |
 |    (deep-frozen), console (bounded), ToolCallError                |
 |  - Compiles user body via new AsyncFunction(...) (no IIFE splice) |
 |  - Serializes return value via safeJsonStringify(..., maxBytes)   |

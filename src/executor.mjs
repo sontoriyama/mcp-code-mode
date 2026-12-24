@@ -23,7 +23,9 @@ import {
   pruneSpillDir,
   resolveOutDirConfig,
   resolveSpillTarget,
+  sanitizeSpillLabel,
   SpillSecurityError,
+  writeSpillArtifact,
 } from './spill.mjs';
 import {
   parseSandboxMode,
@@ -1303,6 +1305,13 @@ export function normalizeError(err, { includeStack = false } = {}) {
 
 const SPILL_OUT_CONFIG = Symbol('codemode.spillOutConfig');
 
+function normalizeSavePolicy(policy) {
+  return {
+    enabled: policy?.enabled !== false,
+    redact: policy?.redact !== false,
+  };
+}
+
 const SPILL_READ_OPTION_KEYS = ['name', 'path', 'offset', 'maxChars'];
 const SPILL_LIST_OPTION_KEYS = ['limit', 'sinceMs'];
 const SPILL_GREP_OPTION_KEYS = ['pattern', 'name', 'path', 'all', 'flags', 'maxMatches', 'limit', 'contextChars', 'offsetsOnly'];
@@ -1319,10 +1328,51 @@ function assertKnownSpillOptions(fnName, opts, allowedKeys) {
   }
 }
 
-export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onImplicitRead, onExplicitRead } = {}) {
+export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onImplicitRead, onExplicitRead, savePolicy } = {}) {
   const config = normalizeOutConfig(outDirOrConfig);
+  const policy = normalizeSavePolicy(savePolicy ?? outDirOrConfig?.savePolicy);
   const helper = {
     dir: config.outDir,
+    // spill.save(payload, label?)
+    // Writes a raw artifact (test log, DOM snapshot, big diff) to the spill directory so the
+    // program can `return` only a small structured summary plus the artifact path.
+    save(payload, label) {
+      if (!policy.enabled) {
+        throw new Error('spill.save is disabled by --no-spill (CODEMODE_NO_SPILL); return a summary instead');
+      }
+      const safeLabel = sanitizeSpillLabel(label);
+      const isText = typeof payload === 'string';
+      if (!isText && (payload === undefined || typeof payload === 'function' || typeof payload === 'symbol')) {
+        throw new TypeError('spill.save(payload, label?) expects a JSON-serializable payload (string, number, boolean, null, array or plain object)');
+      }
+      const redacted = policy.redact ? redactDeep(payload) : { value: payload, count: 0 };
+      let text;
+      try {
+        text = JSON.stringify({
+          ok: true,
+          kind: 'spill.save',
+          label: safeLabel,
+          savedAt: new Date().toISOString(),
+          payload: redacted.value,
+        }, null, isText ? 0 : 2);
+      } catch (err) {
+        throw new TypeError(`spill.save(payload, label?) expects a JSON-serializable payload: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (text === undefined) {
+        throw new TypeError('spill.save(payload, label?) expects a JSON-serializable payload');
+      }
+      const payloadText = isText ? redacted.value : JSON.stringify(redacted.value);
+      const written = writeSpillArtifact(config, { label: safeLabel, text });
+      return {
+        path: written.path,
+        name: written.name,
+        label: safeLabel,
+        bytes: written.bytes,
+        chars: payloadText.length,
+        lines: payloadText.length === 0 ? 0 : payloadText.split('\n').length,
+        redactions: redacted.count,
+      };
+    },
     read(nameOrPathOrOpts) {
       if (nameOrPathOrOpts !== undefined) {
         const isPlainObject = nameOrPathOrOpts !== null
@@ -2276,10 +2326,12 @@ export async function executeProgram({
   let lastImplicitSpillRead = null;
   const runState = sessionState ?? createSessionState();
   const trackedSpillConfig = spill?.[SPILL_OUT_CONFIG] ?? null;
+  const runSavePolicy = { enabled: !isNoSpill, redact: redact !== false };
   const runSpill = trackedSpillConfig
     ? createSpillHelper(trackedSpillConfig, {
       onImplicitRead: (info) => { lastImplicitSpillRead = info; },
       onExplicitRead: () => { lastImplicitSpillRead = null; },
+      savePolicy: runSavePolicy,
     })
     : spill;
 
@@ -2312,7 +2364,7 @@ export async function executeProgram({
         callTool,
         listTools,
         spill: runSpill,
-        spillConfig: trackedSpillConfig,
+        spillConfig: trackedSpillConfig ? { ...trackedSpillConfig, savePolicy: runSavePolicy } : null,
         sessionState: runState,
         onImplicitSpillRead: (info) => { lastImplicitSpillRead = info; },
         onExplicitRead: () => { lastImplicitSpillRead = null; },

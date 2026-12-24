@@ -446,10 +446,13 @@ export async function executeInQuickJSInProcess({
       try {
         assertBridgeBytes(argsJson, `spill.${op}`);
         const parsedArg = argsJson === 'undefined' ? undefined : JSON.parse(argsJson);
-        if (!spill || typeof spill[op] !== 'function' || (op !== 'read' && op !== 'grep' && op !== 'list')) {
+        if (!spill || typeof spill[op] !== 'function' || (op !== 'read' && op !== 'grep' && op !== 'list' && op !== 'save')) {
           throw new Error(`spill.${op} is not available`);
         }
-        const res = spill[op](parsedArg);
+        // save(payload, label?) crosses the bridge packed as one { payload, label } argument.
+        const res = op === 'save'
+          ? spill.save(parsedArg?.payload, parsedArg?.label)
+          : spill[op](parsedArg);
         // quickjs-emscripten-core automatically disposes the returned handle via scope.manage().
         return vm.newString(safeJsonStringify(res ?? null));
       } catch (err) {
