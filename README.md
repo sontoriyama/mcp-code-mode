@@ -115,6 +115,24 @@ mcp-code-mode --plugins "gh" --always-spill -e '
 mcp-code-mode -e 'return spill.grep({ pattern: "quickjs|serve-mcp", maxMatches: 5, contextChars: 0 });'
 ```
 
+### Ready-made programs: raw output on disk, summary in context
+
+| Program | Saved with `spill.save()` | Returned |
+| :--- | :--- | :--- |
+| [`examples/ci-triage.program.mjs`](examples/ci-triage.program.mjs) | Full `gh run view --log-failed` log of each failing job | Check counts and the error lines per job |
+| [`examples/pr-comments.program.mjs`](examples/pr-comments.program.mjs) | Every page of reviews, inline and conversation comments | Totals and the newest comments, 160 chars each |
+| [`examples/snapshot-refs.program.mjs`](examples/snapshot-refs.program.mjs) | Playwright / Chrome DevTools accessibility snapshot | Matching `{ ref, role, name }` |
+
+They ship inside the package (from a checkout, use the paths as written; from a global install, prefix them with `$(npm root -g)/@sontoriyama/mcp-code-mode/`). They need `spill.save()` (2.9.0 or later).
+
+```bash
+mcp-code-mode examples/ci-triage.program.mjs '{"repo":"owner/repo","pr":123}'
+mcp-code-mode examples/pr-comments.program.mjs '{"repo":"owner/repo","pr":123}'
+mcp-code-mode --mcp-config ./upstreams.json examples/snapshot-refs.program.mjs '{"pattern":"button|textbox"}'
+# Dig into a saved artifact (logPath / rawPath / snapshotPath) without re-running anything
+mcp-code-mode -e 'return spill.grep({ path: args.path, pattern: "error", contextChars: 200 })' '{"path":"<logPath>"}'
+```
+
 ## Harness Fit
 
 > **Verification levels (honest accounting):**
