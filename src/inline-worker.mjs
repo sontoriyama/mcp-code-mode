@@ -119,7 +119,7 @@ function syncCall(op, payload) {
   Atomics.store(syncFlag, 0, 0);
   syncPort.postMessage({ op, ...payload });
   // The host timeout terminates this worker; this deadline keeps a lost reply from spinning forever.
-  const deadline = Date.now() + (Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120_000);
+  const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120_000);
   while (Atomics.load(syncFlag, 0) === 0) {
     if (Date.now() > deadline) throw new Error(`codemode: host did not answer ${op}`);
     Atomics.wait(syncFlag, 0, 0, 50);

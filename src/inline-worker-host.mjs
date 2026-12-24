@@ -94,6 +94,7 @@ export function runInWorker({
   reviveError,
   onMeta,
 }) {
+  const normalizedTimeoutMs = Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120_000;
   return new Promise((resolveRun, rejectRun) => {
     if (signal?.aborted) {
       rejectRun(signal.reason ?? new Error('aborted'));
@@ -117,7 +118,7 @@ export function runInWorker({
         spillDir: typeof spill?.dir === 'string' ? spill.dir : undefined,
         spillMethods,
         stateMethods,
-        timeoutMs: Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120_000,
+        timeoutMs: normalizedTimeoutMs,
         hasListTools: typeof listTools === 'function',
         hasCallTool: typeof callTool === 'function',
       },
