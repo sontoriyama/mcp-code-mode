@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode-pig
-skill_version: "10"
+skill_version: "11"
 description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), triaging noisy test/build runs with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG's native codemode tool for local harness logic when enabled; keep local file edits native."
 ---
 

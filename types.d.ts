@@ -323,6 +323,38 @@ export interface SpillReadResult {
   nextOffset: number | null;
 }
 
+export interface SpillSaveResult {
+  /** Absolute path of the saved artifact inside the spill directory. */
+  path: string;
+  /** File name (`save-<label>-<stamp>-<pid>-<hex>.json`), usable with spill.read/grep `{ name }`. */
+  name: string;
+  /** Sanitized label actually used in the file name. */
+  label: string;
+  /** Bytes written to disk (JSON wrapper included). */
+  bytes: number;
+  /** Characters of the (redacted) payload text. */
+  chars: number;
+  /** Lines of the (redacted) payload text. */
+  lines: number;
+  /** Secrets replaced with `[redacted]` before writing (0 with --redact=off). */
+  redactions: number;
+}
+
+/**
+ * Program-facing `spill` helper. `save` throws under --no-spill, when the payload is over
+ * CODEMODE_SPILL_SAVE_MAX_BYTES (default 8 MiB; under --sandbox quickjs the bridge limit
+ * max(64 KiB, maxChars*4) applies first) and after CODEMODE_SPILL_SAVE_MAX_COUNT saves per run (default 20). The saved file is `{ ok, kind: 'spill.save',
+ * label, savedAt, payload }` and is listed, grepped, read and pruned like any other spill.
+ */
+export interface SpillHelper {
+  /** Spill directory (not exposed inside --sandbox quickjs). */
+  readonly dir?: string;
+  read(nameOrPathOrOpts?: string | { name?: string; path?: string; offset?: number; maxChars?: number }): unknown;
+  list(opts?: { limit?: number; sinceMs?: number }): Array<{ name: string; path: string; bytes: number; mtimeMs: number; program: string }>;
+  grep(opts: { pattern: string; name?: string; path?: string; all?: boolean; flags?: string; maxMatches?: number; limit?: number; contextChars?: number; offsetsOnly?: boolean }): SpillGrepResult;
+  save(payload: unknown, label?: string): SpillSaveResult;
+}
+
 export interface SpillGrepMatch {
   file?: string;
   offset: number;

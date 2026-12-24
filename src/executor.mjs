@@ -23,7 +23,10 @@ import {
   pruneSpillDir,
   resolveOutDirConfig,
   resolveSpillTarget,
+  parseSpillSaveMaxBytes,
+  sanitizeSpillLabel,
   SpillSecurityError,
+  writeSpillArtifact,
 } from './spill.mjs';
 import {
   parseSandboxMode,
@@ -1303,6 +1306,21 @@ export function normalizeError(err, { includeStack = false } = {}) {
 
 const SPILL_OUT_CONFIG = Symbol('codemode.spillOutConfig');
 
+const DEFAULT_SPILL_SAVE_MAX_COUNT = 20;
+
+function parseSpillSaveMaxCount(raw = process.env.CODEMODE_SPILL_SAVE_MAX_COUNT) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_SPILL_SAVE_MAX_COUNT;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_SPILL_SAVE_MAX_COUNT;
+}
+
+function normalizeSavePolicy(policy) {
+  return {
+    enabled: policy?.enabled !== false,
+    redact: policy?.redact !== false,
+  };
+}
+
 const SPILL_READ_OPTION_KEYS = ['name', 'path', 'offset', 'maxChars'];
 const SPILL_LIST_OPTION_KEYS = ['limit', 'sinceMs'];
 const SPILL_GREP_OPTION_KEYS = ['pattern', 'name', 'path', 'all', 'flags', 'maxMatches', 'limit', 'contextChars', 'offsetsOnly'];
@@ -1319,10 +1337,66 @@ function assertKnownSpillOptions(fnName, opts, allowedKeys) {
   }
 }
 
-export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onImplicitRead, onExplicitRead } = {}) {
+export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onImplicitRead, onExplicitRead, savePolicy } = {}) {
   const config = normalizeOutConfig(outDirOrConfig);
+  const policy = normalizeSavePolicy(savePolicy ?? outDirOrConfig?.savePolicy);
+  let saveCount = 0;
   const helper = {
     dir: config.outDir,
+    // spill.save(payload, label?)
+    // Writes a raw artifact (test log, DOM snapshot, big diff) to the spill directory so the
+    // program can `return` only a small structured summary plus the artifact path.
+    save(payload, label) {
+      if (!policy.enabled) {
+        throw new Error('spill.save is disabled by --no-spill (CODEMODE_NO_SPILL); return a summary instead');
+      }
+      const maxCount = parseSpillSaveMaxCount();
+      if (saveCount >= maxCount) {
+        throw new RangeError(`spill.save: at most ${maxCount} saves per run (CODEMODE_SPILL_SAVE_MAX_COUNT); merge payloads into one artifact`);
+      }
+      const safeLabel = sanitizeSpillLabel(label);
+      const isText = typeof payload === 'string';
+      if (!isText && (payload === undefined || typeof payload === 'function' || typeof payload === 'symbol')) {
+        throw new TypeError('spill.save(payload, label?) expects a JSON-serializable payload (string, number, boolean, null, array or plain object)');
+      }
+      // Reject an oversized string before redacting or serializing it (both copy the payload).
+      if (isText) {
+        const maxBytes = parseSpillSaveMaxBytes();
+        if (payload.length > maxBytes) {
+          throw new RangeError(`spill.save: payload is at least ${payload.length} bytes, over the ${maxBytes}-byte limit (CODEMODE_SPILL_SAVE_MAX_BYTES)`);
+        }
+      }
+      let text;
+      let redacted;
+      let payloadText;
+      try {
+        redacted = policy.redact ? redactDeep(payload) : { value: payload, count: 0 };
+        text = JSON.stringify({
+          ok: true,
+          kind: 'spill.save',
+          label: safeLabel,
+          savedAt: new Date().toISOString(),
+          payload: redacted.value,
+        }, null, isText ? 0 : 2);
+        payloadText = isText ? redacted.value : JSON.stringify(redacted.value);
+      } catch (err) {
+        throw new TypeError(`spill.save(payload, label?) expects a JSON-serializable payload: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (text === undefined) {
+        throw new TypeError('spill.save(payload, label?) expects a JSON-serializable payload');
+      }
+      const written = writeSpillArtifact(config, { label: safeLabel, text });
+      saveCount += 1;
+      return {
+        path: written.path,
+        name: written.name,
+        label: safeLabel,
+        bytes: written.bytes,
+        chars: payloadText.length,
+        lines: payloadText.length === 0 ? 0 : payloadText.split('\n').length,
+        redactions: redacted.count,
+      };
+    },
     read(nameOrPathOrOpts) {
       if (nameOrPathOrOpts !== undefined) {
         const isPlainObject = nameOrPathOrOpts !== null
@@ -2276,12 +2350,23 @@ export async function executeProgram({
   let lastImplicitSpillRead = null;
   const runState = sessionState ?? createSessionState();
   const trackedSpillConfig = spill?.[SPILL_OUT_CONFIG] ?? null;
+  const runSavePolicy = { enabled: !isNoSpill, redact: redact !== false };
   const runSpill = trackedSpillConfig
     ? createSpillHelper(trackedSpillConfig, {
       onImplicitRead: (info) => { lastImplicitSpillRead = info; },
       onExplicitRead: () => { lastImplicitSpillRead = null; },
+      savePolicy: runSavePolicy,
     })
-    : spill;
+    // A caller-supplied helper carries no save policy, so --no-spill is enforced here.
+    : isNoSpill && typeof spill?.save === 'function'
+      ? Object.create(spill, {
+        save: {
+          value() {
+            throw new Error('spill.save is disabled by --no-spill (CODEMODE_NO_SPILL); return a summary instead');
+          },
+        },
+      })
+      : spill;
 
   let hooksAcquired = false;
   let listenerAttached = false;
@@ -2312,7 +2397,7 @@ export async function executeProgram({
         callTool,
         listTools,
         spill: runSpill,
-        spillConfig: trackedSpillConfig,
+        spillConfig: trackedSpillConfig ? { ...trackedSpillConfig, savePolicy: runSavePolicy } : null,
         sessionState: runState,
         onImplicitSpillRead: (info) => { lastImplicitSpillRead = info; },
         onExplicitRead: () => { lastImplicitSpillRead = null; },

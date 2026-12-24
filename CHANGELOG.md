@@ -5,6 +5,41 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.1] - 2026-12-24
+
+### Fixed
+
+- **Release runbook and verifier (`docs/release-runbook.md`, `scripts/release-verify.mjs`, `npm run release:verify`):**
+  - Documents the merge-then-tag order and verifies the three evidences (main version, Publish run, npm registry) before a release is called done.
+- **CI portability of skill v11 recipes and spill.save tests (`src/skills-source.mjs`, `SKILL.md`, `skills/*/SKILL.md`, `test/spill-save.test.mjs`):**
+  - Skill recipe comments are now ASCII-only, and the Node test triage recipe calls `node` explicitly instead of `process.execPath` (Bun’s `String.raw` mangled the em dash and `process.execPath` points at Bun, which has no Node TAP totals).
+  - `spill.save` path assertions compare directories through `realpathSync.native` with a `stat` dev/inode fallback, fixing Windows 8.3 short-name (`RUNNER~1`) mismatches.
+
+## [2.9.0] - 2026-12-24
+
+### Added
+
+- **`spill.save(payload, label?)` — lossless raw artifacts on disk (`src/spill.mjs`, `src/executor.mjs`, `types.d.ts`, `test/spill-save.test.mjs`):**
+  - Programs can now keep the raw upstream payload on disk while returning only a compact structured summary to the model, closing the gap where a program that returned only totals lost the original log.
+  - Returns `{ path, name, label, bytes, chars, lines, redactions }`; the saved artifact is readable by `spill.read()` / `spill.grep()` / `spill.list()`.
+  - Same guarantees as run spills: `0600`, secret redaction (`--redact`), pruned with the spill directory, refused under `--no-spill`, cyclic payloads rejected, per-run save cap (`CODEMODE_SPILL_SAVE_MAX_COUNT`, default 20) and per-artifact size cap (`CODEMODE_SPILL_SAVE_MAX_BYTES`, oversized string payloads rejected before redaction).
+  - Documented contract under `--sandbox quickjs`, where the bridge payload limit `max(64 KiB, maxChars*4)` applies first.
+- **`--doctor --compact` (`src/run.mjs`, `src/doctor.mjs`, `test/ts-types-and-doctor.test.mjs`):**
+  - Compact projection (`ok`, `version`, `warnings`, skill drift, path shadowing, agent and savings summary) that stays under 1.5 KB so `--doctor` is never truncated by harness output caps.
+- **Bundled skill v11 with copy-paste `spill.save()` recipes (`src/skills-source.mjs`, `SKILL.md`, `skills/*/SKILL.md`):**
+  - Added three recipes: noisy test/build triage, multi-file sweep, and DOM snapshot / large log filtering.
+- **Worked `spill.save()` examples (`examples/ci-triage.program.mjs`, `examples/pr-comments.program.mjs`, `examples/snapshot-refs.program.mjs`, `README.md`, `test/examples-spill.test.mjs`):**
+  - CI log triage, paginated PR review/comments, and browser snapshot reference filtering, each saving the raw payload and returning only a summary.
+- **Unknown-flag suggestions (`src/run.mjs`, `test/codemode.test.mjs`):**
+  - `unknown flag: --timeout` now reports `(did you mean "--timeout-ms"?)`, tolerating one edit or an adjacent transposition, and near-miss flags for environment-only knobs point to the real control (`--max-output` → `CODEMODE_MAX_OUTPUT_CHARS`). Unrelated junk flags stay unsuggested.
+
+### Changed
+
+- **`bench 7d` uses `spill.save()` with default output bounds (`bench/benchmark.mjs`):**
+  - Removed the `rawLog` return payload and the `CODEMODE_MAX_OUTPUT_CHARS=420` hack; `spill.grep()` now finds the real stack trace in the saved artifact while keeping the ~99% savings.
+- **`--no-spill` is enforced for custom spill helpers (`src/executor.mjs`):**
+  - `spill.save()` now refuses to write when `--no-spill` is active instead of silently bypassing the policy.
+
 ## [2.8.3] - 2026-12-23
 
 ### Added

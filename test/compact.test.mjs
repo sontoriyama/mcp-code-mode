@@ -10,6 +10,7 @@ import { createDispatcher } from '../src/mcp-server.mjs';
 import { createRegistry } from '../src/tools.mjs';
 import { runProgram } from '../src/lib.mjs';
 import { EXIT_CODES, parseCliArgs } from '../src/run.mjs';
+import { CANONICAL_RECIPES } from '../src/skills-source.mjs';
 
 const execFileAsync = promisify(execFile);
 const RUNNER = resolve('src/run.mjs');
@@ -574,7 +575,8 @@ test('--compact rejects invalid mode combinations with exit 2 and no spill', asy
   const invalidCases = [
     ['--compact', '--serve-mcp'],
     ['--compact', '--http'],
-    ['--compact', '--doctor'],
+    ['--compact', '--validate', '--doctor'],
+    ['--full', '--doctor'],
     ['--compact', '--setup'],
     ['--compact', '--install-skill', 'antigravity'],
     ['--compact', '--print-skill'],
@@ -948,5 +950,70 @@ test('P1.5 & P1.6: schemas/ packaged in package.json, runtime payloads conform t
     assert.deepEqual(validateAgainstSchema(spillSchema, grepAll), []);
   } finally {
     rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('--doctor --compact prints one line under 1.5 KB with the same exit code as --doctor', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'codemode-doctor-compact-'));
+  try {
+    const env = { HOME: home, USERPROFILE: home, CODEMODE_OUT_DIR: join(home, 'spills') };
+    const full = await runCli(['--doctor'], { env });
+    const res = await runCli(['--doctor', '--compact'], { env });
+    assert.equal(res.code, full.code, res.stderr);
+    assert.equal(res.stdout.trim().includes('\n'), false);
+    assert.ok(res.stdout.length < 1500, `got ${res.stdout.length} chars`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.ok, true);
+    assert.equal(report.pathShadowed, JSON.parse(full.stdout).pathShadowing.shadowed);
+    assert.equal(report.mcpEntries, undefined);
+    assert.ok(report.skills.missing > 0);
+
+    const badConfig = join(home, 'mcp.json');
+    writeFileSync(badConfig, JSON.stringify({ mcpServers: { broken: { command: 'no-such-binary-xyz' } } }));
+    const failing = await runCli(['--doctor', '--compact', '--mcp-config', badConfig], { env });
+    assert.equal(failing.code, EXIT_CODES.PROGRAM_ERROR);
+    assert.deepEqual(JSON.parse(failing.stdout).failed, ['mcpConfig: broken']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('SKILL.md recipes run as published through --body-file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-recipes-'));
+  const skill = readFileSync(resolve('SKILL.md'), 'utf8').replaceAll('\r\n', '\n');
+  const run = async (name, args) => {
+    const code = CANONICAL_RECIPES[name];
+    assert.ok(skill.includes(code), `SKILL.md must contain the ${name} recipe`);
+    const file = join(dir, `${name}.js`);
+    writeFileSync(file, code);
+    // A nested `node --test` must not inherit the parent runner's context.
+    const res = await runCli(['--body-file', file, JSON.stringify(args), '--compact', '--no-telemetry'], {
+      env: { CODEMODE_OUT_DIR: join(dir, 'spills'), NODE_TEST_CONTEXT: undefined },
+    });
+    assert.equal(res.code, 0, res.stdout + res.stderr);
+    return JSON.parse(res.stdout).result;
+  };
+  try {
+    const failingTest = join(dir, 'x.test.mjs');
+    writeFileSync(failingTest, "import test from 'node:test';\ntest('passes', () => {});\ntest('boom case', () => { throw new Error('NEEDLE'); });\n");
+    const triage = await run('triage', { files: [failingTest] });
+    assert.deepEqual(
+      { exitCode: triage.exitCode, pass: triage.pass, fail: triage.fail, failingTests: triage.failingTests },
+      { exitCode: 1, pass: 1, fail: 1, failingTests: ['boom case'] },
+    );
+    assert.match(readFileSync(triage.logPath, 'utf8'), /NEEDLE/);
+
+    const sweep = await run('sweep', { pattern: 'export function projectCompactDoctor', paths: ['src'] });
+    assert.equal(sweep.matches, 1);
+    assert.match(sweep.excerpt, /src\/doctor\.mjs/);
+    assert.equal((await run('sweep', { pattern: 'no_such_needle_[q]{9}', paths: ['src'] })).matches, 0);
+
+    const snapshot = join(dir, 'snapshot.txt');
+    writeFileSync(snapshot, 'div\n  button "Send"\n  text\n');
+    const filtered = await run('filter', { file: snapshot, pattern: 'button' });
+    assert.deepEqual(filtered.hits, [{ line: 2, text: 'button "Send"' }]);
+    assert.equal(filtered.total, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

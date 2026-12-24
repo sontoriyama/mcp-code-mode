@@ -1,0 +1,40 @@
+# Release runbook
+
+The order below is the only one that has produced green, verifiable releases in this repository.
+Skipping a step is what makes a release look done when it is not.
+
+## Steps
+
+1. **Branch work is pushed, then a PR is opened.** CI (`ci.yml`) only triggers on `pull_request`
+   and `push` to `main`; pushing a branch alone produces no CI run.
+2. **Wait for every PR check to be green.** Branch protection refuses the merge while any check
+   is not `pass`. Auto-merge is disabled in this repo (`enablePullRequestAutoMerge`), so the merge
+   has to be issued after the checks finish.
+   - Hosted macOS runners sometimes cancel a queued job without ever starting it
+     (`conclusion: cancelled`, empty `steps`, 15-minute wall clock, `startedAt` = queue time).
+     That is infrastructure, not the code: rerun with `gh run rerun <run-id> --failed`.
+   - Rerunning a cancelled macOS job is cheaper than pushing a new commit.
+3. **Merge the PR into `main`.** Verify the merge commit: `git log --oneline -1` after
+   `git checkout main && git pull --ff-only origin main`.
+4. **Tag the merged `main` commit** (`git tag -a vX.Y.Z && git push origin vX.Y.Z`).
+   Tagging before the merge tags the wrong commit; the `Publish` workflow then fails its
+   `tag vs package.json` guard and nothing is published.
+5. **Wait for the `Publish` workflow** of that tag to reach `success`. Publishing is asynchronous.
+6. **Wait for the `CI` workflow on `main`** to reach `success`.
+7. **Verify the three evidences** with `npm run release:verify`:
+   - `main` carries `package.json` with the released version (merge landed),
+   - the `Publish` run for `vX.Y.Z` is `success`,
+   - `npm view @sontoriyama/mcp-code-mode version` returns that version.
+8. **Update the local install** (`npm i -g .` from the merged checkout), then
+   `mcp-code-mode --install-skill all --force` and `mcp-code-mode --doctor --compact`.
+
+## Gotchas
+
+- **`min-release-age=3`** (see the supply-chain policy) rejects installing a version published
+  moments ago from the registry. Install from the local checkout (`npm i -g .`) instead of
+  relaxing the policy with `--min-release-age=0`.
+- **Never tag before the merge** and never reuse a tag after a failed `Publish`: delete it
+  (`git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`) and retag the merged commit.
+- **`gh run rerun --failed`** reruns only failed/cancelled jobs; a full rerun costs another
+  full matrix (14 jobs).
+- **A release is not done** until step 7 prints `ok` for every check.

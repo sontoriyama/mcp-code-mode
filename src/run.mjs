@@ -10,14 +10,14 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync } 
 import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
-import { mergeSignals } from './core.mjs';
+import { findClosestMatch, mergeSignals } from './core.mjs';
 import { createAuditor, createRunDispatch, resolveAuditKey, stripInheritedAuditKey, verifyAuditLog } from './audit.mjs';
 import { redactDeep } from './redact.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { cacheKey, createCallCache } from './cache.mjs';
 import { VERSION } from './version.mjs';
 import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-server.mjs';
-import { installSkill, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
+import { installSkill, projectCompactDoctor, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
 import { renderSlimSkill } from './skills-source.mjs';
 import { setupMcpEntries, SetupUsageError } from './setup.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } from './mcp-client.mjs';
@@ -95,6 +95,76 @@ export const EXIT_CODES = Object.freeze({
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 export const DEFAULT_CLI_LIST_TOOLS_LIMIT = 50;
+const SUPPORTED_CLI_FLAGS = [
+  '--agents', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-remote', '--allow-tools',
+  '--always-spill', '--args-file', '--audit-actor', '--audit-log', '--body-file', '--cache', '--cache-ttl',
+  '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-servers', '--deny-tools', '--dir',
+  '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--help',
+  '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--limit', '--list-tools', '--manifest',
+  '--max-inflight', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
+  '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset',
+  '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--redact',
+  '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
+  '--setup', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
+  '--subcall-timeout-ms', '--target', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
+  '-e', '-h', '-v',
+];
+
+// Knobs that can only be set through the environment; used to steer a near-miss flag to the real control.
+const CLI_ENV_KNOBS = [
+  'CODEMODE_MAX_OUTPUT_CHARS', 'CODEMODE_MAX_STDIN_BYTES', 'CODEMODE_CATALOG_LIMIT', 'CODEMODE_OUT_DIR',
+  'CODEMODE_SANDBOX_MEMORY_MB', 'CODEMODE_SANDBOX_STACK_KB', 'CODEMODE_QUIET',
+];
+
+function normalizeFlagName(name) {
+  return String(name).toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+// Only suggest near-misses that share a real prefix or sit one edit apart, so junk flags stay unsuggested.
+function isSimilarFlag(flagName, candidate) {
+  const a = normalizeFlagName(flagName);
+  const b = normalizeFlagName(candidate);
+  if (a.length < 3 || b.length < 3) return false;
+  if (a.startsWith(b) || b.startsWith(a)) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  const mismatches = [];
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) mismatches.push(i);
+  if (mismatches.length <= 1) return true;
+  if (a.length === b.length && mismatches.length === 2) {
+    const [i, j] = mismatches;
+    return j === i + 1 && a[i] === b[j] && a[j] === b[i];
+  }
+  return false;
+}
+
+function suggestUnknownFlag(arg) {
+  const flagName = arg.split('=')[0];
+  const nearMisses = SUPPORTED_CLI_FLAGS.filter((flag) => isSimilarFlag(flagName, flag));
+  const closest = findClosestMatch(flagName, nearMisses);
+  if (closest) return ` (did you mean "${closest}"?)`;
+  const key = flagName.replace(/^--?/, '').replace(/-/g, '_').toUpperCase();
+  const envMatch = key.length >= 3 ? matchEnvKnob(key) : null;
+  if (envMatch) return ` (use the environment variable ${envMatch})`;
+  return '';
+}
+
+// Env hints must match whole underscore segments (so --out reaches CODEMODE_OUT_DIR, not MAX_OUTPUT_CHARS).
+function matchEnvKnob(key) {
+  const keyParts = key.split('_').filter(Boolean);
+  if (keyParts.length === 0) return null;
+  return CLI_ENV_KNOBS.find((name) => {
+    const knobParts = name.replace(/^CODEMODE_/, '').split('_').filter(Boolean);
+    for (let i = 0; i + keyParts.length <= knobParts.length; i++) {
+      let match = true;
+      for (let j = 0; j < keyParts.length; j++) {
+        if (knobParts[i + j] !== keyParts[j]) { match = false; break; }
+      }
+      if (match) return true;
+    }
+    return false;
+  }) ?? null;
+}
+
 const DEFAULT_CLI_LIST_TOOLS_MAX_CHARS = 32_000;
 const LIST_TOOLS_NARROW_HINT_THRESHOLD = 20;
 
@@ -800,7 +870,7 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--help-all') {
       opts.mode = 'help-all';
     } else if (arg.startsWith('--')) {
-      const unknownErr = new Error(`unknown flag: ${arg}`);
+      const unknownErr = new Error(`unknown flag: ${arg}${suggestUnknownFlag(arg)}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
       throw unknownErr;
     } else {
@@ -851,8 +921,8 @@ export function parseCliArgs(argv, env = process.env) {
   if (opts.argsFile !== null && opts.mode !== null && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode)) {
     throw new Error('--args-file requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
   }
-  if (opts.compactExplicit && opts.mode !== null && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode)) {
-    throw new Error(`--compact cannot be combined with --${opts.mode} (requires a program: <program.mjs>, --body-file <file>, --code/-e, or -/--stdin)`);
+  if (opts.compactExplicit && opts.mode !== null && !['file', 'body-file', 'code', 'stdin', 'doctor'].includes(opts.mode)) {
+    throw new Error(`--compact cannot be combined with --${opts.mode} (requires --doctor or a program: <program.mjs>, --body-file <file>, --code/-e, or -/--stdin)`);
   }
   if (opts.compactExplicit && opts.validate) {
     throw new Error('--compact cannot be combined with --validate / --dry-run');
@@ -1208,7 +1278,7 @@ function usageShortText() {
     '  mcp-code-mode verify-audit <file>                     Verify --audit-log HMACs offline',
     '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run] Wire codemode MCP into detected agents (+20 hosts)',
     '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync agent SKILL.md (antigravity, commandcode, pig, muse, generic)',
-    '  mcp-code-mode --doctor [--mcp-config <file>]          Verify environment, direct node command, and skill drift',
+    '  mcp-code-mode --doctor [--mcp-config <file>] [--compact]  Verify environment, direct node command, and skill drift',
     '  mcp-code-mode --version|-v | --help|-h | --help-all',
     '',
     'key options:',
@@ -1247,7 +1317,7 @@ function usageText() {
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
     `  mcp-code-mode --print-hook <${VALID_HOOK_TARGETS.join('|')}>`,
     '      Prints a minimal, advisory-only PreToolUse hook JSON snippet recommending Code Mode for fan-outs and verbose CLI/MCP outputs.',
-    '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
+    '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>] [--compact]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
     '      With "all", installs/updates only detected harnesses (commandcode, antigravity, pig, muse) without creating folders for uninstalled agents; pass an explicit target (or "generic --dir <dir>" for Claude Code, Codex, etc.) to install into a new location.',
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
@@ -1269,7 +1339,7 @@ function usageText() {
     'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED. --deny-servers <csv> excludes entire MCP server aliases (equivalent to --deny-tools mcp.<alias>.*); any 100%-denied MCP server is never spawned.',
     'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
-    'compact: --compact emits minified single-line JSON on stdout (default in read mode via --policy readonly / --preset read, and default in --serve-mcp run_code; pass --full or run_code({ verbose: true }) for the full canonical debug envelope; --compact/--preset exit 2 on non-program modes or --validate; --help and --version take precedence and exit 0). Keeps ok, result/error, single-line recovery hint on error/truncation, spill.path, non-empty logs/unavailable, timedOut, cancelled, quota, sandbox (when non-none), truncation fields, and redacted count when secrets were scrubbed; omits version, program, startedAt, finishedAt, empty logs, and stats. Disk spills and read_spill remain full canonical JSON.',
+    'compact: --compact emits minified single-line JSON on stdout (default in read mode via --policy readonly / --preset read, and default in --serve-mcp run_code; pass --full or run_code({ verbose: true }) for the full canonical debug envelope; --doctor --compact prints a < 1.5 KB summary; otherwise --compact/--preset exit 2 on non-program modes or --validate; --help and --version take precedence and exit 0). Keeps ok, result/error, single-line recovery hint on error/truncation, spill.path, non-empty logs/unavailable, timedOut, cancelled, quota, sandbox (when non-none), truncation fields, and redacted count when secrets were scrubbed; omits version, program, startedAt, finishedAt, empty logs, and stats. Disk spills and read_spill remain full canonical JSON.',
     'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, AKIA/ASIA), PEM private keys, URL user:pass@ and high-entropy long tokens to [redacted], counted in stats.redaction.count. Pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
     'savings: strictly local-only (zero network, no payloads). Runs silently record numeric counters (collapsed calls, --compact bytes before/after, readOnlyHint cache hit rate, spill bytes) to a dedicated local telemetry file outside the spill directory (override with CODEMODE_TELEMETRY_DIR or CODEMODE_TELEMETRY_FILE), surfaced in --doctor. Pass --savings (or CODEMODE_SAVINGS_SUMMARY=1) to print a 1-line summary to stderr after a batch; pass --no-telemetry (or CODEMODE_NO_TELEMETRY=1) to disable recording and display completely.',
@@ -1521,7 +1591,9 @@ async function main() {
       skillsPolicy: effectiveSkillsPolicy,
       telemetryDisabled: opts.noTelemetry,
     });
-    console.log(safeJsonStringify(report, 2));
+    console.log(opts.compact
+      ? safeJsonStringify(projectCompactDoctor(report))
+      : safeJsonStringify(report, 2));
     process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
     return;
   }

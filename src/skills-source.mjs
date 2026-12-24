@@ -2,13 +2,65 @@
 // Generates SKILL.md, skills/commandcode/SKILL.md, skills/antigravity/SKILL.md, and skills/pig/SKILL.md.
 // Zero external dependencies.
 
-export const CANONICAL_SKILL_VERSION = '10';
+export const CANONICAL_SKILL_VERSION = '11';
 
 export const SKILL_TARGETS = Object.freeze(['default', 'commandcode', 'antigravity', 'pig']);
 
 export function normalizeSkillTarget(target = 'default') {
   return target === 'generic' ? 'default' : target;
 }
+
+// Copy-paste programs shown in SKILL.md; test/compact.test.mjs runs each one.
+export const CANONICAL_RECIPES = Object.freeze({
+  triage: String.raw`// triage.js - mcp-code-mode --body-file triage.js '{"files":["test/a.test.mjs"]}' --compact
+const run = await execTool('test', 'node', ['--test', '--test-reporter=tap', ...args.files])
+  .then((out) => ({ exitCode: 0, out }), (e) => {
+    const { code, stdout = '', stderr = '' } = e.cause ?? {};
+    if (typeof code !== 'number') throw e; // timeout or spawn failure, not a test result
+    return { exitCode: code, out: stdout + stderr };
+  });
+const saved = spill.save(run.out, 'test');
+const count = (name) => Number(run.out.match(new RegExp('^# ' + name + ' (\\d+)$', 'm'))?.[1] ?? NaN);
+const failingTests = [...run.out.matchAll(/^\s*not ok \d+ - (.*)$/gm)].slice(0, 20).map((m) => m[1]);
+return { exitCode: run.exitCode, pass: count('pass'), fail: count('fail'), failingTests, logPath: saved.path };`,
+  sweep: String.raw`// sweep.js - mcp-code-mode --body-file sweep.js '{"pattern":"TODO","paths":["src","test"]}' --compact
+const out = await execTool('grep', 'git', ['grep', '-n', '-I', '-E', '--untracked', '--heading', '-C', '6', '-e', args.pattern, '--', ...args.paths])
+  .catch((e) => { if (e.cause?.code === 1) return ''; throw e; }); // 1 = no match
+const saved = spill.save(out, 'sweep');
+const matches = out.split('\n').filter((line) => /^\d+:/.test(line)).length;
+return { matches, excerpt: out.slice(0, 6000), truncated: out.length > 6000, logPath: saved.path };`,
+  filter: String.raw`// filter.js - mcp-code-mode --body-file filter.js '{"file":"snapshot.txt","pattern":"button|error"}' --compact
+const { readFile } = await import('node:fs/promises');
+const raw = await readFile(args.file, 'utf8'); // or the result of a browser/log tool call
+const saved = spill.save(raw, 'snapshot');
+const re = new RegExp(args.pattern, 'i');
+const hits = raw.split('\n').flatMap((text, i) => (re.test(text) ? [{ line: i + 1, text: text.trim().slice(0, 160) }] : []));
+return { total: hits.length, hits: hits.slice(0, 40), rawChars: raw.length, logPath: saved.path };`,
+});
+
+const RECIPES_MARKDOWN = [
+  '## Recipes (keep the raw output on disk, return a summary)',
+  '',
+  'Save each block to a file and run it with `--body-file` (a `.mjs` file is an ES module, where top-level `return` is a `SyntaxError`). On failure, search `logPath` with `spill.grep({ path, pattern })` instead of re-running.',
+  '',
+  '**1. Noisy test triage** (Node test runner; `pass`/`fail` are `null` when the output has no totals):',
+  '',
+  '```js',
+  CANONICAL_RECIPES.triage,
+  '```',
+  '',
+  '**2. Cross-file sweep** (one turn instead of many reads; needs a git repo):',
+  '',
+  '```js',
+  CANONICAL_RECIPES.sweep,
+  '```',
+  '',
+  '**3. Huge DOM snapshot or log** (return only the relevant lines):',
+  '',
+  '```js',
+  CANONICAL_RECIPES.filter,
+  '```',
+].join('\n');
 
 export const CANONICAL_USAGE_AND_SCOPE = `## Usage
 
@@ -36,7 +88,9 @@ mcp-code-mode -e "const hits = spill.grep({ path: args.path, pattern: 'NEEDLE_[A
 Program modes & scope:
 - **Inline / stdin / body-file (\`-e\`, \`-\`, \`--body-file <file>\`):** runs a plain JavaScript async body (no TypeScript annotations) in strict mode with \`tools\` (\`tools.mcp.<alias>.<tool>(input, opts)\` for MCP servers; \`tools.<plugin>.<tool>\` for built-in plugins), \`args\` (from positional JSON or \`--args-file <path>\`), \`signal\` (\`AbortSignal\`), \`await mapBounded(items, concurrency, (item, idx, signal) => ..., { settle? })\` (pass \`{ settle: true }\` for per-item \`{ ok, value|error }\` without aborting siblings), \`state\` (\`state.get/set/delete/keys/clear\`, bounded in-RAM session scratchpad: 64 keys, 2 MiB, never written to disk), \`await execTool(toolName, cmd, args, { timeout, signal, cwd })\`, \`await execJson(toolName, cmd, args, { timeout, signal, cwd })\`, \`spill\` (\`spill.read(spillPath)\` / \`spill.read({ path, offset?, maxChars? })\` to page, \`spill.grep({ pattern, path, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? })\` to search — always pass \`spill.path\` from the current envelope), \`await listTools(filter)\`, and \`await callTool(name, args, opts)\` injected directly into scope (top-level \`return\` works; declare variables with \`const\`/\`let\`).
 - **File / ESM module (\`<program.mjs>\`, or \`-e\`/\`stdin\`/\`--body-file\` with \`import\`/\`export\`):** those helpers are **not globals** — destructure them from \`export default async function run({ tools, args, mapBounded, state, execTool, execJson, spill, listTools, callTool, signal })\` (or \`export async function run(...)\`); top-level \`return\` is a \`SyntaxError\` in ESM modules. Prefer a file or \`--body-file\` when the program is long: on Windows a huge \`-e\` payload exits with \`ENAMETOOLONG\`.
-- **Compact stdout (\`--compact\`):** opt-in for program modes only (exits \`2\` on non-program modes or \`--validate\`); emits minified single-line JSON keeping \`ok\`, \`result\`/\`error\`, \`spill.path\`, non-empty \`logs\`/\`unavailable\`, \`timedOut\`, \`cancelled\`, \`quota\`, \`sandbox\` (when non-none), truncation fields, and \`redacted\` count (when > 0), while omitting \`version\`, \`program\`, \`startedAt\`, \`finishedAt\`, empty \`logs\`, and \`stats\`. Disk spills still save the full canonical envelope so \`spill.read()\` / \`spill.grep()\` stay compatible.`;
+- **Compact stdout (\`--compact\`):** opt-in for program modes (and \`--doctor\`, for a < 1.5 KB summary); exits \`2\` on other modes or \`--validate\`; emits minified single-line JSON keeping \`ok\`, \`result\`/\`error\`, \`spill.path\`, non-empty \`logs\`/\`unavailable\`, \`timedOut\`, \`cancelled\`, \`quota\`, \`sandbox\` (when non-none), truncation fields, and \`redacted\` count (when > 0), while omitting \`version\`, \`program\`, \`startedAt\`, \`finishedAt\`, empty \`logs\`, and \`stats\`. Disk spills still save the full canonical envelope so \`spill.read()\` / \`spill.grep()\` stay compatible.
+
+${RECIPES_MARKDOWN}`;
 
 export const CANONICAL_RULES = `## Rules
 

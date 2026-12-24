@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { formatEntryParams, formatEntrySignature } from '../src/ts-types.mjs';
 import { compactInputSchema } from '../src/mcp-client.mjs';
-import { runDoctor, installAllSkills, installSkill, detectPathShadowing, readPackageVersionForBin } from '../src/doctor.mjs';
+import { runDoctor, installAllSkills, installSkill, detectPathShadowing, readPackageVersionForBin, projectCompactDoctor, COMPACT_DOCTOR_MAX_CHARS } from '../src/doctor.mjs';
 import { setupMcpEntries } from '../src/setup.mjs';
 import { isAliasFullyDenied } from '../src/tools.mjs';
 import { runProgram } from '../src/lib.mjs';
@@ -532,4 +532,26 @@ test('P1.5: types.d.ts declares CompactEnvelope, SpillReadResult, SpillGrepMatch
   ]) {
     assert.ok(dts.includes(needle), `types.d.ts missing: ${needle}`);
   }
+});
+
+test('doctor compact projection stays under 1.5 KB and drops fix commands when they are too long', () => {
+  const report = {
+    ok: false,
+    version: '9.9.9',
+    node: { ok: true },
+    outDir: { ok: false },
+    warnings: Array.from({ length: 12 }, (_, i) => ({ code: 'SKILL_OUTDATED', target: `t${i}`, message: 'm', fix: 'x'.repeat(300) })),
+    skills: [{ target: 'a', status: 'outdated', blocking: true }, { target: 'b', status: 'ok', blocking: false }],
+    pathShadowing: { shadowed: true },
+    savings: { enabled: false },
+    mcpEntries: [{ status: 'ok' }, { status: 'missing' }, { status: 'ok' }],
+  };
+  const compact = projectCompactDoctor(report);
+  assert.ok(JSON.stringify(compact).length <= COMPACT_DOCTOR_MAX_CHARS);
+  assert.deepEqual(compact.failed, ['outDir not writable', 'skill a: outdated']);
+  assert.deepEqual(compact.agents, { ok: 2, missing: 1 });
+  assert.deepEqual(compact.skills, { outdated: 1, ok: 1 });
+  assert.equal(compact.pathShadowed, true);
+  assert.equal(compact.warnings[0].fix, undefined);
+  assert.match(compact.hint, /--doctor without --compact/);
 });

@@ -1,6 +1,6 @@
 // Spill directory resolution, POSIX ownership/permission hardening, and
 // canonical containment checks for spill.read() / read_spill.
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -12,7 +12,9 @@ import {
   readdirSync,
   readSync,
   realpathSync,
+  renameSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
@@ -444,6 +446,50 @@ export function listRecentSpillSiblings(
 function samePath(a, b) {
   if (!a || !b) return false;
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+export const DEFAULT_SPILL_SAVE_MAX_BYTES = 8 * 1024 * 1024;
+
+export function parseSpillSaveMaxBytes(raw = process.env.CODEMODE_SPILL_SAVE_MAX_BYTES) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_SPILL_SAVE_MAX_BYTES;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_SPILL_SAVE_MAX_BYTES;
+}
+
+export function sanitizeSpillLabel(label) {
+  if (label === undefined || label === null) return 'save';
+  if (typeof label !== 'string') throw new TypeError('spill.save: label must be a string');
+  const clean = label.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 48).replace(/[-.]+$/g, '');
+  return clean || 'save';
+}
+
+// Writes one program-chosen artifact into the spill directory with the same naming,
+// 0600 atomic write and retention as run spills, so spill.read/grep/list and pruning
+// treat it like any other spill. Synchronous on purpose: the QuickJS bridge is sync.
+export function writeSpillArtifact(outDirOrConfig, { label, text, maxBytes = parseSpillSaveMaxBytes(), now = new Date() } = {}) {
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes > maxBytes) {
+    throw new RangeError(`spill.save: payload is ${bytes} bytes, over the ${maxBytes}-byte limit (CODEMODE_SPILL_SAVE_MAX_BYTES)`);
+  }
+  const config = normalizeOutConfig(outDirOrConfig);
+  const realOutDir = ensureOutDir(config);
+  const stamp = now.toISOString().replace(/[:.]/g, '-');
+  const name = `save-${label}-${stamp}-${process.pid}-${randomBytes(4).toString('hex')}.json`;
+  const outPath = resolve(realOutDir, name);
+  const tmpPath = resolve(realOutDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
+  try {
+    writeFileSync(tmpPath, text, { mode: 0o600, flag: 'wx' });
+    renameSync(tmpPath, outPath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+  try {
+    pruneSpillDir(config, { keepPath: outPath });
+  } catch {
+    // Best-effort retention cleanup; never fail a completed save.
+  }
+  return { path: outPath, name, bytes };
 }
 
 export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardMaxFiles, now = Date.now(), keepPath } = {}) {

@@ -413,6 +413,7 @@ export function buildGuestBootstrapSource({
     read: (nameOrPathOrOpts) => invokeSpill('read', nameOrPathOrOpts),
     grep: (opts) => invokeSpill('grep', opts),
     list: (opts) => invokeSpill('list', opts),
+    save: (payload, label) => invokeSpill('save', { payload, label }),
   });
 
   function makeStateLimitError(message) {

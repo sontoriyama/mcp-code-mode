@@ -594,6 +594,55 @@ export function runDoctor({
   };
 }
 
+export const COMPACT_DOCTOR_MAX_CHARS = 1500;
+
+// --doctor --compact: a small projection of the full report for agent contexts. Keeps what needs
+// action (warnings, failed checks, skill drift) and reduces inventories to counts.
+export function projectCompactDoctor(report) {
+  const countBy = (list) => list.reduce((acc, { status }) => ({ ...acc, [status]: (acc[status] ?? 0) + 1 }), {});
+  const failed = [];
+  if (!report.node.ok) failed.push(`node ${report.node.version} (needs >= 20)`);
+  if (!report.outDir.ok) failed.push('outDir not writable');
+  if (report.mcpConfig && !report.mcpConfig.ok) {
+    const bad = (report.mcpConfig.servers ?? []).filter((s) => !s.found).map((s) => s.alias);
+    failed.push(bad.length > 0 ? `mcpConfig: ${bad.slice(0, 5).join(', ')}` : 'mcpConfig invalid');
+  }
+  for (const s of report.skills) {
+    if (s.blocking) failed.push(`skill ${s.target}: ${s.status}`);
+  }
+  const warnings = (report.warnings ?? []).map(({ code, target, fix }) => ({
+    code,
+    ...(target ? { target } : {}),
+    ...(fix ? { fix } : {}),
+  }));
+  const { savings } = report;
+  const compact = {
+    ok: report.ok,
+    version: report.version,
+    ...(failed.length > 0 ? { failed } : {}),
+    warnings,
+    skills: countBy(report.skills),
+    pathShadowed: Boolean(report.pathShadowing?.shadowed),
+    savings: savings?.enabled
+      ? {
+        runs: savings.runs,
+        collapsedCalls: savings.collapsedCalls,
+        compactBytesSaved: Math.max(0, (savings.compact?.bytesBefore ?? 0) - (savings.compact?.bytesAfter ?? 0)),
+      }
+      : { enabled: false },
+    agents: countBy(report.mcpEntries),
+  };
+  // Long fix commands are the only unbounded part: drop them (then extra warnings) to stay small.
+  const tooBig = () => JSON.stringify(compact).length > COMPACT_DOCTOR_MAX_CHARS;
+  if (tooBig()) {
+    compact.warnings = compact.warnings.map(({ fix: _fix, ...rest }) => rest);
+    compact.hint = 'run --doctor without --compact for fix commands';
+  }
+  if (tooBig()) compact.warnings = compact.warnings.slice(0, 8);
+  if (tooBig() && compact.failed) compact.failed = compact.failed.slice(0, 5).map((f) => f.slice(0, 80));
+  return compact;
+}
+
 function findOwningPackageJson(startPath, maxUp = 6) {
   let dir = dirname(resolve(startPath));
   for (let depth = 0; depth < maxUp; depth += 1) {

@@ -584,7 +584,7 @@ process.stdout.write(JSON.stringify(payload, null, 2));
     await spillSession.close();
   }
 
-  // 7d. Noisy node --test triage (~60 KB raw output -> compact summary + lossless spill.path)
+  // 7d. Noisy node --test triage (~60 KB raw output -> compact summary + lossless spill.save artifact)
   const mockNoisyTestScript = join(dir, 'mock-noisy-test.mjs');
   writeFileSync(
     mockNoisyTestScript,
@@ -629,24 +629,40 @@ process.exitCode = 1;
     const rawLog = (r.stdout || '') + (r.stderr || '');
     const pick = (re) => { const m = rawLog.match(re); return m ? Number(m[1]) : 0; };
     const failingTests = rawLog.split(/\\r?\\n/).filter((l) => l.includes('✖')).map((l) => l.trim());
+    // The raw log goes to disk; only the structured summary and its path travel back.
+    const saved = spill.save(rawLog, 'test-output');
+    const trace = spill.grep({ path: saved.path, pattern: 'auth-session\\\\.test\\\\.mjs:\\\\d+:\\\\d+' });
     return {
       exitCode: r.status ?? 1,
       pass: pick(/ℹ pass (\\d+)/),
       fail: pick(/ℹ fail (\\d+)/),
       skipped: pick(/ℹ skipped (\\d+)/),
       failingTests,
-      rawLog,
+      firstTrace: trace.matches[0]?.match ?? null,
+      rawLogSpill: saved.path,
+      rawLogChars: saved.chars,
     };
   `;
   const testTriageOutDir = join(dir, 'star-triage');
+  // Real defaults: no CODEMODE_MAX_OUTPUT_CHARS override and no --always-spill.
   const testTriage = await runRunner(
-    ['--compact', '--always-spill', '--spill-dir', testTriageOutDir, '-e', triageCode, JSON.stringify({ script: mockNoisyTestScript })],
+    ['--compact', '--spill-dir', testTriageOutDir, '-e', triageCode, JSON.stringify({ script: mockNoisyTestScript })],
     testTriageOutDir,
-    { CODEMODE_MAX_OUTPUT_CHARS: '420' },
   );
   const parsedTriage = JSON.parse(testTriage.stdout);
-  if (!parsedTriage?.spill?.path || statSync(parsedTriage.spill.path).size < testDirectBytes) {
-    throw new Error('star-7d: expected lossless spill.path containing the full noisy test log');
+  const triageResult = parsedTriage?.result;
+  if (!triageResult || parsedTriage.resultHead !== undefined) {
+    throw new Error('star-7d: expected a structured result (not a truncated resultHead) with default limits');
+  }
+  if (triageResult.failingTests?.length !== 2 || triageResult.fail !== 2 || triageResult.pass !== 740) {
+    throw new Error(`star-7d: summary lost data: ${JSON.stringify(triageResult).slice(0, 300)}`);
+  }
+  if (triageResult.firstTrace !== 'auth-session.test.mjs:88:12') {
+    throw new Error(`star-7d: spill.grep did not find the real stack trace (got ${triageResult.firstTrace})`);
+  }
+  const savedRawLog = JSON.parse(readFileSync(triageResult.rawLogSpill, 'utf8')).payload;
+  if (savedRawLog !== testDirectStdout) {
+    throw new Error('star-7d: expected the spill.save artifact to hold the full noisy test log byte-for-byte');
   }
 
   const fanoutSpeedup = cmFanoutMs > 0 ? (directFanoutMs / cmFanoutMs).toFixed(1) : 'n/a';
@@ -678,7 +694,7 @@ process.exitCode = 1;
       scenario: '7d. Noisy node --test triage (~60 KB -> compact + spill)',
       baseline: `raw stdout · ${testDirectMs} ms · ${fmtSize(testDirectBytes, estTokens(testDirectChars))}`,
       codemode: `1 turn · ${testTriage.ms} ms · ${fmtSize(testTriage.bytes, estTokens(testTriage.chars))}`,
-      winner: `mcp-code-mode (-${triageSavingsPct}% context tok/turn, lossless spill.path)`,
+      winner: `mcp-code-mode (-${triageSavingsPct}% context tok/turn, lossless spill.save artifact)`,
     },
   ];
 }
