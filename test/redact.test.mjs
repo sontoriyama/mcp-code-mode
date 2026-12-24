@@ -316,6 +316,20 @@ test('D4: redactText preserves Windows/POSIX paths, UUIDs, and 40/64-char hex SH
   );
 });
 
+test('D4: redactText keeps hyphen-segmented artifact names whose entropy crosses the threshold', () => {
+  const names = [
+    'save-test-output-2024-07-16T19-48-39-765Z-9787-f3afb4dc',
+    'run_code-2026-12-20T18-56-15-000Z-12345-a1b2c3d4',
+    'save-test-output-2026-12-24T05-51-58-188Z-4212-abcdef12',
+  ];
+  for (const name of names) {
+    assert.deepEqual(redactText(name), { text: name, count: 0 }, `must not redact artifact name: ${name}`);
+  }
+  // A single unsegmented high-entropy blob is still scrubbed.
+  const blob = 'kR8vQ2mN7xT4wZ9pL3sY6bH1jC5fD0gA';
+  assert.deepEqual(redactText(blob), { text: '[redacted]', count: 1 });
+});
+
 test('D4: handleRunCode outer catch redacts e.message when redact is true and preserves when false', async () => {
   const secretErr = () => {
     throw new Error('upstream auth failed: Authorization: Bearer topsecret99 and gho_1234567890abcdefABCDEF1234567890');

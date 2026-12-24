@@ -57,6 +57,12 @@ const HEX_SHA_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
 
 function isSafeNonSecretToken(token) {
   if (UUID_RE.test(token) || HEX_SHA_RE.test(token)) return true;
+  // Generated artifact names join short words and numbers with hyphens (spill files like
+  // save-<label>-<timestamp>-<pid>-<hex>); random secrets are not segmented that way.
+  if (/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+){3,}$/.test(token)) {
+    const segments = token.split('-');
+    if (segments.every((s) => s.length <= 24)) return true;
+  }
   const eq = token.indexOf('=');
   if (eq > 0 && eq < token.length - 1 && KEY_PREFIX_RE.test(token.slice(0, eq))) {
     const rhs = token.slice(eq + 1);

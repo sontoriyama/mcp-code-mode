@@ -18,7 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **Standalone binary and Bun parity:** the compiled binary (`bun build --compile`) keeps the worker script inside its virtual `B:~BUN` root, so `new Worker()` failed there; the executor now falls back to the in-process runner when the worker file is not a real file (`src/executor.mjs`), restoring the binary smokes. The worker's host RPC re-enters the captured cache-stats and call scopes (`src/cache.mjs`, `src/audit.mjs`, `src/inline-worker-host.mjs`), so `stats.cache` and `noCache` stay correct on runtimes that drop the async context on worker events (Bun 1.4.5).
+- **Standalone binary and Bun parity:** the compiled binary (`bun build --compile`) keeps the worker script inside its virtual `B:~BUN` root, so `new Worker()` failed there; the executor now falls back to the in-process runner when the worker file is not a real file (`src/executor.mjs`), restoring the binary smokes. The worker's host RPC re-enters the captured cache-stats and call scopes (`src/cache.mjs`, `src/audit.mjs`, `src/inline-worker-host.mjs`), so `stats.cache` and `noCache` stay correct on runtimes that drop the async context on worker events (Bun 1.4.5). Redaction keeps hyphen-segmented artifact names such as `spill.save` files (`src/redact.mjs`): their entropy can cross `4.2` by chance, which used to scrub the name in the envelope.
 
 ### Changed
 
