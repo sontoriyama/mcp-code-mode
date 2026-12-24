@@ -24,9 +24,14 @@ npm run demo
 npm run bench
 ```
 
-## Release Policy (`2.x` Predictable Trains)
+## Release Policy (`2.x`)
 
-From `2.x` onward, releases follow predictable semantic trains instead of per-commit bumps:
+Every change that reaches `main` is released: the version bump travels in the same PR, and the
+merge is followed by the tag, the `Publish` workflow and `npm run release:verify` (see
+[`docs/release-runbook.md`](./docs/release-runbook.md)). Releases are skipped only when the
+maintainer explicitly says so; a change is never left uploaded but unreleased.
+
+Version numbers follow Semantic Versioning:
 
 - **Patch (`2.x.y`):** Bug fixes, security hardening, and documentation fixes only (no new flags or behavior changes).
 - **Minor (`2.x.0`):** Additive CLI flags, optional envelope fields, new plugins, or compatibility updates, accompanied by behavior-focused changelog entries and migration notes when defaults evolve.

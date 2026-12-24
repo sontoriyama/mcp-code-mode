@@ -14,7 +14,7 @@ import vm from 'node:vm';
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { QUOTA_BUDGET, isQuotaErrorCode } from './quota.mjs';
 import { createSessionState, isStateLimitErrorCode } from './session-state.mjs';
-import { redactDeep } from './redact.mjs';
+import { parseRedactPatterns, redactDeep } from './redact.mjs';
 import {
   ensureOutDir,
   listRecentSpillSiblings,
@@ -433,13 +433,14 @@ async function renameWithRetry(src, dest) {
   }
 }
 
-export function applyEnvelopeRedaction(envelope, redact = true) {
+export function applyEnvelopeRedaction(envelope, redact = true, redactPatterns = []) {
   if (!redact) return envelope;
+  const patterns = parseRedactPatterns(redactPatterns);
   let count = 0;
   const value = { ...envelope };
   for (const key of ['logs', 'result', 'error']) {
     if (value[key] === undefined) continue;
-    const res = redactDeep(value[key]);
+    const res = redactDeep(value[key], { patterns });
     count += res.count;
     if (res.count > 0) value[key] = res.value;
   }
@@ -1282,7 +1283,8 @@ export function normalizeError(err, { includeStack = false } = {}) {
   if (err instanceof ToolCallError) {
     // Policy errors (B6) travel with their stable code so a host can branch on it.
     const codeField = typeof err.code === 'string' && err.code ? { code: err.code } : {};
-    return { kind: 'tool-call', name: safeErrorName(err, 'ToolCallError'), toolName: err.toolName, ...codeField, message: err.message, ...stackField };
+    const exitField = Number.isInteger(err.exitCode) ? { exitCode: err.exitCode } : {};
+    return { kind: 'tool-call', name: safeErrorName(err, 'ToolCallError'), toolName: err.toolName, ...codeField, ...exitField, message: err.message, ...stackField };
   }
   if (err instanceof ProcessExitBlockedError) {
     return { kind: 'process-exit', name: safeErrorName(err, 'ProcessExitBlockedError'), exitCode: err.exitCode, message: err.message, ...stackField };
@@ -1318,6 +1320,7 @@ function normalizeSavePolicy(policy) {
   return {
     enabled: policy?.enabled !== false,
     redact: policy?.redact !== false,
+    patterns: parseRedactPatterns(policy?.patterns),
   };
 }
 
@@ -1370,7 +1373,7 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       let redacted;
       let payloadText;
       try {
-        redacted = policy.redact ? redactDeep(payload) : { value: payload, count: 0 };
+        redacted = policy.redact ? redactDeep(payload, { patterns: policy.patterns }) : { value: payload, count: 0 };
         text = JSON.stringify({
           ok: true,
           kind: 'spill.save',
@@ -2306,6 +2309,7 @@ export async function executeProgram({
   spillThresholdBytes = null,
   noSpill = false,
   redact = true,
+  redactPatterns = [],
   timeoutMs,
   signal,
   listTools,
@@ -2404,7 +2408,8 @@ export async function executeProgram({
   let lastImplicitSpillRead = null;
   const runState = sessionState ?? createSessionState();
   const trackedSpillConfig = spill?.[SPILL_OUT_CONFIG] ?? null;
-  const runSavePolicy = { enabled: !isNoSpill, redact: redact !== false };
+  const compiledRedactPatterns = parseRedactPatterns(redactPatterns);
+  const runSavePolicy = { enabled: !isNoSpill, redact: redact !== false, patterns: compiledRedactPatterns };
   const runSpill = trackedSpillConfig
     ? createSpillHelper(trackedSpillConfig, {
       onImplicitRead: (info) => { lastImplicitSpillRead = info; },
@@ -2660,7 +2665,7 @@ export async function executeProgram({
     ? [...new Set(rawUnavailable.map((x) => String(x)).filter(Boolean))].sort(compareBinary)
     : [];
 
-  const finalizeEnvelope = (envelope) => applyEnvelopeRedaction(envelope, redact);
+  const finalizeEnvelope = (envelope) => applyEnvelopeRedaction(envelope, redact, compiledRedactPatterns);
 
   const serialize = (spillPath) => {
     const envelope = {

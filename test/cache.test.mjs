@@ -468,7 +468,7 @@ if (process.env.FAKE_GH_FAIL === '1') {
   console.error('simulated gh failure');
   process.exit(1);
 }
-console.log(JSON.stringify({ number: 1, state: 'OPEN', token: process.env.GH_TOKEN || 'none' }));
+console.log(JSON.stringify({ number: 1, state: 'OPEN', actor: process.env.GH_TOKEN || 'none' }));
 `, 'utf8');
 
   const shPath = join(binDir, 'gh');
@@ -521,7 +521,7 @@ console.log(JSON.stringify({ number: 1, state: 'OPEN', token: process.env.GH_TOK
     const r3 = await runIn(repoA, ['--plugins', 'gh', '--cache', s.cacheDir, '-e', prProg], { GH_TOKEN: 'tok-user-b' });
     assert.equal(r3.code, 0, r3.stderr);
     assert.equal(countGh(), 2);
-    assert.equal(r3.envelope.result.token, 'tok-user-b');
+    assert.equal(r3.envelope.result.actor, 'tok-user-b');
 
     // Different cwd -> must NOT leak cached result from repoA
     const r4 = await runIn(repoB, ['--plugins', 'gh', '--cache', s.cacheDir, '-e', prProg]);

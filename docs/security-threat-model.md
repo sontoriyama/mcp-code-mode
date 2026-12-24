@@ -48,7 +48,7 @@
 
 | Boundary | Controlled by | Untrusted input cannot override |
 | :--- | :--- | :--- |
-| **Host policy & quotas** | CLI flags / `RunProgramConfig` (`--policy`, `--deny-tools`, `--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`) | `run_code` arguments cannot relax policy, redaction, quotas, or sandbox mode |
+| **Host policy & quotas** | CLI flags / `RunProgramConfig` (`--policy`, `--allow-tools`, `--deny-tools`, `--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`) | `run_code` arguments cannot relax policy, redaction, quotas, or sandbox mode. `--allow-tools`/`--deny-tools` match MCP/bridge tool names only: `execTool`/`execJson` command labels are not gated by them (use `--policy readonly` or `--sandbox quickjs`) |
 | **Network exposure (`--http`)** | Binds `127.0.0.1` by default (`1 MiB` body cap) | Non-loopback binding fails closed without `--allow-remote` (place behind an authenticated reverse proxy if exposed) |
 | **Upstream servers & CLIs** | User's `mcp.json` / `--plugins` / `--manifest` | Upstream tools execute with their own OS credentials; scope access via `--policy readonly` and `--allow-tools` |
 
@@ -56,7 +56,7 @@
 
 ## 2. Secret Redaction (`[redacted]`)
 
-Redaction (`src/redact.mjs`) is **enabled by default** (`--redact=on`) and runs over `envelope.logs`, `envelope.result`, and `envelope.error` *before* JSON serialization, as well as `--verify-plan`, `--execute-plan`, and `verify-audit` outputs.
+Redaction (`src/redact.mjs`) is **enabled by default** (`--redact=on`) and runs over `envelope.logs`, `envelope.result`, and `envelope.error` (including a worker error's `stack`) *before* JSON serialization, as well as over spill files, `spill.save()` payloads, `--verify-plan`, `--execute-plan`, and `verify-audit` outputs.
 
 ### What `[redacted]` Covers vs. What Remains Out of Scope
 
@@ -64,11 +64,15 @@ Redaction (`src/redact.mjs`) is **enabled by default** (`--redact=on`) and runs 
 | :--- | :---: | :--- |
 | **PEM private keys** | Covered | Full `-----BEGIN ... PRIVATE KEY-----` blocks and standalone headers |
 | **Auth headers & URL credentials** | Covered | `Authorization: Bearer\|Basic <token>`, prose-aware `Bearer <token>`, and `scheme://user:pass@host` |
-| **JWTs & vendor token prefixes** | Covered | 3-part `eyJ...` JWTs, `github_pat_`, `gh[pousr]_`, `glpat-`, `xox[baprs]-`, `AIza`, `npm_`, `pypi-`, `sk_live_`/`rk_test_`, `sk-`, `AKIA`/`ASIA` |
-| **High-entropy long tokens** | Covered | Tokens `>= 32` chars with Shannon entropy `>= 4.2` (splits file/URL paths per `/` segment; exempts UUIDs and 40/64-hex SHAs) |
+| **JWTs & vendor token prefixes** | Covered | 3-part `eyJ...` JWTs, `github_pat_`, `gh[pousr]_`, `glpat-`, `xox[baprs]-`, `AIza`, `npm_`, `pypi-`, `sk_live_`/`rk_test_`, `sk-`, `AKIA`/`ASIA`, `tvly-`, `gsk_`, `hf_`, `BSA[A-Za-z0-9_-]{20,}` |
+| **Sensitive field names** | Covered | Values of keys whose name, lowercased and stripped of non-alphanumerics, is or ends with `apikey`, `token`, `secret`, `password`, `passwd`, `privatekey`, `passphrase`, `credential(s)` (so `apiKey`, `api_key`, `x-api-key`, `client_secret`, `clientSecret`, `access_token`, `X-API-Key` headers, ...), in objects (nested objects/arrays under a sensitive key have every scalar leaf redacted) and in text as `key=value` or `key: value` (key and quotes kept, value replaced; linear scanner, not a backtracking regex) regardless of the value's shape |
+| **Custom patterns** | Covered (opt-in) | Repeatable `--redact-pattern <regex>` (or `--redact-pattern=<regex>`) and library `config.redactPatterns`; each match is replaced with `[redacted]` and counted. Patterns are restricted to a safe subset: literals, character classes, escapes, anchors, bounded quantifiers (`{m,n}` <= 1000), at most one unbounded quantifier, and flags limited to `i`/`m`/`g`; groups, alternation, wildcard `.` outside classes, backreferences, nested quantifiers, `d`/`s`/`u`/`v` flags and patterns longer than 200 chars are rejected (`exit 2` in the CLI, `TypeError` in the library and embeddable dispatchers). Matches inside an existing `[redacted]` marker are left alone (idempotent second pass), and CLI patterns are compiled once per invocation |
+| **High-entropy long tokens** | Covered | Tokens `>= 32` chars with Shannon entropy `>= 4.2` (splits file/URL paths per `/` segment; exempts paths, UUIDs, 40/64/96/128-char hex SHAs, exact-length SRI `sha256-`/`sha384-`/`sha512-` digests, base64 that decodes to mostly-printable natural-language text (two alphabetic words separated by whitespace), and hyphen/underscore segmented identifiers) |
 | **Binary / raw byte payloads** | **Out of scope** | `Buffer`, `Uint8Array`, `{ type: "Buffer", data: [...] }` byte arrays, and opaque binary encodings are **not** UTF-8 decoded or scanned by `redactDeep` |
-| **Spill files at rest on disk** | **Partial (Confidential)** | Text serialized into spill files passes through `[redacted]` when `--redact=on`, **but** spill files retain untruncated upstream data (PII, business records, internal URLs, short `< 32`-char secrets, or full cleartext when `--redact=off`) |
-| **Short / low-entropy custom secrets** | **Out of scope** | Passwords or custom tokens shorter than 32 characters without a recognized header or prefix |
+| **Spill files at rest on disk** | **Partial (Confidential)** | Text serialized into spill files passes through `[redacted]` when `--redact=on`, **but** spill files retain untruncated upstream data (PII, business records, internal URLs, short unlabelled secrets, or full cleartext when `--redact=off`) |
+| **Short / low-entropy unlabelled secrets** | **Out of scope** | Passwords or custom tokens shorter than 32 characters without a recognized header, prefix, or sensitive field name. Add a `--redact-pattern` for project-specific formats |
+
+**Limits:** redaction is a pattern and field-name guardrail, not a data classifier. A short secret in bare prose (no prefix, header, or sensitive key) can pass through; an opaque provider token that imitates an exempt innocuous format (exact-length SRI hash, natural-language base64, hyphen/underscore segmented identifier) is not caught by the entropy scan alone — cover it with a prefix, sensitive field name, or `--redact-pattern`; a custom pattern is a host-operator JavaScript regular expression (never model-supplied) executed synchronously in the host event loop — the CLI/library enforce a safe subset (no groups, alternation, wildcard `.` outside classes, backreferences or nested quantifiers; at most one unbounded quantifier; bounds <= 1000) and the field scanner handles raw JSON and double-encoded JSON strings (`{\"apiKey\":\"...\"}`), but regex evaluation has no timeout, so keep patterns simple/anchored and quote them for the shell; redaction is synchronous, so multi-megabyte payloads cost proportional CPU in the host; field-name matching is normalized suffix matching, so an innocuous field named `token`/`secret` is redacted; `--redact=off` disables all scrubbing; worker/subprocess stacks and `execTool` error fields (`message`, `cause.stdout`, `cause.stderr`, `stack`) are only scrubbed on the host side when they cross into the envelope, `spill.save`, or a spill file, and the uncaught `ToolCallError` envelope itself carries only `message`/`stack` (never `stdout`/`stderr`).
 
 > **Operational rule:** Treat `[redacted]` as an accidental-leak guardrail for LLM context windows, **not** a substitute for access control on spill directories or secret-free upstream responses.
 
