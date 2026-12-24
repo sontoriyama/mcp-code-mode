@@ -137,6 +137,9 @@ export function runInWorker({
       signal?.removeEventListener('abort', onAbort);
       port1.removeAllListeners();
       worker.removeAllListeners('message');
+      worker.removeAllListeners('error');
+      worker.removeAllListeners('exit');
+      worker.stdout?.destroy();
       port1.close();
       worker.terminate().catch(() => {});
       fn(value);
