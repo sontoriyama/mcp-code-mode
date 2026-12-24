@@ -12,8 +12,8 @@ export function normalizeSkillTarget(target = 'default') {
 
 // Copy-paste programs shown in SKILL.md; test/compact.test.mjs runs each one.
 export const CANONICAL_RECIPES = Object.freeze({
-  triage: String.raw`// triage.js — mcp-code-mode --body-file triage.js '{"files":["test/a.test.mjs"]}' --compact
-const run = await execTool('test', process.execPath, ['--test', '--test-reporter=tap', ...args.files])
+  triage: String.raw`// triage.js - mcp-code-mode --body-file triage.js '{"files":["test/a.test.mjs"]}' --compact
+const run = await execTool('test', 'node', ['--test', '--test-reporter=tap', ...args.files])
   .then((out) => ({ exitCode: 0, out }), (e) => {
     const { code, stdout = '', stderr = '' } = e.cause ?? {};
     if (typeof code !== 'number') throw e; // timeout or spawn failure, not a test result
@@ -23,13 +23,13 @@ const saved = spill.save(run.out, 'test');
 const count = (name) => Number(run.out.match(new RegExp('^# ' + name + ' (\\d+)$', 'm'))?.[1] ?? NaN);
 const failingTests = [...run.out.matchAll(/^\s*not ok \d+ - (.*)$/gm)].slice(0, 20).map((m) => m[1]);
 return { exitCode: run.exitCode, pass: count('pass'), fail: count('fail'), failingTests, logPath: saved.path };`,
-  sweep: String.raw`// sweep.js — mcp-code-mode --body-file sweep.js '{"pattern":"TODO","paths":["src","test"]}' --compact
+  sweep: String.raw`// sweep.js - mcp-code-mode --body-file sweep.js '{"pattern":"TODO","paths":["src","test"]}' --compact
 const out = await execTool('grep', 'git', ['grep', '-n', '-I', '-E', '--untracked', '--heading', '-C', '6', '-e', args.pattern, '--', ...args.paths])
   .catch((e) => { if (e.cause?.code === 1) return ''; throw e; }); // 1 = no match
 const saved = spill.save(out, 'sweep');
 const matches = out.split('\n').filter((line) => /^\d+:/.test(line)).length;
 return { matches, excerpt: out.slice(0, 6000), truncated: out.length > 6000, logPath: saved.path };`,
-  filter: String.raw`// filter.js — mcp-code-mode --body-file filter.js '{"file":"snapshot.txt","pattern":"button|error"}' --compact
+  filter: String.raw`// filter.js - mcp-code-mode --body-file filter.js '{"file":"snapshot.txt","pattern":"button|error"}' --compact
 const { readFile } = await import('node:fs/promises');
 const raw = await readFile(args.file, 'utf8'); // or the result of a browser/log tool call
 const saved = spill.save(raw, 'snapshot');

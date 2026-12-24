@@ -69,8 +69,8 @@ Save each block to a file and run it with `--body-file` (a `.mjs` file is an ES 
 **1. Noisy test triage** (Node test runner; `pass`/`fail` are `null` when the output has no totals):
 
 ```js
-// triage.js — mcp-code-mode --body-file triage.js '{"files":["test/a.test.mjs"]}' --compact
-const run = await execTool('test', process.execPath, ['--test', '--test-reporter=tap', ...args.files])
+// triage.js - mcp-code-mode --body-file triage.js '{"files":["test/a.test.mjs"]}' --compact
+const run = await execTool('test', 'node', ['--test', '--test-reporter=tap', ...args.files])
   .then((out) => ({ exitCode: 0, out }), (e) => {
     const { code, stdout = '', stderr = '' } = e.cause ?? {};
     if (typeof code !== 'number') throw e; // timeout or spawn failure, not a test result
@@ -85,7 +85,7 @@ return { exitCode: run.exitCode, pass: count('pass'), fail: count('fail'), faili
 **2. Cross-file sweep** (one turn instead of many reads; needs a git repo):
 
 ```js
-// sweep.js — mcp-code-mode --body-file sweep.js '{"pattern":"TODO","paths":["src","test"]}' --compact
+// sweep.js - mcp-code-mode --body-file sweep.js '{"pattern":"TODO","paths":["src","test"]}' --compact
 const out = await execTool('grep', 'git', ['grep', '-n', '-I', '-E', '--untracked', '--heading', '-C', '6', '-e', args.pattern, '--', ...args.paths])
   .catch((e) => { if (e.cause?.code === 1) return ''; throw e; }); // 1 = no match
 const saved = spill.save(out, 'sweep');
@@ -96,7 +96,7 @@ return { matches, excerpt: out.slice(0, 6000), truncated: out.length > 6000, log
 **3. Huge DOM snapshot or log** (return only the relevant lines):
 
 ```js
-// filter.js — mcp-code-mode --body-file filter.js '{"file":"snapshot.txt","pattern":"button|error"}' --compact
+// filter.js - mcp-code-mode --body-file filter.js '{"file":"snapshot.txt","pattern":"button|error"}' --compact
 const { readFile } = await import('node:fs/promises');
 const raw = await readFile(args.file, 'utf8'); // or the result of a browser/log tool call
 const saved = spill.save(raw, 'snapshot');

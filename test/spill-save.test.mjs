@@ -16,6 +16,24 @@ function withOutDir(fn) {
   };
 }
 
+// Bun on Windows can return the 8.3 short form (`RUNNER~1`) from realpathSync for one path and the long
+// form for another; realpathSync.native (with a stat identity fallback) keeps the comparison stable.
+function resolveRealPath(p) {
+  const native = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+  return native(p).toLowerCase();
+}
+
+function assertSameDir(a, b) {
+  const left = resolveRealPath(a);
+  const right = resolveRealPath(b);
+  if (left === right) return;
+  const sa = statSync(a);
+  const sb = statSync(b);
+  assert.equal(sa.dev, sb.dev);
+  assert.notEqual(sa.ino, 0);
+  assert.equal(sa.ino, sb.ino);
+}
+
 const RAW_LOG = [
   'ok 1 - alpha',
   'not ok 2 - beta',
@@ -94,7 +112,7 @@ test('spill.save serializes objects, defaults the label and sanitizes unsafe lab
   assert.deepEqual(JSON.parse(readFileSync(a.path, 'utf8')).payload, { rows: [1, 2] });
   const b = spill.save('x', '../../etc/passwd');
   assert.equal(b.label, 'etc-passwd');
-  assert.equal(realpathSync(dir).toLowerCase(), realpathSync(join(b.path, '..')).toLowerCase());
+  assertSameDir(dir, join(b.path, '..'));
 }));
 
 test('spill.save redacts secrets by default and keeps them with redact: false', withOutDir(async (dir, outConfig) => {
@@ -203,7 +221,7 @@ test('spill.save never escapes the spill dir via hostile labels', withOutDir(asy
   const spill = createSpillHelper(outConfig);
   for (const label of ['../../evil', '..\\..\\evil', 'C:\\Windows\\x', '/etc/passwd', 'CON', 'aux:1', '..', 'a/../../b', '\u202e\u0000日本', '::$DATA']) {
     const saved = spill.save('x', label);
-    assert.equal(realpathSync(dirname(resolve(saved.path))).toLowerCase(), realpathSync(dir).toLowerCase());
+    assertSameDir(dirname(resolve(saved.path)), dir);
     assert.match(saved.name, /^save-[A-Za-z0-9._-]+-\d{4}-/);
   }
 }));
