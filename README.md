@@ -123,7 +123,7 @@ mcp-code-mode -e 'return spill.grep({ pattern: "quickjs|serve-mcp", maxMatches: 
 | [`examples/pr-comments.program.mjs`](examples/pr-comments.program.mjs) | Every page of reviews, inline and conversation comments | Totals and the newest comments, 160 chars each |
 | [`examples/snapshot-refs.program.mjs`](examples/snapshot-refs.program.mjs) | Playwright / Chrome DevTools accessibility snapshot | Matching `{ ref, role, name }` |
 
-They ship inside the package (from a checkout, use the paths as written; from a global install, prefix them with `$(npm root -g)/@sontoriyama/mcp-code-mode/`). They need `spill.save()` (2.9.0 or later).
+They ship inside the package (from a checkout, use the paths as written; from a global install, prefix them with `$(npm root -g)/@sontoriyama/mcp-code-mode/`). They need `spill.save()` (2.9.1 or later).
 
 ```bash
 mcp-code-mode examples/ci-triage.program.mjs '{"repo":"owner/repo","pr":123}'
@@ -210,7 +210,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.9.0",
+  "version": "2.9.1",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -383,7 +383,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.9.0",
+  "version": "2.9.1",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
