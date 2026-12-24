@@ -6,7 +6,7 @@
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Bun compatible](https://img.shields.io/badge/bun-compatible-fbf0df)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~352 kB tarball](https://img.shields.io/badge/tarball-~352_kB-informational)
+![Size: ~374.5 kB tarball](https://img.shields.io/badge/tarball-374.5_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Many tools. One turn. One bounded answer. Nothing lost.**
@@ -171,7 +171,7 @@ See [ADR 0001: Coexistence with Native `codemode`](./docs/adr/0001-coexistence-w
 
 Three deliberate architectural choices shape this repository:
 
-1. **Zero-dependency ESM on Node `>=20.10`:** Avoids transitive supply-chain churn and keeps the tarball small (~352 kB), at the cost of implementing compact helpers (bounded concurrency, redaction, NDJSON audit hashing, JSON-RPC framing) directly in `src/`.
+1. **Zero-dependency ESM on Node `>=20.10`:** Avoids transitive supply-chain churn and keeps the tarball small (~374.5 kB), at the cost of implementing compact helpers (bounded concurrency, redaction, NDJSON audit hashing, JSON-RPC framing) directly in `src/`.
 2. **Lossless `0600` disk spill + `readOnlyHint` cache over blind truncation:** Truncating stdout silently forces agents to re-run expensive tools and lose offsets. Spilling oversized outputs outside the repo lets agents grep exact lines without mutating the working tree or repeating upstream calls.
 3. **Defense in depth (opt-in isolation + host guardrails):** `--policy readonly`, default `destructiveHint` blocking, `[redacted]` secret scrubbing, HMAC-hashed NDJSON `--audit-log` receipts, and optional fail-closed QuickJS-ng WASM (`--sandbox quickjs`) protect host state even when the model writes unexpected code.
 
@@ -210,7 +210,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.9.1",
+  "version": "2.10.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -383,7 +383,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.9.1",
+  "version": "2.10.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
