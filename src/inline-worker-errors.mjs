@@ -51,11 +51,15 @@ export function serializeErrorPayload(err, isToolCall, depth = 0) {
   };
 }
 
+/** Prototype-chain keys are never copied from a payload (prototype pollution). */
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /** Copy `extra` fields and the revived `cause` from a payload onto a revived error. */
 export function applyErrorExtras(err, payload, revive) {
   if (!err || typeof err !== 'object') return err;
   if (payload.extra) {
     for (const [key, value] of Object.entries(payload.extra)) {
+      if (DANGEROUS_KEYS.has(key)) continue;
       if (err[key] === undefined) err[key] = value;
     }
   }

@@ -2243,7 +2243,7 @@ function shouldUseInlineWorker({ mode, enabled, args }) {
   }
 }
 
-function reviveInlineWorkerError(payload, label) {
+function reviveInlineWorkerError(payload, label, revive) {
   if (!payload || payload.nonError) return payload?.value;
   let err;
   if (payload.isToolCallError) {
@@ -2261,11 +2261,8 @@ function reviveInlineWorkerError(payload, label) {
   if (payload.code !== undefined) err.code = payload.code;
   if (payload.toolName !== undefined && err.toolName === undefined) err.toolName = payload.toolName;
   if (payload.exitCode !== undefined && err.exitCode === undefined) err.exitCode = payload.exitCode;
-  return reviveExtras ? reviveExtras(err, payload, (p) => reviveInlineWorkerError(p, label)) : err;
+  return revive ? revive(err, payload, (p) => reviveInlineWorkerError(p, label, revive)) : err;
 }
-
-// Set on first worker run (lazy import keeps the in-process path free of worker modules).
-let reviveExtras = null;
 
 export function measurePayloadChars(value) {
   if (value === undefined || value === null) return 0;
@@ -2477,7 +2474,6 @@ export async function executeProgram({
         import('./inline-worker-host.mjs'),
         import('./inline-worker-errors.mjs'),
       ]);
-      reviveExtras = applyErrorExtras;
       result = await runInWorker({
         source,
         programPath: mode === 'file' ? resolve(programPath) : undefined,
@@ -2493,7 +2489,7 @@ export async function executeProgram({
         callTool,
         signal: runSignal,
         logs,
-        reviveError: (payload) => reviveInlineWorkerError(payload, label),
+        reviveError: (payload) => reviveInlineWorkerError(payload, label, applyErrorExtras),
         onMeta: (meta) => { if (meta.isModuleSyntax) execMeta.isModuleSyntax = true; },
       });
     } else {

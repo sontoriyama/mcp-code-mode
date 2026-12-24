@@ -262,3 +262,26 @@ test('S11: --audit-log receipts are written for worker-path calls', async () => 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('S5: applyErrorExtras never copies prototype-chain keys from an error payload', async () => {
+  const { applyErrorExtras } = await import('../src/inline-worker-errors.mjs');
+  const payload = { extra: JSON.parse('{"__proto__":{"polluted":true},"constructor":{"x":1},"prototype":{"y":1},"safe":7}') };
+  const err = applyErrorExtras(new Error('x'), payload, (p) => p);
+  assert.equal(Object.getPrototypeOf(err), Error.prototype);
+  assert.equal(err.polluted, undefined);
+  assert.equal(err.safe, 7);
+});
+
+test('S6: two concurrent worker runs stay isolated when one loops and times out (runs >= 2)', withOutDir(async (env) => {
+  const started = Date.now();
+  const [slow, fast] = await Promise.all([
+    runCli(['--timeout-ms', '800', '-e', 'while (true) {}'], env),
+    runCli(['-e', 'return { ok: true }'], env),
+  ]);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 10_000, `took ${elapsed}ms`);
+  assert.equal(slow.code, EXIT_CODES.TIMEOUT, slow.stderr);
+  assert.equal(JSON.parse(slow.stdout).error.kind, 'timeout');
+  assert.equal(fast.code, EXIT_CODES.OK, fast.stderr + fast.stdout);
+  assert.deepEqual(JSON.parse(fast.stdout).result, { ok: true });
+}));
