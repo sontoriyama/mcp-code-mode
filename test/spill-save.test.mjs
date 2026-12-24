@@ -234,3 +234,12 @@ test('spill.save caps saves per run and rejects cyclic payloads with a TypeError
     else process.env.CODEMODE_SPILL_SAVE_MAX_COUNT = previous;
   }
 }));
+
+test('--no-spill also refuses save on a caller-supplied spill helper', async () => {
+  let calls = 0;
+  const spill = { save: () => { calls += 1; return { path: 'x' }; } };
+  const outcome = await executeProgram({ source: 'return spill.save("x");', mode: 'code', spill, noSpill: true });
+  assert.equal(outcome.ok, false);
+  assert.match(JSON.stringify(outcome), /disabled by --no-spill/);
+  assert.equal(calls, 0);
+});

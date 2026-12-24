@@ -2357,7 +2357,16 @@ export async function executeProgram({
       onExplicitRead: () => { lastImplicitSpillRead = null; },
       savePolicy: runSavePolicy,
     })
-    : spill;
+    // A caller-supplied helper carries no save policy, so --no-spill is enforced here.
+    : isNoSpill && typeof spill?.save === 'function'
+      ? Object.create(spill, {
+        save: {
+          value() {
+            throw new Error('spill.save is disabled by --no-spill (CODEMODE_NO_SPILL); return a summary instead');
+          },
+        },
+      })
+      : spill;
 
   let hooksAcquired = false;
   let listenerAttached = false;
