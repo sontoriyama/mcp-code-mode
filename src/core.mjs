@@ -185,7 +185,14 @@ export async function execTool(toolName, cmd, args, opts) {
     });
     return stdout;
   } catch (e) {
-    throw new ToolCallError(toolName, formatExecErrorDetail(e, cmd), { cause: e });
+    const err = new ToolCallError(toolName, formatExecErrorDetail(e, cmd), { cause: e });
+    // A signal-terminated child has no integer exit code, so err.exitCode stays undefined:
+    // consumers that need to tell signals apart branch on err.cause?.signal.
+    const exitCode = Number.isInteger(e?.exitCode)
+      ? e.exitCode
+      : (typeof e?.code === 'number' && Number.isInteger(e.code) ? e.code : undefined);
+    if (exitCode !== undefined) err.exitCode = exitCode;
+    throw err;
   }
 }
 

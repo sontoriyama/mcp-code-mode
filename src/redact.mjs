@@ -1,14 +1,15 @@
-// Secret-redaction boundary: scrubs known credential prefixes, PEM private keys,
-// URL userinfo and high-entropy long tokens from envelope content that leaves
-// the process (spill files and bounded previews). Zero dependencies.
+// Secret-redaction boundary: scrubs known credential prefixes, sensitive field
+// values (objects and key=value / key: value text), PEM private keys, URL
+// userinfo and high-entropy long tokens from envelope content that leaves the
+// process (spill files and bounded previews). Zero dependencies.
 
 export const REDACTED = '[redacted]';
 export const ENTROPY_THRESHOLD = 4.2;
 
 // Order matters: composed secrets are redacted before their parts so a single
 // credential is counted once (PEM block before its base64 body, URL userinfo
-// and Authorization headers before JWTs/prefixes, and known prefixes before
-// generic entropy scan).
+// and Authorization headers before JWTs/prefixes, known prefixes and sensitive
+// fields before custom patterns and the generic entropy scan).
 const PEM_BLOCK_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
 const PEM_HEADER_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
 const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/]+):([^\s@/]+)@/gi;
@@ -45,7 +46,41 @@ const KNOWN_PREFIX_RES = [
   /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g,
   /\bsk-[A-Za-z0-9_-]{8,}/g,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\btvly-[A-Za-z0-9_-]{16,}/g,
+  /\bgsk_[A-Za-z0-9]{20,}/g,
+  /\bhf_[A-Za-z0-9]{20,}/g,
+  /\bBSA[A-Za-z0-9_-]{20,}/g,
 ];
+
+// Field-name based redaction (R2): hide the value of sensitive keys regardless
+// of its shape, both in objects (redactDeep) and in key=value / key: value text.
+const SENSITIVE_FIELD_EXACT = new Set([
+  'apikey', 'token', 'secret', 'password', 'passwd', 'authorization', 'cookie', 'setcookie',
+  'clientsecret', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'sessiontoken',
+  'privatekey', 'passphrase', 'credential', 'credentials', 'secretkey', 'apitoken', 'bearertoken',
+]);
+const SENSITIVE_FIELD_SUFFIXES = [
+  'apikey', 'token', 'secret', 'secretkey', 'password', 'passwd', 'privatekey', 'passphrase',
+  'credential', 'credentials',
+];
+
+export function normalizeFieldName(key) {
+  return String(key).toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+export function isSensitiveFieldName(key) {
+  const norm = normalizeFieldName(key);
+  if (!norm) return false;
+  if (SENSITIVE_FIELD_EXACT.has(norm)) return true;
+  return SENSITIVE_FIELD_SUFFIXES.some((suffix) => norm.endsWith(suffix));
+}
+
+// Text form: keep the key and separator, replace only the value. Bounded key length plus
+// lookbehind/lookahead keeps this linear; the value itself is scanned manually below so
+// unclosed quotes or huge payloads cannot backtrack. `://` is not a `key: value` separator.
+const TEXT_FIELD_KEY_RE = /(?<![A-Za-z0-9_$.-])(\\?)(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,63})(?![A-Za-z0-9_$.-])\1\2([ \t]*(?:=|:(?!\/\/))[ \t]*)/g;
+const BARE_VALUE_STOP_RE = /[\s"',;&)\]}{]/;
+
 const LONG_TOKEN_RE = /[A-Za-z0-9+/=_-]{32,}/g;
 const POSIX_ROOT_PATH_RE = /^\/(?:[a-z][a-z0-9._-]*|Users|Volumes|System|Library|Applications|Network|Developer)\//;
 const URL_OR_WIN_PATH_PREFIX_RE = /(?:^|[\s"'`=(,;[{])(?:[a-z][a-z0-9+.-]*:\/\/|@|[A-Za-z]:\/)[^\s"'`=(,;[{]*$/i;
@@ -53,14 +88,55 @@ const POSIX_PATH_PREFIX_RE = /(?:^|[\s"'`=(,;[{])\/(?:[a-z][a-z0-9._-]*|Users|Vo
 const WINDOWS_DRIVE_PREFIX_RE = /(?:^|[\s"'`=(,;[{])[A-Za-z]:$/;
 const KEY_PREFIX_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const HEX_SHA_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
+const HEX_SHA_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{96}|[0-9a-fA-F]{128})$/;
+const DIGEST_SPECS = { 256: { b64: 44, hex: 64 }, 384: { b64: 64, hex: 96 }, 512: { b64: 88, hex: 128 } };
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
-function isSafeNonSecretToken(token) {
+function isIntegrityHashToken(token) {
+  const m = /^sha(256|384|512)[-:=](.+)$/i.exec(token);
+  if (!m) return false;
+  const spec = DIGEST_SPECS[m[1]];
+  const body = m[2];
+  if (/^[0-9a-fA-F]+$/.test(body)) return body.length === spec.hex;
+  return body.length === spec.b64 && BASE64_RE.test(body);
+}
+
+// Base64 is only exempt when it decodes to natural text (>=95% printable and contains
+// whitespace), never for opaque/encoded tokens that merely happen to decode to ASCII.
+function isPrintableBase64(token) {
+  if (token.length < 32 || !BASE64_RE.test(token)) return false;
+  let buf;
+  try {
+    buf = Buffer.from(token, 'base64');
+  } catch {
+    return false;
+  }
+  if (buf.length < 16) return false;
+  let printable = 0;
+  for (const byte of buf) {
+    if ((byte >= 0x20 && byte <= 0x7e) || byte === 0x09 || byte === 0x0a || byte === 0x0d) printable += 1;
+  }
+  if (printable / buf.length < 0.95) return false;
+  const decoded = buf.toString('utf8');
+  return /[A-Za-z]{2,}\s+[A-Za-z]{2,}/.test(decoded);
+}
+
+function isSafeNonSecretToken(token, offset = 0, fullText = '') {
   if (UUID_RE.test(token) || HEX_SHA_RE.test(token)) return true;
-  // Generated artifact names join short words and numbers with hyphens (spill files like
-  // save-<label>-<timestamp>-<pid>-<hex>); random secrets are not segmented that way.
-  if (/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+){3,}$/.test(token)) {
-    const segments = token.split('-');
+  if (isIntegrityHashToken(token)) return true;
+  if (fullText && offset > 0) {
+    const prefix = /sha(256|384|512):$/i.exec(fullText.slice(Math.max(0, offset - 7), offset));
+    if (prefix) {
+      const spec = DIGEST_SPECS[prefix[1]];
+      if (/^[0-9a-fA-F]+$/.test(token) && token.length === spec.hex) return true;
+    }
+  }
+  if (isPrintableBase64(token)) return true;
+  // Generated artifact names and long identifiers join short words with hyphens or
+  // underscores (spill files like save-<label>-<timestamp>-<pid>-<hex>, snake_case
+  // identifiers); random secrets are not segmented that way.
+  if (/^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+){3,}$/.test(token)) {
+    const segments = token.split(/[-_]/);
     if (segments.every((s) => s.length <= 24)) return true;
   }
   const eq = token.indexOf('=');
@@ -96,8 +172,240 @@ export function shannonEntropy(token) {
   return entropy;
 }
 
-export function redactText(input) {
+const PARSED_PATTERNS = Symbol('codemode.parsedRedactPatterns');
+const MAX_REDACT_PATTERN_LENGTH = 200;
+const MAX_QUANTIFIER_BOUND = 1000;
+
+// Custom patterns run synchronously in the host event loop, so only a safe regular
+// expression subset is accepted: literals, character classes, escapes, anchors,
+// bounded quantifiers and at most one unbounded quantifier. Groups, alternation,
+// wildcard `.`, backreferences and nested quantifiers are rejected (all of them are
+// classic catastrophic-backtracking shapes).
+function validateCustomPatternSource(source) {
+  if (source.length > MAX_REDACT_PATTERN_LENGTH) {
+    throw new TypeError(`redact pattern too long (${source.length} chars; max ${MAX_REDACT_PATTERN_LENGTH})`);
+  }
+  let inClass = false;
+  let atoms = 0;
+  let unbounded = 0;
+  const reject = (reason) => {
+    throw new TypeError(`redact pattern rejected: ${reason} (ReDoS risk)`);
+  };
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '\\') {
+      const next = source[i + 1];
+      if (next === undefined) reject('trailing backslash');
+      if (/[1-9]/.test(next)) reject('backreferences are not allowed');
+      i += 1;
+      if (!inClass) atoms += 1;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      else if (ch === '[') reject('nested character class');
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      atoms += 1;
+      continue;
+    }
+    if (ch === ']') reject('unbalanced ]');
+    if (ch === '(' || ch === ')') reject('groups are not allowed');
+    if (ch === '|') reject('alternation is not allowed');
+    if (ch === '.') reject('wildcard . is not allowed outside character classes');
+    if (ch === '^' || ch === '$') continue;
+    if (ch === '*' || ch === '+' || ch === '?') {
+      if (atoms === 0) reject('quantifier without atom');
+      const prev = source[i - 1];
+      if (prev === '*' || prev === '+' || prev === '?' || prev === '}') reject('nested quantifier');
+      if (ch === '*' || ch === '+') {
+        unbounded += 1;
+        if (unbounded > 1) reject('at most one unbounded quantifier is allowed');
+      }
+      continue;
+    }
+    if (ch === '{') {
+      if (atoms === 0) reject('quantifier without atom');
+      const prev = source[i - 1];
+      if (prev === '*' || prev === '+' || prev === '?' || prev === '}') reject('nested quantifier');
+      const close = source.indexOf('}', i + 1);
+      if (close === -1) reject('unterminated quantifier');
+      const body = source.slice(i + 1, close);
+      const m = /^(\d+)(?:,(\d*))?$/.exec(body);
+      if (!m) reject('invalid quantifier');
+      const min = Number(m[1]);
+      const max = m[2] === undefined ? min : (m[2] === '' ? Infinity : Number(m[2]));
+      if (min > MAX_QUANTIFIER_BOUND || (Number.isFinite(max) && (max > MAX_QUANTIFIER_BOUND || min > max))) {
+        reject('quantifier bounds out of range');
+      }
+      if (max === Infinity) {
+        unbounded += 1;
+        if (unbounded > 1) reject('at most one unbounded quantifier is allowed');
+      }
+      i = close;
+      continue;
+    }
+    atoms += 1;
+  }
+  if (inClass) reject('unterminated character class');
+}
+
+export function parseRedactPatterns(patterns) {
+  if (patterns === undefined || patterns === null) return [];
+  if (Array.isArray(patterns) && patterns[PARSED_PATTERNS] === true) return patterns;
+  const list = Array.isArray(patterns) ? patterns : [patterns];
+  const compiled = [];
+  for (const entry of list) {
+    if (entry instanceof RegExp) {
+      // Always clone: a caller-owned RegExp (and its lastIndex) is never shared or mutated,
+      // and sticky /y is dropped so every redaction pass scans the whole string.
+      validateCustomPatternSource(entry.source);
+      if (/[dsuv]/i.test(entry.flags)) {
+        throw new TypeError(`redact pattern flags are restricted to i, m, g (got ${JSON.stringify(entry.flags)})`);
+      }
+      const baseFlags = entry.flags.replace(/y/g, '');
+      const flags = baseFlags.includes('g') ? baseFlags : `${baseFlags}g`;
+      try {
+        compiled.push(new RegExp(entry.source, flags));
+      } catch (err) {
+        throw new TypeError(`invalid redact pattern flags ${JSON.stringify(entry.flags)}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      continue;
+    }
+    if (typeof entry !== 'string' || entry.trim() === '') {
+      throw new TypeError('redactPatterns entries must be non-empty regular expression strings or RegExp objects');
+    }
+    validateCustomPatternSource(entry);
+    try {
+      compiled.push(new RegExp(entry, 'g'));
+    } catch (err) {
+      throw new TypeError(`invalid redact pattern ${JSON.stringify(entry)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  Object.defineProperty(compiled, PARSED_PATTERNS, { value: true });
+  return compiled;
+}
+
+// Linear scanner for sensitive `key=value` / `key: value` fields. Each character is
+// consumed once (quoted values skip to their closing quote, unclosed quotes redact to
+// end of line), so large or malformed payloads cannot trigger regex backtracking.
+function redactTextFieldValues(text) {
+  let out = '';
+  let last = 0;
+  let count = 0;
+  // Per-call regex instance: no module-level lastIndex state to corrupt on reentrancy.
+  const fieldKeyRe = new RegExp(TEXT_FIELD_KEY_RE.source, 'g');
+  let m;
+  while ((m = fieldKeyRe.exec(text)) !== null) {
+    const [full, , , key] = m;
+    if (!isSensitiveFieldName(key)) continue;
+    const valueStart = m.index + full.length;
+    let valueEnd = valueStart;
+    let quoted = '';
+    let closedQuote = false;
+    let escapedQuoteValue = false;
+    let closeToken = '';
+    const first = text[valueStart];
+    const second = text[valueStart + 1];
+    if (first === '\\' && (second === '"' || second === "'")) {
+      quoted = second;
+      escapedQuoteValue = true;
+      // Escaped-quote values are parsed as a sequential escape stream: `\\` consumes
+      // two backslashes, `\<quote>` closes with a two-char token, and an unescaped
+      // quote closes with a one-char token. This keeps `secret\\"` aligned.
+      let i = valueStart + 2;
+      while (i < text.length) {
+        const c = text[i];
+        if (c === '\\') {
+          const next = text[i + 1];
+          if (next === undefined) { i = text.length; break; }
+          if (next === quoted) {
+            closedQuote = true;
+            valueEnd = i;
+            closeToken = `\\${quoted}`;
+            break;
+          }
+          i += 2;
+          continue;
+        }
+        if (c === quoted) {
+          closedQuote = true;
+          valueEnd = i;
+          closeToken = quoted;
+          break;
+        }
+        i += 1;
+      }
+      if (!closedQuote) valueEnd = text.length;
+    } else if (first === '"' || first === "'") {
+      quoted = first;
+      let i = valueStart + 1;
+      while (i < text.length) {
+        const c = text[i];
+        if (c === '\\') {
+          if (i + 1 >= text.length) { i += 1; break; }
+          i += 2;
+          continue;
+        }
+        if (c === quoted) { closedQuote = true; break; }
+        i += 1;
+      }
+      valueEnd = closedQuote ? i : text.length;
+      if (closedQuote) closeToken = quoted;
+    } else if (first === '[') {
+      let i = valueStart + 1;
+      while (i < text.length && text[i] !== ']' && !BARE_VALUE_STOP_RE.test(text[i])) i += 1;
+      if (i < text.length && text[i] === ']') i += 1;
+      while (i < text.length && !BARE_VALUE_STOP_RE.test(text[i])) i += 1;
+      valueEnd = i;
+    } else {
+      let i = valueStart;
+      while (i < text.length && !BARE_VALUE_STOP_RE.test(text[i])) i += 1;
+      if (i < text.length && text[i] === ']' && text.slice(valueStart, i + 1).includes(REDACTED)) {
+        i += 1;
+        while (i < text.length && !BARE_VALUE_STOP_RE.test(text[i])) i += 1;
+      }
+      valueEnd = i;
+    }
+    const innerStart = quoted ? valueStart + (escapedQuoteValue ? 2 : 1) : valueStart;
+    const rawValue = text.slice(innerStart, valueEnd);
+    if (rawValue.length > 0 && rawValue !== REDACTED) {
+      const isBearerScheme = normalizeFieldName(key) === 'authorization' && /^(?:bearer|basic)$/i.test(rawValue);
+      if (!isBearerScheme) {
+        count += 1;
+        out += text.slice(last, m.index) + full;
+        if (escapedQuoteValue) {
+          const open = `\\${quoted}`;
+          out += closedQuote ? `${open}${REDACTED}${closeToken}` : `${open}${REDACTED}`;
+          last = closedQuote ? valueEnd + closeToken.length : text.length;
+        } else if (closedQuote) {
+          out += `${quoted}${REDACTED}${quoted}`;
+          last = valueEnd + 1;
+        } else if (quoted) {
+          out += `${quoted}${REDACTED}`;
+          last = text.length;
+        } else {
+          out += REDACTED;
+          last = valueEnd;
+        }
+        fieldKeyRe.lastIndex = last;
+        continue;
+      }
+    }
+    // Skipped value: leave text untouched but do not rescan inside a closed quoted value.
+    if (closedQuote) fieldKeyRe.lastIndex = valueEnd + closeToken.length;
+    else if (valueEnd > fieldKeyRe.lastIndex) fieldKeyRe.lastIndex = valueEnd;
+  }
+  if (last === 0) return { text, count };
+  out += text.slice(last);
+  return { text: out, count };
+}
+
+export function redactText(input, options = {}) {
   if (typeof input !== 'string' || input.length === 0) return { text: input, count: 0 };
+  const patterns = parseRedactPatterns(options?.patterns);
   let text = input;
   let count = 0;
 
@@ -119,6 +427,36 @@ export function redactText(input) {
   });
   replaceAll(JWT_RE, () => REDACTED);
   for (const re of KNOWN_PREFIX_RES) replaceAll(re, () => REDACTED);
+
+  const fieldResult = redactTextFieldValues(text);
+  text = fieldResult.text;
+  count += fieldResult.count;
+
+  // Custom patterns run only outside already-redacted markers, so a second pass is
+  // idempotent and a pattern matching inside `[redacted]` cannot re-inflate the count.
+  if (patterns.length > 0) {
+    const replaceInSegment = (segment) => {
+      let out = segment;
+      for (const re of patterns) {
+        out = out.replace(re, (match) => {
+          if (!match) return match;
+          count += 1;
+          return REDACTED;
+        });
+      }
+      return out;
+    };
+    if (!text.includes(REDACTED)) {
+      text = replaceInSegment(text);
+    } else {
+      const segments = text.split(/(\[redacted\])/g);
+      for (let i = 0; i < segments.length; i += 2) {
+        segments[i] = replaceInSegment(segments[i]);
+      }
+      text = segments.join('');
+    }
+  }
+
   text = text.replace(LONG_TOKEN_RE, (match, offset, fullText) => {
     if (isPathLikeSlashToken(match, offset, fullText)) {
       return match
@@ -130,7 +468,7 @@ export function redactText(input) {
         })
         .join('/');
     }
-    if (isSafeNonSecretToken(match) || shannonEntropy(match) < ENTROPY_THRESHOLD) return match;
+    if (isSafeNonSecretToken(match, offset, fullText) || shannonEntropy(match) < ENTROPY_THRESHOLD) return match;
     count += 1;
     return REDACTED;
   });
@@ -138,16 +476,24 @@ export function redactText(input) {
   return { text, count };
 }
 
-export function redactDeep(value) {
+function redactDeepWithPatterns(value, patterns, forceRedact = false) {
   if (typeof value === 'string') {
-    const { text, count } = redactText(value);
+    if (forceRedact) {
+      if (value === REDACTED || value === '') return { value, count: 0 };
+      return { value: REDACTED, count: 1 };
+    }
+    const { text, count } = redactText(value, { patterns });
     return { value: text, count };
+  }
+  if (typeof value === 'number') {
+    if (forceRedact) return { value: REDACTED, count: 1 };
+    return { value, count: 0 };
   }
   if (Array.isArray(value)) {
     let count = 0;
     let changed = false;
     const out = value.map((item) => {
-      const res = redactDeep(item);
+      const res = redactDeepWithPatterns(item, patterns, forceRedact);
       if (res.count > 0) {
         count += res.count;
         changed = true;
@@ -161,7 +507,19 @@ export function redactDeep(value) {
     let changed = false;
     const out = {};
     for (const [key, item] of Object.entries(value)) {
-      const res = redactDeep(item);
+      const sensitive = isSensitiveFieldName(key);
+      if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
+        if (item === REDACTED || item === '') {
+          out[key] = item;
+          continue;
+        }
+        out[key] = REDACTED;
+        count += 1;
+        changed = true;
+        continue;
+      }
+      // A sensitive key hides every scalar leaf under it, whatever its shape.
+      const res = redactDeepWithPatterns(item, patterns, forceRedact || sensitive);
       if (res.count > 0) {
         count += res.count;
         changed = true;
@@ -171,4 +529,9 @@ export function redactDeep(value) {
     return { value: changed ? out : value, count };
   }
   return { value, count: 0 };
+}
+
+export function redactDeep(value, options = {}) {
+  const patterns = parseRedactPatterns(options?.patterns);
+  return redactDeepWithPatterns(value, patterns);
 }

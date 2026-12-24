@@ -30,7 +30,9 @@ const { envelope } = await runProgram({
   (`'default' | 'readonly'`, incompatible with `allowDestructive: true`), `timeoutMs`, `maxChars`,
   `callTraceLimit`, `allowDestructive`,
   `outDir`/`spillDir`, `alwaysSpill`, `redact` (default `true`; `false` disables
-  secret scrubbing in spills and previews), `includeStack`, `label`, `signal`,
+  secret scrubbing in spills and previews), `redactPatterns` (array of regex
+  strings or `RegExp` objects added to the built-in redaction rules; invalid
+  patterns throw `TypeError`), `includeStack`, `label`, `signal`,
   `sandbox`/`sandboxOptions`/`allowCliPlugins` for the optional QuickJS-WASM sandbox,
   plus `cacheDir`/`cacheTtlMs`/`noCache` for the call cache,
   `auditLogPath`/`onAuditReceipt`/`auditActor`/`auditHmacKey`/`onAuditError` for

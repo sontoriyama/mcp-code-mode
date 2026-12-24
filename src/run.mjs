@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
 import { findClosestMatch, mergeSignals } from './core.mjs';
 import { createAuditor, createRunDispatch, resolveAuditKey, stripInheritedAuditKey, verifyAuditLog } from './audit.mjs';
-import { redactDeep } from './redact.mjs';
+import { parseRedactPatterns, redactDeep } from './redact.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { cacheKey, createCallCache } from './cache.mjs';
 import { VERSION } from './version.mjs';
@@ -103,7 +103,7 @@ const SUPPORTED_CLI_FLAGS = [
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
   '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset',
-  '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--redact',
+  '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
   '--subcall-timeout-ms', '--target', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
@@ -298,6 +298,7 @@ export function parseCliArgs(argv, env = process.env) {
     noTelemetry: isTelemetryDisabled(env, false),
     preset: null,
     redact: true,
+    redactPatterns: [],
     spillDir: null,
     spillIndex: false,
     http: false,
@@ -496,6 +497,16 @@ export function parseCliArgs(argv, env = process.env) {
       if (value === 'on' || value === '1' || value === 'true') opts.redact = true;
       else if (value === 'off' || value === '0' || value === 'false') opts.redact = false;
       else throw new Error('--redact requires on or off');
+    } else if (arg === '--redact-pattern' || arg.startsWith('--redact-pattern=')) {
+      let raw;
+      if (arg === '--redact-pattern') {
+        if (i + 1 >= argv.length || argv[i + 1].trim() === '') throw new Error('--redact-pattern requires a regular expression');
+        raw = argv[++i];
+      } else {
+        raw = arg.slice('--redact-pattern='.length);
+        if (raw.trim() === '') throw new Error('--redact-pattern requires a regular expression');
+      }
+      opts.redactPatterns.push(raw);
     } else if (arg === '--spill-dir') {
       if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
         throw new Error('--spill-dir requires a directory path');
@@ -880,6 +891,14 @@ export function parseCliArgs(argv, env = process.env) {
 
   if (opts.mode === 'version' || opts.mode === 'help' || opts.mode === 'help-all') {
     return opts;
+  }
+
+  if (opts.redactPatterns.length > 0) {
+    try {
+      opts.redactPatterns = parseRedactPatterns(opts.redactPatterns);
+    } catch (e) {
+      throw new Error(`--redact-pattern is not valid: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   validatePolicyConfig({ policy: opts.policy, allowDestructive: opts.allowDestructive });
@@ -1336,11 +1355,11 @@ function usageText() {
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args + per-receipt receiptMac, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. Verify offline with "mcp-code-mode verify-audit <file>" (supports MCP_AUDIT_HMAC_KEYS for key rotation). --no-cache also bypasses the cache per run.',
     'quota: opt-in per-run host limits (default off, nothing changes without them): --max-tool-calls <n>, --max-upstream-bytes <n>, --max-inflight <n>, --subcall-timeout-ms <n>. An exceeded limit rejects that sub-call before dispatch with a stable code (QUOTA_TOOL_CALLS, QUOTA_UPSTREAM_BYTES, QUOTA_INFLIGHT) or aborts just that sub-call (SUBCALL_TIMEOUT); run_code arguments cannot set these limits.',
     'policy: --policy <default|readonly> (default "default"; incompatible with --allow-destructive -> exit 2). In default mode, tools declaring annotations.destructiveHint: true fail before dispatch with DESTRUCTIVE_TOOL_BLOCKED unless --allow-destructive is passed; in readonly mode, ONLY tools declaring annotations.readOnlyHint: true pass (all other calls fail before dispatch with READONLY_POLICY_BLOCKED, and run_code advertises annotations.readOnlyHint: true). list_tools flags blocked tools and stats.policy reports what happened in the run.',
-    'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED. --deny-servers <csv> excludes entire MCP server aliases (equivalent to --deny-tools mcp.<alias>.*); any 100%-denied MCP server is never spawned.',
+    'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED. --deny-servers <csv> excludes entire MCP server aliases (equivalent to --deny-tools mcp.<alias>.*); any 100%-denied MCP server is never spawned. Tools only: --deny-tools/--allow-tools match MCP/bridge tool names; execTool/execJson command labels are not gated by them (use --policy readonly or --sandbox quickjs to restrict direct commands).',
     'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
     'compact: --compact emits minified single-line JSON on stdout (default in read mode via --policy readonly / --preset read, and default in --serve-mcp run_code; pass --full or run_code({ verbose: true }) for the full canonical debug envelope; --doctor --compact prints a < 1.5 KB summary; otherwise --compact/--preset exit 2 on non-program modes or --validate; --help and --version take precedence and exit 0). Keeps ok, result/error, single-line recovery hint on error/truncation, spill.path, non-empty logs/unavailable, timedOut, cancelled, quota, sandbox (when non-none), truncation fields, and redacted count when secrets were scrubbed; omits version, program, startedAt, finishedAt, empty logs, and stats. Disk spills and read_spill remain full canonical JSON.',
-    'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, AKIA/ASIA), PEM private keys, URL user:pass@ and high-entropy long tokens to [redacted], counted in stats.redaction.count. Pass --redact=off to disable.',
+    'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, AKIA/ASIA, tvly-, gsk_, hf_, BSA), PEM private keys, URL user:pass@, sensitive field names (apiKey/api_key/token/secret/password/passwd/authorization/cookie/client_secret in objects and key=value or key: value text) and high-entropy long tokens to [redacted] while leaving paths, UUIDs, 40/64-char hex SHAs, SRI sha256-/sha512- hashes, printable base64 and hyphen/underscore identifiers intact; counted in stats.redaction.count. Add custom patterns with repeatable --redact-pattern <regex> (or config.redactPatterns in the library; invalid regexes, >200-char patterns or patterns outside the safe subset (groups, alternation, wildcard dot, backrefs, nested quantifiers, >1 unbounded quantifier, bounds >1000) exit 2); pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
     'savings: strictly local-only (zero network, no payloads). Runs silently record numeric counters (collapsed calls, --compact bytes before/after, readOnlyHint cache hit rate, spill bytes) to a dedicated local telemetry file outside the spill directory (override with CODEMODE_TELEMETRY_DIR or CODEMODE_TELEMETRY_FILE), surfaced in --doctor. Pass --savings (or CODEMODE_SAVINGS_SUMMARY=1) to print a 1-line summary to stderr after a batch; pass --no-telemetry (or CODEMODE_NO_TELEMETRY=1) to disable recording and display completely.',
     'runtime: inside -e / - (stdin) / --body-file plain JavaScript async bodies (no TypeScript annotations), helpers are globals: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args (from jsonArgs or --args-file <file>), await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } for per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never written to disk; persists per MCP session in --serve-mcp/--http), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }; opts: { timeout?, signal?, cwd? }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON; opts: { timeout?, signal?, cwd? }), signal (AbortSignal), spill.read(pathOrName) (always pass spill.path from the current envelope; returns parsed envelope object) / spill.read({ path, offset?, maxChars? }), spill.grep({ pattern, path, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input, opts?).',
@@ -1453,7 +1472,7 @@ async function main() {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
       process.exit(EXIT_CODES.USAGE_ERROR);
     }
-    const finalPayload = opts.redact ? redactDeep(result).value : result;
+    const finalPayload = opts.redact ? redactDeep(result, { patterns: opts.redactPatterns }).value : result;
     console.log(safeJsonStringify(finalPayload));
     if (!result.ok) {
       process.exitCode = EXIT_CODES.PROGRAM_ERROR;
@@ -1470,7 +1489,7 @@ async function main() {
       process.exit(EXIT_CODES.USAGE_ERROR);
     }
     const emitPlanJson = (payload) => {
-      const finalPayload = opts.redact ? redactDeep(payload).value : payload;
+      const finalPayload = opts.redact ? redactDeep(payload, { patterns: opts.redactPatterns }).value : payload;
       console.log(safeJsonStringify(finalPayload));
     };
     if (opts.mode === 'verify-plan') {
@@ -1803,6 +1822,7 @@ async function main() {
         noSpill: opts.noSpill,
         compact: !opts.fullExplicit,
         redact: opts.redact,
+        redactPatterns: opts.redactPatterns,
         includeStack: opts.includeStack,
         allowTools: opts.allowTools,
         denyTools: opts.denyTools,
@@ -1852,6 +1872,7 @@ async function main() {
       noSpill: opts.noSpill,
       compact: !opts.fullExplicit,
       redact: opts.redact,
+      redactPatterns: opts.redactPatterns,
       includeStack: opts.includeStack,
       allowTools: opts.allowTools,
       denyTools: opts.denyTools,
@@ -2165,6 +2186,7 @@ async function main() {
         noSpill: opts.noSpill,
         compact: opts.compact,
         redact: opts.redact,
+        redactPatterns: opts.redactPatterns,
         includeStack: opts.includeStack,
         label: programLabel,
         spillStem,

@@ -8,7 +8,7 @@ import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
 import { createRunDispatch, extractMetaCorrelationId } from './audit.mjs';
-import { redactText } from './redact.mjs';
+import { parseRedactPatterns, redactText } from './redact.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { runWithCacheStatsScope } from './cache.mjs';
 import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
@@ -323,6 +323,7 @@ export function createDispatcher({
   noSpill = parseNoSpillEnv(),
   compact = true,
   redact = true,
+  redactPatterns = [],
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
   denyTools = null,
@@ -345,6 +346,12 @@ export function createDispatcher({
 }) {
   const quotaLimits = normalizeQuotaLimits(quotas);
   const policyMode = validatePolicyConfig({ policy, allowDestructive });
+  let compiledRedactPatterns;
+  try {
+    compiledRedactPatterns = parseRedactPatterns(redactPatterns);
+  } catch (e) {
+    throw new TypeError(`redactPatterns: ${e instanceof Error ? e.message : String(e)}`);
+  }
   const baseInstructions = sandbox === 'quickjs' ? SERVER_INSTRUCTIONS_SANDBOX : SERVER_INSTRUCTIONS;
   const serverInstructions = policyMode === 'readonly'
     ? `${baseInstructions} Policy mode is readonly (--policy readonly): only tools declaring annotations.readOnlyHint: true may run; all other calls fail before dispatch with READONLY_POLICY_BLOCKED.`
@@ -372,7 +379,7 @@ export function createDispatcher({
     if (staticAnnotations.has(name)) return staticAnnotations.get(name);
     return mcpBridge && typeof mcpBridge.annotationsFor === 'function' ? mcpBridge.annotationsFor(name) : undefined;
   }
-  const spill = createSpillHelper(outDir);
+  const spill = createSpillHelper(outDir, { savePolicy: { enabled: !noSpill, redact, patterns: compiledRedactPatterns } });
   const aliasTools = new Map();
   const aliasFailures = new Map();
   const aliasCatalogGen = new Map();
@@ -863,7 +870,7 @@ export function createDispatcher({
             },
             cancelled: true,
             stats: { toolCalls: 0, turnsSaved: 0, durationMs: 0 },
-          }, redact);
+          }, redact, compiledRedactPatterns);
           return {
             ok: false,
             timedOut: false,
@@ -948,6 +955,7 @@ export function createDispatcher({
             noSpill,
             compact: runCompact,
             redact,
+            redactPatterns: compiledRedactPatterns,
             includeStack: runIncludeStack,
             label: 'run_code',
             spillStem: 'run_code',
@@ -1063,7 +1071,7 @@ export function createDispatcher({
       });
     } catch (e) {
       const rawMessage = e instanceof Error ? e.message : String(e);
-      return toolError(id, redact ? redactText(rawMessage).text : rawMessage);
+      return toolError(id, redact ? redactText(rawMessage, { patterns: compiledRedactPatterns }).text : rawMessage);
     } finally {
       inflight.delete(id);
     }
@@ -1529,6 +1537,7 @@ export async function runMcpServer({
   noSpill = parseNoSpillEnv(),
   compact = true,
   redact = true,
+  redactPatterns = [],
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
   denyTools = null,
@@ -1591,6 +1600,7 @@ export async function runMcpServer({
     noSpill,
     compact,
     redact,
+    redactPatterns,
     includeStack,
     allowTools,
     denyTools,

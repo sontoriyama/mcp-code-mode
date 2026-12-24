@@ -27,6 +27,7 @@ export {
 };
 import { createCallCache } from './cache.mjs';
 import { mergeSignals } from './core.mjs';
+import { parseRedactPatterns } from './redact.mjs';
 import {
   createSpillHelper,
   executeProgram,
@@ -107,6 +108,12 @@ export async function runProgram(options = {}) {
     policySource: 'config.policy',
     allowDestructiveSource: 'config.allowDestructive',
   });
+  let redactPatterns;
+  try {
+    redactPatterns = parseRedactPatterns(cfg.redactPatterns);
+  } catch (e) {
+    throw new TypeError(`config.redactPatterns: ${e instanceof Error ? e.message : String(e)}`);
+  }
   const effectiveCompact = cfg.verbose === true
     ? false
     : (typeof cfg.compact === 'boolean' ? cfg.compact : policyMode === 'readonly');
@@ -325,6 +332,7 @@ export async function runProgram(options = {}) {
       alwaysSpill: Boolean(cfg.alwaysSpill),
       compact: effectiveCompact,
       redact: cfg.redact !== false,
+      redactPatterns,
       includeStack: Boolean(cfg.includeStack),
       label,
       spillStem,

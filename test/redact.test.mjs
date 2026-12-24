@@ -212,10 +212,10 @@ test('redactText preserves POSIX/macOS paths and clean URLs while redacting embe
   assert.deepEqual(redactText(awsSecret), { text: 'secret: [redacted]', count: 1 });
 
   const underscoreKeySecret = 'api_secret=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
-  assert.deepEqual(redactText(underscoreKeySecret), { text: '[redacted]', count: 1 });
+  assert.deepEqual(redactText(underscoreKeySecret), { text: 'api_secret=[redacted]', count: 1 });
 
   const b64Secret = 'token=9kP2vL8x/Q4mN7bR+3wT6yZ1cF5hJ0dS8gA2eU4iK9o=';
-  assert.deepEqual(redactText(b64Secret), { text: '[redacted]', count: 1 });
+  assert.deepEqual(redactText(b64Secret), { text: 'token=[redacted]', count: 1 });
 
   const compoundSlashSecret = 'cred: aB3kL9mN2pQ7rS4t_uV6wX8yZ1cD/hJ2kL4mN6pQ8rS0t-vW3xY5zA7bC9dE';
   assert.deepEqual(redactText(compoundSlashSecret), { text: 'cred: [redacted]', count: 1 });

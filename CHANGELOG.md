@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Secret-redaction round (Ronda 2) (`src/redact.mjs`, `src/executor.mjs`, `src/run.mjs`, `src/mcp-server.mjs`, `src/http-server.mjs`, `src/lib.mjs`, `test/redaction-r2.test.mjs`):**
+  - New vendor prefixes: Tavily `tvly-`, Groq `gsk_`, Hugging Face `hf_`, Brave Search `BSA` + at least 20 characters (`BSA[A-Za-z0-9_-]{20,}`).
+  - Sensitive field-name redaction: values of `apiKey`/`api_key`/`token`/`secret`/`password`/`passwd`/`authorization`/`cookie`/`client_secret` (and normalized variants) are replaced with `[redacted]` in objects and in `key=value` / `key: value` text, keeping the key and quotes.
+  - Fewer false positives: high-entropy scanning now leaves exact-length SRI `sha256-`/`sha384-`/`sha512-` digests, 40/64/96/128-char hex SHAs, natural-language base64 (printable with whitespace), and hyphen/underscore segmented identifiers intact, and the worker's error `stack` is scrubbed on the host before it reaches stdout or a spill.
+  - Hardening: nested objects/arrays under a sensitive key have every scalar leaf redacted; field-value text scanning is linear (manual scanner, no quoted-value regex backtracking); custom patterns are validated against a safe subset (no groups, alternation, wildcard `.` outside classes, backreferences or nested quantifiers; at most one unbounded quantifier; bounds <= 1000; flags limited to `i`/`m`/`g`; <= 200 chars; invalid patterns consistently raise `TypeError`) and CLI patterns are compiled once per invocation; field scanning uses a per-call regex instance and covers JSON-escaped (`{\"apiKey\":\"...\"}`) strings and escaped-quote values ending in backslashes; a second redaction pass is idempotent (matches inside `[redacted]` are ignored).
+  - Custom patterns: repeatable CLI `--redact-pattern <regex>` (`--redact-pattern=<regex>`) and library `config.redactPatterns` add project-specific redaction rules; invalid regexes exit `2` before executing or spilling, and caller-supplied `RegExp` objects are cloned per parse (no shared `lastIndex`, sticky `/y` dropped).
+- **`execTool` failure `exitCode`:** a failed `execTool` now exposes the child exit code as `err.exitCode` (also present in `ToolCallError` error envelopes and preserved across the inline-worker boundary), alongside `err.cause.code`, `stdout` and `stderr`. A child terminated by a signal has no integer exit code, so `err.exitCode` stays `undefined`; branch on `err.cause?.signal` for that case.
+
+### Fixed
+
+- **`--deny-tools` scope documented:** `--deny-tools`/`--allow-tools` match MCP/bridge tool names only; `execTool`/`execJson` command labels are not gated by them. Documented in help, README and the threat model.
+
 ## [2.10.0] - 2026-12-24
 
 ### Added
