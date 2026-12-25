@@ -40,7 +40,21 @@
         "exitCode": { "type": "integer" },
         "timeoutMs": { "type": "integer", "minimum": 1 },
         "message": { "type": "string" },
-        "stack": { "type": "string" }
+        "stack": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "truncation": {
+      "type": "object",
+      "description": "Bounded head/tail preview source (raw result string, serialized result, or error message) with omitted counts in UTF-16 code units and UTF-8 bytes of that source.",
+      "required": ["head", "tail", "omittedChars", "omittedBytes"],
+      "properties": {
+        "head": { "type": "string" },
+        "tail": { "type": "string" },
+        "omittedChars": { "type": "integer", "minimum": 0 },
+        "omittedBytes": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     },

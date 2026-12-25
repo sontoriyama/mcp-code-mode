@@ -64,14 +64,22 @@ const { envelope } = await runProgram({
   cancellation never write to `stdout`, audit sink failures never break dispatch,
   and the canonicalization limits are unchanged.
 - The returned envelope is the bounded one: on a large result it carries `truncated`,
-  `hint` and `spill.path`, exactly as the CLI does. Nothing is printed for you.
+  `hint`, `spill.path` and, when the budget permits, `truncation: { head, tail, omittedChars,
+  omittedBytes }` (counts refer to the preview source: result string or serialized result/error
+  message), exactly as the CLI and `--serve-mcp` `run_code` do. Results serialize `Map`
+  (`{"$type":"Map","entries":[...]}`), `Set` (`{"$type":"Set","values":[...]}`),
+  `Error` (`{ name, message, stack }`), `BigInt` (string with the `42n` notation) and circular
+  references (`"[Circular]"`), and failed runs report `error.line`/`error.column` relative to the
+  user program when determinable. On an ultra-tight byte budget that cannot fit even the minimal
+  `{ spill, ok, truncated }` envelope, the bounded output keeps valid JSON and the intact
+  `spill.path` and may exceed `maxBytes`. Nothing is printed for you.
 
 ## Stability (semver)
 
 | Surface | Promise |
 | --- | --- |
 | `runProgram(options)` — the function name, its two required inputs (`code`/`file`), and the `{ envelope }` shape | **Stable.** Breaking changes ship only in a major version. |
-| The envelope fields documented in `types.d.ts` (`ok`, `version`, `program`, `startedAt`, `finishedAt`, `logs`, `result`, `error`, `stats`, `spill`, `truncated`, `hint`) | **Stable.** New optional fields may appear in a minor version; none are removed in a minor. |
+| The envelope fields documented in `types.d.ts` (`ok`, `version`, `program`, `startedAt`, `finishedAt`, `logs`, `result`, `error`, `stats`, `spill`, `truncated`, `truncation`, `hint`) | **Stable.** New optional fields may appear in a minor version; none are removed in a minor. |
 | `config` keys listed above | **Stable** names; a key may gain behaviour, never lose it, outside a major. |
 | Anything not exported from `src/lib.mjs`, the exact wording of error messages, `stats.durationMs`, and the spill file naming | **Experimental.** Do not depend on it. |
 

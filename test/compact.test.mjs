@@ -179,10 +179,10 @@ test('--compact preserves error, timedOut, cancelled, unavailable, and quota sig
   assert.equal(errRes.code, EXIT_CODES.PROGRAM_ERROR);
   assert.equal(errRes.stdout.trim().includes('\n'), false);
   const errEnv = JSON.parse(errRes.stdout.trim());
-  assert.deepEqual(errEnv, {
-    ok: false,
-    error: { kind: 'exception', name: 'Error', message: 'boom' },
-  });
+  const { column: errColumn, ...errRest } = errEnv.error;
+  assert.deepEqual(errRest, { kind: 'exception', name: 'Error', message: 'boom', line: 1 });
+  assert.ok(Number.isInteger(errColumn) && errColumn > 0, `column: ${errColumn}`);
+  assert.equal(errEnv.ok, false);
   assertNoVerboseTelemetry(errEnv);
 
   // Timeout

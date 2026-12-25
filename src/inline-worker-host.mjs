@@ -51,6 +51,11 @@ function cloneable(value) {
   }
 }
 
+// The worker's non-cloneable fallback sends JSON text. The worker already applied the run's
+// redaction policy to the typed value before serializing it, so the host parses the text as-is
+// (no type revival: ordinary user objects that look like `{$type:...}` stay ordinary objects
+// and Map entries keep their serialized form without collapsing distinct keys).
+
 function resolvePath(root, path) {
   let parent = null;
   let node = root;
@@ -95,6 +100,9 @@ export function runInWorker({
   timeoutMs,
   reviveError,
   onMeta,
+  redact,
+  redactPatterns,
+  onWorkerRedactionCount,
 }) {
   const normalizedTimeoutMs = Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120_000;
   return new Promise((resolveRun, rejectRun) => {
@@ -129,6 +137,8 @@ export function runInWorker({
         timeoutMs: normalizedTimeoutMs,
         hasListTools: typeof listTools === 'function',
         hasCallTool: typeof callTool === 'function',
+        redactEnabled: redact !== false,
+        redactPatterns: Array.isArray(redactPatterns) ? redactPatterns : [],
       },
       transferList: [port2],
       stdout: true,
@@ -254,9 +264,24 @@ export function runInWorker({
           if (!settled) worker.postMessage(reply);
         });
       } else if (msg.type === 'done') {
+        if (Number.isInteger(msg.workerRedactionCount) && msg.workerRedactionCount > 0) {
+          onWorkerRedactionCount?.(msg.workerRedactionCount);
+        }
         if (msg.ok && msg.serializationError) {
           const revived = reviveError(msg.serializationError);
           settle(resolveRun, { toJSON() { throw revived; } });
+        } else if (msg.ok && typeof msg.valueText === 'string') {
+          // Non-cloneable result: the worker redacted the typed value and sent JSON text.
+          // The text has the size of the structured clone it replaces; no extra cap is applied
+          // here so the worker and in-process paths bound the result identically later.
+          let parsed;
+          try {
+            parsed = JSON.parse(msg.valueText);
+          } catch {
+            settle(rejectRun, new Error('codemode: worker result could not be parsed (invalid JSON text)'));
+            return;
+          }
+          settle(resolveRun, parsed);
         } else if (msg.ok) settle(resolveRun, msg.value);
         else settle(rejectRun, reviveError(msg.error));
       }

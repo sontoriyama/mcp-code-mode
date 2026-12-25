@@ -9,6 +9,9 @@ import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { mapBounded } from './core.mjs';
 import { applyErrorExtras, serializeErrorPayload } from './inline-worker-errors.mjs';
+import { parseRedactPatterns, redactDeep } from './redact.mjs';
+import { safeJsonStringify } from './serializer.mjs';
+import { buildUserProgramBody, CODE_FUNCTION_PARAMS } from './program-wrapper.mjs';
 
 const {
   source,
@@ -24,7 +27,24 @@ const {
   timeoutMs,
   hasListTools,
   hasCallTool,
+  redactEnabled,
+  redactPatterns,
 } = workerData;
+
+const workerRedactionEnabled = redactEnabled !== false;
+// Validate and normalise exactly like the host (drops stateful /y, rejects bad flags). The host
+// already compiled these patterns, so a reconstruction failure is a real policy error: fail
+// closed instead of silently dropping the custom patterns.
+const workerPatterns = Array.isArray(redactPatterns) && redactPatterns.length > 0
+  ? parseRedactPatterns(redactPatterns.map((entry) => new RegExp(entry.source, entry.flags)))
+  : [];
+let workerRedactionTotal = 0;
+
+function redactWorkerValue(value) {
+  if (!workerRedactionEnabled) return { value, count: 0 };
+  // Throws on a hostile value or policy failure: callers decide fail-closed behaviour.
+  return redactDeep(value, { patterns: workerPatterns });
+}
 
 const MODULE_SYNTAX_RE = new RegExp(moduleSyntaxRe.source, moduleSyntaxRe.flags);
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -61,17 +81,50 @@ function post(message) {
     parentPort.postMessage(message);
   } catch {
     if (!('value' in message)) throw new TypeError('codemode: value cannot be sent to the host (not structured-cloneable)');
+    const raw = message.value;
+    // Primitives other than Symbol are always structured-cloneable; if one reaches this
+    // fallback it is already transportable, so the JSON round trip is skipped. Symbol is
+    // primitive but not cloneable, so it takes the JSON normalization path (result null).
+    if (raw === null || (typeof raw !== 'object' && typeof raw !== 'function' && typeof raw !== 'symbol')) {
+      try {
+        parentPort.postMessage(message);
+        return;
+      } catch (err) {
+        parentPort.postMessage({ ...message, value: undefined, serializationError: serializeError(err) });
+        return;
+      }
+    }
     // Same rule as in-process: the result is serialized with JSON. A value JSON cannot
     // serialize (throwing toJSON, cycles) is reported as a serialization error by the host.
-    let value;
+    // The configured redaction policy runs here, on the typed value, before it becomes JSON
+    // text: sensitive Map keys and boxed scalars stay visible to the redactor instead of
+    // degrading to untyped text on the host.
+    let prepared = raw;
+    if (workerRedactionEnabled) {
+      let res;
+      try {
+        res = redactWorkerValue(raw);
+      } catch (err) {
+        // Fail closed: a value that cannot be redacted must not cross as raw JSON text.
+        parentPort.postMessage({ ...message, value: undefined, serializationError: serializeError(err), workerRedactionCount: workerRedactionTotal });
+        return;
+      }
+      workerRedactionTotal += res.count;
+      if (res.count > 0) prepared = res.value;
+    }
+    let text;
     try {
-      const text = JSON.stringify(message.value, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v));
-      value = text === undefined ? undefined : JSON.parse(text);
+      text = safeJsonStringify(prepared);
     } catch (err) {
-      parentPort.postMessage({ ...message, value: undefined, serializationError: serializeError(err) });
+      parentPort.postMessage({ ...message, value: undefined, serializationError: serializeError(err), workerRedactionCount: workerRedactionTotal });
       return;
     }
-    parentPort.postMessage({ ...message, value });
+    parentPort.postMessage({
+      ...message,
+      value: undefined,
+      valueText: typeof text === 'string' ? text : null,
+      workerRedactionCount: workerRedactionTotal,
+    });
   }
 }
 
@@ -79,13 +132,14 @@ function finish(message) {
   if (finished) return;
   finished = true;
   try {
-    post({ type: 'done', ...message });
+    post({ type: 'done', ...message, workerRedactionCount: workerRedactionTotal });
   } catch {
     // Last resort: a done message must reach the host even when the payload cannot be cloned.
     parentPort.postMessage({
       type: 'done',
       ok: false,
       error: { name: 'Error', message: 'codemode: worker result could not be sent to the host', serializationError: true },
+      workerRedactionCount: workerRedactionTotal,
     });
   }
 }
@@ -202,16 +256,18 @@ const scopedMapBounded = (items, concurrency, fn, opts) => mapBounded(items, con
 const sendLog = (line) => { if (!finished) post({ type: 'log', line }); };
 const formatPart = (part) => {
   if (typeof part === 'string') return part;
+  let prepared = part;
+  if (workerRedactionEnabled) {
+    try {
+      const res = redactWorkerValue(part);
+      workerRedactionTotal += res.count;
+      if (res.count > 0) prepared = res.value;
+    } catch {
+      return '[log redaction failed]';
+    }
+  }
   try {
-    const ancestors = [];
-    const text = JSON.stringify(part, function (_k, v) {
-      if (typeof v === 'bigint') return `${v}n`;
-      if (typeof v !== 'object' || v === null) return v;
-      while (ancestors.length > 0 && ancestors.at(-1) !== this) ancestors.pop();
-      if (ancestors.includes(v)) return '[Circular]';
-      ancestors.push(v);
-      return v;
-    });
+    const text = safeJsonStringify(prepared);
     return text ?? String(part);
   } catch {
     return inspect(part, { depth: 4, breakLength: Infinity });
@@ -220,7 +276,20 @@ const formatPart = (part) => {
 for (const method of ['log', 'info', 'debug']) {
   console[method] = (...parts) => sendLog(parts.map(formatPart).join(' '));
 }
-console.dir = (obj, opts) => sendLog(inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
+console.dir = (obj, opts) => {
+  let prepared = obj;
+  if (workerRedactionEnabled) {
+    try {
+      const res = redactWorkerValue(obj);
+      workerRedactionTotal += res.count;
+      if (res.count > 0) prepared = res.value;
+    } catch {
+      sendLog('[log redaction failed]');
+      return;
+    }
+  }
+  sendLog(inspect(prepared, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
+};
 process.stdout.write = (chunk, encoding, callback) => {
   sendLog(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
   if (typeof encoding === 'function') encoding();
@@ -282,9 +351,8 @@ async function runProgram() {
   let fn;
   try {
     fn = new AsyncFunction(
-      'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'state',
-      'listTools', 'callTool', 'signal', 'console',
-      `"use strict"; ${source}`,
+      ...CODE_FUNCTION_PARAMS,
+      buildUserProgramBody(source),
     );
   } catch (err) {
     if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;

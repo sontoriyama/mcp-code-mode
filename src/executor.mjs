@@ -15,6 +15,14 @@ import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { QUOTA_BUDGET, isQuotaErrorCode } from './quota.mjs';
 import { createSessionState, isStateLimitErrorCode } from './session-state.mjs';
 import { parseRedactPatterns, redactDeep } from './redact.mjs';
+import { safeJsonStringify } from './serializer.mjs';
+import {
+  buildSyntaxProbeProgram,
+  buildUserProgramBody,
+  CODE_BODY_WRAPPER_LINES,
+  CODE_FUNCTION_PARAMS,
+  SYNTAX_PROBE_WRAPPER_LINES,
+} from './program-wrapper.mjs';
 import {
   ensureOutDir,
   listRecentSpillSiblings,
@@ -433,10 +441,10 @@ async function renameWithRetry(src, dest) {
   }
 }
 
-export function applyEnvelopeRedaction(envelope, redact = true, redactPatterns = []) {
+export function applyEnvelopeRedaction(envelope, redact = true, redactPatterns = [], initialCount = 0) {
   if (!redact) return envelope;
   const patterns = parseRedactPatterns(redactPatterns);
-  let count = 0;
+  let count = Number.isInteger(initialCount) && initialCount > 0 ? initialCount : 0;
   const value = { ...envelope };
   for (const key of ['logs', 'result', 'error']) {
     if (value[key] === undefined) continue;
@@ -449,21 +457,7 @@ export function applyEnvelopeRedaction(envelope, redact = true, redactPatterns =
   return { ...value, stats: { ...baseStats, redaction: { count } } };
 }
 
-export function safeJsonStringify(value, space = 0) {
-  const ancestors = [];
-  return JSON.stringify(
-    value,
-    function (_key, v) {
-      if (typeof v === 'bigint') return `${v.toString()}n`;
-      if (typeof v !== 'object' || v === null) return v;
-      while (ancestors.length > 0 && ancestors.at(-1) !== this) ancestors.pop();
-      if (ancestors.includes(v)) return '[Circular]';
-      ancestors.push(v);
-      return v;
-    },
-    space,
-  );
-}
+export { safeJsonStringify };
 
 function sliceUtf8Head(buf, maxBytes) {
   if (maxBytes <= 0) return '';
@@ -507,31 +501,76 @@ export function boundOutput(text, maxChars = parseMaxChars(), maxBytes = null) {
   const limit = parseLimit(maxChars);
   const byteLimit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : null;
   if (!exceedsOutputLimit(text, limit, byteLimit)) return { text, truncated: false };
-  const marker = '\n… code mode output truncated …\n';
-  const markerBytes = Buffer.byteLength(marker, 'utf8');
-  if (limit <= marker.length || (byteLimit !== null && byteLimit <= markerBytes)) {
+  const markerFor = (omitted) => `\n… code mode output truncated: ${omitted} chars omitted …\n`;
+  const markerTooBig = (marker, bytes) => limit <= marker.length || (byteLimit !== null && byteLimit <= bytes);
+  const probeMarker = markerFor(text.length);
+  if (markerTooBig(probeMarker, Buffer.byteLength(probeMarker, 'utf8'))) {
     let out = sliceCharsHeadSafe(text, limit);
     if (byteLimit !== null && Buffer.byteLength(out, 'utf8') > byteLimit) {
       out = sliceUtf8Head(Buffer.from(out, 'utf8'), byteLimit);
     }
     return { text: out, truncated: true };
   }
-  const headChars = Math.ceil((limit - marker.length) / 2);
-  const tailChars = limit - marker.length - headChars;
-  let headStr = sliceCharsHeadSafe(text, headChars);
-  let tailStr = sliceCharsTailSafe(text, tailChars);
-  if (byteLimit !== null) {
-    const budgetBytes = byteLimit - markerBytes;
-    const headBytes = Math.ceil(budgetBytes / 2);
-    const tailBytes = budgetBytes - headBytes;
-    if (Buffer.byteLength(headStr, 'utf8') > headBytes) {
-      headStr = sliceUtf8Head(Buffer.from(headStr, 'utf8'), headBytes);
+  let omitted = Math.max(0, text.length - Math.max(0, limit - probeMarker.length));
+  let headStr = '';
+  let tailStr = '';
+  for (let pass = 0; pass < 8; pass += 1) {
+    const marker = markerFor(omitted);
+    const markerBytes = Buffer.byteLength(marker, 'utf8');
+    if (markerTooBig(marker, markerBytes)) break;
+    const budgetChars = Math.max(0, limit - marker.length);
+    const headChars = Math.ceil(budgetChars / 2);
+    const tailChars = budgetChars - headChars;
+    headStr = sliceCharsHeadSafe(text, headChars);
+    tailStr = sliceCharsTailSafe(text, tailChars);
+    if (byteLimit !== null) {
+      const budgetBytes = Math.max(0, byteLimit - markerBytes);
+      const headBytes = Math.ceil(budgetBytes / 2);
+      const tailBytes = budgetBytes - headBytes;
+      if (Buffer.byteLength(headStr, 'utf8') > headBytes) {
+        headStr = sliceUtf8Head(Buffer.from(headStr, 'utf8'), headBytes);
+      }
+      if (Buffer.byteLength(tailStr, 'utf8') > tailBytes) {
+        tailStr = sliceUtf8Tail(Buffer.from(tailStr, 'utf8'), tailBytes);
+      }
     }
-    if (Buffer.byteLength(tailStr, 'utf8') > tailBytes) {
-      tailStr = sliceUtf8Tail(Buffer.from(tailStr, 'utf8'), tailBytes);
-    }
+    const actualOmitted = Math.max(0, text.length - headStr.length - tailStr.length);
+    if (actualOmitted === omitted) break;
+    omitted = actualOmitted;
   }
-  return { text: headStr + marker + tailStr, truncated: true };
+  omitted = Math.max(0, text.length - headStr.length - tailStr.length);
+  let output = headStr + markerFor(omitted) + tailStr;
+  // Surrogate/byte clipping or a digit-count bump on the last pass can leave the
+  // result a few units over budget; shrink the preview while keeping the prefix and
+  // suffix balanced and recompute the exact omitted count in the marker.
+  while (exceedsOutputLimit(output, limit, byteLimit) && (headStr.length > 0 || tailStr.length > 0)) {
+    const excessChars = Math.max(1, output.length - limit);
+    const excessBytes = byteLimit === null ? 0 : Math.max(0, Buffer.byteLength(output, 'utf8') - byteLimit);
+    const cutTarget = Math.max(1, excessChars, excessBytes);
+    // Trim the longer side so head and tail stay balanced while the marker is recomputed.
+    if (tailStr.length > 0 && (headStr.length === 0 || tailStr.length >= headStr.length)) {
+      let cut = Math.min(tailStr.length, cutTarget);
+      if (cut < tailStr.length) {
+        const last = tailStr.charCodeAt(cut - 1);
+        const next = tailStr.charCodeAt(cut);
+        if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) cut += 1;
+      }
+      tailStr = tailStr.slice(cut);
+    } else if (headStr.length > 0) {
+      let cut = Math.min(headStr.length, cutTarget);
+      if (cut < headStr.length) {
+        const beforeIt = headStr.charCodeAt(headStr.length - cut - 1);
+        const firstKept = headStr.charCodeAt(headStr.length - cut);
+        if (beforeIt >= 0xd800 && beforeIt <= 0xdbff && firstKept >= 0xdc00 && firstKept <= 0xdfff) cut += 1;
+      }
+      headStr = headStr.slice(0, headStr.length - cut);
+    } else {
+      break;
+    }
+    omitted = Math.max(0, text.length - headStr.length - tailStr.length);
+    output = headStr + markerFor(omitted) + tailStr;
+  }
+  return { text: output, truncated: true };
 }
 
 const MAX_BOUNDED_ERROR_MESSAGE_CHARS = 400;
@@ -617,13 +656,15 @@ export function buildResultShape(result) {
   }
 }
 
-function buildResultHead(result, maxChars) {
+function buildResultHead(result, maxChars, serializedText = null) {
   if (result === undefined || result === null) return null;
   const budget = Math.min(DEFAULT_RESULT_HEAD_MAX_CHARS, Math.floor(maxChars * 0.25));
   if (!Number.isFinite(budget) || budget < 32) return null;
   let raw;
   try {
-    raw = typeof result === 'string' ? result : safeJsonStringify(result);
+    raw = typeof serializedText === 'string'
+      ? serializedText
+      : (typeof result === 'string' ? result : safeJsonStringify(result));
   } catch {
     return null;
   }
@@ -736,6 +777,80 @@ export function projectCompactEnvelope(envelope) {
   };
 }
 
+function truncationPreviewSource(outcome) {
+  const envelope = outcome.envelope;
+  if (outcome.ok) {
+    if (envelope && Object.hasOwn(envelope, 'result') && envelope.result !== undefined) {
+      if (typeof envelope.result === 'string') return envelope.result;
+      try {
+        const serialized = safeJsonStringify(envelope.result);
+        if (typeof serialized === 'string') return serialized;
+      } catch {
+        // Fall back to the envelope text below.
+      }
+    }
+  } else if (envelope && envelope.error && typeof envelope.error.message === 'string') {
+    return envelope.error.message;
+  }
+  return typeof outcome.text === 'string' ? outcome.text : '';
+}
+
+// omittedChars/omittedBytes count the omitted part of the preview source (the raw
+// result string, or the serialized result / error message), not the outer envelope.
+function buildTruncationPreview(source, totalBytes, maxPreviewChars) {
+  const budget = Math.floor(maxPreviewChars);
+  if (!Number.isFinite(budget) || budget <= 0 || source.length === 0) {
+    return { head: '', tail: '', omittedChars: source.length, omittedBytes: totalBytes };
+  }
+  if (source.length <= budget * 2) {
+    return { head: source, tail: '', omittedChars: 0, omittedBytes: 0 };
+  }
+  const head = sliceCharsHeadSafe(source, budget);
+  const tail = sliceCharsTailSafe(source, budget);
+  const omittedChars = Math.max(0, source.length - head.length - tail.length);
+  const omittedBytes = Math.max(
+    0,
+    totalBytes - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(tail, 'utf8'),
+  );
+  return { head, tail, omittedChars, omittedBytes };
+}
+
+function buildTruncationVariants(outcome, source = truncationPreviewSource(outcome)) {
+  const charsBudget = Number.isFinite(outcome.maxChars) && outcome.maxChars > 0
+    ? outcome.maxChars
+    : DEFAULT_MAX_CHARS;
+  const bytesBudget = Number.isFinite(outcome.maxBytes) && outcome.maxBytes > 0
+    ? outcome.maxBytes
+    : Infinity;
+  const effective = Math.min(charsBudget, bytesBudget);
+  const preferred = Math.min(96, Math.max(8, Math.floor(effective / 24)));
+  const half = Math.max(4, Math.floor(preferred / 2));
+  const budgets = [...new Set([preferred, half, 0])];
+  const totalBytes = Buffer.byteLength(source, 'utf8');
+  return budgets.map((budget) => ({ truncation: buildTruncationPreview(source, totalBytes, budget) }));
+}
+
+function pickBoundedCandidateText(outcome, candidates, truncationVariants) {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    for (const field of truncationVariants) {
+      const text = safeJsonStringify({ ...candidate, ...field }, 0);
+      if (!exceedsOutputLimit(text, outcome.maxChars, outcome.maxBytes)) return text;
+    }
+  }
+  return null;
+}
+
+function pickPlainCandidateText(outcome, candidates) {
+  // Preserve the pre-2.12 field priority on very tight budgets when the preview cannot fit.
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const text = safeJsonStringify(candidate, 0);
+    if (!exceedsOutputLimit(text, outcome.maxChars, outcome.maxBytes)) return text;
+  }
+  return null;
+}
+
 export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = false } = {}) {
   if (isCompact) {
     const sourceEnvelope = outcome.spillPath && outcome.envelope && !outcome.envelope.spill
@@ -747,6 +862,8 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       return { text: compactText, truncated: false };
     }
 
+    const previewSource = truncationPreviewSource(outcome);
+    const truncationVariants = buildTruncationVariants(outcome, previewSource);
     const { envelope } = outcome;
     const spillField = outcome.spillPath ? { spill: { path: outcome.spillPath } } : {};
     const sandboxField = envelope.sandbox && envelope.sandbox !== 'none'
@@ -855,7 +972,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       : null;
 
     const resultShape = outcome.ok ? buildResultShape(envelope.result) : null;
-    const headInfo = outcome.ok ? buildResultHead(envelope.result, outcome.maxChars) : null;
+    const headInfo = outcome.ok ? buildResultHead(envelope.result, outcome.maxChars, previewSource) : null;
     const shapeField = resultShape ? { resultShape } : {};
     const headFields = headInfo
       ? { resultHead: headInfo.head, resultHeadIsPartial: headInfo.partial }
@@ -910,7 +1027,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       }
       : null;
 
-    for (const candidate of [
+    const compactCandidates = [
       compactResultNoLogs,
       compactResultNoLogsCore,
       compactFullWithPreview,
@@ -922,17 +1039,16 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       coreWithHint,
       core,
       coreMinimal,
-      bare,
-    ]) {
-      if (!candidate) continue;
-      const text = safeJsonStringify(candidate, 0);
-      if (!exceedsOutputLimit(text, outcome.maxChars, outcome.maxBytes)) {
-        return { text, truncated: true };
-      }
-    }
+    ];
+    const chosenCompact = pickBoundedCandidateText(outcome, compactCandidates, truncationVariants)
+      ?? pickPlainCandidateText(outcome, [...compactCandidates, bare]);
+    if (chosenCompact !== null) return { text: chosenCompact, truncated: true };
     // In --compact mode, valid single-line JSON and an intact spill.path take precedence over
     // hard slicing: maxChars/maxBytes act as a target if bare still exceeds them (e.g. long Windows path).
-    return { text: safeJsonStringify(bare, 0), truncated: true };
+    return {
+      text: safeJsonStringify({ ...bare, ...truncationVariants[truncationVariants.length - 1] }, 0),
+      truncated: true,
+    };
   }
 
   if (!exceedsOutputLimit(outcome.text, outcome.maxChars, outcome.maxBytes)) {
@@ -942,6 +1058,8 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     return boundOutput(outcome.text, outcome.maxChars, outcome.maxBytes);
   }
 
+  const previewSource = truncationPreviewSource(outcome);
+  const truncationVariants = buildTruncationVariants(outcome, previewSource);
   const { envelope } = outcome;
   const unavailableField = Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
     ? { unavailable: envelope.unavailable }
@@ -1024,7 +1142,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   };
 
   const resultShape = outcome.ok ? buildResultShape(envelope.result) : null;
-  const headInfo = outcome.ok ? buildResultHead(envelope.result, outcome.maxChars) : null;
+  const headInfo = outcome.ok ? buildResultHead(envelope.result, outcome.maxChars, previewSource) : null;
   const shapeField = resultShape ? { resultShape } : {};
   const headFields = headInfo
     ? { resultHead: headInfo.head, resultHeadIsPartial: headInfo.partial }
@@ -1034,29 +1152,52 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const compactWithPreview = (resultShape || headInfo) ? { ...compact, ...shapeField, ...headFields } : null;
   const compactWithShape = (resultShape && headInfo) ? { ...compact, ...shapeField } : null;
 
-  for (const candidate of [fullWithPreview, fullWithShape, full, compactWithPreview, compactWithShape, compact, coreWithHint, core, bare]) {
-    if (!candidate) continue;
-    const text = safeJsonStringify(candidate);
-    if (!exceedsOutputLimit(text, outcome.maxChars, outcome.maxBytes)) {
-      return { text, truncated: true };
-    }
-  }
-  // Last resort: never cut JSON mid-token; enforce byte cap if configured.
+  const primaryCandidates = [fullWithPreview, fullWithShape, full, compactWithPreview, compactWithShape, compact, coreWithHint, core];
+  const chosen = pickBoundedCandidateText(outcome, primaryCandidates, truncationVariants)
+    ?? pickPlainCandidateText(outcome, [...primaryCandidates, bare]);
+  if (chosen !== null) return { text: chosen, truncated: true };
+  // Last resort: never cut JSON mid-token, so strict JSON.parse consumers stay safe even
+  // under an ultra-tight byte cap (prefer the smallest valid JSON over raw sliced text).
+  const minimalField = truncationVariants[truncationVariants.length - 1];
+  const barePreviewText = safeJsonStringify({ ...bare, ...minimalField });
   const bareText = safeJsonStringify(bare);
-  if (Number.isFinite(outcome.maxBytes) && outcome.maxBytes > 0
-    && Buffer.byteLength(bareText, 'utf8') > outcome.maxBytes) {
-    return boundOutput(bareText, outcome.maxChars, outcome.maxBytes);
+  const minimalEnvelopeText = safeJsonStringify({
+    ...(outcome.spillPath ? { spill: { path: outcome.spillPath } } : {}),
+    ok: outcome.ok,
+    truncated: true,
+  });
+  const lastResort = [barePreviewText, bareText, minimalEnvelopeText];
+  if (Number.isFinite(outcome.maxBytes) && outcome.maxBytes > 0) {
+    for (const candidate of lastResort) {
+      if (Buffer.byteLength(candidate, 'utf8') <= outcome.maxBytes) {
+        return { text: candidate, truncated: true };
+      }
+    }
+    // Documented exception: valid JSON with the intact spill.path wins over an ultra-tight
+    // maxBytes that cannot fit even the minimal envelope (ok + truncated + spill.path).
+    return { text: minimalEnvelopeText, truncated: true };
   }
-  return { text: bareText, truncated: true };
+  return { text: barePreviewText, truncated: true };
 }
 
-function formatLogPart(part) {
+function formatLogPart(part, redactValue = null) {
   if (typeof part === 'string') return part;
+  let prepared = part;
+  if (typeof redactValue === 'function') {
+    const res = redactValue(part);
+    if (res && res.count > 0) prepared = res.value;
+  }
   try {
-    return safeJsonStringify(part) ?? String(part);
+    return safeJsonStringify(prepared) ?? String(part);
   } catch {
     return inspect(part, { depth: 4, breakLength: Infinity });
   }
+}
+
+function redactLogObject(obj, redactValue) {
+  if (typeof redactValue !== 'function') return obj;
+  const res = redactValue(obj);
+  return res && res.count > 0 ? res.value : obj;
 }
 
 const UNDEFINED_PROP_READ_RE = /Cannot read properties of undefined \(reading '([^']+)'\)/;
@@ -1199,7 +1340,194 @@ function appendHint(normalized, hint) {
   };
 }
 
-function enrichExecutionError(err, normalized, { mode, source, registry, isModuleSyntax = mode === 'file' } = {}) {
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+function stripAnsi(text) {
+  return String(text).replace(ANSI_ESCAPE_RE, '');
+}
+
+function locateCaretPosition(text, offsetLines = 0) {
+  if (typeof text !== 'string' || !text) return null;
+  const lines = stripAnsi(text).split(/\r\n|\r|\n/);
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const headerLine = lines[i];
+    // Parser location headers start at column 0 (V8/Bun: `file:line`, `[stdin]:line`,
+    // `evalmachine.<anonymous>:line`); skip indented frames such as `at fn (file:line:col)`.
+    if (!headerLine || /^\s/.test(headerLine)) continue;
+    if (/^(?:at\s|SyntaxError\b|TypeError\b|Error\b)/.test(headerLine)) continue;
+    const header = /:(\d+)\s*$/.exec(headerLine);
+    if (!header) continue;
+    let caretLine = null;
+    let sourceLine = null;
+    for (let j = i + 1; j < Math.min(lines.length, i + 4); j += 1) {
+      if (/^\s*\^\s*$/.test(lines[j])) {
+        caretLine = lines[j];
+        sourceLine = j > i + 1 ? lines[j - 1] : null;
+        break;
+      }
+    }
+    if (!caretLine) continue;
+    const line = Number(header[1]) - offsetLines;
+    const column = caretColumn(caretLine, sourceLine);
+    if (Number.isInteger(line) && line >= 1 && Number.isInteger(column) && column >= 1) {
+      return { line, column };
+    }
+  }
+  return null;
+}
+
+function caretColumn(caretLine, sourceLine) {
+  const caretPos = caretLine.indexOf('^');
+  if (caretPos < 0) return null;
+  // V8/Bun carets count UTF-16 code units and preserve tabs. If a runtime expands
+  // tabs to spaces in the caret line, map the caret back through the source line.
+  if (typeof sourceLine === 'string' && sourceLine.includes('\t') && !caretLine.slice(0, caretPos).includes('\t')) {
+    let display = 0;
+    let index = 0;
+    while (index < sourceLine.length && display < caretPos) {
+      display += sourceLine[index] === '\t' ? 8 - (display % 8) : 1;
+      index += 1;
+    }
+    if (display >= caretPos) return index + 1;
+  }
+  return caretPos + 1;
+}
+
+// Parsing a probe is synchronous; keep it bounded so bursts of invalid large programs
+// cannot stall the event loop. Line/column is best-effort above this size.
+const MAX_SYNTAX_PROBE_CHARS = 32 * 1024;
+
+function locateBodySyntaxPosition(source) {
+  if (typeof source !== 'string' || source.length > MAX_SYNTAX_PROBE_CHARS) return null;
+  try {
+    new vm.Script(buildSyntaxProbeProgram(source));
+  } catch (err) {
+    const detail = typeof err?.stack === 'string' ? err.stack : String(err?.message ?? '');
+    return clampToSource(locateCaretPosition(detail, SYNTAX_PROBE_WRAPPER_LINES), source);
+  }
+  return null;
+}
+
+// Diagnostics may point into the synthetic wrapper (for example the closing `}` appended after
+// a truncated statement such as `const a =`); never report a position outside the user source.
+function clampToSource(pos, source) {
+  if (!pos || typeof source !== 'string') return pos;
+  if (!Number.isInteger(pos.line) || pos.line < 1) return null;
+  let lineCount = 1;
+  let lastBreak = -1;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source.charCodeAt(i);
+    if (ch === 10 || ch === 13) {
+      if (ch === 13 && source.charCodeAt(i + 1) === 10) i += 1;
+      lineCount += 1;
+      lastBreak = i;
+    }
+  }
+  if (pos.line <= lineCount) return pos;
+  return { line: lineCount, column: source.length - lastBreak };
+}
+
+// Only real stack frame lines (`at ...`) count for runtime positions: a thrown message that
+// happens to contain a file URL or `codemode-program.js:<line>:<col>` must not shift the result.
+function frameLinesOf(stack) {
+  return stack.split(/\r\n|\r|\n/).filter((line) => /^\s*at\s/.test(line)).join('\n');
+}
+
+function findLineColAfter(text, needle, { requireBoundary = false } = {}) {
+  if (!needle) return null;
+  let from = 0;
+  while (from <= text.length) {
+    const idx = text.indexOf(needle, from);
+    if (idx === -1) return null;
+    if (!requireBoundary || idx === 0 || /[\\/]/.test(text[idx - 1])) {
+      const rest = text.slice(idx + needle.length);
+      const m = /^(?:\?[^:\s)]*)?:(\d+):(\d+)/.exec(rest);
+      if (m) return { line: Number(m[1]), column: Number(m[2]) };
+    }
+    from = idx + needle.length;
+  }
+  return null;
+}
+
+function locateFileFrame(stack, programPath) {
+  if (!programPath) return null;
+  const resolved = resolve(programPath);
+  const candidates = [
+    [pathToFileURL(resolved).href, false],
+    [resolved, false],
+    [basename(resolved), true],
+  ];
+  for (const [needle, requireBoundary] of candidates) {
+    const hit = findLineColAfter(stack, needle, { requireBoundary });
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function locateRuntimePosition(err, { mode, programPath } = {}) {
+  const stack = typeof err?.stack === 'string' ? stripAnsi(err.stack) : '';
+  if (!stack) return null;
+  const frames = frameLinesOf(stack);
+  // Only real stack frames count: a thrown message that happens to mention
+  // `codemode-program.js:<line>:<col>` must not shift the reported position.
+  const bodyRe = /(?<![\w.-])codemode-program\.js:(\d+):(\d+)/;
+  // First user frame in the stack wins: later frames are callers, not the failure site.
+  for (const frameLine of frames.split('\n')) {
+    const body = bodyRe.exec(frameLine);
+    if (!body) continue;
+    const line = Number(body[1]) - CODE_BODY_WRAPPER_LINES;
+    const column = Number(body[2]);
+    if (line >= 1) return Number.isInteger(column) && column >= 1 ? { line, column } : { line };
+  }
+  if (mode === 'file') {
+    const filePos = locateFileFrame(frames, programPath);
+    if (filePos) return filePos;
+  }
+  const modulePos = /data:text\/javascript;base64,[^:\s]+:(\d+):(\d+)/.exec(frames);
+  if (modulePos) return { line: Number(modulePos[1]), column: Number(modulePos[2]) };
+  return null;
+}
+
+function locateSyntaxPosition(err, { mode, source, programPath, isModuleSyntax } = {}) {
+  const clamp = (pos) => (mode === 'code' && !isModuleSyntax ? clampToSource(pos, source) : pos);
+  if (mode === 'code' && !isModuleSyntax) {
+    const bodyPos = locateBodySyntaxPosition(source);
+    if (bodyPos) return bodyPos;
+  }
+  const text = `${typeof err?.message === 'string' ? err.message : ''}\n${typeof err?.stack === 'string' ? err.stack : ''}`;
+  // A code body is compiled with CODE_BODY_WRAPPER_LINES header lines, so a caret header in
+  // the compile error refers to compiled lines; file/ESM diagnostics are already user-relative.
+  const caretPos = locateCaretPosition(text, mode === 'code' && !isModuleSyntax ? CODE_BODY_WRAPPER_LINES : 0);
+  if (caretPos) return clamp(caretPos);
+  if (mode === 'file' || isModuleSyntax) {
+    const filePos = locateFileFrame(text, programPath);
+    if (filePos) return filePos;
+    const modulePos = /data:text\/javascript;base64,[^:\s]+:(\d+):(\d+)/.exec(text);
+    if (modulePos) return { line: Number(modulePos[1]), column: Number(modulePos[2]) };
+  }
+  if (mode === 'code') {
+    const bodyPos = locateBodySyntaxPosition(source);
+    if (bodyPos) return bodyPos;
+  }
+  return null;
+}
+
+function attachErrorLocation(err, normalized, opts = {}) {
+  if (!normalized || (normalized.kind !== 'exception' && normalized.kind !== 'syntax')) return normalized;
+  if (normalized.line !== undefined) return normalized;
+  const isSyntax = normalized.kind === 'syntax' || normalized.name === 'SyntaxError' || err instanceof SyntaxError;
+  const pos = isSyntax
+    ? locateSyntaxPosition(err, opts)
+    : locateRuntimePosition(err, opts);
+  if (!pos || !Number.isInteger(pos.line) || pos.line < 1) return normalized;
+  return {
+    ...normalized,
+    line: pos.line,
+    ...(Number.isInteger(pos.column) && pos.column >= 1 ? { column: pos.column } : {}),
+  };
+}
+
+function enrichExecutionErrorCore(err, normalized, { mode, source, registry, isModuleSyntax = mode === 'file' } = {}) {
   if (err instanceof SyntaxError && ILLEGAL_RETURN_RE.test(err.message) && isModuleSyntax) {
     const hint = mode === 'file'
       ? 'file programs are ESM modules; export "export default async function run({ tools, args }) { ... }" (top-level return is only valid in -e / stdin body mode)'
@@ -1267,6 +1595,10 @@ function enrichExecutionError(err, normalized, { mode, source, registry, isModul
   }
   if (hints.length === 0) return normalized;
   return appendHint(normalized, hints.join('; '));
+}
+
+function enrichExecutionError(err, normalized, opts = {}) {
+  return attachErrorLocation(err, enrichExecutionErrorCore(err, normalized, opts), opts);
 }
 
 function safeErrorName(err, fallback = 'Error') {
@@ -1916,18 +2248,8 @@ async function executeSourceCode(code, scope, meta = null) {
   let fn;
   try {
     fn = new AsyncFunction(
-      'tools',
-      'args',
-      'mapBounded',
-      'execTool',
-      'execJson',
-      'spill',
-      'state',
-      'listTools',
-      'callTool',
-      'signal',
-      'console',
-      `"use strict"; ${code}`,
+      ...CODE_FUNCTION_PARAMS,
+      buildUserProgramBody(code),
     );
   } catch (err) {
     if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;
@@ -2008,18 +2330,8 @@ export function validateProgram({
     }
     try {
       new AsyncFunction(
-        'tools',
-        'args',
-        'mapBounded',
-        'execTool',
-        'execJson',
-        'spill',
-        'state',
-        'listTools',
-        'callTool',
-        'signal',
-        'console',
-        `"use strict"; ${source}`,
+        ...CODE_FUNCTION_PARAMS,
+        buildUserProgramBody(source),
       );
       return { ok: true, valid: true, syntax: 'body' };
     } catch (err) {
@@ -2039,7 +2351,7 @@ export function validateProgram({
     return {
       ok: false,
       valid: false,
-      error: enrichExecutionError(err, baseError, { mode, source: validatedSource, isModuleSyntax }),
+      error: enrichExecutionError(err, baseError, { mode, source: validatedSource, programPath, isModuleSyntax }),
     };
   }
 }
@@ -2062,9 +2374,10 @@ function formatTraceToStderr(origError, ...parts) {
 }
 
 function createScopedConsole(ctx, originals) {
+  const format = (part) => formatLogPart(part, ctx.redactLogValue);
   const makeForwarder = (method) => (...parts) => {
     if (!ctx.finished) {
-      ctx.logs.push(parts.map(formatLogPart).join(' '));
+      ctx.logs.push(parts.map(format).join(' '));
       return;
     }
     originals[method].apply(console, parts);
@@ -2074,7 +2387,7 @@ function createScopedConsole(ctx, originals) {
     bunExtras.trace = (...parts) => formatTraceToStderr(originals.error, ...parts);
     bunExtras.assert = (condition, ...parts) => {
       if (condition) return;
-      const msg = parts.length > 0 ? `Assertion failed: ${parts.map(formatLogPart).join(' ')}` : 'Assertion failed';
+      const msg = parts.length > 0 ? `Assertion failed: ${parts.map(format).join(' ')}` : 'Assertion failed';
       if (!ctx.finished) {
         ctx.logs.push(msg);
         return;
@@ -2084,7 +2397,7 @@ function createScopedConsole(ctx, originals) {
     for (const method of BUN_EXTRA_STDOUT_CONSOLE_METHODS) {
       if (typeof originals[method] === 'function') {
         bunExtras[method] = (...parts) => {
-          const line = parts.map(formatLogPart).join(' ');
+          const line = parts.map(format).join(' ');
           if (!ctx.finished) {
             if (line) ctx.logs.push(line);
             return;
@@ -2100,7 +2413,8 @@ function createScopedConsole(ctx, originals) {
     debug: makeForwarder('debug'),
     dir: (obj, opts) => {
       if (!ctx.finished) {
-        ctx.logs.push(inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
+        const prepared = redactLogObject(obj, ctx.redactLogValue);
+        ctx.logs.push(inspect(prepared, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
         return;
       }
       originals.dir.call(console, obj, opts);
@@ -2126,7 +2440,7 @@ function acquireGlobalHooks(isolateProcess) {
     const makeLogger = (original) => (...parts) => {
       const store = executionContext.getStore();
       if (store && !store.finished) {
-        store.logs.push(parts.map(formatLogPart).join(' '));
+        store.logs.push(parts.map((part) => formatLogPart(part, store.redactLogValue)).join(' '));
         return;
       }
       original.apply(console, parts);
@@ -2137,7 +2451,8 @@ function acquireGlobalHooks(isolateProcess) {
     console.dir = (obj, opts) => {
       const store = executionContext.getStore();
       if (store && !store.finished) {
-        store.logs.push(inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
+        const prepared = redactLogObject(obj, store.redactLogValue);
+        store.logs.push(inspect(prepared, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
         return;
       }
       origDir.call(console, obj, opts);
@@ -2148,8 +2463,8 @@ function acquireGlobalHooks(isolateProcess) {
       console.trace = (...parts) => formatTraceToStderr(origError, ...parts);
       console.assert = (condition, ...parts) => {
         if (condition) return;
-        const msg = parts.length > 0 ? `Assertion failed: ${parts.map(formatLogPart).join(' ')}` : 'Assertion failed';
         const store = executionContext.getStore();
+        const msg = parts.length > 0 ? `Assertion failed: ${parts.map((part) => formatLogPart(part, store?.redactLogValue)).join(' ')}` : 'Assertion failed';
         if (store && !store.finished) {
           store.logs.push(msg);
           return;
@@ -2160,8 +2475,8 @@ function acquireGlobalHooks(isolateProcess) {
         if (typeof console[method] === 'function') {
           savedConsole[method] = console[method];
           console[method] = (...parts) => {
-            const line = parts.map(formatLogPart).join(' ');
             const store = executionContext.getStore();
+            const line = parts.map((part) => formatLogPart(part, store?.redactLogValue)).join(' ');
             if (store && !store.finished) {
               if (line) store.logs.push(line);
               return;
@@ -2356,6 +2671,18 @@ export async function executeProgram({
     inlineWorker: Boolean(inlineWorker),
     label,
     finished: false,
+    // Log parts are formatted to text before the envelope exists, so redact the value before
+    // stringifying it (sensitive Map keys and boxed scalars keep their semantics) and count it.
+    redactLogValue: (value) => {
+      if (redact === false) return { value, count: 0 };
+      try {
+        const res = redactDeep(value, { patterns: compiledRedactPatterns });
+        if (res.count > 0) preRedactionCount += res.count;
+        return res;
+      } catch {
+        return { value, count: 0 };
+      }
+    },
   };
 
   const controller = new AbortController();
@@ -2406,6 +2733,9 @@ export async function executeProgram({
 
   let timer = null;
   let lastImplicitSpillRead = null;
+  // Redactions already applied before the envelope exists (worker fallback value and log
+  // formatting); added to the envelope's redaction count at finalize time.
+  let preRedactionCount = 0;
   const runState = sessionState ?? createSessionState();
   const trackedSpillConfig = spill?.[SPILL_OUT_CONFIG] ?? null;
   const compiledRedactPatterns = parseRedactPatterns(redactPatterns);
@@ -2509,6 +2839,9 @@ export async function executeProgram({
         timeoutMs,
         reviveError: (payload) => reviveInlineWorkerError(payload, label, applyErrorExtras),
         onMeta: (meta) => { if (meta.isModuleSyntax) execMeta.isModuleSyntax = true; },
+        redact,
+        redactPatterns: redact === false ? [] : compiledRedactPatterns.map((r) => ({ source: r.source, flags: r.flags })),
+        onWorkerRedactionCount: (n) => { preRedactionCount += n; },
       });
     } else {
       const originals = acquireGlobalHooks(ctx.isolateProcess);
@@ -2585,7 +2918,7 @@ export async function executeProgram({
     errorPayload = enrichExecutionError(
       effectiveError,
       normalizeError(effectiveError, { includeStack: Boolean(includeStack) }),
-      { mode, source, registry, isModuleSyntax: execMeta.isModuleSyntax },
+      { mode, source, registry, programPath, isModuleSyntax: execMeta.isModuleSyntax },
     );
     if (
       lastImplicitSpillRead !== null
@@ -2665,7 +2998,7 @@ export async function executeProgram({
     ? [...new Set(rawUnavailable.map((x) => String(x)).filter(Boolean))].sort(compareBinary)
     : [];
 
-  const finalizeEnvelope = (envelope) => applyEnvelopeRedaction(envelope, redact, compiledRedactPatterns);
+  const finalizeEnvelope = (envelope) => applyEnvelopeRedaction(envelope, redact, compiledRedactPatterns, preRedactionCount);
 
   const serialize = (spillPath) => {
     const envelope = {

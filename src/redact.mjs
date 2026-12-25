@@ -588,7 +588,67 @@ export function redactText(input, options = {}) {
   return { text, count };
 }
 
-function redactDeepWithPatterns(value, patterns, forceRedact = false) {
+const MAX_REDACT_DEPTH = 256;
+
+function safeReadProperty(obj, key) {
+  try {
+    return { ok: true, value: obj[key] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+// Error-shaped copy with the same prototype (so `instanceof Error` and subclass checks hold)
+// carrying the redacted fields, cause and own enumerable extras.
+function redactedErrorCopy(original, fields, extras) {
+  let proto = Error.prototype;
+  try {
+    proto = Object.getPrototypeOf(original) ?? Error.prototype;
+  } catch {
+    proto = Error.prototype;
+  }
+  const copy = Object.create(proto);
+  for (const [key, val] of Object.entries(fields)) {
+    Object.defineProperty(copy, key, {
+      value: val,
+      enumerable: !['name', 'message', 'stack', 'cause'].includes(key),
+      configurable: true,
+      writable: true,
+    });
+  }
+  for (const [key, val] of extras) {
+    Object.defineProperty(copy, key, { value: val, enumerable: true, configurable: true, writable: true });
+  }
+  return copy;
+}
+
+// Map keys are unique before redaction; two distinct keys can collapse to the same redacted
+// value (e.g. both strings become "[redacted]"). Rename the later key so no entry is lost.
+function uniqueMapKey(out, key, nextSuffix = null) {
+  if (!out.has(key)) return key;
+  let base;
+  if (typeof key === 'string') {
+    base = key;
+  } else {
+    try {
+      base = String(key);
+    } catch {
+      base = '[UnserializableKey]';
+    }
+  }
+  // Remember the next free suffix per base key so repeated collisions on the same base
+  // stay O(1) amortized instead of rescanning from #2 every time.
+  let n = nextSuffix?.get(base) ?? 2;
+  let candidate = `${base}#${n}`;
+  while (out.has(candidate)) {
+    n += 1;
+    candidate = `${base}#${n}`;
+  }
+  nextSuffix?.set(base, n + 1);
+  return candidate;
+}
+
+function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors = null, depth = 0) {
   if (typeof value === 'string') {
     if (forceRedact) {
       if (value === REDACTED || value === '') return { value, count: 0 };
@@ -601,46 +661,302 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false) {
     if (forceRedact) return { value: REDACTED, count: 1 };
     return { value, count: 0 };
   }
-  if (Array.isArray(value)) {
-    let count = 0;
-    let changed = false;
-    const out = value.map((item) => {
-      const res = redactDeepWithPatterns(item, patterns, forceRedact);
-      if (res.count > 0) {
-        count += res.count;
-        changed = true;
-      }
-      return res.value;
-    });
-    return { value: changed ? out : value, count };
+  // Boxed scalars follow the same rule as their primitive value, so a boxed secret under a
+  // sensitive key (e.g. new Map([['password', new Number(1234)]])) is redacted like 1234.
+  if (value instanceof Number || value instanceof Boolean || value instanceof String) {
+    const prim = value.valueOf();
+    if (typeof prim === 'string') return redactDeepWithPatterns(prim, patterns, forceRedact, ancestors, depth);
+    return forceRedact ? { value: REDACTED, count: 1 } : { value, count: 0 };
   }
-  if (value && typeof value === 'object') {
+  if (value === null || typeof value !== 'object') return { value, count: 0 };
+  const stack = ancestors ?? new Set();
+  if (stack.has(value)) return { value: '[Circular]', count: 0 };
+  if (depth > MAX_REDACT_DEPTH) return { value: '[MaxDepth]', count: 0 };
+
+  if (value instanceof Error) {
+    const nameRead = safeReadProperty(value, 'name');
+    const messageRead = safeReadProperty(value, 'message');
+    const stackRead = safeReadProperty(value, 'stack');
+    const name = typeof nameRead.value === 'string' && nameRead.value ? nameRead.value : 'Error';
+    const rawMessage = messageRead.ok
+      ? (typeof messageRead.value === 'string' ? messageRead.value : String(messageRead.value ?? ''))
+      : '';
+    const rawStack = stackRead.ok && typeof stackRead.value === 'string'
+      ? stackRead.value
+      : `${name}: ${rawMessage}`;
+    if (forceRedact) {
+      // Forced copy: name/message/stack collapse to [redacted], while cause and own extras are
+      // kept redacted in depth exactly like the non-forced path, so a direct caller never sees an
+      // unredacted cause/extra and the count reflects everything that was scrubbed.
+      stack.add(value);
+      try {
+        let count = 1;
+        let hasCause = false;
+        let causeValue;
+        if ('cause' in value) {
+          const causeRead = safeReadProperty(value, 'cause');
+          if (causeRead.ok && causeRead.value !== undefined) {
+            const causeRes = redactDeepWithPatterns(causeRead.value, patterns, true, stack, depth + 1);
+            count += causeRes.count;
+            hasCause = true;
+            causeValue = causeRes.value;
+          }
+        }
+        let extraKeys = [];
+        try {
+          extraKeys = Object.keys(value);
+        } catch {
+          extraKeys = [];
+        }
+        const extras = [];
+        for (const key of extraKeys) {
+          if (key === 'name' || key === 'message' || key === 'stack' || key === 'cause') continue;
+          const itemRead = safeReadProperty(value, key);
+          if (!itemRead.ok) continue;
+          const extraRes = redactDeepWithPatterns(itemRead.value, patterns, true, stack, depth + 1);
+          count += extraRes.count;
+          extras.push([key, extraRes.value]);
+        }
+        return {
+          value: redactedErrorCopy(
+            value,
+            {
+              name,
+              message: REDACTED,
+              stack: REDACTED,
+              ...(hasCause ? { cause: causeValue } : {}),
+            },
+            extras,
+          ),
+          count,
+        };
+      } finally {
+        stack.delete(value);
+      }
+    }
+    stack.add(value);
+    try {
+      const msgRes = redactText(rawMessage, { patterns });
+      const stackRes = redactText(rawStack, { patterns });
+      let count = msgRes.count + stackRes.count;
+      let changed = count > 0;
+      // Traverse cause and own enumerable extras so secrets in them are counted and never
+      // survive a later serializer/spill step. The redacted result stays an Error instance:
+      // direct callers keep cause and extras (redacted), while the serializer still emits the
+      // documented name/message/stack shape.
+      let hasCause = false;
+      let causeValue;
+      if ('cause' in value) {
+        const causeRead = safeReadProperty(value, 'cause');
+        if (causeRead.ok && causeRead.value !== undefined) {
+          const causeRes = redactDeepWithPatterns(causeRead.value, patterns, forceRedact, stack, depth + 1);
+          if (causeRes.count > 0) {
+            count += causeRes.count;
+            changed = true;
+          }
+          hasCause = true;
+          causeValue = causeRes.value;
+        }
+      }
+      let extraKeys = [];
+      try {
+        extraKeys = Object.keys(value);
+      } catch {
+        extraKeys = [];
+      }
+      const extras = [];
+      for (const key of extraKeys) {
+        if (key === 'name' || key === 'message' || key === 'stack' || key === 'cause') continue;
+        const itemRead = safeReadProperty(value, key);
+        if (!itemRead.ok) continue;
+        const item = itemRead.value;
+        const sensitive = isSensitiveFieldName(key);
+        if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
+          if (item !== REDACTED && item !== '') {
+            count += 1;
+            changed = true;
+            extras.push([key, REDACTED]);
+          } else {
+            extras.push([key, item]);
+          }
+          continue;
+        }
+        const extraRes = redactDeepWithPatterns(item, patterns, forceRedact || sensitive, stack, depth + 1);
+        if (extraRes.count > 0) {
+          count += extraRes.count;
+          changed = true;
+        }
+        extras.push([key, extraRes.value]);
+      }
+      if (!changed) return { value, count: 0 };
+      return {
+        value: redactedErrorCopy(
+          value,
+          {
+            name,
+            message: msgRes.text,
+            stack: stackRes.text,
+            ...(hasCause ? { cause: causeValue } : {}),
+          },
+          extras,
+        ),
+        count,
+      };
+    } finally {
+      stack.delete(value);
+    }
+  }
+
+  if (value instanceof Map) {
+    stack.add(value);
+    try {
+      let count = 0;
+      let changed = false;
+      const out = new Map();
+      const nextSuffix = new Map();
+      for (const [rawKey, item] of value.entries()) {
+        let key = rawKey;
+        // Sensitivity is decided on the ORIGINAL key: redacting the key text (e.g. a custom
+        // `token` pattern turning it into `[redacted]`) must not disable value protection.
+        const keySensitive = typeof rawKey === 'string' && isSensitiveFieldName(rawKey);
+        if (typeof rawKey === 'string') {
+          // A sensitive parent field forces every string key through the force-redact path.
+          if (forceRedact) {
+            if (rawKey !== REDACTED && rawKey !== '') {
+              key = REDACTED;
+              count += 1;
+              changed = true;
+            }
+          } else {
+            const keyRes = redactText(rawKey, { patterns });
+            key = keyRes.text;
+            if (keyRes.count > 0) {
+              count += keyRes.count;
+              changed = true;
+            }
+          }
+        } else {
+          const keyRes = redactDeepWithPatterns(rawKey, patterns, forceRedact, stack, depth + 1);
+          key = keyRes.value;
+          if (keyRes.count > 0) {
+            count += keyRes.count;
+            changed = true;
+          }
+        }
+        const outputKey = uniqueMapKey(out, key, nextSuffix);
+        const sensitive = keySensitive;
+        if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
+          if (item === REDACTED || item === '') {
+            out.set(outputKey, item);
+            continue;
+          }
+          out.set(outputKey, REDACTED);
+          count += 1;
+          changed = true;
+          continue;
+        }
+        const res = redactDeepWithPatterns(item, patterns, forceRedact || sensitive, stack, depth + 1);
+        if (res.count > 0) {
+          count += res.count;
+          changed = true;
+        }
+        out.set(outputKey, res.value);
+      }
+      return { value: changed ? out : value, count };
+    } finally {
+      stack.delete(value);
+    }
+  }
+
+  if (value instanceof Set) {
+    stack.add(value);
+    try {
+      let count = 0;
+      let changed = false;
+      const out = new Set();
+      for (const item of value.values()) {
+        const res = redactDeepWithPatterns(item, patterns, forceRedact, stack, depth + 1);
+        if (res.count > 0) {
+          count += res.count;
+          changed = true;
+        }
+        out.add(res.value);
+      }
+      return { value: changed ? out : value, count };
+    } finally {
+      stack.delete(value);
+    }
+  }
+
+  if (Array.isArray(value)) {
+    stack.add(value);
+    try {
+      let count = 0;
+      let changed = false;
+      const out = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const itemRead = safeReadProperty(value, i);
+        if (!itemRead.ok) {
+          out.push(undefined);
+          continue;
+        }
+        const res = redactDeepWithPatterns(itemRead.value, patterns, forceRedact, stack, depth + 1);
+        if (res.count > 0) {
+          count += res.count;
+          changed = true;
+        }
+        out.push(res.value);
+      }
+      return { value: changed ? out : value, count };
+    } finally {
+      stack.delete(value);
+    }
+  }
+
+  stack.add(value);
+  try {
     let count = 0;
     let changed = false;
     const out = {};
-    for (const [key, item] of Object.entries(value)) {
+    let keys = [];
+    try {
+      keys = Object.keys(value);
+    } catch {
+      keys = [];
+    }
+    const setOwn = (key, val) => Object.defineProperty(out, key, {
+      value: val,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    for (const key of keys) {
+      const itemRead = safeReadProperty(value, key);
+      if (!itemRead.ok) continue;
+      const item = itemRead.value;
       const sensitive = isSensitiveFieldName(key);
       if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
         if (item === REDACTED || item === '') {
-          out[key] = item;
+          setOwn(key, item);
           continue;
         }
-        out[key] = REDACTED;
+        setOwn(key, REDACTED);
         count += 1;
         changed = true;
         continue;
       }
       // A sensitive key hides every scalar leaf under it, whatever its shape.
-      const res = redactDeepWithPatterns(item, patterns, forceRedact || sensitive);
+      const res = redactDeepWithPatterns(item, patterns, forceRedact || sensitive, stack, depth + 1);
       if (res.count > 0) {
         count += res.count;
         changed = true;
       }
-      out[key] = res.value;
+      setOwn(key, res.value);
     }
     return { value: changed ? out : value, count };
+  } finally {
+    stack.delete(value);
   }
-  return { value, count: 0 };
 }
 
 export function redactDeep(value, options = {}) {
