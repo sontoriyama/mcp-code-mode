@@ -32,15 +32,12 @@ const {
 } = workerData;
 
 const workerRedactionEnabled = redactEnabled !== false;
-const workerPatterns = (() => {
-  if (!Array.isArray(redactPatterns) || redactPatterns.length === 0) return [];
-  try {
-    // Validate and normalise exactly like the host (drops stateful /y, rejects bad flags).
-    return parseRedactPatterns(redactPatterns.map((entry) => new RegExp(entry.source, entry.flags)));
-  } catch {
-    return [];
-  }
-})();
+// Validate and normalise exactly like the host (drops stateful /y, rejects bad flags). The host
+// already compiled these patterns, so a reconstruction failure is a real policy error: fail
+// closed instead of silently dropping the custom patterns.
+const workerPatterns = Array.isArray(redactPatterns) && redactPatterns.length > 0
+  ? parseRedactPatterns(redactPatterns.map((entry) => new RegExp(entry.source, entry.flags)))
+  : [];
 let workerRedactionTotal = 0;
 
 function redactWorkerValue(value) {

@@ -35,7 +35,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A non-cloneable worker result crosses the boundary as JSON text with no extra cap, the same payload the structured clone would have carried; the worker applies the run's redaction policy to the typed value first, and the host-side parse is guarded. When the runtime cannot structured-clone an `Error` (Bun), the JSON fallback drops its `cause`; Node clones the `Error` and the cause is redacted and counted. The documented `Error` output shape is `{ name, message, stack }` either way.
 - `--no-spill` head/tail trimming converges in a bounded loop; on very tight byte limits one side can end up empty while the marker still reports the exact omitted count.
 - Redacted `Map` keys that collapse to the same text are suffixed `#2`, `#3`…; the original key identity is intentionally not recoverable and a literal `[redacted]#2` key is never overwritten.
-- When `maxBytes` cannot fit even the minimal `{ ok, truncated[, spill] }` envelope, valid JSON with the intact `spill.path` is returned slightly over `maxBytes`.
+- When `maxBytes` cannot fit even the minimal `{ ok, truncated[, spill] }` envelope, valid JSON with the intact `spill.path` is returned slightly over `maxBytes`. The `--compact` last resort makes the same trade-off: valid single-line JSON with an intact `spill.path` wins over hard slicing when the bare envelope itself exceeds the budget (for example a long Windows spill path).
 - Shared non-circular subgraphs are expanded in the output, and a `Map` key whose `toString` throws is labelled `"[UnserializableKey]"`.
 
 ### Added
