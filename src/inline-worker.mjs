@@ -29,6 +29,7 @@ const {
   hasCallTool,
   redactEnabled,
   redactPatterns,
+  policyMode,
 } = workerData;
 
 const workerRedactionEnabled = redactEnabled !== false;
@@ -369,6 +370,10 @@ async function runProgram() {
 }
 
 try {
+  if (policyMode === 'readonly') {
+    const { installReadonlyGuard } = await import('./readonly-guard.mjs');
+    await installReadonlyGuard();
+  }
   const value = await runProgram();
   // One macrotask turn so a zero-delay timer that throws is reported instead of lost.
   await new Promise((r) => setTimeout(r, 0));

@@ -2,7 +2,7 @@
 // Generates SKILL.md, skills/commandcode/SKILL.md, skills/antigravity/SKILL.md, and skills/pig/SKILL.md.
 // Zero external dependencies.
 
-export const CANONICAL_SKILL_VERSION = '12';
+export const CANONICAL_SKILL_VERSION = '13';
 
 export const SKILL_TARGETS = Object.freeze(['default', 'commandcode', 'antigravity', 'pig']);
 
@@ -149,7 +149,7 @@ export function buildSkillContent(target = 'default') {
       '- **Use `mcp-code-mode`** for:',
       '  - Multi-step MCP workflows (`--mcp-config .mcp.json` or `--mcp "alias=cmd args"` / `--mcp "alias=https://..."`) where you need to chain calls, filter/paginate in RAM, or fan out concurrently with `mapBounded`.',
       '  - Any list, pagination, fan-out, or verbose CLI read query (`--manifest`, `execTool`/`execJson`, or built-in `gh`/`engram` plugins).',
-      '  - **Noisy test/build triage & broad cross-file sweeps (> 8 KB):** run `npm test`, builds, or multi-file regex sweeps via `mcp-code-mode --compact --always-spill` returning compact structured summaries (`{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }`) saving the raw log losslessly with `spill.save()` (the default `spill.path` holds the returned result) and using `spill.grep()` on failure, to prevent `O(N²)` context-bloat cost on expensive reasoning models.',
+      '  - **Noisy test/build triage & broad cross-file sweeps (> 8 KB):** run `npm test`, builds, or multi-file regex sweeps via `mcp-code-mode --compact --always-spill` returning compact structured summaries (`{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }`) saving the redacted raw log with `spill.save()` (the default `spill.path` holds the returned result) and using `spill.grep()` on failure, to prevent `O(N²)` context-bloat cost on expensive reasoning models.',
       '  - Filtering or regex-searching a previous large spill (or `--always-spill` run) via `spill.read()` / `spill.grep()` / `read_spill({ all: true, query })` without re-running tools.',
       '- **Do NOT use it** for:',
       '  - Single 1-step queries (direct tool call has lower overhead).',
@@ -194,14 +194,14 @@ export function buildSkillContent(target = 'default') {
       '- **Portability** — the same program runs on Cursor, Codex, Claude Code, Antigravity and CI; `codemode` code does not.',
       '- **`--serve-mcp`** — collapses upstream catalogs into `run_code` + `read_spill` for hosts that do not have `codemode`.',
       '',
-      'Keep local file **edits** and targeted single-file reads on native parallel tools. For **noisy test/build triage (> 8 KB)** (`npm test`, builds) and **broad cross-file sweeps**, route through `mcp-code-mode --compact --always-spill` so only a compact summary (`{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }`) enters context while the full raw log stays lossless via `spill.save()` (the default `spill.path` holds the returned result) — preventing `O(N²)` turn-cost growth on expensive reasoning models.',
+      'Keep local file **edits** and targeted single-file reads on native parallel tools. For **noisy test/build triage (> 8 KB)** (`npm test`, builds) and **broad cross-file sweeps**, route through `mcp-code-mode --compact --always-spill` so only a compact summary (`{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }`) enters context while the full redacted raw log stays searchable via `spill.save()` (the default `spill.path` holds the returned result) — preventing `O(N²)` turn-cost growth on expensive reasoning models.',
       '',
       'Installed globally: `mcp-code-mode` (Node >= 20, zero dependencies). On demand: `npx @sontoriyama/mcp-code-mode --version`. From the repo clone, `node src/run.mjs` is equivalent.',
       'If a new release is blocked by an `npm` `min-release-age` gate (`ENOVERSIONS`/`ETARGET`), retry that one install with `--min-release-age=0` (older `npm` versions have no gate and ignore this flag; `pnpm` uses `minimumReleaseAgeExclude` and `bun` uses `minimumReleaseAgeExcludes`).',
       '',
       '## Trigger rule (evaluate in order, 1 turn is enough)',
       '',
-      '1. **Noisy test/build triage, broad cross-file sweeps, or verbose reads (> 8–16 KB)** → `mcp-code-mode --compact --always-spill` (keeps context small against `O(N²)` bloat while preserving the raw log losslessly with `spill.save()` for `spill.grep()`; omit `--compact` only for literal schema/trace audits or transport diagnostics).',
+      '1. **Noisy test/build triage, broad cross-file sweeps, or verbose reads (> 8–16 KB)** → `mcp-code-mode --compact --always-spill` (keeps context small against `O(N²)` bloat while preserving the searchable redacted raw log with `spill.save()` for `spill.grep()`; omit `--compact` only for literal schema/trace audits or transport diagnostics).',
       '2. **CLI + MCP composition** → single script (`execTool`/`execJson`, `gh`/`engram`, `--manifest`).',
       '3. **Guardrails required** → automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`.',
       '4. **Homogeneous read fan-out** → `mapBounded` / `--cache` (`readOnlyHint`).',
@@ -245,7 +245,7 @@ export function buildSkillContent(target = 'default') {
       'Keep local file **edits** and targeted single-file reads on Antigravity\'s fast native parallel tools (`edit_file`, `write_file`, `read_file`). Do **not** route local file edits through `mcp-code-mode`.',
       '',
       'Use `mcp-code-mode --compact --always-spill` **proactively on the first call** for:',
-      '- **Noisy test/build triage (> 8 KB)** (`npm test`, builds) and **broad cross-file sweeps** across `src/`/`test/` — return only `{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }` while saving the full raw log losslessly with `spill.save()` (`spill.grep()` on failure), stopping `O(N²)` context-bloat cost on expensive reasoning models.',
+      '- **Noisy test/build triage (> 8 KB)** (`npm test`, builds) and **broad cross-file sweeps** across `src/`/`test/` — return only `{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }` while saving the full redacted raw log with `spill.save()` (`spill.grep()` on failure), stopping `O(N²)` context-bloat cost on expensive reasoning models.',
       '- **Verbose CLI/MCP reads, pagination, or fan-outs (> 8–16 KB)** against `gh`, `engram`, external CLIs, or MCP servers that would otherwise burn turns and dump raw JSON into context.',
       '',
       '## Install',
@@ -264,7 +264,7 @@ export function buildSkillContent(target = 'default') {
       '',
       '## Trigger rule (evaluate in order, 1 turn is enough)',
       '',
-      '1. **Noisy test/build triage, broad cross-file sweeps, or verbose reads (> 8–16 KB)** → `mcp-code-mode --compact --always-spill` (prevents `O(N²)` context bloat while preserving the raw log losslessly with `spill.save()` for `spill.grep()`; omit `--compact` only for literal schema/trace audits or transport diagnostics).',
+      '1. **Noisy test/build triage, broad cross-file sweeps, or verbose reads (> 8–16 KB)** → `mcp-code-mode --compact --always-spill` (prevents `O(N²)` context bloat while preserving the searchable redacted raw log with `spill.save()` for `spill.grep()`; omit `--compact` only for literal schema/trace audits or transport diagnostics).',
       '2. **CLI + MCP composition** → single script (`execTool`/`execJson`, `gh`/`engram`, `--manifest`).',
       '3. **Guardrails required** → automatic `[redacted]`, `--policy readonly`, `--deny-tools`, quotas, HMAC `--audit-log`.',
       '4. **Homogeneous read fan-out** → `mapBounded` / `--cache` (`readOnlyHint`).',

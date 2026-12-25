@@ -22,7 +22,8 @@ import { renderSlimSkill } from './skills-source.mjs';
 import { setupMcpEntries, SetupUsageError } from './setup.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } from './mcp-client.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
-import { createPolicyState, gateUpstreamTool, parsePolicyMode, validatePolicyConfig } from './policy.mjs';
+import { createPolicyState, gateUpstreamTool, makeExecMatcher, makeReadOnlyToolMatcher, parsePolicyMode, validatePolicyConfig } from './policy.mjs';
+import { sortToolsForFilter } from './tool-search.mjs';
 import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
 import {
   computeRunSavings,
@@ -96,14 +97,14 @@ export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 export const DEFAULT_CLI_LIST_TOOLS_LIMIT = 50;
 const SUPPORTED_CLI_FLAGS = [
-  '--agents', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-remote', '--allow-tools',
+  '--agents', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
   '--always-spill', '--args-file', '--audit-actor', '--audit-log', '--body-file', '--cache', '--cache-ttl',
-  '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-servers', '--deny-tools', '--dir',
+  '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
   '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--help',
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
   '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset',
-  '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--redact', '--redact-pattern',
+  '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
   '--subcall-timeout-ms', '--target', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
@@ -327,6 +328,9 @@ export function parseCliArgs(argv, env = process.env) {
     allowTools: null,
     denyTools: null,
     denyServers: null,
+    readOnlyTools: [],
+    allowExec: [],
+    denyExec: [],
     policy: 'default',
     allowDestructive: false,
     callTraceLimit: DEFAULT_CALL_TRACE_LIMIT,
@@ -675,6 +679,42 @@ export function parseCliArgs(argv, env = process.env) {
       opts.policy = parsePolicyMode(argv[++i], '--policy');
     } else if (arg.startsWith('--policy=')) {
       opts.policy = parsePolicyMode(arg.slice('--policy='.length), '--policy');
+    } else if (arg === '--readonly-tools') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--readonly-tools requires a spec (e.g. alias:tool1,tool2 or alias:*)');
+      }
+      const spec = argv[++i];
+      makeReadOnlyToolMatcher(spec, '--readonly-tools');
+      opts.readOnlyTools.push(spec);
+    } else if (arg.startsWith('--readonly-tools=')) {
+      const spec = arg.slice('--readonly-tools='.length);
+      if (!spec.trim()) throw new Error('--readonly-tools requires a spec (e.g. alias:tool1,tool2 or alias:*)');
+      makeReadOnlyToolMatcher(spec, '--readonly-tools');
+      opts.readOnlyTools.push(spec);
+    } else if (arg === '--allow-exec') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--allow-exec requires a comma-separated list of executables');
+      }
+      const raw = argv[++i];
+      makeExecMatcher(raw, '--allow-exec');
+      opts.allowExec.push(raw);
+    } else if (arg.startsWith('--allow-exec=')) {
+      const raw = arg.slice('--allow-exec='.length);
+      if (!raw.trim()) throw new Error('--allow-exec requires a comma-separated list of executables');
+      makeExecMatcher(raw, '--allow-exec');
+      opts.allowExec.push(raw);
+    } else if (arg === '--deny-exec') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--deny-exec requires a comma-separated list of executables');
+      }
+      const raw = argv[++i];
+      makeExecMatcher(raw, '--deny-exec');
+      opts.denyExec.push(raw);
+    } else if (arg.startsWith('--deny-exec=')) {
+      const raw = arg.slice('--deny-exec='.length);
+      if (!raw.trim()) throw new Error('--deny-exec requires a comma-separated list of executables');
+      makeExecMatcher(raw, '--deny-exec');
+      opts.denyExec.push(raw);
     } else if (arg === '--call-trace-limit') {
       if (i + 1 >= argv.length) throw new Error('--call-trace-limit requires a non-negative integer (0 disables trace)');
       opts.callTraceLimit = parseCallTraceLimit(argv[++i]);
@@ -1354,8 +1394,9 @@ function usageText() {
     'cache: --cache <dir> reuses read-only tool results across runs (built-in gh/engram plugins with 60s default TTL, and MCP tools declaring readOnlyHint: true); --cache-ttl <s> overrides TTL; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args + per-receipt receiptMac, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. Verify offline with "mcp-code-mode verify-audit <file>" (supports MCP_AUDIT_HMAC_KEYS for key rotation). --no-cache also bypasses the cache per run.',
     'quota: opt-in per-run host limits (default off, nothing changes without them): --max-tool-calls <n>, --max-upstream-bytes <n>, --max-inflight <n>, --subcall-timeout-ms <n>. An exceeded limit rejects that sub-call before dispatch with a stable code (QUOTA_TOOL_CALLS, QUOTA_UPSTREAM_BYTES, QUOTA_INFLIGHT) or aborts just that sub-call (SUBCALL_TIMEOUT); run_code arguments cannot set these limits.',
-    'policy: --policy <default|readonly> (default "default"; incompatible with --allow-destructive -> exit 2). In default mode, tools declaring annotations.destructiveHint: true fail before dispatch with DESTRUCTIVE_TOOL_BLOCKED unless --allow-destructive is passed; in readonly mode, ONLY tools declaring annotations.readOnlyHint: true pass (all other calls fail before dispatch with READONLY_POLICY_BLOCKED, and run_code advertises annotations.readOnlyHint: true). list_tools flags blocked tools and stats.policy reports what happened in the run.',
-    'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED. --deny-servers <csv> excludes entire MCP server aliases (equivalent to --deny-tools mcp.<alias>.*); any 100%-denied MCP server is never spawned. Tools only: --deny-tools/--allow-tools match MCP/bridge tool names; execTool/execJson command labels are not gated by them (use --policy readonly or --sandbox quickjs to restrict direct commands).',
+    'policy: --policy <default|readonly> (default "default"; incompatible with --allow-destructive -> exit 2). In default mode, tools declaring annotations.destructiveHint: true fail before dispatch with DESTRUCTIVE_TOOL_BLOCKED unless --allow-destructive is passed; in readonly mode, ONLY tools declaring annotations.readOnlyHint: true (or listed in --readonly-tools / server readOnlyTools, never overriding destructiveHint: true) pass (all other calls fail before dispatch with READONLY_POLICY_BLOCKED, the inline worker blocks node:fs writes/child_process/network, and run_code advertises annotations.readOnlyHint: true). list_tools flags blocked tools and stats.policy reports what happened in the run.',
+    'exec: --allow-exec <csv> and --deny-exec <csv> gate direct execTool/execJson commands by real executable name or path (never by toolName/label), with deterministic precedence deny-exec > allow-exec > --policy, rejecting denied commands with EXEC_POLICY_DENIED.',
+    'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED. --deny-servers <csv> excludes entire MCP server aliases (equivalent to --deny-tools mcp.<alias>.*); any 100%-denied MCP server is never spawned. Tools only: --deny-tools/--allow-tools match MCP/bridge tool names; execTool/execJson command labels are not gated by them (use --allow-exec/--deny-exec, --policy readonly, or --sandbox quickjs to restrict direct commands).',
     'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
     'compact: --compact emits minified single-line JSON on stdout (default in read mode via --policy readonly / --preset read, and default in --serve-mcp run_code; pass --full or run_code({ verbose: true }) for the full canonical debug envelope; --doctor --compact prints a < 1.5 KB summary; otherwise --compact/--preset exit 2 on non-program modes or --validate; --help and --version take precedence and exit 0). Keeps ok, result/error, single-line recovery hint on error/truncation, spill.path, non-empty logs/unavailable, timedOut, cancelled, quota, sandbox (when non-none), truncation fields, and redacted count when secrets were scrubbed; omits version, program, startedAt, finishedAt, empty logs, and stats. Disk spills and read_spill remain full canonical JSON.',
@@ -1630,6 +1671,9 @@ async function main() {
         plugins: opts.hasCliPlugins ? opts.plugins : null,
         allowTools: opts.allowTools,
         denyTools: opts.denyTools,
+        readOnlyTools: opts.readOnlyTools.length > 0 ? opts.readOnlyTools : null,
+        allowExec: opts.allowExec.length > 0 ? opts.allowExec.join(',') : null,
+        denyExec: opts.denyExec.length > 0 ? opts.denyExec.join(',') : null,
         callTraceLimit: opts.hasCliCallTraceLimit ? opts.callTraceLimit : null,
         directNode: opts.directNode,
         force: opts.force,
@@ -1826,6 +1870,9 @@ async function main() {
         includeStack: opts.includeStack,
         allowTools: opts.allowTools,
         denyTools: opts.denyTools,
+        readOnlyTools: opts.readOnlyTools,
+        allowExec: opts.allowExec,
+        denyExec: opts.denyExec,
         policy: opts.policy,
         allowDestructive: opts.allowDestructive,
         callTraceLimit: opts.callTraceLimit,
@@ -1876,6 +1923,9 @@ async function main() {
       includeStack: opts.includeStack,
       allowTools: opts.allowTools,
       denyTools: opts.denyTools,
+      readOnlyTools: opts.readOnlyTools,
+      allowExec: opts.allowExec,
+      denyExec: opts.denyExec,
       policy: opts.policy,
       allowDestructive: opts.allowDestructive,
       callTraceLimit: opts.callTraceLimit,
@@ -2084,7 +2134,17 @@ async function main() {
   let cliToolCalls = 0;
   let cliUpstreamChars = 0;
   const cliTrace = createCallTrace({ limit: opts.callTraceLimit });
-  const cliPolicy = createPolicyState({ allowDestructive: opts.allowDestructive, policy: opts.policy });
+  const mergedReadOnlyTools = [
+    ...(mcpBridge && typeof mcpBridge.getReadOnlyToolSpecs === 'function' ? mcpBridge.getReadOnlyToolSpecs() : []),
+    ...(Array.isArray(opts.readOnlyTools) ? opts.readOnlyTools : []),
+  ];
+  const cliPolicy = createPolicyState({
+    allowDestructive: opts.allowDestructive,
+    policy: opts.policy,
+    readOnlyTools: mergedReadOnlyTools.length > 0 ? mergedReadOnlyTools : null,
+    allowExec: opts.allowExec.length > 0 ? opts.allowExec : null,
+    denyExec: opts.denyExec.length > 0 ? opts.denyExec : null,
+  });
   const staticAnnotations = new Map();
   for (const entry of registry.describe()) staticAnnotations.set(entry.name, entry?.annotations ?? null);
   const cliAnnotationsFor = (name) => (staticAnnotations.has(name)
@@ -2094,6 +2154,13 @@ async function main() {
   // is listed at startup). Resolves to the failed alias (fail-closed) without waking other aliases.
   const knownMcpAliases = new Set(mcpBridge ? mcpBridge.aliases : []);
   const policyCatalogByAlias = new Map();
+  // A mid-run notifications/tools/list_changed invalidates the cached per-alias listing, so the
+  // next gated call re-lists and sees the upstream's current annotations instead of stale ones.
+  const unsubscribeListChanged = mcpBridge && typeof mcpBridge.onToolsListChanged === 'function'
+    ? mcpBridge.onToolsListChanged((alias) => {
+      if (typeof alias === 'string' && alias.length > 0) policyCatalogByAlias.delete(alias);
+    })
+    : null;
   const ensureAnnotations = (alias) => {
     if (!mcpBridge || typeof alias !== 'string' || alias.length === 0) return Promise.resolve(new Set());
     if (!knownMcpAliases.has(alias)) return Promise.resolve(new Set([alias]));
@@ -2129,15 +2196,15 @@ async function main() {
     for (const alias of mcpResult.unavailable) {
       runUnavailable.add(alias);
     }
-    return [...staticTools, ...mcpResult.tools]
-      .filter((entry) => isPermitted(entry.name))
-      .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')))
-      .map((entry) => ({
-        name: entry.name,
-        description: entry.description,
-        params: entry.params,
-        signature: formatEntrySignature(entry, { getInferredType: mcpBridge?.getInferredType }),
-      }));
+    return sortToolsForFilter(
+      [...staticTools, ...mcpResult.tools].filter((entry) => isPermitted(entry.name)),
+      filter,
+    ).map((entry) => ({
+      name: entry.name,
+      description: entry.description,
+      params: entry.params,
+      signature: formatEntrySignature(entry, { getInferredType: mcpBridge?.getInferredType }),
+    }));
   };
   const cliCallTool = async (name, input, callOpts) => {
     const toolName = String(name);
@@ -2223,6 +2290,7 @@ async function main() {
     } finally {
       if (cliTimeoutTimer) clearTimeout(cliTimeoutTimer);
       try { await mcpBridge?.closeAll(); } finally { await auditor?.close(); }
+      try { unsubscribeListChanged?.(); } catch {}
     }
 
     const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;

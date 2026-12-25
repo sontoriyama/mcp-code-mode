@@ -71,10 +71,10 @@ Summary (1 pass): `mcp-code-mode` typed is **-86%** vs Plain untyped (**-86%** `
 | :--- | :---: | :---: | :--- |
 | **7a. Warm fan-out latency (10x 40 ms slow MCP ops)** | 10 turns · 492 ms · ~33 tok (0.1 KB) | **1 turn · 45 ms · ~8 tok (0.0 KB)** | **`mcp-code-mode`** (**10.9x** faster wall-clock, **10x** fewer turns) |
 | **7b. `--compact` on 5-PR `gh`/CLI batch** | 5 CLI calls · 199 ms · ~1,608 tok (6.3 KB) (vs `--full`: ~595 tok / 2.3 KB) | **1 turn · 208 ms · ~162 tok (0.6 KB)** | **`mcp-code-mode`** (**-89.9%** vs raw `gh` CLI; **-72.8%** `--compact` vs `--full`) |
-| **7c. `read_spill` search vs 10 MCP calls (~40 KB)** | 10 MCP calls · 61 ms · ~10,335 tok (40.4 KB) | **2 MCP calls (`run_code` + `read_spill`) · 86 ms · ~300 tok (1.2 KB)** | **`mcp-code-mode`** (**-97.1%** wire tok via lossless disk spill + grep) |
-| **7d. Noisy `node --test` triage (~60 KB -> compact + spill)** | raw stdout · 46 ms · ~14,740 tok (59.0 KB) | **1 turn · 187 ms · ~118 tok (0.5 KB)** | **`mcp-code-mode`** (**-99.2%** context tok/turn, lossless `spill.save()` artifact) |
+| **7c. `read_spill` search vs 10 MCP calls (~40 KB)** | 10 MCP calls · 61 ms · ~10,335 tok (40.4 KB) | **2 MCP calls (`run_code` + `read_spill`) · 86 ms · ~300 tok (1.2 KB)** | **`mcp-code-mode`** (**-97.1%** wire tok via searchable redacted disk spill + grep) |
+| **7d. Noisy `node --test` triage (~60 KB -> compact + spill)** | raw stdout · 46 ms · ~14,740 tok (59.0 KB) | **1 turn · 187 ms · ~118 tok (0.5 KB)** | **`mcp-code-mode`** (**-99.2%** context tok/turn, searchable redacted `spill.save()` artifact) |
 
-> **Context-bloat defense for expensive reasoning models (`O(N²)` turn cost):** Dumping a 60 KB test or build log (~15k tokens) directly into conversation history is not a one-time cost — every subsequent reasoning turn re-pays those tokens (`O(N²)` across a session). Keep local file edits and targeted single-file reads on native parallel tools, and route noisy test/build triage (`> 8 KB`) and broad cross-file sweeps through `mcp-code-mode --compact`: keep the raw log on disk with `const saved = spill.save(rawLog, 'test-output')` and `return { exitCode, pass, fail, failingTests, logPath: saved.path }`, so only a few hundred chars enter history while the full output stays lossless for `spill.grep({ path: saved.path, pattern })` on failure. (`--always-spill` alone only stores the returned summary, not the raw log.) Copy-paste recipes for test triage, cross-file sweeps and DOM/log filtering are in [`SKILL.md`](./SKILL.md#recipes-keep-the-raw-output-on-disk-return-a-summary).
+> **Context-bloat defense for expensive reasoning models (`O(N²)` turn cost):** Dumping a 60 KB test or build log (~15k tokens) directly into conversation history is not a one-time cost — every subsequent reasoning turn re-pays those tokens (`O(N²)` across a session). Keep local file edits and targeted single-file reads on native parallel tools, and route noisy test/build triage (`> 8 KB`) and broad cross-file sweeps through `mcp-code-mode --compact`: keep the redacted raw log on disk with `const saved = spill.save(rawLog, 'test-output')` and `return { exitCode, pass, fail, failingTests, logPath: saved.path }`, so only a few hundred chars enter history while the full redacted output stays searchable for `spill.grep({ path: saved.path, pattern })` on failure. (`--always-spill` alone only stores the returned summary, not the raw log.) Copy-paste recipes for test triage, cross-file sweeps and DOM/log filtering are in [`SKILL.md`](./SKILL.md#recipes-keep-the-raw-output-on-disk-return-a-summary).
 
 *Offline scripted wire benchmark reusing local pure-Node fixtures (no network, no LLM inference; full suite completes in ~4.8 s <= 30 s; tokens declared as `chars / 4` estimates alongside exact UTF-8 bytes/KB — see methodology and caveats in [`bench/results/benchmark-2026-12-20-v2.1.md`](./bench/results/benchmark-2026-12-20-v2.1.md)).*
 
@@ -158,7 +158,7 @@ mcp-code-mode -e 'return spill.grep({ path: args.path, pattern: "error", context
 
 ## Honest Comparison
 
-| Solution | Scope | Zero-dep Local CLI | Catalog Collapse (`--serve-mcp`) | Lossless Disk Spill (`spill.grep`) | Best Fit |
+| Solution | Scope | Zero-dep Local CLI | Catalog Collapse (`--serve-mcp`) | Searchable Disk Spill (`spill.grep`) | Best Fit |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`mcp-code-mode`** | MCP + local CLIs + plugins | Yes (Node `>=20.10`, 0 core deps) | Yes (~1.9k tok, 2–5 static tools) | Yes (`0600` files outside repo) | Multi-harness CLI/MCP batching, catalog collapse, CI/cron |
 | **Native `codemode`** (`pi`, `cmdc`) | In-process MCP tools | No (harness-bound) | Built-in to host | Host-specific | Pure MCP fan-outs inside a harness that already enables it |
@@ -172,7 +172,7 @@ See [ADR 0001: Coexistence with Native `codemode`](./docs/adr/0001-coexistence-w
 Three deliberate architectural choices shape this repository:
 
 1. **Zero-dependency ESM on Node `>=20.10`:** Avoids transitive supply-chain churn and keeps the tarball small (~374.5 kB), at the cost of implementing compact helpers (bounded concurrency, redaction, NDJSON audit hashing, JSON-RPC framing) directly in `src/`.
-2. **Lossless `0600` disk spill + `readOnlyHint` cache over blind truncation:** Truncating stdout silently forces agents to re-run expensive tools and lose offsets. Spilling oversized outputs outside the repo lets agents grep exact lines without mutating the working tree or repeating upstream calls.
+2. **Searchable redacted `0600` disk spill + `readOnlyHint` cache over blind truncation:** Truncating stdout silently forces agents to re-run expensive tools and lose offsets. Spilling oversized outputs outside the repo lets agents grep exact lines without mutating the working tree or repeating upstream calls.
 3. **Defense in depth (opt-in isolation + host guardrails):** `--policy readonly`, default `destructiveHint` blocking, `[redacted]` secret scrubbing, HMAC-hashed NDJSON `--audit-log` receipts, and optional fail-closed QuickJS-ng WASM (`--sandbox quickjs`) protect host state even when the model writes unexpected code.
 
 ## 3-Step Quick Start
@@ -210,7 +210,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.13.0",
+  "version": "2.14.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -383,7 +383,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.13.0",
+  "version": "2.14.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",

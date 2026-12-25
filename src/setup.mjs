@@ -33,6 +33,9 @@ const SETUP_PASSTHROUGH_FLAGS = new Set([
   '--plugins',
   '--allow-tools',
   '--deny-tools',
+  '--readonly-tools',
+  '--allow-exec',
+  '--deny-exec',
   '--call-trace-limit',
 ]);
 
@@ -54,6 +57,9 @@ export function buildServerArgs({
   plugins = null,
   allowTools = null,
   denyTools = null,
+  readOnlyTools = null,
+  allowExec = null,
+  denyExec = null,
   callTraceLimit = null,
 } = {}) {
   const args = ['--serve-mcp'];
@@ -92,6 +98,17 @@ export function buildServerArgs({
   if (denyList.length > 0) {
     args.push('--deny-tools', denyList.join(','));
   }
+  // readOnlyTools specs carry their own commas ("alias:tool1,tool2"), so each spec keeps its own flag.
+  const readOnlySpecs = Array.isArray(readOnlyTools) ? readOnlyTools : (readOnlyTools ? [readOnlyTools] : []);
+  for (const spec of readOnlySpecs) {
+    const trimmed = String(spec ?? '').trim();
+    if (!trimmed) continue;
+    args.push('--readonly-tools', trimmed);
+  }
+  const allowExecList = normalizeCsvList(allowExec, '--allow-exec');
+  if (allowExecList.length > 0) args.push('--allow-exec', allowExecList.join(','));
+  const denyExecList = normalizeCsvList(denyExec, '--deny-exec');
+  if (denyExecList.length > 0) args.push('--deny-exec', denyExecList.join(','));
   if (callTraceLimit !== null && callTraceLimit !== undefined) {
     const n = Number(callTraceLimit);
     if (!Number.isSafeInteger(n) || n < 0) {
@@ -123,11 +140,15 @@ function parsePackagedServerArgs(args) {
   let sandbox = null;
   for (let i = 1; i < args.length; i++) {
     const flag = args[i];
-    if (typeof flag !== 'string' || !SETUP_PASSTHROUGH_FLAGS.has(flag) || seen.has(flag)) return null;
+    if (typeof flag !== 'string' || !SETUP_PASSTHROUGH_FLAGS.has(flag)) return null;
+    // --readonly-tools may repeat (one spec per flag); the other pass-through flags are single.
+    if (flag !== '--readonly-tools' && seen.has(flag)) return null;
     if (i + 1 >= args.length || typeof args[i + 1] !== 'string') return null;
     const val = args[++i];
     seen.add(flag);
-    if (flag === '--sandbox') {
+    if (flag === '--readonly-tools' || flag === '--allow-exec' || flag === '--deny-exec') {
+      if (!val.trim()) return null;
+    } else if (flag === '--sandbox') {
       if (val !== 'quickjs') return null;
       sandbox = 'quickjs';
     } else if (flag === '--mcp-config') {
@@ -1377,6 +1398,9 @@ export function setupMcpEntries({
   plugins = null,
   allowTools = null,
   denyTools = null,
+  readOnlyTools = null,
+  allowExec = null,
+  denyExec = null,
   callTraceLimit = null,
   directNode = undefined,
   force = false,
@@ -1389,11 +1413,14 @@ export function setupMcpEntries({
     || (Array.isArray(plugins) ? plugins.length > 0 : Boolean(plugins))
     || (Array.isArray(allowTools) ? allowTools.length > 0 : Boolean(allowTools))
     || (Array.isArray(denyTools) ? denyTools.length > 0 : Boolean(denyTools))
+    || (Array.isArray(readOnlyTools) ? readOnlyTools.length > 0 : Boolean(readOnlyTools))
+    || (Array.isArray(allowExec) ? allowExec.length > 0 : Boolean(allowExec))
+    || (Array.isArray(denyExec) ? denyExec.length > 0 : Boolean(denyExec))
     || callTraceLimit !== null;
   const sandboxApplied = sandbox === 'quickjs' && args === DEFAULT_ARGS;
   const baseArgs = args === DEFAULT_ARGS
     ? (sandboxApplied || hasPassthrough
-      ? buildServerArgs({ sandbox, mcpConfig, catalogLimit, policy, plugins, allowTools, denyTools, callTraceLimit })
+      ? buildServerArgs({ sandbox, mcpConfig, catalogLimit, policy, plugins, allowTools, denyTools, readOnlyTools, allowExec, denyExec, callTraceLimit })
       : args)
     : args;
   const effectiveDirectNode = directNode === undefined

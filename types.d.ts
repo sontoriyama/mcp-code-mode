@@ -111,8 +111,14 @@ export interface RunProgramConfig {
   redactPatterns?: Array<string | RegExp>;
   /** Rows kept in `stats.calls` (top-N by duration; default 20, `0` disables `stats.calls`/`stats.callsSummary`, `--call-trace-limit`). Host-owned: never a `run_code` argument. */
   callTraceLimit?: number;
-  /** Execution policy (`--policy`): `'default'` blocks `destructiveHint: true` unless `allowDestructive` is true; `'readonly'` allows only tools declaring `annotations.readOnlyHint: true` (incompatible with `allowDestructive: true`). Host-owned. */
+  /** Execution policy (`--policy`): `'default'` blocks `destructiveHint: true` unless `allowDestructive` is true; `'readonly'` allows only tools declaring `annotations.readOnlyHint: true` or listed in `readOnlyTools` (incompatible with `allowDestructive: true`). Host-owned. */
   policy?: PolicyMode;
+  /** Tools treated as read-only under `policy: 'readonly'` when upstream servers omit annotations (e.g. `['cbm:search_graph,get_architecture']` or `['cbm:*']`; never overrides `destructiveHint: true`). */
+  readOnlyTools?: string[] | string | null;
+  /** Executables permitted for `execTool`/`execJson` (`--allow-exec`; precedence `denyExec > allowExec > policy`, matched by executable name/path, never by `toolName`). */
+  allowExec?: string[] | string | null;
+  /** Executables denied for `execTool`/`execJson` (`--deny-exec`; always overrides `allowExec`, rejects with `EXEC_POLICY_DENIED`). */
+  denyExec?: string[] | string | null;
   /** Allow tools declaring `annotations.destructiveHint: true` inside programs (`--allow-destructive`; default blocked). Host-owned: never a `run_code` argument. */
   allowDestructive?: boolean;
   /** Include stack traces in the envelope error (`--include-stack`). */

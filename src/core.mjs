@@ -1,10 +1,98 @@
 // Core runtime primitives for local code-mode programs.
-import { execFile } from 'node:child_process';
-import { extname } from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { statSync } from 'node:fs';
+import { delimiter, extname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { stripInheritedAuditKey } from './audit.mjs';
 
 const execFileAsync = promisify(execFile);
+
+function isRegularFile(filePath) {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function getEnvVar(env, name) {
+  if (!env) return undefined;
+  if (env[name] !== undefined) return env[name];
+  const upper = name.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper) return v;
+  }
+  return undefined;
+}
+
+export function resolveWindowsBatchTarget(command, env, cwd) {
+  const ext = extname(command).toLowerCase();
+  if (ext === '.cmd' || ext === '.bat') return command.replaceAll('/', '\\');
+  if (ext) return null;
+
+  const pathext = (getEnvVar(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD')
+    .split(';')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (command.includes('\\') || command.includes('/')) {
+    for (const candidateExt of pathext) {
+      const full = `${command}${candidateExt}`;
+      const probe = cwd ? resolve(cwd, full) : full;
+      if (isRegularFile(probe)) {
+        return candidateExt === '.cmd' || candidateExt === '.bat'
+          ? full.replaceAll('/', '\\')
+          : null;
+      }
+    }
+    return null;
+  }
+
+  const pathEnv = getEnvVar(env, 'PATH') || '';
+  // Search the effective working directory first: a shell-less `execFile('tool')` resolves
+  // `cwd\tool.exe` before PATH, so a PATH `tool.cmd` must not win over it.
+  const dirs = [];
+  if (cwd) dirs.push(cwd);
+  for (const dir of pathEnv.split(delimiter).filter(Boolean)) dirs.push(dir);
+  for (const dir of dirs) {
+    for (const candidateExt of pathext) {
+      const full = join(dir, `${command}${candidateExt}`);
+      if (isRegularFile(full)) {
+        return candidateExt === '.cmd' || candidateExt === '.bat' ? full : null;
+      }
+    }
+  }
+  return null;
+}
+
+export function quoteCmdArg(arg) {
+  const str = String(arg);
+  if (/[\r\n\0"%]/.test(str)) {
+    throw new Error('Windows .cmd/.bat argument contains forbidden character (newline, NUL, quote, or %)');
+  }
+  if (str.length === 0) return '""';
+  if (/[\s&|<>^!(),;=]/.test(str)) {
+    return `"${str.replace(/\\+$/, '$&$&')}"`;
+  }
+  return str;
+}
+
+export function buildSpawnSpec(command, args, env, cwd, platform = process.platform) {
+  if (platform === 'win32') {
+    const batchTarget = resolveWindowsBatchTarget(command, env, cwd);
+    if (batchTarget) {
+      const comspec = getEnvVar(env, 'ComSpec') || process.env.ComSpec || 'cmd.exe';
+      const cmdLine = [quoteCmdArg(batchTarget), ...args.map(quoteCmdArg)].join(' ');
+      return {
+        cmd: comspec,
+        args: ['/d', '/s', '/c', `"${cmdLine}"`],
+        windowsVerbatimArguments: true,
+        batch: true,
+      };
+    }
+  }
+  return { cmd: command, args, windowsVerbatimArguments: false };
+}
 
 export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export const SAFE_TOKEN_RE = /^(?!-)[A-Za-z0-9_.-]+$/;
@@ -146,6 +234,23 @@ export function formatExecErrorDetail(err, cmd, platform = process.platform) {
   return message;
 }
 
+// A .cmd/.bat runs under cmd.exe, so killing the immediate child (cmd.exe) leaves the batch's
+// own CLI descendants alive. Terminate the tree, best effort and without blocking.
+function terminateProcessTree(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {
+    const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+      detached: true,
+    });
+    if (typeof killer.unref === 'function') killer.unref();
+    killer.on?.('error', () => {});
+  } catch {
+    // taskkill unavailable: the direct child was already terminated by Node.
+  }
+}
+
 export async function execTool(toolName, cmd, args, opts) {
   const safeToolName = typeof toolName === 'string' && toolName.trim() ? toolName : 'execTool';
   if (
@@ -173,18 +278,48 @@ export async function execTool(toolName, cmd, args, opts) {
   }
   // The audit HMAC key is host-only: never hand it to a spawned CLI (any casing).
   const env = stripInheritedAuditKey({ ...process.env });
+  let spec;
   try {
-    const { stdout } = await execFileAsync(cmd, args, {
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-      timeout,
-      signal,
-      env,
-      ...(cwd !== undefined ? { cwd } : {}),
-      windowsHide: true,
+    spec = buildSpawnSpec(cmd, args, env, cwd ?? process.cwd());
+  } catch (e) {
+    throw new ToolCallError(toolName, e instanceof Error ? e.message : String(e), { cause: e });
+  }
+  let childPid;
+  try {
+    const stdout = await new Promise((resolvePromise, rejectPromise) => {
+      const child = execFile(spec.cmd, spec.args, {
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        timeout,
+        signal,
+        env,
+        ...(cwd !== undefined ? { cwd } : {}),
+        windowsHide: true,
+        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      }, (error, out, errOut) => {
+        if (error) {
+          // promisify(execFile) attaches stdout/stderr to the rejection; the plain callback
+          // error does not carry them, so copy them before rejecting.
+          error.stdout = out;
+          error.stderr = errOut;
+          rejectPromise(error);
+          return;
+        }
+        resolvePromise(out);
+      });
+      childPid = child.pid;
     });
     return stdout;
   } catch (e) {
+    // Timeout and AbortSignal only stop the immediate child: on Windows that is cmd.exe for a
+    // batch target, so its descendants must be terminated explicitly.
+    const stoppedByCaller = Boolean(signal?.aborted)
+      || e?.killed === true
+      || e?.code === 'ETIMEDOUT'
+      || Boolean(e?.signal);
+    if (spec.batch && process.platform === 'win32' && stoppedByCaller) {
+      terminateProcessTree(childPid);
+    }
     const err = new ToolCallError(toolName, formatExecErrorDetail(e, cmd), { cause: e });
     // A signal-terminated child has no integer exit code, so err.exitCode stays undefined:
     // consumers that need to tell signals apart branch on err.cause?.signal.

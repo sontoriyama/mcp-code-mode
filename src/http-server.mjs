@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { createDispatcher, DEFAULT_RUN_TIMEOUT_MS, makeDenyMatcher } from './mcp-server.mjs';
-import { validatePolicyConfig } from './policy.mjs';
+import { makeExecMatcher, makeReadOnlyToolMatcher, validatePolicyConfig } from './policy.mjs';
 import { parseRedactPatterns } from './redact.mjs';
 import { normalizeQuotaLimits } from './quota.mjs';
 
@@ -94,6 +94,9 @@ export async function startHttpServer({
   includeStack,
   allowTools = null,
   denyTools = null,
+  readOnlyTools = null,
+  allowExec = null,
+  denyExec = null,
   policy = 'default',
   allowDestructive = false,
   callTraceLimit,
@@ -116,6 +119,11 @@ export async function startHttpServer({
   // limit, denyTools, or policy from a direct API caller fails here instead of leaking a spawned pool.
   const quotaLimits = normalizeQuotaLimits(quotas);
   const policyMode = validatePolicyConfig({ policy, allowDestructive });
+  // Validate the new policy inputs before any listening socket or worker pool exists, so a
+  // malformed readOnlyTools/allowExec/denyExec fails here instead of answering HTTP 500 later.
+  makeReadOnlyToolMatcher(readOnlyTools, '--readonly-tools');
+  makeExecMatcher(allowExec, '--allow-exec');
+  makeExecMatcher(denyExec, '--deny-exec');
   makeDenyMatcher(denyTools);
   const compiledRedactPatterns = parseRedactPatterns(redactPatterns);
   let ownedWorkerPool = null;
@@ -132,7 +140,7 @@ export async function startHttpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcherOptions = {
-    version, registry, mcpBridge, alwaysSpill, noSpill, compact, redact, redactPatterns: compiledRedactPatterns, allowTools, denyTools, policy: policyMode, allowDestructive, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
+    version, registry, mcpBridge, alwaysSpill, noSpill, compact, redact, redactPatterns: compiledRedactPatterns, allowTools, denyTools, readOnlyTools, allowExec, denyExec, policy: policyMode, allowDestructive, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
     ...(callTraceLimit !== undefined ? { callTraceLimit } : {}),
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),

@@ -18,7 +18,7 @@ At the same time, many workflows still fall outside native MCP-only Code Mode:
 
 1. **Do not duplicate `run_code` when the host already provides native Code Mode for MCP-only batches.** Recommend native `codemode` for pure in-process MCP fan-outs.
 2. **Position `mcp-code-mode` as the complementary CLI + spill + cache + catalog-collapse layer:**
-   - **CLI mode (`--compact` / `--preset read`):** batch verbose CLIs (`gh`, `git`, `engram`, `--manifest`), write lossless `0600` spills to disk, and search them with `spill.grep()`.
+   - **CLI mode (`--compact` / `--preset read`):** batch verbose CLIs (`gh`, `git`, `engram`, `--manifest`), write searchable redacted `0600` spills to disk, and search them with `spill.grep()`.
    - **Gateway mode (`--serve-mcp`):** collapse large upstream MCP catalogs for hosts *without* native Code Mode or when a shared local HTTP/cache gateway is needed.
 3. **Keep the output contract isolated:** `--serve-mcp` exposes 2–5 static tools (`run_code`, `read_spill`, plus `list_tools`, `search_tools`, and `describe_tool` when the catalog overflows or `--catalog-limit 0` is set) with canonical spill references so native harnesses can adopt CLI batching without changing their internal MCP tool loop.
 

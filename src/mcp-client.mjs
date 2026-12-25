@@ -3,15 +3,15 @@
 // bidirectional JSON-RPC (server ping), bounded stdout buffer, schema compaction,
 // Windows .cmd/.bat handling, and process-tree clean shutdown.
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { PKG_NAME, VERSION } from './version.mjs';
-import { delimiter, extname, join, resolve } from 'node:path';
-import { ToolCallError } from './core.mjs';
+import { resolve } from 'node:path';
+import { buildSpawnSpec, quoteCmdArg, ToolCallError } from './core.mjs';
 import { stripInheritedAuditKey } from './audit.mjs';
 import { McpHttpClient, validateHttpUrl } from './mcp-http-client.mjs';
 import { createInferredTypeCache, recordInferredType } from './ts-types.mjs';
 
-export { McpHttpClient };
+export { McpHttpClient, quoteCmdArg };
 
 const SAFE_ALIAS_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const RESERVED_ALIASES = new Set(['__proto__', 'prototype', 'constructor', 'describe', 'call', 'close', 'list']);
@@ -145,6 +145,14 @@ function resolveConfigTimeout(cfg, alias) {
   return DEFAULT_TIMEOUT_MS;
 }
 
+function parseServerReadOnlyTools(cfg, alias) {
+  if (cfg.readOnlyTools === undefined) return undefined;
+  if (!Array.isArray(cfg.readOnlyTools) || !cfg.readOnlyTools.every((t) => typeof t === 'string' && t.trim().length > 0)) {
+    throw new Error(`MCP server "${alias}" "readOnlyTools" must be an array of non-empty strings`);
+  }
+  return cfg.readOnlyTools.map((t) => t.trim());
+}
+
 export function loadMcpConfig(configPath, { onSkip } = {}) {
   const fullPath = resolve(configPath);
   const parsed = JSON.parse(readFileSync(fullPath, 'utf8'));
@@ -197,11 +205,13 @@ export function loadMcpConfig(configPath, { onSkip } = {}) {
           headers[k] = val;
         }
       }
+      const readOnlyTools = parseServerReadOnlyTools(cfg, alias);
       servers[alias] = {
         url: validateHttpUrl(rawUrl.trim(), `MCP server "${alias}" ${urlField}`),
         transport: normalizeHttpTransport(cfg.transport ?? cfg.type, alias),
         headers,
         timeout: resolveConfigTimeout(cfg, alias),
+        ...(readOnlyTools ? { readOnlyTools } : {}),
       };
       continue;
     }
@@ -230,6 +240,7 @@ export function loadMcpConfig(configPath, { onSkip } = {}) {
         env[k] = String(v);
       }
     }
+    const readOnlyTools = parseServerReadOnlyTools(cfg, alias);
     servers[alias] = {
       command: cfg.command,
       args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
@@ -237,6 +248,7 @@ export function loadMcpConfig(configPath, { onSkip } = {}) {
       cwd: typeof cfg.cwd === 'string' ? cfg.cwd : undefined,
       timeout: resolveConfigTimeout(cfg, alias),
       inheritEnv: cfg.inheritEnv !== false,
+      ...(readOnlyTools ? { readOnlyTools } : {}),
     };
   }
   return servers;
@@ -305,80 +317,6 @@ function unwrapMcpResult(toolName, result) {
     return text;
   }
   return result.content ?? result;
-}
-
-function getEnvVar(env, name) {
-  if (!env) return undefined;
-  if (env[name] !== undefined) return env[name];
-  const upper = name.toUpperCase();
-  for (const [k, v] of Object.entries(env)) {
-    if (k.toUpperCase() === upper) return v;
-  }
-  return undefined;
-}
-
-function resolveWindowsBatchTarget(command, env, cwd) {
-  const ext = extname(command).toLowerCase();
-  if (ext === '.cmd' || ext === '.bat') return command.replaceAll('/', '\\');
-  if (ext) return null;
-
-  const pathext = (getEnvVar(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD')
-    .split(';')
-    .map((e) => e.trim().toLowerCase())
-    .filter(Boolean);
-
-  if (command.includes('\\') || command.includes('/')) {
-    for (const candidateExt of pathext) {
-      const full = `${command}${candidateExt}`;
-      const probe = cwd ? resolve(cwd, full) : full;
-      if (existsSync(probe)) {
-        return candidateExt === '.cmd' || candidateExt === '.bat'
-          ? full.replaceAll('/', '\\')
-          : null;
-      }
-    }
-    return null;
-  }
-
-  const pathEnv = getEnvVar(env, 'PATH') || '';
-  const dirs = pathEnv.split(delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    for (const candidateExt of pathext) {
-      const full = join(dir, `${command}${candidateExt}`);
-      if (existsSync(full)) {
-        return candidateExt === '.cmd' || candidateExt === '.bat' ? full : null;
-      }
-    }
-  }
-  return null;
-}
-
-export function quoteCmdArg(arg) {
-  const str = String(arg);
-  if (/[\r\n\0"%]/.test(str)) {
-    throw new Error('MCP .cmd/.bat argument contains forbidden character (newline, NUL, quote, or %)');
-  }
-  if (str.length === 0) return '""';
-  if (/[\s&|<>^!(),;=]/.test(str)) {
-    return `"${str.replace(/\\+$/, '$&$&')}"`;
-  }
-  return str;
-}
-
-function buildSpawnSpec(command, args, env, cwd) {
-  if (process.platform === 'win32') {
-    const batchTarget = resolveWindowsBatchTarget(command, env, cwd);
-    if (batchTarget) {
-      const comspec = getEnvVar(env, 'ComSpec') || process.env.ComSpec || 'cmd.exe';
-      const cmdLine = [quoteCmdArg(batchTarget), ...args.map(quoteCmdArg)].join(' ');
-      return {
-        cmd: comspec,
-        args: ['/d', '/s', '/c', `"${cmdLine}"`],
-        windowsVerbatimArguments: true,
-      };
-    }
-  }
-  return { cmd: command, args, windowsVerbatimArguments: false };
 }
 
 function raceWithAbort(promise, toolName, { signal, timeout } = {}) {
@@ -1164,6 +1102,19 @@ export function createMcpBridge(servers = {}, opts) {
     getInferredType: (alias, tool) => inferredTypes.get(alias, tool),
     // null = known tool without annotations; undefined = never listed (unknown).
     annotationsFor: (fullName) => (knownAnnotations.has(fullName) ? (knownAnnotations.get(fullName) ?? null) : undefined),
+    getReadOnlyToolSpecs: () => {
+      const specs = [];
+      for (const [alias, cfg] of Object.entries(configs)) {
+        if (Array.isArray(cfg?.readOnlyTools)) {
+          for (const tool of cfg.readOnlyTools) {
+            if (typeof tool === 'string' && tool.trim()) {
+              specs.push(tool.includes('.') && tool.startsWith('mcp.') ? tool.trim() : `mcp.${alias}.${tool.trim()}`);
+            }
+          }
+        }
+      }
+      return specs;
+    },
     countReadOnlyTools: () => {
       let count = 0;
       for (const ann of knownAnnotations.values()) {
