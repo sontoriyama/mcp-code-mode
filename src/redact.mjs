@@ -656,7 +656,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
   // sensitive key (e.g. new Map([['password', new Number(1234)]])) is redacted like 1234.
   if (value instanceof Number || value instanceof Boolean || value instanceof String) {
     const prim = value.valueOf();
-    if (typeof prim === 'string') return redactDeepWithPatterns(prim, patterns, forceRedact);
+    if (typeof prim === 'string') return redactDeepWithPatterns(prim, patterns, forceRedact, ancestors, depth);
     return forceRedact ? { value: REDACTED, count: 1 } : { value, count: 0 };
   }
   if (value === null || typeof value !== 'object') return { value, count: 0 };

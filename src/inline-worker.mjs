@@ -132,6 +132,7 @@ function finish(message) {
       type: 'done',
       ok: false,
       error: { name: 'Error', message: 'codemode: worker result could not be sent to the host', serializationError: true },
+      workerRedactionCount: workerRedactionTotal,
     });
   }
 }
