@@ -70,7 +70,9 @@ const { envelope } = await runProgram({
   (`{"$type":"Map","entries":[...]}`), `Set` (`{"$type":"Set","values":[...]}`),
   `Error` (`{ name, message, stack }`), `BigInt` (string with the `42n` notation) and circular
   references (`"[Circular]"`), and failed runs report `error.line`/`error.column` relative to the
-  user program when determinable. Nothing is printed for you.
+  user program when determinable. On an ultra-tight byte budget that cannot fit even the minimal
+  `{ spill, ok, truncated }` envelope, the bounded output keeps valid JSON and the intact
+  `spill.path` and may exceed `maxBytes`. Nothing is printed for you.
 
 ## Stability (semver)
 

@@ -598,6 +598,44 @@ function safeReadProperty(obj, key) {
   }
 }
 
+// Error-shaped copy with the same prototype (so `instanceof Error` and subclass checks hold)
+// carrying the redacted fields, cause and own enumerable extras.
+function redactedErrorCopy(original, fields, extras) {
+  let proto = Error.prototype;
+  try {
+    proto = Object.getPrototypeOf(original) ?? Error.prototype;
+  } catch {
+    proto = Error.prototype;
+  }
+  const copy = Object.create(proto);
+  for (const [key, val] of Object.entries(fields)) {
+    Object.defineProperty(copy, key, {
+      value: val,
+      enumerable: key !== 'name' && key !== 'message' && key !== 'stack',
+      configurable: true,
+      writable: true,
+    });
+  }
+  for (const [key, val] of extras) {
+    Object.defineProperty(copy, key, { value: val, enumerable: true, configurable: true, writable: true });
+  }
+  return copy;
+}
+
+// Map keys are unique before redaction; two distinct keys can collapse to the same redacted
+// value (e.g. both strings become "[redacted]"). Rename the later key so no entry is lost.
+function uniqueMapKey(out, key) {
+  if (!out.has(key)) return key;
+  const base = typeof key === 'string' ? key : String(key);
+  let n = 2;
+  let candidate = `${base}#${n}`;
+  while (out.has(candidate)) {
+    n += 1;
+    candidate = `${base}#${n}`;
+  }
+  return candidate;
+}
+
 function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors = null, depth = 0) {
   if (typeof value === 'string') {
     if (forceRedact) {
@@ -637,7 +675,11 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
       let count = msgRes.count + stackRes.count;
       let changed = count > 0;
       // Traverse cause and own enumerable extras so secrets in them are counted and never
-      // survive a later serializer/spill step; the serialized Error shape stays name/message/stack.
+      // survive a later serializer/spill step. The redacted result stays an Error instance:
+      // direct callers keep cause and extras (redacted), while the serializer still emits the
+      // documented name/message/stack shape.
+      let hasCause = false;
+      let causeValue;
       if (Object.hasOwn(value, 'cause')) {
         const causeRead = safeReadProperty(value, 'cause');
         if (causeRead.ok && causeRead.value !== undefined) {
@@ -646,6 +688,8 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
             count += causeRes.count;
             changed = true;
           }
+          hasCause = true;
+          causeValue = causeRes.value;
         }
       }
       let extraKeys = [];
@@ -654,6 +698,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
       } catch {
         extraKeys = [];
       }
+      const extras = [];
       for (const key of extraKeys) {
         if (key === 'name' || key === 'message' || key === 'stack' || key === 'cause') continue;
         const itemRead = safeReadProperty(value, key);
@@ -664,6 +709,9 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
           if (item !== REDACTED && item !== '') {
             count += 1;
             changed = true;
+            extras.push([key, REDACTED]);
+          } else {
+            extras.push([key, item]);
           }
           continue;
         }
@@ -672,9 +720,22 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
           count += extraRes.count;
           changed = true;
         }
+        extras.push([key, extraRes.value]);
       }
       if (!changed) return { value, count: 0 };
-      return { value: { name, message: msgRes.text, stack: stackRes.text }, count };
+      return {
+        value: redactedErrorCopy(
+          value,
+          {
+            name,
+            message: msgRes.text,
+            stack: stackRes.text,
+            ...(hasCause ? { cause: causeValue } : {}),
+          },
+          extras,
+        ),
+        count,
+      };
     } finally {
       stack.delete(value);
     }
@@ -703,13 +764,14 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
             changed = true;
           }
         }
+        const outputKey = uniqueMapKey(out, key);
         const sensitive = typeof key === 'string' && isSensitiveFieldName(key);
         if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
           if (item === REDACTED || item === '') {
-            out.set(key, item);
+            out.set(outputKey, item);
             continue;
           }
-          out.set(key, REDACTED);
+          out.set(outputKey, REDACTED);
           count += 1;
           changed = true;
           continue;
@@ -719,7 +781,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
           count += res.count;
           changed = true;
         }
-        out.set(key, res.value);
+        out.set(outputKey, res.value);
       }
       return { value: changed ? out : value, count };
     } finally {

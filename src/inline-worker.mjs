@@ -63,17 +63,29 @@ function post(message) {
     parentPort.postMessage(message);
   } catch {
     if (!('value' in message)) throw new TypeError('codemode: value cannot be sent to the host (not structured-cloneable)');
+    const raw = message.value;
+    // Primitives are always structured-cloneable; if one reaches this fallback it is already
+    // transportable, so the JSON round trip is skipped.
+    if (raw === null || (typeof raw !== 'object' && typeof raw !== 'function')) {
+      parentPort.postMessage(message);
+      return;
+    }
     // Same rule as in-process: the result is serialized with JSON. A value JSON cannot
     // serialize (throwing toJSON, cycles) is reported as a serialization error by the host.
-    let value;
+    // The JSON text travels instead of a parsed graph: the host parses once, so a non-cloneable
+    // result pays one stringify and no parse plus structured clone inside the worker.
+    let text;
     try {
-      const text = safeJsonStringify(message.value);
-      value = text === undefined ? undefined : JSON.parse(text);
+      text = safeJsonStringify(raw);
     } catch (err) {
       parentPort.postMessage({ ...message, value: undefined, serializationError: serializeError(err) });
       return;
     }
-    parentPort.postMessage({ ...message, value });
+    parentPort.postMessage({
+      ...message,
+      value: undefined,
+      valueText: typeof text === 'string' ? text : null,
+    });
   }
 }
 

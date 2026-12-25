@@ -257,6 +257,16 @@ export function runInWorker({
         if (msg.ok && msg.serializationError) {
           const revived = reviveError(msg.serializationError);
           settle(resolveRun, { toJSON() { throw revived; } });
+        } else if (msg.ok && typeof msg.valueText === 'string') {
+          // Non-cloneable result: the worker sent JSON text instead of parsing and re-cloning it.
+          let parsed;
+          try {
+            parsed = JSON.parse(msg.valueText);
+          } catch {
+            settle(rejectRun, new Error('codemode: worker result could not be parsed (invalid JSON text)'));
+            return;
+          }
+          settle(resolveRun, parsed);
         } else if (msg.ok) settle(resolveRun, msg.value);
         else settle(rejectRun, reviveError(msg.error));
       }

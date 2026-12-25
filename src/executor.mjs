@@ -1153,11 +1153,17 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const minimalField = truncationVariants[truncationVariants.length - 1];
   const barePreviewText = safeJsonStringify({ ...bare, ...minimalField });
   const bareText = safeJsonStringify(bare);
+  const minimalEnvelopeText = safeJsonStringify({ spill: { path: outcome.spillPath }, ok: outcome.ok, truncated: true });
+  const lastResort = [barePreviewText, bareText, minimalEnvelopeText];
   if (Number.isFinite(outcome.maxBytes) && outcome.maxBytes > 0) {
-    if (Buffer.byteLength(barePreviewText, 'utf8') <= outcome.maxBytes) {
-      return { text: barePreviewText, truncated: true };
+    for (const candidate of lastResort) {
+      if (Buffer.byteLength(candidate, 'utf8') <= outcome.maxBytes) {
+        return { text: candidate, truncated: true };
+      }
     }
-    return { text: bareText, truncated: true };
+    // Documented exception: valid JSON with the intact spill.path wins over an ultra-tight
+    // maxBytes that cannot fit even the minimal envelope (ok + truncated + spill.path).
+    return { text: minimalEnvelopeText, truncated: true };
   }
   return { text: barePreviewText, truncated: true };
 }
@@ -1329,15 +1335,17 @@ function locateCaretPosition(text, offsetLines = 0) {
     const header = /:(\d+)\s*$/.exec(headerLine);
     if (!header) continue;
     let caretLine = null;
+    let sourceLine = null;
     for (let j = i + 1; j < Math.min(lines.length, i + 4); j += 1) {
       if (/^\s*\^\s*$/.test(lines[j])) {
         caretLine = lines[j];
+        sourceLine = j > i + 1 ? lines[j - 1] : null;
         break;
       }
     }
     if (!caretLine) continue;
     const line = Number(header[1]) - offsetLines;
-    const column = caretLine.indexOf('^') + 1;
+    const column = caretColumn(caretLine, sourceLine);
     if (Number.isInteger(line) && line >= 1 && Number.isInteger(column) && column >= 1) {
       return { line, column };
     }
@@ -1345,7 +1353,26 @@ function locateCaretPosition(text, offsetLines = 0) {
   return null;
 }
 
-const MAX_SYNTAX_PROBE_CHARS = 256 * 1024;
+function caretColumn(caretLine, sourceLine) {
+  const caretPos = caretLine.indexOf('^');
+  if (caretPos < 0) return null;
+  // V8/Bun carets count UTF-16 code units and preserve tabs. If a runtime expands
+  // tabs to spaces in the caret line, map the caret back through the source line.
+  if (typeof sourceLine === 'string' && sourceLine.includes('\t') && !caretLine.slice(0, caretPos).includes('\t')) {
+    let display = 0;
+    let index = 0;
+    while (index < sourceLine.length && display < caretPos) {
+      display += sourceLine[index] === '\t' ? 8 - (display % 8) : 1;
+      index += 1;
+    }
+    if (display >= caretPos) return index + 1;
+  }
+  return caretPos + 1;
+}
+
+// Parsing a probe is synchronous; keep it bounded so bursts of invalid large programs
+// cannot stall the event loop. Line/column is best-effort above this size.
+const MAX_SYNTAX_PROBE_CHARS = 64 * 1024;
 
 function locateBodySyntaxPosition(source) {
   if (typeof source !== 'string' || source.length > MAX_SYNTAX_PROBE_CHARS) return null;

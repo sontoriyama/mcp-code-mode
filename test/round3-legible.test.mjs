@@ -7,6 +7,7 @@ import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { safeJsonStringify } from '../src/serializer.mjs';
 import { formatBoundedEnvelope, safeJsonStringify as executorSafeJsonStringify } from '../src/executor.mjs';
+import { redactDeep } from '../src/redact.mjs';
 
 const RUNNER = resolve('src/run.mjs');
 
@@ -414,4 +415,73 @@ test('S1/S3: formatBoundedEnvelope no-spill truncation keeps the bounded length 
   const { text } = formatBoundedEnvelope(outcome);
   assert.ok(text.includes('code mode output truncated'));
   assert.match(text, /chars omitted/);
+});
+
+test('S1: redactDeep keeps Error cause and extras redacted while the serializer keeps name/message/stack', () => {
+  const secret = 'tvly-FAKE_' + 'E'.repeat(24);
+  const err = new Error(`boom ${secret}`, { cause: { token: secret } });
+  err.extra = { note: `token=${secret}` };
+  const res = redactDeep(err);
+  assert.ok(res.count >= 1);
+  assert.ok(res.value instanceof Error);
+  assert.equal(res.value.message.includes(secret), false);
+  assert.equal(res.value.cause.token, '[redacted]');
+  assert.deepEqual(res.value.extra, { note: 'token=[redacted]' });
+  const serialized = JSON.parse(safeJsonStringify(res.value));
+  assert.deepEqual(Object.keys(serialized), ['name', 'message', 'stack']);
+});
+
+test('S1: redacted Map keys that collide keep every entry', () => {
+  const secretA = 'tvly-FAKE_' + 'C'.repeat(24);
+  const secretB = 'tvly-FAKE_' + 'D'.repeat(24);
+  const map = new Map([[secretA, 'first'], [secretB, 'second']]);
+  const res = redactDeep(map);
+  assert.equal(res.count, 2);
+  assert.equal(res.value.size, 2);
+  assert.deepEqual([...res.value.entries()], [['[redacted]', 'first'], ['[redacted]#2', 'second']]);
+});
+
+test('S3: last-resort non-compact truncation keeps valid JSON and respects maxBytes when it fits', () => {
+  const spillPath = '/tmp/cm-r3-spill.json';
+  const base = {
+    ok: true,
+    text: 'x'.repeat(4000),
+    envelope: {
+      ok: true,
+      version: '2.12.0',
+      program: 'inline',
+      result: 'x'.repeat(4000),
+      logs: [],
+      startedAt: 't0',
+      finishedAt: 't1',
+    },
+    maxChars: 200,
+    spillPath,
+    truncated: true,
+  };
+  const minimal = JSON.stringify({ spill: { path: spillPath }, ok: true, truncated: true });
+  const bare = JSON.stringify({ spill: { path: spillPath }, ok: true, truncated: true, totalChars: 4000 });
+  const tight = Buffer.byteLength(minimal, 'utf8') + 1;
+  assert.ok(tight < Buffer.byteLength(bare, 'utf8'));
+  const res = formatBoundedEnvelope({ ...base, maxBytes: tight });
+  assert.equal(res.truncated, true);
+  assert.ok(Buffer.byteLength(res.text, 'utf8') <= tight);
+  assert.equal(JSON.parse(res.text).spill.path, spillPath);
+  // Ultra-tight cap below the minimal envelope: valid JSON with the intact spill.path wins.
+  const tooTight = formatBoundedEnvelope({ ...base, maxBytes: 10 });
+  assert.equal(JSON.parse(tooTight.text).spill.path, spillPath);
+});
+
+test('S1: worker path JSON-normalizes a non-cloneable result', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-worker-'));
+  try {
+    const res = await runCli(['--compact', '-e', 'return { a: 1, fn: () => 2, m: new Map([["k", 1]]) };'], {
+      env: { CODEMODE_OUT_DIR: outDir },
+    });
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.deepEqual(parsed.result, { a: 1, m: { $type: 'Map', entries: [['k', 1]] } });
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
 });
