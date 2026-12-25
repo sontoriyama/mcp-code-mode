@@ -1203,7 +1203,7 @@ function redactLogObject(obj, redactValue) {
 const UNDEFINED_PROP_READ_RE = /Cannot read properties of undefined \(reading '([^']+)'\)/;
 const JSC_UNDEFINED_PROP_READ_RE = /undefined is not an object \(evaluating '(.+)'\)$/;
 const ILLEGAL_RETURN_RE = /illegal return statement|return statements are only valid inside functions/i;
-const NOT_DEFINED_RE = /^([A-Za-z_$][\w$]*) is not defined$|^Can't find variable: ([A-Za-z_$][\w$]*)$/;
+const NOT_DEFINED_RE = /^(?:'([A-Za-z_$][\w$]*)'|([A-Za-z_$][\w$]*)) is not defined$|^Can't find variable: ([A-Za-z_$][\w$]*)$/;
 const NOT_A_FUNCTION_RE = /^(.+?) is not a function(?:\. \(In [\s\S]*\))?$/;
 
 function extractUndefinedPropRead(message) {
@@ -1546,23 +1546,36 @@ function enrichExecutionErrorCore(err, normalized, { mode, source, registry, isM
       'if passing multiline code to -e (especially via Windows .cmd shims, which truncate at the first newline), use --body-file <file> or pipe via stdin (-)',
     );
   }
-  if (err instanceof ReferenceError && (mode === 'file' || isModuleSyntax)) {
+  const isReferenceError = err instanceof ReferenceError || (err instanceof Error && err.name === 'ReferenceError');
+  if (isReferenceError && (mode === 'file' || isModuleSyntax)) {
     const notDef = NOT_DEFINED_RE.exec(err.message);
-    const ident = notDef ? (notDef[1] || notDef[2]) : null;
+    const ident = notDef ? (notDef[1] || notDef[2] || notDef[3]) : null;
     if (ident && FILE_MODE_HELPERS.has(ident)) {
       return appendHint(
         normalized,
         `in ESM modules (<program.mjs>, or code with import/export) helpers are arguments, not globals: export default async function run({ ${ident}, ... }) { ... } (globals only in plain async bodies without import/export)`,
       );
     }
+    if ((ident === 'log' || ident === 'logs') && !(typeof source === 'string' && matchesUndeclaredAssignment(source, ident))) {
+      return appendHint(
+        normalized,
+        'use console.log(...) to emit logs; in ESM modules, helpers like tools/args are arguments of export default async function run({ tools, args, ... }), not globals',
+      );
+    }
   }
-  if (err instanceof ReferenceError && mode !== 'file' && typeof source === 'string') {
+  if (isReferenceError && mode !== 'file' && typeof source === 'string') {
     const notDef = NOT_DEFINED_RE.exec(err.message);
-    const ident = notDef ? (notDef[1] || notDef[2]) : null;
+    const ident = notDef ? (notDef[1] || notDef[2] || notDef[3]) : null;
     if (ident && matchesUndeclaredAssignment(source, ident)) {
       return appendHint(
         normalized,
         `strict mode is enabled; use "return ..." or declare "const ${ident} = ..."`,
+      );
+    }
+    if (ident === 'log' || ident === 'logs') {
+      return appendHint(
+        normalized,
+        `use console.log(...) to emit logs; available scope helpers: ${CODE_FUNCTION_PARAMS.join(', ')}`,
       );
     }
   }

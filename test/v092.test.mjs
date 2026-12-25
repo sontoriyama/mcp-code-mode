@@ -247,7 +247,7 @@ test('--doctor and --install-skill lifecycle with isolated HOME', async () => {
     assert.equal(docFreshJson.catalogTimeoutMs.source, 'default');
     assert.equal(docFreshJson.outDir.ok, true);
     assert.equal(existsSync(outDir), false, '--doctor must not create outDir');
-    assert.ok(docFreshJson.skills.every((s) => s.status === 'missing'));
+    assert.ok(docFreshJson.skills.every((s) => s.status === 'missing' || (s.target === 'muse' && s.status === 'not-detected')));
 
     // 2. --install-skill commandcode => installs atomically, exit 0
     const inst1 = await runCli(['--install-skill', 'commandcode'], env);

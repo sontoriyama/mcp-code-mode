@@ -24,6 +24,10 @@ npm run demo
 npm run bench
 ```
 
+### Self-Testing Bootstrap
+
+Never validate this repository with the build under change. If you wrap `npm test` with `mcp-code-mode` for compact triage, run it from a separate stable copy extracted from the last published tag outside the repo (via `git archive vX.Y.Z`, never modified there, and refreshed only after CI and publish are green) — never let the development checkout test itself.
+
 ## Release Policy (`2.x`)
 
 Every change that reaches `main` is released: the version bump travels in the same PR, and the
