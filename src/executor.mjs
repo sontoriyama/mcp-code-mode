@@ -441,10 +441,10 @@ async function renameWithRetry(src, dest) {
   }
 }
 
-export function applyEnvelopeRedaction(envelope, redact = true, redactPatterns = []) {
+export function applyEnvelopeRedaction(envelope, redact = true, redactPatterns = [], initialCount = 0) {
   if (!redact) return envelope;
   const patterns = parseRedactPatterns(redactPatterns);
-  let count = 0;
+  let count = Number.isInteger(initialCount) && initialCount > 0 ? initialCount : 0;
   const value = { ...envelope };
   for (const key of ['logs', 'result', 'error']) {
     if (value[key] === undefined) continue;
@@ -1180,13 +1180,24 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   return { text: barePreviewText, truncated: true };
 }
 
-function formatLogPart(part) {
+function formatLogPart(part, redactValue = null) {
   if (typeof part === 'string') return part;
+  let prepared = part;
+  if (typeof redactValue === 'function') {
+    const res = redactValue(part);
+    if (res && res.count > 0) prepared = res.value;
+  }
   try {
-    return safeJsonStringify(part) ?? String(part);
+    return safeJsonStringify(prepared) ?? String(part);
   } catch {
     return inspect(part, { depth: 4, breakLength: Infinity });
   }
+}
+
+function redactLogObject(obj, redactValue) {
+  if (typeof redactValue !== 'function') return obj;
+  const res = redactValue(obj);
+  return res && res.count > 0 ? res.value : obj;
 }
 
 const UNDEFINED_PROP_READ_RE = /Cannot read properties of undefined \(reading '([^']+)'\)/;
@@ -2363,9 +2374,10 @@ function formatTraceToStderr(origError, ...parts) {
 }
 
 function createScopedConsole(ctx, originals) {
+  const format = (part) => formatLogPart(part, ctx.redactLogValue);
   const makeForwarder = (method) => (...parts) => {
     if (!ctx.finished) {
-      ctx.logs.push(parts.map(formatLogPart).join(' '));
+      ctx.logs.push(parts.map(format).join(' '));
       return;
     }
     originals[method].apply(console, parts);
@@ -2375,7 +2387,7 @@ function createScopedConsole(ctx, originals) {
     bunExtras.trace = (...parts) => formatTraceToStderr(originals.error, ...parts);
     bunExtras.assert = (condition, ...parts) => {
       if (condition) return;
-      const msg = parts.length > 0 ? `Assertion failed: ${parts.map(formatLogPart).join(' ')}` : 'Assertion failed';
+      const msg = parts.length > 0 ? `Assertion failed: ${parts.map(format).join(' ')}` : 'Assertion failed';
       if (!ctx.finished) {
         ctx.logs.push(msg);
         return;
@@ -2385,7 +2397,7 @@ function createScopedConsole(ctx, originals) {
     for (const method of BUN_EXTRA_STDOUT_CONSOLE_METHODS) {
       if (typeof originals[method] === 'function') {
         bunExtras[method] = (...parts) => {
-          const line = parts.map(formatLogPart).join(' ');
+          const line = parts.map(format).join(' ');
           if (!ctx.finished) {
             if (line) ctx.logs.push(line);
             return;
@@ -2401,7 +2413,8 @@ function createScopedConsole(ctx, originals) {
     debug: makeForwarder('debug'),
     dir: (obj, opts) => {
       if (!ctx.finished) {
-        ctx.logs.push(inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
+        const prepared = redactLogObject(obj, ctx.redactLogValue);
+        ctx.logs.push(inspect(prepared, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
         return;
       }
       originals.dir.call(console, obj, opts);
@@ -2427,7 +2440,7 @@ function acquireGlobalHooks(isolateProcess) {
     const makeLogger = (original) => (...parts) => {
       const store = executionContext.getStore();
       if (store && !store.finished) {
-        store.logs.push(parts.map(formatLogPart).join(' '));
+        store.logs.push(parts.map((part) => formatLogPart(part, store.redactLogValue)).join(' '));
         return;
       }
       original.apply(console, parts);
@@ -2438,7 +2451,8 @@ function acquireGlobalHooks(isolateProcess) {
     console.dir = (obj, opts) => {
       const store = executionContext.getStore();
       if (store && !store.finished) {
-        store.logs.push(inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
+        const prepared = redactLogObject(obj, store.redactLogValue);
+        store.logs.push(inspect(prepared, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
         return;
       }
       origDir.call(console, obj, opts);
@@ -2449,8 +2463,8 @@ function acquireGlobalHooks(isolateProcess) {
       console.trace = (...parts) => formatTraceToStderr(origError, ...parts);
       console.assert = (condition, ...parts) => {
         if (condition) return;
-        const msg = parts.length > 0 ? `Assertion failed: ${parts.map(formatLogPart).join(' ')}` : 'Assertion failed';
         const store = executionContext.getStore();
+        const msg = parts.length > 0 ? `Assertion failed: ${parts.map((part) => formatLogPart(part, store?.redactLogValue)).join(' ')}` : 'Assertion failed';
         if (store && !store.finished) {
           store.logs.push(msg);
           return;
@@ -2461,8 +2475,8 @@ function acquireGlobalHooks(isolateProcess) {
         if (typeof console[method] === 'function') {
           savedConsole[method] = console[method];
           console[method] = (...parts) => {
-            const line = parts.map(formatLogPart).join(' ');
             const store = executionContext.getStore();
+            const line = parts.map((part) => formatLogPart(part, store?.redactLogValue)).join(' ');
             if (store && !store.finished) {
               if (line) store.logs.push(line);
               return;
@@ -2657,6 +2671,18 @@ export async function executeProgram({
     inlineWorker: Boolean(inlineWorker),
     label,
     finished: false,
+    // Log parts are formatted to text before the envelope exists, so redact the value before
+    // stringifying it (sensitive Map keys and boxed scalars keep their semantics) and count it.
+    redactLogValue: (value) => {
+      if (redact === false) return { value, count: 0 };
+      try {
+        const res = redactDeep(value, { patterns: compiledRedactPatterns });
+        if (res.count > 0) preRedactionCount += res.count;
+        return res;
+      } catch {
+        return { value, count: 0 };
+      }
+    },
   };
 
   const controller = new AbortController();
@@ -2707,6 +2733,9 @@ export async function executeProgram({
 
   let timer = null;
   let lastImplicitSpillRead = null;
+  // Redactions already applied before the envelope exists (worker fallback value and log
+  // formatting); added to the envelope's redaction count at finalize time.
+  let preRedactionCount = 0;
   const runState = sessionState ?? createSessionState();
   const trackedSpillConfig = spill?.[SPILL_OUT_CONFIG] ?? null;
   const compiledRedactPatterns = parseRedactPatterns(redactPatterns);
@@ -2810,6 +2839,9 @@ export async function executeProgram({
         timeoutMs,
         reviveError: (payload) => reviveInlineWorkerError(payload, label, applyErrorExtras),
         onMeta: (meta) => { if (meta.isModuleSyntax) execMeta.isModuleSyntax = true; },
+        redact,
+        redactPatterns: redact === false ? [] : compiledRedactPatterns.map((r) => ({ source: r.source, flags: r.flags })),
+        onWorkerRedactionCount: (n) => { preRedactionCount += n; },
       });
     } else {
       const originals = acquireGlobalHooks(ctx.isolateProcess);
@@ -2966,7 +2998,7 @@ export async function executeProgram({
     ? [...new Set(rawUnavailable.map((x) => String(x)).filter(Boolean))].sort(compareBinary)
     : [];
 
-  const finalizeEnvelope = (envelope) => applyEnvelopeRedaction(envelope, redact, compiledRedactPatterns);
+  const finalizeEnvelope = (envelope) => applyEnvelopeRedaction(envelope, redact, compiledRedactPatterns, preRedactionCount);
 
   const serialize = (spillPath) => {
     const envelope = {

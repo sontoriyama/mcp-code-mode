@@ -51,44 +51,10 @@ function cloneable(value) {
   }
 }
 
-// The worker's non-cloneable fallback sends tagged JSON text ({$type:'Map'|'Set'}). Reviving
-// those tags here restores Map/Set semantics before host redaction runs, so sensitive Map
-// keys (e.g. 'password') keep protecting their values exactly as on the structured-clone path.
-function reviveSerializedPayload(value, active = new Set(), depth = 0) {
-  if (value === null || typeof value !== 'object') return value;
-  if (active.has(value)) return value;
-  if (depth > 256) return value;
-  active.add(value);
-  try {
-    if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i += 1) value[i] = reviveSerializedPayload(value[i], active, depth + 1);
-      return value;
-    }
-    const keys = Object.keys(value);
-    if (keys.length === 2 && value.$type === 'Map' && Array.isArray(value.entries)) {
-      const map = new Map();
-      for (const pair of value.entries) {
-        if (!Array.isArray(pair) || pair.length !== 2) continue;
-        map.set(reviveSerializedPayload(pair[0], active, depth + 1), reviveSerializedPayload(pair[1], active, depth + 1));
-      }
-      return map;
-    }
-    if (keys.length === 2 && value.$type === 'Set' && Array.isArray(value.values)) {
-      const set = new Set();
-      for (const item of value.values) set.add(reviveSerializedPayload(item, active, depth + 1));
-      return set;
-    }
-    for (const key of keys) {
-      const revived = reviveSerializedPayload(value[key], active, depth + 1);
-      // defineProperty keeps an own data property named "__proto__" (JSON.parse creates
-      // one) instead of invoking Object.prototype's setter.
-      Object.defineProperty(value, key, { value: revived, enumerable: true, configurable: true, writable: true });
-    }
-    return value;
-  } finally {
-    active.delete(value);
-  }
-}
+// The worker's non-cloneable fallback sends JSON text. The worker already applied the run's
+// redaction policy to the typed value before serializing it, so the host parses the text as-is
+// (no type revival: ordinary user objects that look like `{$type:...}` stay ordinary objects
+// and Map entries keep their serialized form without collapsing distinct keys).
 
 function resolvePath(root, path) {
   let parent = null;
@@ -134,6 +100,9 @@ export function runInWorker({
   timeoutMs,
   reviveError,
   onMeta,
+  redact,
+  redactPatterns,
+  onWorkerRedactionCount,
 }) {
   const normalizedTimeoutMs = Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120_000;
   return new Promise((resolveRun, rejectRun) => {
@@ -168,6 +137,8 @@ export function runInWorker({
         timeoutMs: normalizedTimeoutMs,
         hasListTools: typeof listTools === 'function',
         hasCallTool: typeof callTool === 'function',
+        redactEnabled: redact !== false,
+        redactPatterns: Array.isArray(redactPatterns) ? redactPatterns : [],
       },
       transferList: [port2],
       stdout: true,
@@ -293,17 +264,19 @@ export function runInWorker({
           if (!settled) worker.postMessage(reply);
         });
       } else if (msg.type === 'done') {
+        if (Number.isInteger(msg.workerRedactionCount) && msg.workerRedactionCount > 0) {
+          onWorkerRedactionCount?.(msg.workerRedactionCount);
+        }
         if (msg.ok && msg.serializationError) {
           const revived = reviveError(msg.serializationError);
           settle(resolveRun, { toJSON() { throw revived; } });
         } else if (msg.ok && typeof msg.valueText === 'string') {
-          // Non-cloneable result: the worker sent JSON text instead of parsing and re-cloning it.
-          // The text is produced by safeJsonStringify from a value already resident in the worker,
-          // so its size matches what the structured clone would have carried; no extra cap is
-          // applied here so the worker and in-process paths bound the result identically later.
+          // Non-cloneable result: the worker redacted the typed value and sent JSON text.
+          // The text has the size of the structured clone it replaces; no extra cap is applied
+          // here so the worker and in-process paths bound the result identically later.
           let parsed;
           try {
-            parsed = reviveSerializedPayload(JSON.parse(msg.valueText));
+            parsed = JSON.parse(msg.valueText);
           } catch {
             settle(rejectRun, new Error('codemode: worker result could not be parsed (invalid JSON text)'));
             return;

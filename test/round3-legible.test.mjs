@@ -735,3 +735,62 @@ test('S16: the non-cloneable fallback keeps an own __proto__ key', async () => {
     rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+test('S9: the fallback keeps distinct Map keys and never revives ordinary $type objects', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-fallbackkeys-'));
+  try {
+    const keysRes = await runCli(
+      ['--compact', '-e', 'return { fn: () => 1, m: new Map([[1n, "big"], ["1n", "text"]]) };'],
+      { env: { CODEMODE_OUT_DIR: outDir } },
+    );
+    assert.equal(keysRes.code, 0, keysRes.stderr);
+    const keysEnv = JSON.parse(keysRes.stdout);
+    assert.deepEqual(keysEnv.result.m.entries, [['1n', 'big'], ['1n', 'text']]);
+
+    const tagRes = await runCli(
+      ['--compact', '-e', 'return { fn: () => 1, data: { $type: "Set", values: [1, 1] } };'],
+      { env: { CODEMODE_OUT_DIR: outDir } },
+    );
+    assert.equal(tagRes.code, 0, tagRes.stderr);
+    const tagEnv = JSON.parse(tagRes.stdout);
+    assert.deepEqual(tagEnv.result.data, { $type: 'Set', values: [1, 1] });
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S9: a Map logged with console.log is redacted before it becomes log text', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-logmap-'));
+  try {
+    const code = 'console.log(new Map([["password", "short"]])); return 1;';
+    for (const extraEnv of [{}, { CODEMODE_INPROCESS: '1' }]) {
+      const res = await runCli(['-e', code], { env: { CODEMODE_OUT_DIR: outDir, ...extraEnv } });
+      assert.equal(res.code, 0, res.stderr);
+      const env = JSON.parse(res.stdout);
+      const logsJson = JSON.stringify(env.logs);
+      assert.equal(logsJson.includes('short'), false, logsJson);
+      assert.equal(logsJson.includes('[redacted]'), true, logsJson);
+      assert.ok(env.stats.redaction.count >= 1);
+    }
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S12: a boxed scalar under a sensitive Map key is redacted before serialization', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-boxedmap-'));
+  try {
+    for (const extraEnv of [{}, { CODEMODE_INPROCESS: '1' }]) {
+      const res = await runCli(
+        ['--compact', '-e', 'return new Map([["password", new Number(1234)]])'],
+        { env: { CODEMODE_OUT_DIR: outDir, ...extraEnv } },
+      );
+      assert.equal(res.code, 0, res.stderr);
+      assert.equal(res.stdout.includes('1234'), false);
+      const parsed = JSON.parse(res.stdout);
+      assert.deepEqual(parsed.result, { $type: 'Map', entries: [['password', '[redacted]']] });
+    }
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});

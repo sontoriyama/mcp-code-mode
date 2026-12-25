@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { mapBounded } from './core.mjs';
 import { applyErrorExtras, serializeErrorPayload } from './inline-worker-errors.mjs';
+import { redactDeep } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import { buildUserProgramBody, CODE_FUNCTION_PARAMS } from './program-wrapper.mjs';
 
@@ -26,7 +27,24 @@ const {
   timeoutMs,
   hasListTools,
   hasCallTool,
+  redactEnabled,
+  redactPatterns,
 } = workerData;
+
+const workerRedactionEnabled = redactEnabled !== false;
+const workerPatterns = Array.isArray(redactPatterns)
+  ? redactPatterns.map((entry) => new RegExp(entry.source, entry.flags))
+  : [];
+let workerRedactionTotal = 0;
+
+function redactWorkerValue(value) {
+  if (!workerRedactionEnabled) return { value, count: 0 };
+  try {
+    return redactDeep(value, { patterns: workerPatterns });
+  } catch {
+    return { value, count: 0 };
+  }
+}
 
 const MODULE_SYNTAX_RE = new RegExp(moduleSyntaxRe.source, moduleSyntaxRe.flags);
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -78,19 +96,27 @@ function post(message) {
     }
     // Same rule as in-process: the result is serialized with JSON. A value JSON cannot
     // serialize (throwing toJSON, cycles) is reported as a serialization error by the host.
-    // The JSON text travels instead of a parsed graph: the host parses once, so a non-cloneable
-    // result pays one stringify and no parse plus structured clone inside the worker.
+    // The configured redaction policy runs here, on the typed value, before it becomes JSON
+    // text: sensitive Map keys and boxed scalars stay visible to the redactor instead of
+    // degrading to untyped text on the host.
+    let prepared = raw;
+    if (workerRedactionEnabled) {
+      const res = redactWorkerValue(raw);
+      workerRedactionTotal += res.count;
+      if (res.count > 0) prepared = res.value;
+    }
     let text;
     try {
-      text = safeJsonStringify(raw);
+      text = safeJsonStringify(prepared);
     } catch (err) {
-      parentPort.postMessage({ ...message, value: undefined, serializationError: serializeError(err) });
+      parentPort.postMessage({ ...message, value: undefined, serializationError: serializeError(err), workerRedactionCount: workerRedactionTotal });
       return;
     }
     parentPort.postMessage({
       ...message,
       value: undefined,
       valueText: typeof text === 'string' ? text : null,
+      workerRedactionCount: workerRedactionTotal,
     });
   }
 }
@@ -99,7 +125,7 @@ function finish(message) {
   if (finished) return;
   finished = true;
   try {
-    post({ type: 'done', ...message });
+    post({ type: 'done', ...message, workerRedactionCount: workerRedactionTotal });
   } catch {
     // Last resort: a done message must reach the host even when the payload cannot be cloned.
     parentPort.postMessage({
@@ -222,8 +248,14 @@ const scopedMapBounded = (items, concurrency, fn, opts) => mapBounded(items, con
 const sendLog = (line) => { if (!finished) post({ type: 'log', line }); };
 const formatPart = (part) => {
   if (typeof part === 'string') return part;
+  let prepared = part;
+  if (workerRedactionEnabled) {
+    const res = redactWorkerValue(part);
+    workerRedactionTotal += res.count;
+    if (res.count > 0) prepared = res.value;
+  }
   try {
-    const text = safeJsonStringify(part);
+    const text = safeJsonStringify(prepared);
     return text ?? String(part);
   } catch {
     return inspect(part, { depth: 4, breakLength: Infinity });
@@ -232,7 +264,15 @@ const formatPart = (part) => {
 for (const method of ['log', 'info', 'debug']) {
   console[method] = (...parts) => sendLog(parts.map(formatPart).join(' '));
 }
-console.dir = (obj, opts) => sendLog(inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
+console.dir = (obj, opts) => {
+  let prepared = obj;
+  if (workerRedactionEnabled) {
+    const res = redactWorkerValue(obj);
+    workerRedactionTotal += res.count;
+    if (res.count > 0) prepared = res.value;
+  }
+  sendLog(inspect(prepared, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
+};
 process.stdout.write = (chunk, encoding, callback) => {
   sendLog(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
   if (typeof encoding === 'function') encoding();

@@ -652,6 +652,13 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
     if (forceRedact) return { value: REDACTED, count: 1 };
     return { value, count: 0 };
   }
+  // Boxed scalars follow the same rule as their primitive value, so a boxed secret under a
+  // sensitive key (e.g. new Map([['password', new Number(1234)]])) is redacted like 1234.
+  if (value instanceof Number || value instanceof Boolean || value instanceof String) {
+    const prim = value.valueOf();
+    if (typeof prim === 'string') return redactDeepWithPatterns(prim, patterns, forceRedact);
+    return forceRedact ? { value: REDACTED, count: 1 } : { value, count: 0 };
+  }
   if (value === null || typeof value !== 'object') return { value, count: 0 };
   const stack = ancestors ?? new Set();
   if (stack.has(value)) return { value: '[Circular]', count: 0 };
@@ -908,6 +915,12 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
     } catch {
       keys = [];
     }
+    const setOwn = (key, val) => Object.defineProperty(out, key, {
+      value: val,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
     for (const key of keys) {
       const itemRead = safeReadProperty(value, key);
       if (!itemRead.ok) continue;
@@ -915,10 +928,10 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
       const sensitive = isSensitiveFieldName(key);
       if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
         if (item === REDACTED || item === '') {
-          out[key] = item;
+          setOwn(key, item);
           continue;
         }
-        out[key] = REDACTED;
+        setOwn(key, REDACTED);
         count += 1;
         changed = true;
         continue;
@@ -929,7 +942,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
         count += res.count;
         changed = true;
       }
-      out[key] = res.value;
+      setOwn(key, res.value);
     }
     return { value: changed ? out : value, count };
   } finally {
