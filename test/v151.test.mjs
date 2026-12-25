@@ -78,7 +78,7 @@ test('v1.5.1: --help-all documents execTool raw stdout, execJson, signal, and -e
   assert.match(res.stdout, /await execJson\(toolName, cmd, args: string\[\], opts\?\)/);
   assert.match(res.stdout, /signal \(AbortSignal\)/);
   assert.match(res.stdout, /<program\.mjs> ESM modules, helpers arrive as arguments/);
-  assert.match(res.stdout, /under --sandbox quickjs, execTool, execJson, and global signal are omitted/);
+  assert.match(res.stdout, /under --sandbox quickjs, global signal is omitted.*execTool and execJson are omitted unless --allow-exec is configured/);
 });
 
 test('v1.5.1: --list-tools includes transversal helpers and respects --sandbox quickjs', async () => {

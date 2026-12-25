@@ -5,6 +5,31 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.15.0] - 2026-12-26
+
+### Added
+
+- **Opt-in `execTool`/`execJson` inside `--sandbox quickjs` (`--allow-exec`, `config.allowExec`):** raw host exec is now exposed to QuickJS-WASM guests only when `--allow-exec` is explicitly configured, evaluated host-side against the canonical resolved executable (`realpath` + `PATH`/`PATHEXT` + regular file) with `deny-exec > allow-exec > --policy` precedence and `EXEC_POLICY_DENIED` on rejection. Without `--allow-exec` the globals remain non-configurable throwing accessors (`SANDBOX_ESCAPE_BLOCKED`); `opts` is restricted to `{ timeout, cwd, signal }`.
+
+### Changed
+
+- **Canonical anti-TOCTOU executable resolution (`src/core.mjs`, `src/policy.mjs`, `src/executor.mjs`):** `resolveExecutable` resolves the target once to its real path and hands that path directly to `spawn`/`execFile`, preventing TOCTOU and symlink/shim bypasses; `--allow-exec`/`--deny-exec` rules match against the canonical path, absolute rules also match `realpath`, and relative path rules resolve lazily against the effective `cwd` instead of freezing compile-time `process.cwd()`.
+- **Matcher reuse (`src/policy.mjs`, `src/lib.mjs`, `src/mcp-server.mjs`, `src/run.mjs`, `src/http-server.mjs`):** compiled readonly-tool and exec matchers are cached and reused instead of recompiled on every call.
+
+### Fixed
+
+- **Readonly guard blocks `fs.watch*` (`src/readonly-fs-shim.mjs`, `src/readonly-fs-promises-shim.mjs`):** under `--policy readonly`, `fs.watch`, `fs.watchFile`, `fs.unwatchFile`, and `fs/promises.watch` are rejected with `READONLY_POLICY_BLOCKED`.
+- **Readonly guard fails closed when the worker is unavailable (`src/executor.mjs`):** `CODEMODE_INPROCESS=1` is ignored under `--policy readonly`, and non-cloneable `args` or a missing worker script return `READONLY_POLICY_BLOCKED` instead of falling back to unguarded in-process execution.
+- **Windows exec resolution hardened (`src/core.mjs`):** `resolveExecutable` normalizes `PATH`/`PATHEXT` entries, strips surrounding quotes, and requires a regular file, so a PATH `.cmd`/`.bat` shim or shadowing entry cannot bypass a deny rule.
+
+### Documentation
+
+- **Sandbox guarantees matrix (`README.md`, `SECURITY.md`, `docs/sandbox.md`, `docs/security-threat-model.md`):** `--sandbox none` and `--sandbox quickjs` are compared across trust/isolation, filesystem, subprocesses, network, resource limits, packaging, and recommended use; the readonly worker guard is documented as defense-in-depth, not a cryptographic/OS sandbox.
+
+### Tests
+
+- **Round 5 security and isolation suite (`test/ronda-5-security-isolation.test.mjs`, `test/sandbox-quickjs.test.mjs`, `test/ronda-4-cr-hardening.test.mjs`, `test/v151.test.mjs`):** pins anti-TOCTOU resolution, readonly watch blocking and fail-closed behavior, `--allow-exec` in real QuickJS-WASM, and matcher reuse.
+
 ## [2.14.0] - 2026-12-25
 
 ### Added

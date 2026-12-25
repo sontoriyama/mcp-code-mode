@@ -210,7 +210,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.14.0",
+  "version": "2.15.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -294,16 +294,21 @@ Only claims this repository can reproduce:
 
 #### Sandbox Boundary
 
-| Mode | Trust & access boundary | Recommended default |
+| Dimension | `--sandbox none` (default — host Node.js / Bun) | `--sandbox quickjs` (QuickJS-WASM) |
 | :--- | :--- | :--- |
-| `--sandbox quickjs` (QuickJS-WASM) | **Untrusted snippets:** no `fs`, `child_process`, network (`fetch`), `process`, `require`, `WebAssembly`, `execTool`, `execJson`, or `import()`. Runtime escapes fail with `SANDBOX_ESCAPE_BLOCKED` (verified in CI by `test/sandbox-quickjs.test.mjs`); missing optional peers fail closed with `SANDBOX_UNAVAILABLE`; `--allow-tools` is host-enforced. | **Recommended default for hosts that let the model write and run code without review.** |
-| `--sandbox none` (default — host Node.js / Bun) | **Trusted programs with full OS/user access (NOT a sandbox):** `execTool`, `execJson`, `node:fs`, `node:child_process`, and network are available. `--allow-tools` is a tool-registry guardrail only. | Local CLI orchestration and heavy text/JSON processing where code is trusted or reviewed. |
+| **Trust & isolation boundary** | **Trusted programs with full OS/user access (NOT a sandbox):** fresh killable `worker_threads` Worker (crash/timeout isolation only; `CODEMODE_INPROCESS=1` restores in-process). | **Untrusted snippets:** isolated QuickJS-ng WASM (`-s FILESYSTEM=0`), fresh `Runtime` + `Context` per run, worker two-layer watchdog (`SharedArrayBuffer` interrupt + `worker.terminate()`). |
+| **Filesystem** | Full `node:fs` access. Under `--policy readonly`, worker guard blocks writes/mutations and `fs.watch*` (`READONLY_POLICY_BLOCKED`, defense-in-depth, NOT a cryptographic/OS sandbox; fails closed if worker unavailable; Bun has no ESM loader hooks). | No host FS syscalls in WASM. `spill.read`/`spill.grep`/`spill.list`/`spill.save` are host-confined to `<spillDir>` realpath. |
+| **Subprocesses (`execTool`/`execJson`)** | Enabled; gated by canonical anti-TOCTOU `--allow-exec`/`--deny-exec` (`realpath` + `PATH`/`PATHEXT` + regular file; precedence `deny-exec > allow-exec > --policy`, error `EXEC_POLICY_DENIED`). | **Blocked by default (`SANDBOX_ESCAPE_BLOCKED`).** Opt-in only via host-enforced `--allow-exec` (canonical anti-TOCTOU resolution; `--deny-exec` always wins; `--plugins` remain disabled without `--allow-cli-plugins`). |
+| **Network & host globals** | Full network (`fetch`, `http`, `net`, ...) unless guarded by `--policy readonly` worker guard. | No `fetch`, `process`, `require`, `WebAssembly`, or dynamic `import()` (`SANDBOX_ESCAPE_BLOCKED`). Static/file-mode ESM imports fail with `SANDBOX_IMPORT_ERROR`. |
+| **Resource limits & tools** | `--timeout-ms`, `--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`; `--allow-tools`/`--deny-tools` are registry guardrails only. | Adds `--sandbox-memory-mb` (`8..1024`), `--sandbox-stack-kb` (`64..8192`), `maxBridgeBytes`; `--allow-tools`/`--deny-tools` are host-enforced across the JSON bridge. |
+| **Packaging / fail-closed** | Zero dependencies, always available. | Optional `peerDependencies` (`quickjs-emscripten-core` + `@jitl/quickjs-ng-wasmfile-release-sync`, 0 core deps); fails closed with `SANDBOX_UNAVAILABLE` if absent. |
+| **Recommended default** | Local CLI orchestration and heavy text/JSON processing where code is trusted or reviewed. | **Recommended default for hosts that let the model write and run code without review.** |
 
-See also [`SECURITY.md#sandbox-boundary`](./SECURITY.md#sandbox-boundary) and [`docs/sandbox.md#sandbox-boundary`](./docs/sandbox.md#sandbox-boundary).
+See also [`SECURITY.md#sandbox-boundary`](./SECURITY.md#sandbox-boundary), [`docs/security-threat-model.md`](./docs/security-threat-model.md), and [`docs/sandbox.md#sandbox-boundary`](./docs/sandbox.md#sandbox-boundary).
 
 Where this project is weak, unverified, or deliberately out of scope — the same list we would want handed to us:
 
-- **Threat Model & Optional QuickJS-WASM sandbox (`--sandbox quickjs`):** By default (`--sandbox none`), scripts execute in host Node.js with the **same OS privileges as local `bash`/`node`** (`execTool` and `execJson` are enabled). Untrusted external payloads returned by upstream MCP servers or CLI tools (issues, PRs, logs, web pages) are a **prompt-injection vector** — treat `run_code` and `-e` as equivalent to local shell execution. In `--sandbox none`, `--allow-tools` is a tool-registry guardrail, not a security boundary against `node:fs`/`node:child_process`. Pass `--sandbox quickjs` (with optional peer packages `quickjs-emscripten-core` and `@jitl/quickjs-ng-wasmfile-release-sync`, keeping core at **0 dependencies**) to isolate user code inside a QuickJS-ng WebAssembly runtime with memory/stack/CPU/bridge limits and host-enforced capability checks (note: QuickJS-WASM adds ~70x CPU overhead on tight JS loops — negligible for I/O orchestration; use `spill.grep` inside the sandbox for large-payload search, or switch to host Node / `execTool` (`rg`/`jq`) outside `--sandbox quickjs` for heavy text/JSON processing, as `execTool` is not exposed in QuickJS). See [`docs/sandbox.md`](./docs/sandbox.md) and [`SECURITY.md`](./SECURITY.md).
+- **Threat Model & Optional QuickJS-WASM sandbox (`--sandbox quickjs`):** By default (`--sandbox none`), scripts execute in host Node.js with the **same OS privileges as local `bash`/`node`** (`execTool` and `execJson` are enabled). Untrusted external payloads returned by upstream MCP servers or CLI tools (issues, PRs, logs, web pages) are a **prompt-injection vector** — treat `run_code` and `-e` as equivalent to local shell execution. In `--sandbox none`, `--allow-tools` is a tool-registry guardrail, not a security boundary against `node:fs`/`node:child_process`. Pass `--sandbox quickjs` (with optional peer packages `quickjs-emscripten-core` and `@jitl/quickjs-ng-wasmfile-release-sync`, keeping core at **0 dependencies**) to isolate user code inside a QuickJS-ng WebAssembly runtime with memory/stack/CPU/bridge limits and host-enforced capability checks (`execTool`/`execJson` are blocked by default with `SANDBOX_ESCAPE_BLOCKED` and exposed only when `--allow-exec` is explicitly configured; note: QuickJS-WASM adds ~70x CPU overhead on tight JS loops — negligible for I/O orchestration; use `spill.grep` inside the sandbox for large-payload search, or switch to host Node / `execTool` (`rg`/`jq`) outside `--sandbox quickjs` for heavy text/JSON processing). See [`docs/sandbox.md`](./docs/sandbox.md) and [`SECURITY.md`](./SECURITY.md).
 - **MCP transports & scope:** Supports **local stdio** and **remote Streamable HTTP + legacy HTTP/SSE** MCP servers (`url`, `serverUrl` for Antigravity, or `httpUrl` for Gemini CLI; optional `headers`, `transport: "auto" | "http" | "sse"`, or `--mcp "alias=https://..."`) for `tools/list`, `tools/call`, `ping`, `notifications/cancelled`, and dynamic `notifications/tools/list_changed` (stdio upstreams). Entries missing both `command` and a URL are skipped with a stderr warning instead of aborting the rest of the config. No MCP `resources`/`prompts`, and no built-in interactive OAuth flow (pass static/bearer tokens via `headers`).
 - **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you install [`SKILL.md`](./SKILL.md) into its skills folder (run `mcp-code-mode --install-skill <all|commandcode|antigravity|pig>` — or `default`/`generic` with `--dir <dir>`/`--skill-path <file>` — or `mcp-code-mode --print-skill [target] [--slim]`) or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries). Skills are versioned via `skill_version` frontmatter: same-version content edits report `status: "drift"` with a `fix` hint in `--doctor` without failing `--skills error` (use `--skills strict` for byte-for-byte CI enforcement).
 - **Windows: a `bin` without an extension is a batch wrapper.** npm installs `mcp-code-mode` on Windows as
@@ -383,7 +388,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.14.0",
+  "version": "2.15.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",

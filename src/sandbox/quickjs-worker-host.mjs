@@ -6,7 +6,7 @@ import { MessageChannel, Worker } from 'node:worker_threads';
 import { mergeSignals } from '../core.mjs';
 import { ExecutionTimeoutError } from '../executor.mjs';
 import { applySessionStateRpc } from '../session-state.mjs';
-import { reviveWorkerError, serializeWorkerError } from './quickjs-runner.mjs';
+import { resolveConfinedQuickJSCwd, reviveWorkerError, serializeWorkerError } from './quickjs-runner.mjs';
 
 const WORKER_URL = new URL('./quickjs-worker.mjs', import.meta.url);
 const DEFAULT_HARD_KILL_GRACE_MS = 75;
@@ -18,6 +18,9 @@ function runOnWorker(worker, {
   args,
   callTool,
   listTools,
+  execTool = null,
+  execJson = null,
+  allowExec = false,
   logs,
   timeoutMs,
   signal,
@@ -29,6 +32,7 @@ function runOnWorker(worker, {
   onImplicitSpillRead,
   onExplicitRead,
 }) {
+  const enableExec = Boolean(allowExec && typeof execTool === 'function');
   const runId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const interruptBuffer = new SharedArrayBuffer(4);
   const interruptFlag = new Int32Array(interruptBuffer);
@@ -218,6 +222,45 @@ function runOnWorker(worker, {
         return;
       }
 
+      if (msg.type === 'execTool' || msg.type === 'execJson') {
+        const isJson = msg.type === 'execJson';
+        const fn = isJson ? execJson : execTool;
+        Promise.resolve()
+          .then(async () => {
+            if (!enableExec || typeof fn !== 'function') {
+              throw new Error(`${msg.type} is not enabled inside --sandbox quickjs (requires --allow-exec)`);
+            }
+            const rawOpts = msg.opts && typeof msg.opts === 'object' && !Array.isArray(msg.opts) ? msg.opts : {};
+            const safeOpts = { signal: rpcController.signal };
+            if (typeof rawOpts.timeout === 'number' && Number.isFinite(rawOpts.timeout) && rawOpts.timeout > 0) {
+              safeOpts.timeout = Math.floor(rawOpts.timeout);
+            }
+            if (rawOpts.cwd !== undefined) {
+              safeOpts.cwd = resolveConfinedQuickJSCwd(rawOpts.cwd);
+            }
+            return await fn(msg.toolName, msg.cmd, msg.cmdArgs, safeOpts);
+          })
+          .then(
+            (value) => {
+              if (!settled) {
+                try {
+                  worker.postMessage({ type: 'rpcResult', runId, reqId: msg.reqId, ok: true, value });
+                } catch (cloneErr) {
+                  try {
+                    worker.postMessage({ type: 'rpcResult', runId, reqId: msg.reqId, ok: false, error: serializeWorkerError(cloneErr) });
+                  } catch {}
+                }
+              }
+            },
+            (err) => {
+              if (!settled) {
+                try { worker.postMessage({ type: 'rpcResult', runId, reqId: msg.reqId, ok: false, error: serializeWorkerError(err) }); } catch {}
+              }
+            },
+          );
+        return;
+      }
+
       if (msg.type === 'done') {
         if (msg.lastImplicitSpillRead) {
           onImplicitSpillRead?.(msg.lastImplicitSpillRead);
@@ -297,6 +340,7 @@ function runOnWorker(worker, {
           label,
           maxChars,
           timeoutMs,
+          allowExec: enableExec,
           sandboxOptions: safeSandboxOptions,
           spillConfig,
           interruptBuffer,

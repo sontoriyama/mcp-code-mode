@@ -121,9 +121,9 @@ export async function startHttpServer({
   const policyMode = validatePolicyConfig({ policy, allowDestructive });
   // Validate the new policy inputs before any listening socket or worker pool exists, so a
   // malformed readOnlyTools/allowExec/denyExec fails here instead of answering HTTP 500 later.
-  makeReadOnlyToolMatcher(readOnlyTools, '--readonly-tools');
-  makeExecMatcher(allowExec, '--allow-exec');
-  makeExecMatcher(denyExec, '--deny-exec');
+  const compiledReadOnlyTools = makeReadOnlyToolMatcher(readOnlyTools, '--readonly-tools');
+  const compiledAllowExec = makeExecMatcher(allowExec, '--allow-exec');
+  const compiledDenyExec = makeExecMatcher(denyExec, '--deny-exec');
   makeDenyMatcher(denyTools);
   const compiledRedactPatterns = parseRedactPatterns(redactPatterns);
   let ownedWorkerPool = null;
@@ -140,7 +140,7 @@ export async function startHttpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcherOptions = {
-    version, registry, mcpBridge, alwaysSpill, noSpill, compact, redact, redactPatterns: compiledRedactPatterns, allowTools, denyTools, readOnlyTools, allowExec, denyExec, policy: policyMode, allowDestructive, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
+    version, registry, mcpBridge, alwaysSpill, noSpill, compact, redact, redactPatterns: compiledRedactPatterns, allowTools, denyTools, readOnlyTools: compiledReadOnlyTools, allowExec: compiledAllowExec, denyExec: compiledDenyExec, policy: policyMode, allowDestructive, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
     ...(callTraceLimit !== undefined ? { callTraceLimit } : {}),
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),

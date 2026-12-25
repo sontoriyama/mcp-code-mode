@@ -22,7 +22,7 @@ import { renderSlimSkill } from './skills-source.mjs';
 import { setupMcpEntries, SetupUsageError } from './setup.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } from './mcp-client.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
-import { createPolicyState, gateUpstreamTool, makeExecMatcher, makeReadOnlyToolMatcher, parsePolicyMode, validatePolicyConfig } from './policy.mjs';
+import { createPolicyState, gateUpstreamTool, parseExecPolicyList, parsePolicyMode, parseReadOnlyToolSpecs, validatePolicyConfig } from './policy.mjs';
 import { sortToolsForFilter } from './tool-search.mjs';
 import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
 import {
@@ -684,36 +684,36 @@ export function parseCliArgs(argv, env = process.env) {
         throw new Error('--readonly-tools requires a spec (e.g. alias:tool1,tool2 or alias:*)');
       }
       const spec = argv[++i];
-      makeReadOnlyToolMatcher(spec, '--readonly-tools');
+      parseReadOnlyToolSpecs(spec, '--readonly-tools');
       opts.readOnlyTools.push(spec);
     } else if (arg.startsWith('--readonly-tools=')) {
       const spec = arg.slice('--readonly-tools='.length);
       if (!spec.trim()) throw new Error('--readonly-tools requires a spec (e.g. alias:tool1,tool2 or alias:*)');
-      makeReadOnlyToolMatcher(spec, '--readonly-tools');
+      parseReadOnlyToolSpecs(spec, '--readonly-tools');
       opts.readOnlyTools.push(spec);
     } else if (arg === '--allow-exec') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--allow-exec requires a comma-separated list of executables');
       }
       const raw = argv[++i];
-      makeExecMatcher(raw, '--allow-exec');
+      parseExecPolicyList(raw, '--allow-exec');
       opts.allowExec.push(raw);
     } else if (arg.startsWith('--allow-exec=')) {
       const raw = arg.slice('--allow-exec='.length);
       if (!raw.trim()) throw new Error('--allow-exec requires a comma-separated list of executables');
-      makeExecMatcher(raw, '--allow-exec');
+      parseExecPolicyList(raw, '--allow-exec');
       opts.allowExec.push(raw);
     } else if (arg === '--deny-exec') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--deny-exec requires a comma-separated list of executables');
       }
       const raw = argv[++i];
-      makeExecMatcher(raw, '--deny-exec');
+      parseExecPolicyList(raw, '--deny-exec');
       opts.denyExec.push(raw);
     } else if (arg.startsWith('--deny-exec=')) {
       const raw = arg.slice('--deny-exec='.length);
       if (!raw.trim()) throw new Error('--deny-exec requires a comma-separated list of executables');
-      makeExecMatcher(raw, '--deny-exec');
+      parseExecPolicyList(raw, '--deny-exec');
       opts.denyExec.push(raw);
     } else if (arg === '--call-trace-limit') {
       if (i + 1 >= argv.length) throw new Error('--call-trace-limit requires a non-negative integer (0 disables trace)');
@@ -1390,12 +1390,12 @@ function usageText() {
     '',
     'exit codes: 0 ok | 1 program/runtime error | 2 CLI/config error | 3 process.exit() blocked | 124 timeout',
     'plugins: opt-in since 0.5.0 via --plugins gh,engram,moli,obscura or CODEMODE_PLUGINS=gh,engram,moli,obscura (--no-default-plugins is a deprecated alias for --plugins=).',
-    'sandbox: --sandbox none (default) runs in host Node.js/Bun with full OS access (NOT a sandbox). --sandbox quickjs (or CODEMODE_SANDBOX=quickjs) is the recommended default for hosts letting the model write code without review: QuickJS-WASM with no fs/child_process/network/imports (escape attempts fail with SANDBOX_ESCAPE_BLOCKED; missing peers fail closed with SANDBOX_UNAVAILABLE), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
+    'sandbox: --sandbox none (default) runs in host Node.js/Bun with full OS access (NOT a sandbox). --sandbox quickjs (or CODEMODE_SANDBOX=quickjs) is the recommended default for hosts letting the model write code without review: QuickJS-WASM with no fs/network/imports (escape attempts fail with SANDBOX_ESCAPE_BLOCKED; execTool/execJson are blocked by default and opt-in only via host-enforced --allow-exec; missing peers fail closed with SANDBOX_UNAVAILABLE), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
     'cache: --cache <dir> reuses read-only tool results across runs (built-in gh/engram plugins with 60s default TTL, and MCP tools declaring readOnlyHint: true); --cache-ttl <s> overrides TTL; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args + per-receipt receiptMac, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. Verify offline with "mcp-code-mode verify-audit <file>" (supports MCP_AUDIT_HMAC_KEYS for key rotation). --no-cache also bypasses the cache per run.',
     'quota: opt-in per-run host limits (default off, nothing changes without them): --max-tool-calls <n>, --max-upstream-bytes <n>, --max-inflight <n>, --subcall-timeout-ms <n>. An exceeded limit rejects that sub-call before dispatch with a stable code (QUOTA_TOOL_CALLS, QUOTA_UPSTREAM_BYTES, QUOTA_INFLIGHT) or aborts just that sub-call (SUBCALL_TIMEOUT); run_code arguments cannot set these limits.',
     'policy: --policy <default|readonly> (default "default"; incompatible with --allow-destructive -> exit 2). In default mode, tools declaring annotations.destructiveHint: true fail before dispatch with DESTRUCTIVE_TOOL_BLOCKED unless --allow-destructive is passed; in readonly mode, ONLY tools declaring annotations.readOnlyHint: true (or listed in --readonly-tools / server readOnlyTools, never overriding destructiveHint: true) pass (all other calls fail before dispatch with READONLY_POLICY_BLOCKED, the inline worker blocks node:fs writes/child_process/network, and run_code advertises annotations.readOnlyHint: true). list_tools flags blocked tools and stats.policy reports what happened in the run.',
-    'exec: --allow-exec <csv> and --deny-exec <csv> gate direct execTool/execJson commands by real executable name or path (never by toolName/label), with deterministic precedence deny-exec > allow-exec > --policy, rejecting denied commands with EXEC_POLICY_DENIED.',
+    'exec: --allow-exec <csv> and --deny-exec <csv> gate direct execTool/execJson commands by canonical resolved executable path (realpath + PATH/PATHEXT + regular file; never by toolName/label), with deterministic precedence deny-exec > allow-exec > --policy, rejecting denied commands with EXEC_POLICY_DENIED. Inside --sandbox quickjs, --allow-exec opts in host-enforced execTool/execJson.',
     'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED. --deny-servers <csv> excludes entire MCP server aliases (equivalent to --deny-tools mcp.<alias>.*); any 100%-denied MCP server is never spawned. Tools only: --deny-tools/--allow-tools match MCP/bridge tool names; execTool/execJson command labels are not gated by them (use --allow-exec/--deny-exec, --policy readonly, or --sandbox quickjs to restrict direct commands).',
     'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
@@ -1405,7 +1405,7 @@ function usageText() {
     'savings: strictly local-only (zero network, no payloads). Runs silently record numeric counters (collapsed calls, --compact bytes before/after, readOnlyHint cache hit rate, spill bytes) to a dedicated local telemetry file outside the spill directory (override with CODEMODE_TELEMETRY_DIR or CODEMODE_TELEMETRY_FILE), surfaced in --doctor. Pass --savings (or CODEMODE_SAVINGS_SUMMARY=1) to print a 1-line summary to stderr after a batch; pass --no-telemetry (or CODEMODE_NO_TELEMETRY=1) to disable recording and display completely.',
     'runtime: inside -e / - (stdin) / --body-file plain JavaScript async bodies (no TypeScript annotations), helpers are globals: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args (from jsonArgs or --args-file <file>), await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } for per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never written to disk; persists per MCP session in --serve-mcp/--http), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }; opts: { timeout?, signal?, cwd? }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON; opts: { timeout?, signal?, cwd? }), signal (AbortSignal), spill.read(pathOrName) (always pass spill.path from the current envelope; returns parsed envelope object) / spill.read({ path, offset?, maxChars? }), spill.grep({ pattern, path, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input, opts?).',
     '         in <program.mjs> ESM modules, helpers arrive as arguments: export default async function run({ tools, args, mapBounded, state, execTool, execJson, spill, listTools, callTool, signal }) { ... }.',
-    '         under --sandbox quickjs, execTool, execJson, and global signal are omitted (use mapBounded\'s callback signal).',
+    '         under --sandbox quickjs, global signal is omitted (use mapBounded\'s callback signal); execTool and execJson are omitted unless --allow-exec is configured.',
     '         for multiline -e scripts (especially via Windows .cmd shims), prefer stdin (-), --body-file <file>, or direct node invocation (and --direct-node in --setup).',
     'agent guide: run "mcp-code-mode --print-skill" (or "--print-skill --slim" for <400 tok) for the LLM contract.',
   ].join('\n');
@@ -1759,6 +1759,7 @@ async function main() {
       sourceError,
       includeStack: opts.includeStack,
       sandbox: opts.sandbox,
+      allowExec: opts.allowExec.length > 0,
     });
     const envelope = {
       ok: check.ok,
@@ -1966,13 +1967,31 @@ async function main() {
         });
       const hasSources = opts.plugins.length > 0 || Boolean(opts.manifestPath) || Boolean(mcpBridge);
       const helpers = opts.sandbox === 'quickjs'
-        ? [
-          {
-            name: 'callTool',
-            signature: 'await callTool(name, input)',
-            description: 'Async (await): Invoke any allowed catalog tool dynamically by name.',
-          },
-        ]
+        ? (opts.allowExec.length > 0
+          ? [
+            {
+              name: 'execTool',
+              signature: 'await execTool(toolName, cmd, args: string[], opts?)',
+              description: 'Async (await): Execute a host-enforced --allow-exec CLI (canonical anti-TOCTOU resolution) and return the raw stdout string. Accepts opts: { timeout?, signal?, cwd? }.',
+            },
+            {
+              name: 'execJson',
+              signature: 'await execJson(toolName, cmd, args: string[], opts?)',
+              description: 'Async (await): Execute a host-enforced --allow-exec CLI via execTool and return JSON.parse(stdout). Accepts opts: { timeout?, signal?, cwd? }.',
+            },
+            {
+              name: 'callTool',
+              signature: 'await callTool(name, input)',
+              description: 'Async (await): Invoke any allowed catalog tool dynamically by name.',
+            },
+          ]
+          : [
+            {
+              name: 'callTool',
+              signature: 'await callTool(name, input)',
+              description: 'Async (await): Invoke any allowed catalog tool dynamically by name.',
+            },
+          ])
         : [
           {
             name: 'execTool',
