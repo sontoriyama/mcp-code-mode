@@ -25,6 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Notes (non-blocking, accepted as-is)
 
+- Redaction and serialization stop at 256 levels of nesting (`"[MaxDepth]"`); a secret buried deeper is neither redacted nor counted, and the `[MaxDepth]` marker is the only signal that the scan stopped there.
 - The synchronous syntax probe is bounded to 32 KiB of source; above that size `error.line`/`error.column` from syntax errors is best-effort. Within the bound, caret layout is also best-effort: tab expansion assumes tabstop 8 and single-line V8/Bun carets.
 - A non-cloneable worker result crosses the boundary as JSON text with no extra cap, the same payload the structured clone would have carried; the host-side parse is guarded.
 - `--no-spill` head/tail trimming converges in a bounded loop; on very tight byte limits one side can end up empty while the marker still reports the exact omitted count.

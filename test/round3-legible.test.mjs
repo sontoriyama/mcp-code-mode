@@ -203,6 +203,20 @@ test('S4/S2: runtime error reports line 3 relative to the user program', async (
   }
 });
 
+test('S2: a message mentioning codemode-program.js does not shift the runtime line', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-frame-'));
+  try {
+    const code = 'const a = 1;\nthrow new Error("see codemode-program.js:10:5");';
+    const res = await runCli(['--compact', '-e', code], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(res.code, 1);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.error.kind, 'exception');
+    assert.equal(parsed.error.line, 2);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
 test('S4/S2: syntax error reports line and column relative to the user program', async () => {
   const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-syntax-'));
   try {

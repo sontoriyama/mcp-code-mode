@@ -1426,10 +1426,14 @@ function locateFileFrame(stack, programPath) {
 function locateRuntimePosition(err, { mode, programPath } = {}) {
   const stack = typeof err?.stack === 'string' ? stripAnsi(err.stack) : '';
   if (!stack) return null;
-  const bodyRe = /codemode-program\.js:(\d+):(\d+)/g;
-  let body;
+  // Only real stack frames count: a thrown message that happens to mention
+  // `codemode-program.js:<line>:<col>` must not shift the reported position.
+  const bodyRe = /(?<![\w.-])codemode-program\.js:(\d+):(\d+)/;
   // First user frame in the stack wins: later frames are callers, not the failure site.
-  while ((body = bodyRe.exec(stack)) !== null) {
+  for (const frameLine of stack.split(/\r\n|\r|\n/)) {
+    if (!/^\s*at\s/.test(frameLine)) continue;
+    const body = bodyRe.exec(frameLine);
+    if (!body) continue;
     const line = Number(body[1]) - CODE_BODY_WRAPPER_LINES;
     const column = Number(body[2]);
     if (line >= 1) return Number.isInteger(column) && column >= 1 ? { line, column } : { line };
