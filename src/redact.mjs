@@ -611,7 +611,7 @@ function redactedErrorCopy(original, fields, extras) {
   for (const [key, val] of Object.entries(fields)) {
     Object.defineProperty(copy, key, {
       value: val,
-      enumerable: key !== 'name' && key !== 'message' && key !== 'stack',
+      enumerable: !['name', 'message', 'stack', 'cause'].includes(key),
       configurable: true,
       writable: true,
     });

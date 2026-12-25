@@ -58,7 +58,12 @@ function toJsonValue(value, active, key, depth = 0) {
     if (isMap) {
       const entries = [];
       for (const [entryKey, entryValue] of value.entries()) {
-        const keyLabel = typeof entryKey === 'string' ? entryKey : String(entryKey);
+        let keyLabel = '';
+        try {
+          keyLabel = typeof entryKey === 'string' ? entryKey : String(entryKey);
+        } catch {
+          keyLabel = '[UnserializableKey]';
+        }
         entries.push([
           toJsonValue(entryKey, active, keyLabel, depth + 1),
           toJsonValue(entryValue, active, keyLabel, depth + 1),

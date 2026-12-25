@@ -67,8 +67,13 @@ function post(message) {
     // Primitives are always structured-cloneable; if one reaches this fallback it is already
     // transportable, so the JSON round trip is skipped.
     if (raw === null || (typeof raw !== 'object' && typeof raw !== 'function')) {
-      parentPort.postMessage(message);
-      return;
+      try {
+        parentPort.postMessage(message);
+        return;
+      } catch (err) {
+        parentPort.postMessage({ ...message, value: undefined, serializationError: serializeError(err) });
+        return;
+      }
     }
     // Same rule as in-process: the result is serialized with JSON. A value JSON cannot
     // serialize (throwing toJSON, cycles) is reported as a serialization error by the host.

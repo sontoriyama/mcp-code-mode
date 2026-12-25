@@ -1424,6 +1424,7 @@ function locateRuntimePosition(err, { mode, programPath } = {}) {
   if (!stack) return null;
   const bodyRe = /codemode-program\.js:(\d+):(\d+)/g;
   let body;
+  // First user frame in the stack wins: later frames are callers, not the failure site.
   while ((body = bodyRe.exec(stack)) !== null) {
     const line = Number(body[1]) - CODE_BODY_WRAPPER_LINES;
     const column = Number(body[2]);

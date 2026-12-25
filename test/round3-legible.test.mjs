@@ -391,6 +391,11 @@ test('S1: depth guard and hostile getters do not crash serialization or redactio
   }
   const deepText = safeJsonStringify(root);
   assert.ok(deepText.includes('[MaxDepth]'));
+  const hostileKey = { toString() { throw new Error('nope'); }, n: 1 };
+  assert.equal(
+    safeJsonStringify(new Map([[hostileKey, 1]])),
+    '{"$type":"Map","entries":[[{"n":1},1]]}',
+  );
 
   const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-hostile-'));
   try {
@@ -436,6 +441,7 @@ test('S1: redactDeep keeps Error cause and extras redacted while the serializer 
   const forced = redactDeep({ secret: err });
   assert.ok(forced.value.secret instanceof Error);
   assert.equal(forced.value.secret.message, '[redacted]');
+  assert.equal(Object.prototype.propertyIsEnumerable.call(res.value, 'cause'), false);
 });
 
 test('S1: redacted Map keys that collide keep every entry', () => {
