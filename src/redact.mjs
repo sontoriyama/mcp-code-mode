@@ -626,7 +626,16 @@ function redactedErrorCopy(original, fields, extras) {
 // value (e.g. both strings become "[redacted]"). Rename the later key so no entry is lost.
 function uniqueMapKey(out, key, nextSuffix = null) {
   if (!out.has(key)) return key;
-  const base = typeof key === 'string' ? key : String(key);
+  let base;
+  if (typeof key === 'string') {
+    base = key;
+  } else {
+    try {
+      base = String(key);
+    } catch {
+      base = '[UnserializableKey]';
+    }
+  }
   // Remember the next free suffix per base key so repeated collisions on the same base
   // stay O(1) amortized instead of rescanning from #2 every time.
   let n = nextSuffix?.get(base) ?? 2;
