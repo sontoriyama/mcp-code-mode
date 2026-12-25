@@ -1402,11 +1402,18 @@ function locateBodySyntaxPosition(source) {
 function clampToSource(pos, source) {
   if (!pos || typeof source !== 'string') return pos;
   if (!Number.isInteger(pos.line) || pos.line < 1) return null;
-  const lines = source.split(/\r\n|\r|\n/);
-  const lineCount = Math.max(1, lines.length);
+  let lineCount = 1;
+  let lastBreak = -1;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source.charCodeAt(i);
+    if (ch === 10 || ch === 13) {
+      if (ch === 13 && source.charCodeAt(i + 1) === 10) i += 1;
+      lineCount += 1;
+      lastBreak = i;
+    }
+  }
   if (pos.line <= lineCount) return pos;
-  const lastLine = lines[lineCount - 1] ?? '';
-  return { line: lineCount, column: lastLine.length + 1 };
+  return { line: lineCount, column: source.length - lastBreak };
 }
 
 // Only real stack frame lines (`at ...`) count for runtime positions: a thrown message that
@@ -1477,7 +1484,9 @@ function locateSyntaxPosition(err, { mode, source, programPath, isModuleSyntax }
     if (bodyPos) return bodyPos;
   }
   const text = `${typeof err?.message === 'string' ? err.message : ''}\n${typeof err?.stack === 'string' ? err.stack : ''}`;
-  const caretPos = locateCaretPosition(text, 0);
+  // A code body is compiled with CODE_BODY_WRAPPER_LINES header lines, so a caret header in
+  // the compile error refers to compiled lines; file/ESM diagnostics are already user-relative.
+  const caretPos = locateCaretPosition(text, mode === 'code' && !isModuleSyntax ? CODE_BODY_WRAPPER_LINES : 0);
   if (caretPos) return clamp(caretPos);
   if (mode === 'file' || isModuleSyntax) {
     const filePos = locateFileFrame(text, programPath);

@@ -681,7 +681,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
           const causeRead = safeReadProperty(value, 'cause');
           if (causeRead.ok && causeRead.value !== undefined) {
             const causeRes = redactDeepWithPatterns(causeRead.value, patterns, true, stack, depth + 1);
-            count += Math.max(1, causeRes.count);
+            count += causeRes.count;
             hasCause = true;
             causeValue = causeRes.value;
           }
@@ -698,7 +698,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
           const itemRead = safeReadProperty(value, key);
           if (!itemRead.ok) continue;
           const extraRes = redactDeepWithPatterns(itemRead.value, patterns, true, stack, depth + 1);
-          count += Math.max(1, extraRes.count);
+          count += extraRes.count;
           extras.push([key, extraRes.value]);
         }
         return {
