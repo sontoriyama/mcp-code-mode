@@ -1156,7 +1156,11 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const minimalField = truncationVariants[truncationVariants.length - 1];
   const barePreviewText = safeJsonStringify({ ...bare, ...minimalField });
   const bareText = safeJsonStringify(bare);
-  const minimalEnvelopeText = safeJsonStringify({ spill: { path: outcome.spillPath }, ok: outcome.ok, truncated: true });
+  const minimalEnvelopeText = safeJsonStringify({
+    ...(outcome.spillPath ? { spill: { path: outcome.spillPath } } : {}),
+    ok: outcome.ok,
+    truncated: true,
+  });
   const lastResort = [barePreviewText, bareText, minimalEnvelopeText];
   if (Number.isFinite(outcome.maxBytes) && outcome.maxBytes > 0) {
     for (const candidate of lastResort) {
@@ -1428,7 +1432,7 @@ function locateRuntimePosition(err, { mode, programPath } = {}) {
   while ((body = bodyRe.exec(stack)) !== null) {
     const line = Number(body[1]) - CODE_BODY_WRAPPER_LINES;
     const column = Number(body[2]);
-    if (line >= 1) return { line, column };
+    if (line >= 1) return Number.isInteger(column) && column >= 1 ? { line, column } : { line };
   }
   if (mode === 'file') {
     const filePos = locateFileFrame(stack, programPath);
