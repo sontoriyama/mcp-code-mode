@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.13.0] - 2026-12-25
+
+### Changed
+
+- **Shipped skills (`src/skills-source.mjs`, `SKILL.md`, `skills/*/SKILL.md`, `skill_version` 12):** the repository-local self-testing bootstrap rule is no longer part of the generated skills (it stays in `CONTRIBUTING.md` for contributors); rule 1 tells agents to prefer one batched `mcp-code-mode` call over spawning N subagents; the noisy-test triage recipe passes `{ timeout: 300000 }` to `execTool` and notes `--timeout-ms 300000` for slow full suites.
+
+### Fixed
+
+- **`log`/`logs` `ReferenceError` hints (`src/executor.mjs`):** an undeclared `log` or `logs` in `-e`/stdin/`--body-file` bodies now reports `use console.log(...) to emit logs; available scope helpers: ...`; in ESM modules (`<program.mjs>` or code with `import`/`export`) the hint states that `tools`/`args` and the other helpers are arguments of `export default async function run({ ... })`, not globals. An undeclared assignment such as `log = ...` still gets the strict-mode declaration hint, `is not defined` detection also accepts the quoted V8 form (`'x' is not defined`) and an `Error` whose `name` is `ReferenceError`.
+- **Same hints under `--sandbox quickjs` (`src/sandbox/quickjs-runner.mjs`):** guest and worker errors named `ReferenceError` are revived as `ReferenceError` instances instead of plain `Error`, so those hints fire in the sandbox too.
+- **`--doctor` skills on machines without the muse harness (`src/doctor.mjs`):** a known skill location that requires its harness to be detected (muse's `workspace/custom-skills`) now reports `status: "not-detected"` instead of `missing` when the harness directory is absent, and is not counted as failing; it still reports `missing` when the harness directory exists.
+
+### Added
+
+- **Feedback 2.12.0 tests (`test/feedback-2120.test.mjs`, `package.json` test list):** generated skills omit the bootstrap rule while `AGENTS.md`/`CONTRIBUTING.md` keep it, the `log`/`logs` hint (including a shadowed `const log`) in host, ESM and QuickJS runs, and doctor's `not-detected` versus `missing` for muse.
+
 ## [2.12.0] - 2026-12-25
 
 ### Changed (visible output contract — Risk item 3)
