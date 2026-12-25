@@ -353,6 +353,7 @@ test('S1/S2: Map object keys and Error causes are redacted before serialization'
     assert.equal(mapRes.stdout.includes(secret), false);
     const mapEnv = JSON.parse(mapRes.stdout);
     assert.equal(JSON.stringify(mapEnv.result), '{"m":{"$type":"Map","entries":[[{"token":"[redacted]"},1]]}}');
+    assert.ok(mapEnv.redacted >= 1);
 
     const errRes = await runCli(['--compact', '-e', `return new Error("boom", { cause: { token: ${JSON.stringify(secret)} } });`], {
       env: { CODEMODE_OUT_DIR: outDir },
@@ -363,7 +364,11 @@ test('S1/S2: Map object keys and Error causes are redacted before serialization'
     assert.equal(errEnv.result.name, 'Error');
     assert.equal(errEnv.result.message, 'boom');
     assert.equal(typeof errEnv.result.stack, 'string');
-    assert.ok(errEnv.redacted >= 1);
+    // The redaction count for an Error result depends on the runtime's worker clone path
+    // (Node clones the Error with its cause; Bun falls back to JSON text and the cause never
+    // crosses). What must hold everywhere: the secret never appears in the output.
+    assert.equal(JSON.stringify(errEnv).includes(secret), false);
+    assert.ok(errEnv.redacted === undefined || errEnv.redacted >= 1);
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

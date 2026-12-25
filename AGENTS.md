@@ -13,6 +13,20 @@ This file guides coding agents contributing to **this repository**. For using `m
 5. **Spill safety:** Keep spilled files in `CODEMODE_OUT_DIR` (default `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/`, `0o700` dir, `0o600` files, `wx`), enforce path-containment (`isAbsolute(rel)` + `..` checks + `realpathSync.native`) in `spill.read()` / `read_spill`, and never dirty the user's CWD by default.
 6. **Docs must match the runtime.** When a CLI flag, env var, limit or API changes, update `README.md`, `SKILL.md` and `docs/pig.md` in the same change. `docs/pig.md` compares this runner against PiG's native `codemode`, so it also needs a pass whenever PiG's codemode API changes (verified against `pig` 1.7.0; check `pig docs path` → `codemode.md`).
 
+## CodeRabbit on pull requests (use it while it is available)
+
+CodeRabbit reviews **pull requests only** (never direct pushes to `main` or issues), and its free
+plan covers public repositories while it stays available. Take advantage of it in every PR flow:
+
+1. Open the PR, let CI and CodeRabbit run, and read the review **before** merging, while fixes are
+   cheap. The first CodeRabbit comment is a "review in progress" summary; the review is ready when
+   inline comments (`pulls/<n>/comments`) or a review with a summary (`pulls/<n>/reviews`) appear.
+2. Check every finding against the current code and keep only the ones that are real (the same
+   discipline as the external gate: a flagged line is not proof). Reply or resolve false positives
+   and already documented behavior instead of churning code.
+3. Fix real findings in the same PR branch, with a test when behavior changes, then re-run the
+   required verification and wait for CI and CodeRabbit to finish on the new commit before merging.
+
 ## Required Verification Before Committing
 
 ```bash
@@ -23,6 +37,10 @@ npm pack --dry-run
 
 CI (`.github/workflows/ci.yml`) runs 13 jobs on every push to `main` and every PR: 7 `test` jobs
 (`ubuntu` and `windows` × Node 20 / 22 / 24, plus `macos` × Node 24 only — macOS Node 20 and 22 are excluded), 2 `bun-test` jobs (Ubuntu and Windows), 1 `pack-smoke` job (Ubuntu, installs the packed tarball into a clean prefix and runs the binary), and 3 `pack-binary` jobs (Ubuntu, Windows, macOS, Node 24 + Bun). All 13 must stay green.
+
+When Bun is installed locally, run `bun test --timeout 30000` before pushing too: CI runs the suite
+on Bun 1.4.5 (Ubuntu and Windows), and tests must not pin Node-only details (a thrown error's
+`column`, or whether an `Error` result crosses the worker boundary with its `cause`).
 
 ## Cómo ejecutar los tests (obligatorio)
 
