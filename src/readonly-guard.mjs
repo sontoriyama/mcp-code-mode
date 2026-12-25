@@ -115,7 +115,25 @@ export async function installReadonlyGuard() {
     };
   }
 
-  // 5. Register ESM loader hook (sync registerHooks on Node >= 22.15, async register fallback on Node 20+)
+  // 5. Register ESM loader hook (sync registerHooks on Node >= 22.15, async register fallback on Node 20+).
+  // Bun has no working ESM loader hook (Module.registerHooks is absent and Module.register never
+  // intercepts), so ESM imports of node:fs / child_process cannot be redirected there. The
+  // process-wide blockers above still apply, and Bun runtime APIs that bypass the node:* builtins
+  // are blocked here so readonly never silently allows them.
+  const isBun = typeof process.versions?.bun === 'string';
+  if (isBun) {
+    const bunGlobal = globalThis.Bun;
+    if (bunGlobal && typeof bunGlobal === 'object') {
+      for (const key of ['spawn', 'spawnSync', 'write', 'connect', 'listen', 'serve', 'dollar', '$']) {
+        if (typeof bunGlobal[key] !== 'function') continue;
+        try {
+          bunGlobal[key] = () => { throw makeBlockedError(`Bun.${key}`); };
+        } catch {
+          // non-writable: ignore
+        }
+      }
+    }
+  }
   if (typeof Module.registerHooks === 'function') {
     Module.registerHooks({
       resolve(specifier, context, nextResolve) {
@@ -127,6 +145,8 @@ export async function installReadonlyGuard() {
         return nextResolve(specifier, context);
       },
     });
+  } else if (isBun) {
+    // No ESM hook on Bun: keep the blockers already installed above.
   } else if (typeof Module.register === 'function') {
     const loaderSource = `
       const BLOCKED = new Set(${JSON.stringify([...BLOCKED_BUILTINS])});

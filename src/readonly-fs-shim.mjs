@@ -24,6 +24,13 @@ function isWriteOpenFlag(flags) {
   return true;
 }
 
+// Read entrypoints open the file themselves, so a write flag in their options would bypass
+// the guarded open()/openSync() without being a "write" method by name.
+function assertReadOptions(options, op) {
+  const flag = options && typeof options === 'object' ? options.flag : undefined;
+  if (flag !== undefined && isWriteOpenFlag(flag)) throw readonlyError(op);
+}
+
 const BLOCKED_OPS = new Set([
   'writeFile', 'writeFileSync',
   'appendFile', 'appendFileSync',
@@ -118,24 +125,46 @@ export function openSync(path, flags, ...rest) {
   return realFs.openSync(path, flags, ...rest);
 }
 
+export function readFile(path, options, callback) {
+  assertReadOptions(options, 'readFile');
+  return callback === undefined && typeof options === 'function'
+    ? realFs.readFile(path, options)
+    : realFs.readFile(path, options, callback);
+}
+
+export function readFileSync(path, options) {
+  assertReadOptions(options, 'readFileSync');
+  return realFs.readFileSync(path, options);
+}
+
+export function createReadStream(path, options) {
+  assertReadOptions(options, 'createReadStream');
+  return realFs.createReadStream(path, options);
+}
+
+export class ReadStream extends realFs.ReadStream {
+  constructor(path, options) {
+    assertReadOptions(options, 'ReadStream');
+    super(path, options);
+  }
+}
+
 export const {
   constants,
   access, accessSync,
   close, closeSync,
-  createReadStream,
   exists, existsSync,
   fstat, fstatSync,
   lstat, lstatSync,
   opendir, opendirSync,
   read, readSync, readv, readvSync,
   readdir, readdirSync,
-  readFile, readFileSync,
   readlink, readlinkSync,
   realpath, realpathSync,
   stat, statSync,
   statfs, statfsSync,
   watch, watchFile, unwatchFile,
-  Dirent, Stats, ReadStream,
+  Dirent, Stats,
 } = realFs;
 
 import * as readonlyPromises from './readonly-fs-promises-shim.mjs';
@@ -143,11 +172,22 @@ export const promises = readonlyPromises;
 
 const defaultExport = Object.create(null);
 for (const key of Object.keys(realFs)) {
+  // Never re-export the original module through `default`: `fs.default.writeFileSync` would
+  // bypass every blocked method above.
+  if (key === 'default') continue;
   if (BLOCKED_OPS.has(key)) defaultExport[key] = blocked(key);
   else if (key === 'open') defaultExport.open = open;
   else if (key === 'openSync') defaultExport.openSync = openSync;
   else if (key === 'promises') defaultExport.promises = readonlyPromises;
   else defaultExport[key] = realFs[key];
 }
+// The default export must use the guarded wrappers, not the raw realFs functions.
+defaultExport.open = open;
+defaultExport.openSync = openSync;
+defaultExport.readFile = readFile;
+defaultExport.readFileSync = readFileSync;
+defaultExport.createReadStream = createReadStream;
+defaultExport.ReadStream = ReadStream;
+defaultExport.promises = readonlyPromises;
 
 export default defaultExport;

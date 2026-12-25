@@ -243,6 +243,13 @@ export async function runProgram(options = {}) {
   // resolves to the failed alias so the gate fails closed without touching other aliases.
   const knownMcpAliases = new Set(mcpBridge ? mcpBridge.aliases : []);
   const policyCatalogByAlias = new Map();
+  // A mid-run notifications/tools/list_changed invalidates the cached per-alias listing, so the
+  // next gated call re-lists and sees the upstream's current annotations instead of stale ones.
+  const unsubscribeListChanged = mcpBridge && typeof mcpBridge.onToolsListChanged === 'function'
+    ? mcpBridge.onToolsListChanged((alias) => {
+      if (typeof alias === 'string' && alias.length > 0) policyCatalogByAlias.delete(alias);
+    })
+    : null;
   const ensureAnnotations = (alias) => {
     if (!mcpBridge || typeof alias !== 'string' || alias.length === 0) return Promise.resolve(new Set());
     if (!knownMcpAliases.has(alias)) return Promise.resolve(new Set([alias]));
@@ -404,5 +411,6 @@ export async function runProgram(options = {}) {
   } finally {
     if (timer) clearTimeout(timer);
     try { await mcpBridge?.closeAll(); } finally { await auditor?.close(); }
+    try { unsubscribeListChanged?.(); } catch {}
   }
 }

@@ -30,6 +30,30 @@ const BLOCKED_OPS = new Set([
   'symlink', 'link', 'mkdtemp', 'utimes', 'lutimes',
 ]);
 
+function assertReadOptions(options, op) {
+  const flag = options && typeof options === 'object' ? options.flag : undefined;
+  if (flag !== undefined && isWriteOpenFlag(flag)) throw readonlyError(op);
+}
+
+// A read-only FileHandle still exposes metadata mutators (chmod/chown/utimes/truncate) and
+// write methods, so every handle returned by this shim is wrapped to reject them.
+const HANDLE_BLOCKED = new Set([
+  'write', 'writev', 'writeFile', 'appendFile', 'truncate',
+  'chmod', 'chown', 'utimes', 'createWriteStream',
+]);
+
+function guardFileHandle(handle) {
+  return new Proxy(handle, {
+    get(target, prop) {
+      if (typeof prop === 'string' && HANDLE_BLOCKED.has(prop)) {
+        return async () => { throw readonlyError(`FileHandle.${prop}`); };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 const blocked = (op) => async () => { throw readonlyError(op); };
 
 export const writeFile = blocked('writeFile');
@@ -56,7 +80,12 @@ export async function open(path, flags, ...rest) {
   if (isWriteOpenFlag(flags)) {
     throw readonlyError('open');
   }
-  return realFsp.open(path, flags, ...rest);
+  return guardFileHandle(await realFsp.open(path, flags, ...rest));
+}
+
+export async function readFile(path, options) {
+  assertReadOptions(options, 'readFile');
+  return realFsp.readFile(path, options);
 }
 
 export const {
@@ -65,7 +94,6 @@ export const {
   lstat,
   opendir,
   readdir,
-  readFile,
   readlink,
   realpath,
   stat,
@@ -75,8 +103,11 @@ export const {
 
 const defaultExport = Object.create(null);
 for (const key of Object.keys(realFsp)) {
+  // Never re-export the original module through `default` (fs/promises bypass).
+  if (key === 'default') continue;
   if (BLOCKED_OPS.has(key)) defaultExport[key] = blocked(key);
   else if (key === 'open') defaultExport.open = open;
+  else if (key === 'readFile') defaultExport.readFile = readFile;
   else defaultExport[key] = realFsp[key];
 }
 

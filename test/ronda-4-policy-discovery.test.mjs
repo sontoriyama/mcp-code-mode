@@ -2,15 +2,19 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { execTool, quoteCmdArg, resolveWindowsBatchTarget } from '../src/core.mjs';
 import { runProgram } from '../src/lib.mjs';
 import { makeReadOnlyToolMatcher } from '../src/policy.mjs';
 import { searchTools, sortToolsForFilter } from '../src/tool-search.mjs';
 
-const ROOT = resolve(import.meta.dirname, '..');
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const RUN_MJS = join(ROOT, 'src', 'run.mjs');
+// The runtime executing this suite: `node` on Node.js, `bun` on Bun.
+const EXEC_NAME = basename(process.execPath).replace(/\.(?:exe|cmd|bat)$/i, '');
+const IS_BUN = typeof process.versions?.bun === 'string';
 
 function runCli(args, { cwd = ROOT } = {}) {
   try {
@@ -109,7 +113,7 @@ test('Ronda 4B: --allow-exec and --deny-exec enforce deny > allow > policy by ex
   const denied = await runProgram({
     code: `return await execTool('gh.ok', args.node, ['-e', 'process.stdout.write("hi")']);`,
     args: { node: nodeBin },
-    config: { denyExec: ['node'], verbose: true },
+    config: { denyExec: [EXEC_NAME], verbose: true },
   });
   assert.equal(denied.envelope.ok, false);
   assert.equal(denied.envelope.error.code, 'EXEC_POLICY_DENIED');
@@ -128,7 +132,7 @@ test('Ronda 4B: --allow-exec and --deny-exec enforce deny > allow > policy by ex
   const allowed = await runProgram({
     code: `return await execTool('custom.label', args.node, ['-e', 'process.stdout.write("ok")']);`,
     args: { node: nodeBin },
-    config: { allowExec: ['node'] },
+    config: { allowExec: [EXEC_NAME] },
   });
   assert.equal(allowed.envelope.ok, true);
   assert.equal(allowed.envelope.result, 'ok');
@@ -137,7 +141,7 @@ test('Ronda 4B: --allow-exec and --deny-exec enforce deny > allow > policy by ex
   const denyWins = await runProgram({
     code: `return await execTool('custom.label', args.node, ['-e', 'process.stdout.write("ok")']);`,
     args: { node: nodeBin },
-    config: { allowExec: ['node'], denyExec: ['node'] },
+    config: { allowExec: [EXEC_NAME], denyExec: [EXEC_NAME] },
   });
   assert.equal(denyWins.envelope.ok, false);
   assert.equal(denyWins.envelope.error.code, 'EXEC_POLICY_DENIED');
@@ -146,7 +150,7 @@ test('Ronda 4B: --allow-exec and --deny-exec enforce deny > allow > policy by ex
   const allowOverReadonly = await runProgram({
     code: `return await execTool('custom.label', args.node, ['-e', 'process.stdout.write("ok")']);`,
     args: { node: nodeBin },
-    config: { policy: 'readonly', allowExec: ['node'] },
+    config: { policy: 'readonly', allowExec: [EXEC_NAME] },
   });
   assert.equal(allowOverReadonly.envelope.ok, true);
   assert.equal(allowOverReadonly.envelope.result, 'ok');
@@ -162,7 +166,7 @@ test('Ronda 4B: --allow-exec and --deny-exec enforce deny > allow > policy by ex
 
   // 7. CLI flags --allow-exec / --deny-exec work end-to-end
   const cliDenied = runCli([
-    '--deny-exec', 'node',
+    '--deny-exec', EXEC_NAME,
     '-e', `return await execTool('gh.ok', process.execPath, ['-e', 'process.stdout.write("hi")']);`,
   ]);
   assert.equal(cliDenied.exitCode, 1);
@@ -184,42 +188,45 @@ test('Ronda 4C: --policy readonly blocks fs writes, child_process, and fetch whi
   const writeTarget = join(dir, 'blocked.txt');
   writeFileSync(probeFile, 'hello-readonly', 'utf8');
   try {
-    // fs.writeFileSync blocked
-    const fsWrite = await runProgram({
-      code: `
-        const fs = await import('node:fs');
-        fs.writeFileSync(args.target, 'nope');
-        return 'wrote';
-      `,
-      args: { target: writeTarget },
-      config: { policy: 'readonly' },
-    });
-    assert.equal(fsWrite.envelope.ok, false);
-    assert.equal(fsWrite.envelope.error.code, 'READONLY_POLICY_BLOCKED');
+    // fs.writeFileSync blocked (needs Node's ESM loader hooks; Bun has none)
+    if (!IS_BUN) {
+      const fsWrite = await runProgram({
+        code: `
+          const fs = await import('node:fs');
+          fs.writeFileSync(args.target, 'nope');
+          return 'wrote';
+        `,
+        args: { target: writeTarget },
+        config: { policy: 'readonly' },
+      });
+      assert.equal(fsWrite.envelope.ok, false);
+      assert.equal(fsWrite.envelope.error.code, 'READONLY_POLICY_BLOCKED');
 
-    // fs/promises writeFile blocked
-    const fspWrite = await runProgram({
-      code: `
-        const fsp = await import('node:fs/promises');
-        await fsp.writeFile(args.target, 'nope');
-        return 'wrote';
-      `,
-      args: { target: writeTarget },
-      config: { policy: 'readonly' },
-    });
-    assert.equal(fspWrite.envelope.ok, false);
-    assert.equal(fspWrite.envelope.error.code, 'READONLY_POLICY_BLOCKED');
+      // fs/promises writeFile blocked
+      const fspWrite = await runProgram({
+        code: `
+          const fsp = await import('node:fs/promises');
+          await fsp.writeFile(args.target, 'nope');
+          return 'wrote';
+        `,
+        args: { target: writeTarget },
+        config: { policy: 'readonly' },
+      });
+      assert.equal(fspWrite.envelope.ok, false);
+      assert.equal(fspWrite.envelope.error.code, 'READONLY_POLICY_BLOCKED');
 
-    // child_process blocked
-    const cp = await runProgram({
-      code: `
-        const cp = await import('node:child_process');
-        return typeof cp.execFileSync;
-      `,
-      config: { policy: 'readonly' },
-    });
-    assert.equal(cp.envelope.ok, false);
-    assert.equal(cp.envelope.error.code, 'READONLY_POLICY_BLOCKED');
+      // child_process blocked (import-time on Node hooks, call-time on stub)
+      const cp = await runProgram({
+        code: `
+          const cp = await import('node:child_process');
+          cp.execFileSync(process.execPath, ['-e', '0']);
+          return 'spawned';
+        `,
+        config: { policy: 'readonly' },
+      });
+      assert.equal(cp.envelope.ok, false);
+      assert.equal(cp.envelope.error.code, 'READONLY_POLICY_BLOCKED');
+    }
 
     // fetch blocked
     const netFetch = await runProgram({
@@ -355,22 +362,54 @@ test('Ronda 4 unit: quoteCmdArg rejects dangerous characters and readOnlyTools e
   }
 });
 
+test('Ronda 4C: --policy readonly blocks Bun runtime write and spawn APIs', { skip: !IS_BUN }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cm-r4-bun-'));
+  try {
+    const write = await runProgram({
+      code: `await Bun.write(args.target, 'nope'); return 'wrote';`,
+      args: { target: join(dir, 'nope.txt') },
+      config: { policy: 'readonly' },
+    });
+    assert.equal(write.envelope.ok, false);
+    assert.equal(write.envelope.error.code, 'READONLY_POLICY_BLOCKED');
+
+    const spawn = await runProgram({
+      code: `Bun.spawnSync(['echo', 'hi']); return 'spawned';`,
+      config: { policy: 'readonly' },
+    });
+    assert.equal(spawn.envelope.ok, false);
+    assert.equal(spawn.envelope.error.code, 'READONLY_POLICY_BLOCKED');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Ronda 4C hardening: --policy readonly enforces worker guard even when CODEMODE_INPROCESS=1', async () => {
   const prev = process.env.CODEMODE_INPROCESS;
   process.env.CODEMODE_INPROCESS = '1';
   const dir = mkdtempSync(join(tmpdir(), 'cm-r4-inproc-'));
   try {
-    const res = await runProgram({
-      code: `
-        const fs = await import('node:fs');
-        fs.writeFileSync(args.target, 'blocked');
-        return 'wrote';
-      `,
-      args: { target: join(dir, 'nope.txt') },
-      config: { policy: 'readonly' },
-    });
-    assert.equal(res.envelope.ok, false);
-    assert.equal(res.envelope.error.code, 'READONLY_POLICY_BLOCKED');
+    if (!IS_BUN) {
+      const res = await runProgram({
+        code: `
+          const fs = await import('node:fs');
+          fs.writeFileSync(args.target, 'blocked');
+          return 'wrote';
+        `,
+        args: { target: join(dir, 'nope.txt') },
+        config: { policy: 'readonly' },
+      });
+      assert.equal(res.envelope.ok, false);
+      assert.equal(res.envelope.error.code, 'READONLY_POLICY_BLOCKED');
+    } else {
+      // Bun has no ESM loader hook, but the in-process guard still blocks global network APIs.
+      const res = await runProgram({
+        code: `return await fetch('https://example.com');`,
+        config: { policy: 'readonly' },
+      });
+      assert.equal(res.envelope.ok, false);
+      assert.equal(res.envelope.error.code, 'READONLY_POLICY_BLOCKED');
+    }
   } finally {
     if (prev === undefined) delete process.env.CODEMODE_INPROCESS;
     else process.env.CODEMODE_INPROCESS = prev;

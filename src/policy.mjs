@@ -5,7 +5,7 @@
 // - readonly (--policy readonly): allows ONLY tools declaring annotations.readOnlyHint: true
 //   (and not destructiveHint: true); every other call fails before dispatch with
 //   READONLY_POLICY_BLOCKED. Incompatible with --allow-destructive.
-import { basename, extname } from 'node:path';
+import { basename, extname, posix } from 'node:path';
 import { ToolCallError } from './core.mjs';
 
 export const VALID_POLICIES = Object.freeze(['default', 'readonly']);
@@ -136,6 +136,9 @@ export function makeReadOnlyToolMatcher(raw, source = '--readonly-tools') {
 
 export function parseExecPolicyList(raw, source = '--allow-exec') {
   if (raw === undefined || raw === null) return null;
+  // An explicitly empty array means "no restriction"; a supplied string that parses to nothing
+  // is malformed and must not silently disable the allowlist.
+  if (Array.isArray(raw) && raw.length === 0) return null;
   const rawItems = Array.isArray(raw) ? raw : [raw];
   const entries = [];
   for (const item of rawItems) {
@@ -147,7 +150,10 @@ export function parseExecPolicyList(raw, source = '--allow-exec') {
       if (token) entries.push(token);
     }
   }
-  return entries.length > 0 ? entries : null;
+  if (entries.length === 0) {
+    throw new Error(`invalid ${source} spec: ${JSON.stringify(Array.isArray(raw) ? raw : String(raw))} (expected executable names or a comma-separated list)`);
+  }
+  return entries;
 }
 
 const WIN_EXEC_EXTS = new Set(['.exe', '.cmd', '.bat', '.com']);
@@ -155,7 +161,11 @@ const WIN_EXEC_EXTS = new Set(['.exe', '.cmd', '.bat', '.com']);
 function normalizeExecName(rawCmd, platform = process.platform) {
   const str = String(rawCmd ?? '').trim();
   const win = platform === 'win32';
-  const normalizedPath = win ? str.replaceAll('/', '\\').toLowerCase() : str;
+  // POSIX path rules are matched against a normalized path so `/bin/./node` and
+  // `/bin/../bin/node` cannot slip past a `/bin/node` deny rule.
+  const normalizedPath = win
+    ? str.replaceAll('/', '\\').toLowerCase()
+    : (str ? posix.normalize(str) : str);
   const baseRaw = win
     ? (str.split(/[\\/]/).pop() || '')
     : basename(str);
@@ -174,7 +184,7 @@ export function makeExecMatcher(raw, source = '--allow-exec', platform = process
   const rules = list.map((pattern) => {
     const hasSep = pattern.includes('/') || pattern.includes('\\');
     if (hasSep) {
-      const norm = win ? pattern.replaceAll('/', '\\').toLowerCase() : pattern;
+      const norm = win ? pattern.replaceAll('/', '\\').toLowerCase() : posix.normalize(pattern);
       return { kind: 'path', re: globToRegExp(norm, { caseInsensitive: win }) };
     }
     const norm = win ? pattern.toLowerCase() : pattern;

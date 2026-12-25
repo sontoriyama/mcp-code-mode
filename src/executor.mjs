@@ -2584,6 +2584,13 @@ function inlineWorkerScriptAvailable() {
   }
 }
 
+function makeReadOnlyPolicyError(message) {
+  const err = new Error(message);
+  err.name = 'ReadOnlyPolicyBlockedError';
+  err.code = 'READONLY_POLICY_BLOCKED';
+  return err;
+}
+
 function shouldUseInlineWorker({ mode, enabled, args, policyMode = 'default' }) {
   if (mode !== 'code' && mode !== 'file') return false;
   if (!enabled && policyMode !== 'readonly') return false;
@@ -2826,6 +2833,11 @@ export async function executeProgram({
         maxChars,
         sandboxOptions,
       });
+    } else if (policy?.mode === 'readonly' && !shouldUseInlineWorker({ mode, enabled: ctx.inlineWorker, args, policyMode: policy?.mode ?? 'default' })) {
+      // Fail closed: the readonly guard only exists inside the worker thread, so a readonly run
+      // that cannot use one (non-cloneable args, missing worker script) must not fall back to
+      // in-process execution. Default policy keeps its documented in-process fallback.
+      throw makeReadOnlyPolicyError('--policy readonly cannot run this program in-process: the worker thread is unavailable (non-cloneable args or missing worker script)');
     } else if (shouldUseInlineWorker({ mode, enabled: ctx.inlineWorker, args, policyMode: policy?.mode ?? 'default' })) {
       // Round 1 (v2.10.0): run the program in a killable worker so the host timeout can stop a
       // synchronous loop and an uncaught timer error cannot crash the CLI or the gateway.

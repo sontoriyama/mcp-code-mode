@@ -1671,6 +1671,9 @@ async function main() {
         plugins: opts.hasCliPlugins ? opts.plugins : null,
         allowTools: opts.allowTools,
         denyTools: opts.denyTools,
+        readOnlyTools: opts.readOnlyTools.length > 0 ? opts.readOnlyTools : null,
+        allowExec: opts.allowExec.length > 0 ? opts.allowExec.join(',') : null,
+        denyExec: opts.denyExec.length > 0 ? opts.denyExec.join(',') : null,
         callTraceLimit: opts.hasCliCallTraceLimit ? opts.callTraceLimit : null,
         directNode: opts.directNode,
         force: opts.force,
@@ -2151,6 +2154,13 @@ async function main() {
   // is listed at startup). Resolves to the failed alias (fail-closed) without waking other aliases.
   const knownMcpAliases = new Set(mcpBridge ? mcpBridge.aliases : []);
   const policyCatalogByAlias = new Map();
+  // A mid-run notifications/tools/list_changed invalidates the cached per-alias listing, so the
+  // next gated call re-lists and sees the upstream's current annotations instead of stale ones.
+  const unsubscribeListChanged = mcpBridge && typeof mcpBridge.onToolsListChanged === 'function'
+    ? mcpBridge.onToolsListChanged((alias) => {
+      if (typeof alias === 'string' && alias.length > 0) policyCatalogByAlias.delete(alias);
+    })
+    : null;
   const ensureAnnotations = (alias) => {
     if (!mcpBridge || typeof alias !== 'string' || alias.length === 0) return Promise.resolve(new Set());
     if (!knownMcpAliases.has(alias)) return Promise.resolve(new Set([alias]));
@@ -2280,6 +2290,7 @@ async function main() {
     } finally {
       if (cliTimeoutTimer) clearTimeout(cliTimeoutTimer);
       try { await mcpBridge?.closeAll(); } finally { await auditor?.close(); }
+      try { unsubscribeListChanged?.(); } catch {}
     }
 
     const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
