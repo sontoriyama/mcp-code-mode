@@ -291,9 +291,9 @@ test('D6 example: examples/ai-sdk-adapter.mjs runs offline and exports createCod
   assert.equal(out.result, 42);
 });
 
-test('D6 skills: canonical skill v12 documents D1-D5 features and ~1.9k overhead', () => {
+test('D6 skills: canonical skill v13 documents D1-D5 features and ~1.9k overhead', () => {
   const skill = readFileSync(join(REPO_ROOT, 'SKILL.md'), 'utf8');
-  assert.match(skill, /skill_version:\s*"12"/);
+  assert.match(skill, /skill_version:\s*"13"/);
   assert.match(skill, /~1\.9k/);
   assert.match(skill, /settle/);
   assert.match(skill, /\bstate\b/);

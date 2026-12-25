@@ -5,12 +5,14 @@
 // - readonly (--policy readonly): allows ONLY tools declaring annotations.readOnlyHint: true
 //   (and not destructiveHint: true); every other call fails before dispatch with
 //   READONLY_POLICY_BLOCKED. Incompatible with --allow-destructive.
+import { basename, extname } from 'node:path';
 import { ToolCallError } from './core.mjs';
 
 export const VALID_POLICIES = Object.freeze(['default', 'readonly']);
 export const DESTRUCTIVE_TOOL_BLOCKED = 'DESTRUCTIVE_TOOL_BLOCKED';
 export const DESTRUCTIVE_POLICY_UNVERIFIED = 'DESTRUCTIVE_POLICY_UNVERIFIED';
 export const READONLY_POLICY_BLOCKED = 'READONLY_POLICY_BLOCKED';
+export const EXEC_POLICY_DENIED = 'EXEC_POLICY_DENIED';
 
 export function parsePolicyMode(raw, source = '--policy') {
   if (raw === undefined || raw === null) return 'default';
@@ -72,6 +74,128 @@ export class ReadOnlyPolicyBlockedError extends ToolCallError {
   }
 }
 
+export class ExecPolicyDeniedError extends ToolCallError {
+  constructor(toolName, cmd, reason) {
+    super(
+      toolName,
+      reason ?? `executable "${cmd}" is denied by exec policy (--allow-exec/--deny-exec)`,
+    );
+    this.name = 'ExecPolicyDeniedError';
+    this.code = EXEC_POLICY_DENIED;
+  }
+}
+
+function globToRegExp(pattern, { caseInsensitive = false } = {}) {
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, caseInsensitive ? 'i' : '');
+}
+
+export function parseReadOnlyToolSpecs(raw, source = '--readonly-tools') {
+  if (raw === undefined || raw === null) return [];
+  const items = Array.isArray(raw) ? raw : [raw];
+  const expanded = [];
+  for (const item of items) {
+    if (typeof item !== 'string') {
+      throw new TypeError(`${source} expects string specs (e.g. "alias:tool1,tool2", "alias:*", or "mcp.alias.tool")`);
+    }
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon >= 0) {
+      const alias = trimmed.slice(0, colon).trim();
+      const rest = trimmed.slice(colon + 1).trim();
+      if (!alias || !rest) {
+        throw new Error(`invalid ${source} spec: ${item} (expected "alias:tool1,tool2" or "alias:*")`);
+      }
+      const prefix = alias.startsWith('mcp.') ? alias : `mcp.${alias}`;
+      for (const part of rest.split(',')) {
+        const tool = part.trim();
+        if (!tool) continue;
+        expanded.push(`${prefix}.${tool}`);
+      }
+    } else {
+      for (const part of trimmed.split(',')) {
+        const token = part.trim();
+        if (!token) continue;
+        expanded.push(token);
+      }
+    }
+  }
+  return expanded;
+}
+
+export function makeReadOnlyToolMatcher(raw, source = '--readonly-tools') {
+  const specs = parseReadOnlyToolSpecs(raw, source);
+  if (specs.length === 0) return () => false;
+  const regexes = specs.map((spec) => globToRegExp(spec));
+  return (toolName) => {
+    const name = String(toolName ?? '');
+    return regexes.some((re) => re.test(name));
+  };
+}
+
+export function parseExecPolicyList(raw, source = '--allow-exec') {
+  if (raw === undefined || raw === null) return null;
+  const rawItems = Array.isArray(raw) ? raw : [raw];
+  const entries = [];
+  for (const item of rawItems) {
+    if (typeof item !== 'string') {
+      throw new TypeError(`${source} expects a comma-separated string or array of executable names/patterns`);
+    }
+    for (const part of item.split(',')) {
+      const token = part.trim();
+      if (token) entries.push(token);
+    }
+  }
+  return entries.length > 0 ? entries : null;
+}
+
+const WIN_EXEC_EXTS = new Set(['.exe', '.cmd', '.bat', '.com']);
+
+function normalizeExecName(rawCmd, platform = process.platform) {
+  const str = String(rawCmd ?? '').trim();
+  const win = platform === 'win32';
+  const normalizedPath = win ? str.replaceAll('/', '\\').toLowerCase() : str;
+  const baseRaw = win
+    ? (str.split(/[\\/]/).pop() || '')
+    : basename(str);
+  const baseLower = win ? baseRaw.toLowerCase() : baseRaw;
+  const ext = extname(baseLower).toLowerCase();
+  const bare = win && WIN_EXEC_EXTS.has(ext)
+    ? baseLower.slice(0, -ext.length)
+    : baseLower;
+  return { normalizedPath, base: baseLower, bare };
+}
+
+export function makeExecMatcher(raw, source = '--allow-exec', platform = process.platform) {
+  const list = parseExecPolicyList(raw, source);
+  if (!list) return null;
+  const win = platform === 'win32';
+  const rules = list.map((pattern) => {
+    const hasSep = pattern.includes('/') || pattern.includes('\\');
+    if (hasSep) {
+      const norm = win ? pattern.replaceAll('/', '\\').toLowerCase() : pattern;
+      return { kind: 'path', re: globToRegExp(norm, { caseInsensitive: win }) };
+    }
+    const norm = win ? pattern.toLowerCase() : pattern;
+    const ext = extname(norm).toLowerCase();
+    const stripped = win && WIN_EXEC_EXTS.has(ext) ? norm.slice(0, -ext.length) : norm;
+    return {
+      kind: 'name',
+      reExact: globToRegExp(norm, { caseInsensitive: win }),
+      reBare: globToRegExp(stripped, { caseInsensitive: win }),
+    };
+  });
+  return (cmd) => {
+    const { normalizedPath, base, bare } = normalizeExecName(cmd, platform);
+    if (!base) return false;
+    return rules.some((rule) => {
+      if (rule.kind === 'path') return rule.re.test(normalizedPath);
+      return rule.reExact.test(base) || rule.reBare.test(bare);
+    });
+  };
+}
+
 export function isDestructiveAnnotations(annotations) {
   return Boolean(annotations && typeof annotations === 'object' && annotations.destructiveHint === true);
 }
@@ -88,18 +212,30 @@ export function isReadOnlyAnnotations(annotations) {
 // Per-run state shared by the scoped tools and the callTool helper: it gates the
 // call, records what happened and feeds `stats.policy` (absent when no gated
 // event occurred, so other envelopes stay unchanged).
-export function createPolicyState({ allowDestructive = false, policy = 'default' } = {}) {
+export function createPolicyState({
+  allowDestructive = false,
+  policy = 'default',
+  readOnlyTools = null,
+  allowExec = null,
+  denyExec = null,
+} = {}) {
   const mode = validatePolicyConfig({ policy, allowDestructive });
+  const isReadOnlyOverride = makeReadOnlyToolMatcher(readOnlyTools, '--readonly-tools');
+  const allowExecMatcher = makeExecMatcher(allowExec, '--allow-exec');
+  const denyExecMatcher = makeExecMatcher(denyExec, '--deny-exec');
   const blocked = [];
   const unverified = [];
+  const execDenied = [];
   let destructiveCalls = 0;
   const allowed = mode === 'default' && Boolean(allowDestructive);
   return {
     mode,
     allowDestructive: allowed,
+    isReadOnlyOverride,
     check(toolName, annotations) {
       if (mode === 'readonly') {
         if (isReadOnlyAnnotations(annotations)) return;
+        if (!isDestructiveAnnotations(annotations) && isReadOnlyOverride(toolName)) return;
         blocked.push(toolName);
         throw new ReadOnlyPolicyBlockedError(toolName);
       }
@@ -109,6 +245,31 @@ export function createPolicyState({ allowDestructive = false, policy = 'default'
         throw new DestructiveToolBlockedError(toolName);
       }
       destructiveCalls += 1;
+    },
+    checkExec(toolName, cmd) {
+      // Deterministic precedence: deny-exec > allow-exec > --policy.
+      // Matches by real executable (cmd), never by toolName/label.
+      if (denyExecMatcher && denyExecMatcher(cmd)) {
+        execDenied.push(String(cmd));
+        throw new ExecPolicyDeniedError(
+          toolName,
+          cmd,
+          `executable "${cmd}" is blocked by --deny-exec`,
+        );
+      }
+      if (allowExecMatcher) {
+        if (allowExecMatcher(cmd)) return;
+        execDenied.push(String(cmd));
+        throw new ExecPolicyDeniedError(
+          toolName,
+          cmd,
+          `executable "${cmd}" is not permitted by --allow-exec`,
+        );
+      }
+      if (mode === 'readonly') {
+        blocked.push(toolName);
+        throw new ReadOnlyPolicyBlockedError(toolName);
+      }
     },
     unverified(toolName) {
       if (mode === 'readonly') {
@@ -123,13 +284,14 @@ export function createPolicyState({ allowDestructive = false, policy = 'default'
       throw new DestructivePolicyUnverifiedError(toolName);
     },
     stats() {
-      if (blocked.length === 0 && unverified.length === 0 && destructiveCalls === 0) return null;
+      if (blocked.length === 0 && unverified.length === 0 && execDenied.length === 0 && destructiveCalls === 0) return null;
       return {
         ...(mode !== 'default' ? { mode } : {}),
         allowDestructive: allowed,
         ...(destructiveCalls > 0 ? { destructiveCalls } : {}),
         ...(blocked.length > 0 ? { blocked: [...blocked] } : {}),
         ...(unverified.length > 0 ? { unverified: [...unverified] } : {}),
+        ...(execDenied.length > 0 ? { execDenied: [...execDenied] } : {}),
       };
     },
   };
@@ -163,12 +325,15 @@ export async function gateUpstreamTool({ policy, name, annotationsFor, ensureAnn
 }
 
 // Per-tool flag exposed by list_tools/search_tools/describe_tool for tools the policy cares about.
-export function policyFlagsFor(annotations, { allowDestructive = false, policy = 'default' } = {}) {
+export function policyFlagsFor(annotations, { allowDestructive = false, policy = 'default', toolName = null, isReadOnlyOverride = null } = {}) {
   const mode = parsePolicyMode(policy);
   if (isDestructiveAnnotations(annotations)) {
     return { destructive: true, policy: (mode === 'readonly' || !allowDestructive) ? 'blocked' : 'allowed' };
   }
   if (mode === 'readonly' && !isReadOnlyAnnotations(annotations)) {
+    if (toolName && typeof isReadOnlyOverride === 'function' && isReadOnlyOverride(toolName)) {
+      return null;
+    }
     return { policy: 'blocked' };
   }
   return null;

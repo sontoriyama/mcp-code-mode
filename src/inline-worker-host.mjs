@@ -103,6 +103,7 @@ export function runInWorker({
   redact,
   redactPatterns,
   onWorkerRedactionCount,
+  policyMode = 'default',
 }) {
   const normalizedTimeoutMs = Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120_000;
   return new Promise((resolveRun, rejectRun) => {
@@ -139,6 +140,7 @@ export function runInWorker({
         hasCallTool: typeof callTool === 'function',
         redactEnabled: redact !== false,
         redactPatterns: Array.isArray(redactPatterns) ? redactPatterns : [],
+        policyMode,
       },
       transferList: [port2],
       stdout: true,

@@ -114,7 +114,7 @@ Be specific, keep it short. Inside PiG, reach for `mcp-code-mode` (or `npx @sont
 3. **You want declarative CLI manifests.** `--manifest` gives typed argument validation and
    `execFile` without a shell, which is what keeps flag injection and context blowups out. PiG's
    `codemode` has no manifest layer.
-4. **You want lossless cross-call `spill.read()` / `spill.grep()` on verbose CLI outputs and a stable repo-local path.** By default `mcp-code-mode` spills to
+4. **You want searchable redacted cross-call `spill.read()` / `spill.grep()` on verbose CLI outputs and a stable repo-local path.** By default `mcp-code-mode` spills to
    `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/`, but setting `CODEMODE_OUT_DIR=.agent/out` gives you
    a predictable, `.gitignore`-able directory you own instead of PiG's generated temp files, and `spill.grep()` lets you regex-search oversized CLI outputs (`git`, `gh`, `docker`, `kubectl`) without re-running them.
 5. **A stable tool catalog as an artifact.** `--list-tools` prints compacted JSON you can commit,

@@ -98,19 +98,75 @@ function rankDocs(docs, terms) {
   return scored.map((hit) => hit.entry);
 }
 
+function exactMatchRank(name, rawQuery) {
+  const q = String(rawQuery ?? '').trim().toLowerCase();
+  if (!q) return 3;
+  const full = String(name ?? '').toLowerCase();
+  if (full === q) return 0;
+  const dot = full.lastIndexOf('.');
+  const leaf = dot >= 0 ? full.slice(dot + 1) : full;
+  if (leaf === q) return 1;
+  if (leaf.startsWith(q) || full.startsWith(q)) return 2;
+  return 3;
+}
+
+export function sortToolsForFilter(entries, filter) {
+  if (!Array.isArray(entries) || entries.length <= 1) return Array.isArray(entries) ? entries.slice() : [];
+  const q = typeof filter === 'string' ? filter.trim() : '';
+  return entries.slice().sort((a, b) => {
+    if (q) {
+      const ra = exactMatchRank(a?.name, q);
+      const rb = exactMatchRank(b?.name, q);
+      if (ra !== rb) return ra - rb;
+    }
+    return compareBinary(String(a?.name ?? ''), String(b?.name ?? ''));
+  });
+}
+
 // Returns { total, smallCatalog, hits }. A catalog smaller than
 // SMALL_CATALOG_THRESHOLD skips the ranking detour and returns every entry, so
 // hosts never pay for three-step discovery on a handful of tools. An explicit
-// limit still caps either path.
+// limit still caps either path. Exact name matches (full or leaf) always rank first.
 export function searchTools(entries, query, limit) {
   const total = entries.length;
   if (total === 0) return { total: 0, smallCatalog: false, hits: [] };
   const cap = limit === undefined ? null : limit;
+  const q = typeof query === 'string' ? query.trim() : '';
   if (total < SMALL_CATALOG_THRESHOLD) {
-    return { total, smallCatalog: true, hits: cap === null ? entries.slice() : entries.slice(0, cap) };
+    const ordered = q
+      ? entries.slice().sort((a, b) => {
+        const ra = exactMatchRank(a?.name, q);
+        const rb = exactMatchRank(b?.name, q);
+        if (ra !== rb) return ra - rb;
+        return 0;
+      })
+      : entries.slice();
+    return { total, smallCatalog: true, hits: cap === null ? ordered : ordered.slice(0, cap) };
   }
   const terms = [...new Set(tokenize(query))];
   if (terms.length === 0) return { total, smallCatalog: false, hits: [] };
-  const hits = rankDocs(entries.map(buildDoc), terms).slice(0, cap ?? DEFAULT_SEARCH_LIMIT);
+  const ranked = rankDocs(entries.map(buildDoc), terms);
+  const exactFull = [];
+  const exactLeaf = [];
+  const seen = new Set();
+  for (const entry of entries) {
+    const r = exactMatchRank(entry?.name, q);
+    if (r === 0) {
+      exactFull.push(entry);
+      seen.add(entry.name);
+    } else if (r === 1) {
+      exactLeaf.push(entry);
+      seen.add(entry.name);
+    }
+  }
+  exactFull.sort((a, b) => compareBinary(String(a.name), String(b.name)));
+  exactLeaf.sort((a, b) => compareBinary(String(a.name), String(b.name)));
+  const combined = [...exactFull, ...exactLeaf];
+  for (const entry of ranked) {
+    if (seen.has(entry.name)) continue;
+    seen.add(entry.name);
+    combined.push(entry);
+  }
+  const hits = combined.slice(0, cap ?? DEFAULT_SEARCH_LIMIT);
   return { total, smallCatalog: false, hits };
 }

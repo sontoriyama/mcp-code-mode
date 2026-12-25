@@ -14,6 +14,7 @@ import vm from 'node:vm';
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { QUOTA_BUDGET, isQuotaErrorCode } from './quota.mjs';
 import { createSessionState, isStateLimitErrorCode } from './session-state.mjs';
+import { EXEC_POLICY_DENIED, READONLY_POLICY_BLOCKED } from './policy.mjs';
 import { parseRedactPatterns, redactDeep } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import {
@@ -1643,7 +1644,12 @@ export function normalizeError(err, { includeStack = false } = {}) {
   if (err instanceof Error) {
     // Stable quota and session-state limit codes travel in the envelope so a host reading the
     // error sees which limit fired, never the payload that tripped it.
-    const codeField = typeof err.code === 'string' && (isQuotaErrorCode(err.code) || isStateLimitErrorCode(err.code))
+    const codeField = typeof err.code === 'string' && (
+      isQuotaErrorCode(err.code)
+      || isStateLimitErrorCode(err.code)
+      || err.code === READONLY_POLICY_BLOCKED
+      || err.code === EXEC_POLICY_DENIED
+    )
       ? { code: err.code }
       : {};
     return { kind: 'exception', name: safeErrorName(err, 'Error'), ...codeField, message: err.message, ...stackField };
@@ -1702,7 +1708,13 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       if (saveCount >= maxCount) {
         throw new RangeError(`spill.save: at most ${maxCount} saves per run (CODEMODE_SPILL_SAVE_MAX_COUNT); merge payloads into one artifact`);
       }
-      const safeLabel = sanitizeSpillLabel(label);
+      if (label !== undefined && label !== null && typeof label !== 'string') {
+        throw new TypeError('spill.save: label must be a string');
+      }
+      const labelRedacted = (typeof label === 'string' && policy.redact)
+        ? redactDeep(label, { patterns: policy.patterns })
+        : { value: label, count: 0 };
+      const safeLabel = sanitizeSpillLabel(labelRedacted.value);
       const isText = typeof payload === 'string';
       if (!isText && (payload === undefined || typeof payload === 'function' || typeof payload === 'symbol')) {
         throw new TypeError('spill.save(payload, label?) expects a JSON-serializable payload (string, number, boolean, null, array or plain object)');
@@ -1742,7 +1754,7 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
         bytes: written.bytes,
         chars: payloadText.length,
         lines: payloadText.length === 0 ? 0 : payloadText.split('\n').length,
-        redactions: redacted.count,
+        redactions: redacted.count + labelRedacted.count,
       };
     },
     read(nameOrPathOrOpts) {
@@ -2572,11 +2584,11 @@ function inlineWorkerScriptAvailable() {
   }
 }
 
-function shouldUseInlineWorker({ mode, enabled, args }) {
+function shouldUseInlineWorker({ mode, enabled, args, policyMode = 'default' }) {
   if (mode !== 'code' && mode !== 'file') return false;
-  if (!enabled) return false;
+  if (!enabled && policyMode !== 'readonly') return false;
   const flag = String(process.env.CODEMODE_INPROCESS ?? '').trim().toLowerCase();
-  if (flag === '1' || flag === 'true' || flag === 'yes') return false;
+  if (policyMode !== 'readonly' && (flag === '1' || flag === 'true' || flag === 'yes')) return false;
   if (!inlineWorkerScriptAvailable()) return false;
   try {
     structuredClone(args);
@@ -2716,9 +2728,13 @@ export async function executeProgram({
   );
   const scopedDirectExec = async (run, toolName, cmd, cmdArgs, opts) => {
     const name = typeof toolName === 'string' && toolName.trim() ? toolName : 'execTool';
-    // D4: direct CLI execution has no readOnlyHint annotation, so --policy readonly rejects
-    // it before dispatch or counter updates. In default mode this check is a no-op.
-    policy?.check(name, null);
+    // D4/R4: evaluate exec policy (deny-exec > allow-exec > --policy) by real executable,
+    // never by toolName/label, before dispatch or counter updates.
+    if (typeof policy?.checkExec === 'function') {
+      policy.checkExec(name, cmd);
+    } else {
+      policy?.check(name, null);
+    }
     const baseOpts = withRunSignal(opts);
     // Direct CLI helpers are dispatched through the same host boundary as registry tools,
     // so an audited run cannot execute a subprocess without a receipt.
@@ -2810,7 +2826,7 @@ export async function executeProgram({
         maxChars,
         sandboxOptions,
       });
-    } else if (shouldUseInlineWorker({ mode, enabled: ctx.inlineWorker, args })) {
+    } else if (shouldUseInlineWorker({ mode, enabled: ctx.inlineWorker, args, policyMode: policy?.mode ?? 'default' })) {
       // Round 1 (v2.10.0): run the program in a killable worker so the host timeout can stop a
       // synchronous loop and an uncaught timer error cannot crash the CLI or the gateway.
       if (sourceError) throw sourceError;
@@ -2855,6 +2871,7 @@ export async function executeProgram({
         redact,
         redactPatterns: redact === false ? [] : compiledRedactPatterns.map((r) => ({ source: r.source, flags: r.flags })),
         onWorkerRedactionCount: (n) => { preRedactionCount += n; },
+        policyMode: policy?.mode ?? 'default',
       });
     } else {
       const originals = acquireGlobalHooks(ctx.isolateProcess);

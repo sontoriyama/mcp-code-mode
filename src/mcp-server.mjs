@@ -14,10 +14,10 @@ import { runWithCacheStatsScope } from './cache.mjs';
 import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
-import { DEFAULT_SEARCH_LIMIT, searchTools } from './tool-search.mjs';
+import { DEFAULT_SEARCH_LIMIT, searchTools, sortToolsForFilter } from './tool-search.mjs';
 import { createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
-import { createPolicyState, gateUpstreamTool, mcpAliasOf, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
+import { createPolicyState, gateUpstreamTool, makeExecMatcher, makeReadOnlyToolMatcher, mcpAliasOf, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
 import { createSessionState } from './session-state.mjs';
 import { computeRunSavings, isTelemetryDisabled, recordLocalSavings } from './telemetry.mjs';
 
@@ -327,6 +327,9 @@ export function createDispatcher({
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
   denyTools = null,
+  readOnlyTools = null,
+  allowExec = null,
+  denyExec = null,
   policy = 'default',
   allowDestructive = false,
   callTraceLimit = DEFAULT_CALL_TRACE_LIMIT,
@@ -629,10 +632,19 @@ export function createDispatcher({
     return formatEntrySignature(entry, { getInferredType: mcpBridge?.getInferredType });
   }
 
+  const mergedReadOnlyTools = [
+    ...(mcpBridge && typeof mcpBridge.getReadOnlyToolSpecs === 'function' ? mcpBridge.getReadOnlyToolSpecs() : []),
+    ...(Array.isArray(readOnlyTools) ? readOnlyTools : (readOnlyTools ? [readOnlyTools] : [])),
+  ];
+  const isReadOnlyOverride = makeReadOnlyToolMatcher(mergedReadOnlyTools.length > 0 ? mergedReadOnlyTools : null, '--readonly-tools');
+
   function toolPolicyAndReadOnlyFlags(name) {
     const annotations = annotationsFor(name);
-    const policyFlags = policyFlagsFor(annotations, { allowDestructive, policy: policyMode });
-    const readOnly = !policyFlags && annotations && typeof annotations === 'object' && annotations.readOnlyHint === true
+    const policyFlags = policyFlagsFor(annotations, { allowDestructive, policy: policyMode, toolName: name, isReadOnlyOverride });
+    const readOnly = !policyFlags && (
+      (annotations && typeof annotations === 'object' && annotations.readOnlyHint === true)
+      || isReadOnlyOverride(name)
+    )
       ? { readOnly: true }
       : null;
     return { ...(policyFlags ?? {}), ...(readOnly ?? {}) };
@@ -895,7 +907,13 @@ export function createDispatcher({
           let runToolCalls = 0;
           let runUpstreamChars = 0;
           const callTrace = createCallTrace({ limit: callTraceLimit });
-          const runPolicy = createPolicyState({ allowDestructive, policy: policyMode });
+          const runPolicy = createPolicyState({
+            allowDestructive,
+            policy: policyMode,
+            readOnlyTools: mergedReadOnlyTools.length > 0 ? mergedReadOnlyTools : null,
+            allowExec,
+            denyExec,
+          });
           // Per-run, per-alias catalog cache: a failed listing fails closed for that alias for this
           // run without a re-list storm, while notifications/tools/list_changed invalidates only the
           // affected alias and a later run_code can recover once refreshAlias()'s backoff expires.
@@ -1010,16 +1028,17 @@ export function createDispatcher({
               for (const alias of getRelevantUnavailableAliases(needle)) {
                 runUnavailable.add(alias);
               }
-              return entries
-                .filter((entry) => !needle
+              return sortToolsForFilter(
+                entries.filter((entry) => !needle
                   || entry.name.toLowerCase().includes(needle)
-                  || String(entry.description ?? '').toLowerCase().includes(needle))
-                .map((entry) => ({
-                  name: entry.name,
-                  description: entry.description,
-                  params: entry.params,
-                  signature: entrySignature(entry),
-                }));
+                  || String(entry.description ?? '').toLowerCase().includes(needle)),
+                needle,
+              ).map((entry) => ({
+                name: entry.name,
+                description: entry.description,
+                params: entry.params,
+                signature: entrySignature(entry),
+              }));
             },
             callTool: async (name, input, opts) => {
               const toolName = String(name);
@@ -1541,6 +1560,9 @@ export async function runMcpServer({
   includeStack = parseIncludeStackEnv(),
   allowTools = null,
   denyTools = null,
+  readOnlyTools = null,
+  allowExec = null,
+  denyExec = null,
   policy = 'default',
   allowDestructive = false,
   callTraceLimit = DEFAULT_CALL_TRACE_LIMIT,
@@ -1559,6 +1581,9 @@ export async function runMcpServer({
   const quotaLimits = normalizeQuotaLimits(quotas);
   const policyMode = validatePolicyConfig({ policy, allowDestructive });
   makeDenyMatcher(denyTools);
+  makeReadOnlyToolMatcher(readOnlyTools, '--readonly-tools');
+  makeExecMatcher(allowExec, '--allow-exec');
+  makeExecMatcher(denyExec, '--deny-exec');
   let compiledRedactPatterns;
   try {
     compiledRedactPatterns = parseRedactPatterns(redactPatterns);
@@ -1610,6 +1635,9 @@ export async function runMcpServer({
     includeStack,
     allowTools,
     denyTools,
+    readOnlyTools,
+    allowExec,
+    denyExec,
     policy: policyMode,
     allowDestructive,
     callTraceLimit,

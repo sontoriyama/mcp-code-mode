@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.0] - 2026-12-25
+
+### Added
+
+- **Read-only tool overrides (`--readonly-tools`, `config.readOnlyTools`, MCP server `readOnlyTools`):** declare unannotated read-only MCP tools (e.g. `--readonly-tools codebase-memory:search_graph,get_architecture` or `codebase-memory:*`, or `readOnlyTools: [...]` per server in `mcp.json`) so `--policy readonly` allows them while still failing closed on explicit `annotations.destructiveHint: true`.
+- **Direct command execution policy (`--allow-exec`, `--deny-exec`, `config.allowExec`, `config.denyExec`):** gates `execTool`/`execJson` by real executable name or path (never by `toolName`/label), with deterministic precedence `deny-exec > allow-exec > --policy` and stable error code `EXEC_POLICY_DENIED` (separate from `TOOL_DENIED` and `READONLY_POLICY_BLOCKED`). `--deny-tools` continues to govern MCP/bridge tools only.
+- **Worker-side `--policy readonly` enforcement (`src/readonly-guard.mjs`, `src/readonly-fs-shim.mjs`, `src/readonly-fs-promises-shim.mjs`):** blocks `node:fs`/`node:fs/promises` write and mutation operations, `child_process`, and network APIs (`http`/`https`/`net`/`tls`/`dgram`/`dns`/`fetch`/`WebSocket`) inside the inline worker with `READONLY_POLICY_BLOCKED` while keeping read-only filesystem access working.
+- **Windows `.cmd`/`.bat` resolution in `execTool` (`src/core.mjs`):** shares `resolveWindowsBatchTarget` / `quoteCmdArg` / `buildSpawnSpec` with `src/mcp-client.mjs` so `execTool("npm.ver", "npm", ["--version"])` and `npm.cmd` succeed on Windows without `shell: true`.
+
+### Changed
+
+- **Exact match priority in tool discovery (`src/tool-search.mjs`, `src/lib.mjs`, `src/run.mjs`, `src/mcp-server.mjs`):** `listTools(filter)` and `searchTools(query)` now rank exact full-name and exact short/leaf-name matches first ahead of prefix/lexical matches.
+- **Honest spill wording (`src/skills-source.mjs`, `SKILL.md`, `skills/*/SKILL.md`, `README.md`, `docs/pig.md`, `docs/adr/0001-coexistence-with-native-codemode.md`, `skill_version` 13):** replaced literal "lossless" spill phrasing with "searchable redacted" / "redacted raw", reflecting that default secret redaction scrubs `[redacted]` before writing spills.
+
+### Fixed
+
+- **`spill.save()` label redaction (`src/executor.mjs`):** redacts secrets in the optional `label` argument before sanitizing it into the filename and artifact metadata, preventing reversed-argument leaks.
+
 ## [2.13.0] - 2026-12-25
 
 ### Changed

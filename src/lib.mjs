@@ -43,7 +43,14 @@ import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
 import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { createCallTrace } from './call-trace.mjs';
-import { createPolicyState, gateUpstreamTool, validatePolicyConfig } from './policy.mjs';
+import {
+  createPolicyState,
+  gateUpstreamTool,
+  makeExecMatcher,
+  makeReadOnlyToolMatcher,
+  validatePolicyConfig,
+} from './policy.mjs';
+import { sortToolsForFilter } from './tool-search.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { VERSION } from './version.mjs';
 export {
@@ -114,6 +121,10 @@ export async function runProgram(options = {}) {
   } catch (e) {
     throw new TypeError(`config.redactPatterns: ${e instanceof Error ? e.message : String(e)}`);
   }
+  // Validate exec & readonly-tool policies eagerly before spawning any MCP server.
+  makeReadOnlyToolMatcher(cfg.readOnlyTools ?? null, 'config.readOnlyTools');
+  makeExecMatcher(cfg.allowExec ?? null, 'config.allowExec');
+  makeExecMatcher(cfg.denyExec ?? null, 'config.denyExec');
   const effectiveCompact = cfg.verbose === true
     ? false
     : (typeof cfg.compact === 'boolean' ? cfg.compact : policyMode === 'readonly');
@@ -212,7 +223,17 @@ export async function runProgram(options = {}) {
 
   // B5/B6: call trace and destructive policy, both host-owned (never run_code arguments).
   const callTrace = createCallTrace({ limit: callTraceLimit });
-  const policy = createPolicyState({ allowDestructive: cfg.allowDestructive === true, policy: policyMode });
+  const mergedReadOnlyTools = [
+    ...(mcpBridge && typeof mcpBridge.getReadOnlyToolSpecs === 'function' ? mcpBridge.getReadOnlyToolSpecs() : []),
+    ...(Array.isArray(cfg.readOnlyTools) ? cfg.readOnlyTools : (cfg.readOnlyTools ? [cfg.readOnlyTools] : [])),
+  ];
+  const policy = createPolicyState({
+    allowDestructive: cfg.allowDestructive === true,
+    policy: policyMode,
+    readOnlyTools: mergedReadOnlyTools.length > 0 ? mergedReadOnlyTools : null,
+    allowExec: cfg.allowExec ?? null,
+    denyExec: cfg.denyExec ?? null,
+  });
   const staticAnnotations = new Map();
   for (const entry of registry.describe()) staticAnnotations.set(entry.name, entry?.annotations ?? null);
   const annotationsFor = (name) => (staticAnnotations.has(name)
@@ -277,15 +298,15 @@ export async function runProgram(options = {}) {
       })
       : { tools: [], unavailable: [] };
     for (const alias of mcpResult.unavailable) runUnavailable.add(alias);
-    return [...staticTools, ...mcpResult.tools]
-      .filter((entry) => isPermitted(entry.name))
-      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-      .map((entry) => ({
-        name: entry.name,
-        description: entry.description,
-        params: entry.params,
-        signature: formatEntrySignature(entry, { getInferredType: mcpBridge?.getInferredType }),
-      }));
+    return sortToolsForFilter(
+      [...staticTools, ...mcpResult.tools].filter((entry) => isPermitted(entry.name)),
+      filter,
+    ).map((entry) => ({
+      name: entry.name,
+      description: entry.description,
+      params: entry.params,
+      signature: formatEntrySignature(entry, { getInferredType: mcpBridge?.getInferredType }),
+    }));
   };
 
   const callTool = async (name, input, callOpts) => {

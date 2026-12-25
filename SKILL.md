@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode
-skill_version: "12"
+skill_version: "13"
 description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits and targeted single-file reads on native tools."
 ---
 
@@ -23,7 +23,7 @@ From a clone, replace `mcp-code-mode` with `node src/run.mjs`. On Windows, you c
 - **Use `mcp-code-mode`** for:
   - Multi-step MCP workflows (`--mcp-config .mcp.json` or `--mcp "alias=cmd args"` / `--mcp "alias=https://..."`) where you need to chain calls, filter/paginate in RAM, or fan out concurrently with `mapBounded`.
   - Any list, pagination, fan-out, or verbose CLI read query (`--manifest`, `execTool`/`execJson`, or built-in `gh`/`engram` plugins).
-  - **Noisy test/build triage & broad cross-file sweeps (> 8 KB):** run `npm test`, builds, or multi-file regex sweeps via `mcp-code-mode --compact --always-spill` returning compact structured summaries (`{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }`) saving the raw log losslessly with `spill.save()` (the default `spill.path` holds the returned result) and using `spill.grep()` on failure, to prevent `O(N²)` context-bloat cost on expensive reasoning models.
+  - **Noisy test/build triage & broad cross-file sweeps (> 8 KB):** run `npm test`, builds, or multi-file regex sweeps via `mcp-code-mode --compact --always-spill` returning compact structured summaries (`{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }`) saving the redacted raw log with `spill.save()` (the default `spill.path` holds the returned result) and using `spill.grep()` on failure, to prevent `O(N²)` context-bloat cost on expensive reasoning models.
   - Filtering or regex-searching a previous large spill (or `--always-spill` run) via `spill.read()` / `spill.grep()` / `read_spill({ all: true, query })` without re-running tools.
 - **Do NOT use it** for:
   - Single 1-step queries (direct tool call has lower overhead).
