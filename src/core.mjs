@@ -1,15 +1,35 @@
 // Core runtime primitives for local code-mode programs.
 import { execFile, spawn } from 'node:child_process';
-import { statSync } from 'node:fs';
-import { delimiter, extname, join, resolve } from 'node:path';
+import { accessSync, constants as fsConstants, realpathSync, statSync } from 'node:fs';
+import { extname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { stripInheritedAuditKey } from './audit.mjs';
 
 const execFileAsync = promisify(execFile);
 
+export const RESOLVED_EXEC_SYM = Symbol('codemode.resolvedExec');
+
 function isRegularFile(filePath) {
   try {
     return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function tryRealpath(filePath) {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function isExecutableOnPosix(filePath) {
+  if (!isRegularFile(filePath)) return false;
+  try {
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
   } catch {
     return false;
   }
@@ -25,44 +45,101 @@ function getEnvVar(env, name) {
   return undefined;
 }
 
+export function resolveExecutable(command, { env = process.env, cwd = process.cwd(), platform = process.platform } = {}) {
+  if (typeof command !== 'string' || !command.trim()) return null;
+  const cmd = command.trim();
+  const pathSep = platform === 'win32' ? ';' : ':';
+
+  if (platform === 'win32') {
+    const rawPathext = getEnvVar(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD';
+    const pathext = rawPathext
+      .split(';')
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean);
+    const pathextSet = new Set(pathext);
+    const rawPath = getEnvVar(env, 'PATH') || '';
+    const pathDirs = rawPath
+      .split(pathSep)
+      .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
+      .filter(Boolean);
+    const cmdExt = extname(cmd).toLowerCase();
+    const hasExt = cmdExt.length > 0;
+    const hasPathSep = cmd.includes('\\') || cmd.includes('/') || /^[A-Za-z]:/.test(cmd);
+
+    let resolvedPath = null;
+    if (hasPathSep) {
+      const base = cwd ? resolve(cwd, cmd) : resolve(cmd);
+      if (hasExt && isRegularFile(base)) {
+        resolvedPath = base;
+      } else if (!hasExt || !pathextSet.has(cmdExt)) {
+        for (const candidateExt of pathext) {
+          const full = `${base}${candidateExt}`;
+          if (isRegularFile(full)) {
+            resolvedPath = full;
+            break;
+          }
+        }
+      }
+    } else {
+      // Search the effective working directory first: a shell-less `execFile('tool')` resolves
+      // `cwd\tool.exe` before PATH, so a PATH `tool.cmd` must not win over it.
+      const dirs = [];
+      if (cwd) dirs.push(cwd);
+      for (const dir of pathDirs) dirs.push(dir);
+      outer: for (const dir of dirs) {
+        if (hasExt) {
+          const direct = join(dir, cmd);
+          if (isRegularFile(direct)) {
+            resolvedPath = direct;
+            break outer;
+          }
+        }
+        if (!hasExt || !pathextSet.has(cmdExt)) {
+          for (const candidateExt of pathext) {
+            const full = join(dir, `${cmd}${candidateExt}`);
+            if (isRegularFile(full)) {
+              resolvedPath = full;
+              break outer;
+            }
+          }
+        }
+      }
+    }
+
+    if (!resolvedPath) return null;
+    const canonicalPath = tryRealpath(resolvedPath);
+    if (!canonicalPath || !isRegularFile(canonicalPath)) return null;
+    const canonExt = extname(canonicalPath).toLowerCase();
+    const isBatch = canonExt === '.cmd' || canonExt === '.bat';
+    return { rawCmd: cmd, resolvedPath, canonicalPath, isBatch };
+  }
+
+  // POSIX resolution
+  let resolvedPath = null;
+  if (cmd.includes('/')) {
+    const full = cwd ? resolve(cwd, cmd) : resolve(cmd);
+    if (!isRegularFile(full)) return null;
+    resolvedPath = full;
+  } else {
+    const pathEnv = getEnvVar(env, 'PATH') || '';
+    for (const dir of pathEnv.split(pathSep)) {
+      if (!dir) continue;
+      const full = join(dir, cmd);
+      if (isExecutableOnPosix(full)) {
+        resolvedPath = full;
+        break;
+      }
+    }
+  }
+  if (!resolvedPath) return null;
+  const canonicalPath = tryRealpath(resolvedPath);
+  if (!canonicalPath || !isRegularFile(canonicalPath)) return null;
+  return { rawCmd: cmd, resolvedPath, canonicalPath, isBatch: false };
+}
+
 export function resolveWindowsBatchTarget(command, env, cwd) {
-  const ext = extname(command).toLowerCase();
-  if (ext === '.cmd' || ext === '.bat') return command.replaceAll('/', '\\');
-  if (ext) return null;
-
-  const pathext = (getEnvVar(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD')
-    .split(';')
-    .map((e) => e.trim().toLowerCase())
-    .filter(Boolean);
-
-  if (command.includes('\\') || command.includes('/')) {
-    for (const candidateExt of pathext) {
-      const full = `${command}${candidateExt}`;
-      const probe = cwd ? resolve(cwd, full) : full;
-      if (isRegularFile(probe)) {
-        return candidateExt === '.cmd' || candidateExt === '.bat'
-          ? full.replaceAll('/', '\\')
-          : null;
-      }
-    }
-    return null;
-  }
-
-  const pathEnv = getEnvVar(env, 'PATH') || '';
-  // Search the effective working directory first: a shell-less `execFile('tool')` resolves
-  // `cwd\tool.exe` before PATH, so a PATH `tool.cmd` must not win over it.
-  const dirs = [];
-  if (cwd) dirs.push(cwd);
-  for (const dir of pathEnv.split(delimiter).filter(Boolean)) dirs.push(dir);
-  for (const dir of dirs) {
-    for (const candidateExt of pathext) {
-      const full = join(dir, `${command}${candidateExt}`);
-      if (isRegularFile(full)) {
-        return candidateExt === '.cmd' || candidateExt === '.bat' ? full : null;
-      }
-    }
-  }
-  return null;
+  const resolved = resolveExecutable(command, { env, cwd, platform: 'win32' });
+  return resolved && resolved.isBatch ? resolved.canonicalPath : null;
 }
 
 export function quoteCmdArg(arg) {
@@ -77,21 +154,19 @@ export function quoteCmdArg(arg) {
   return str;
 }
 
-export function buildSpawnSpec(command, args, env, cwd, platform = process.platform) {
-  if (platform === 'win32') {
-    const batchTarget = resolveWindowsBatchTarget(command, env, cwd);
-    if (batchTarget) {
-      const comspec = getEnvVar(env, 'ComSpec') || process.env.ComSpec || 'cmd.exe';
-      const cmdLine = [quoteCmdArg(batchTarget), ...args.map(quoteCmdArg)].join(' ');
-      return {
-        cmd: comspec,
-        args: ['/d', '/s', '/c', `"${cmdLine}"`],
-        windowsVerbatimArguments: true,
-        batch: true,
-      };
-    }
+export function buildSpawnSpec(command, args, env, cwd, platform = process.platform, resolvedExec = null) {
+  const resolved = resolvedExec ?? resolveExecutable(command, { env, cwd, platform });
+  if (platform === 'win32' && resolved?.isBatch) {
+    const comspec = getEnvVar(env, 'ComSpec') || process.env.ComSpec || 'cmd.exe';
+    const cmdLine = [quoteCmdArg(resolved.canonicalPath), ...args.map(quoteCmdArg)].join(' ');
+    return {
+      cmd: comspec,
+      args: ['/d', '/s', '/c', `"${cmdLine}"`],
+      windowsVerbatimArguments: true,
+      batch: true,
+    };
   }
-  return { cmd: command, args, windowsVerbatimArguments: false };
+  return { cmd: resolved?.canonicalPath ?? command, args, windowsVerbatimArguments: false };
 }
 
 export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -277,10 +352,11 @@ export async function execTool(toolName, cmd, args, opts) {
     cwd = opts.cwd;
   }
   // The audit HMAC key is host-only: never hand it to a spawned CLI (any casing).
-  const env = stripInheritedAuditKey({ ...process.env });
+  const preResolved = opts?.[RESOLVED_EXEC_SYM] ?? null;
+  const env = preResolved?.env ? preResolved.env : stripInheritedAuditKey({ ...process.env });
   let spec;
   try {
-    spec = buildSpawnSpec(cmd, args, env, cwd ?? process.cwd());
+    spec = buildSpawnSpec(cmd, args, env, cwd ?? process.cwd(), process.platform, preResolved);
   } catch (e) {
     throw new ToolCallError(toolName, e instanceof Error ? e.message : String(e), { cause: e });
   }

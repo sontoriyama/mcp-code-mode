@@ -3,6 +3,8 @@
 // enforces memory/stack/timeout/AbortSignal limits, pumps microtasks via a single
 // deterministic scheduler, and disposes every handle in try/finally (zero leaks).
 import { randomBytes } from 'node:crypto';
+import { realpathSync, statSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
 import { ExecutionTimeoutError, safeJsonStringify } from '../executor.mjs';
 import {
   applySessionStateRpc,
@@ -226,11 +228,56 @@ export function reviveWorkerError(payload, fallbackLabel = 'run_code') {
   return err;
 }
 
+export function resolveConfinedQuickJSCwd(rawCwd, baseCwd = process.cwd()) {
+  if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
+    throw new SandboxEscapeError('execTool/execJson opts.cwd must be a non-empty string inside the host working directory');
+  }
+  let baseReal;
+  let targetReal;
+  try {
+    baseReal = realpathSync(baseCwd);
+    targetReal = realpathSync(resolve(baseReal, rawCwd));
+  } catch {
+    throw new SandboxEscapeError(`execTool/execJson opts.cwd "${rawCwd}" could not be resolved inside the host working directory`);
+  }
+  const win = process.platform === 'win32';
+  const baseCmp = win ? baseReal.toLowerCase() : baseReal;
+  const targetCmp = win ? targetReal.toLowerCase() : targetReal;
+  const prefix = baseCmp.endsWith(sep) ? baseCmp : `${baseCmp}${sep}`;
+  if (targetCmp !== baseCmp && !targetCmp.startsWith(prefix)) {
+    throw new SandboxEscapeError(`execTool/execJson opts.cwd "${rawCwd}" escapes the host working directory under --sandbox quickjs`);
+  }
+  let isDir = false;
+  try {
+    isDir = statSync(targetReal).isDirectory();
+  } catch {}
+  if (!isDir) {
+    throw new SandboxEscapeError(`execTool/execJson opts.cwd "${rawCwd}" is not an existing directory`);
+  }
+  return targetReal;
+}
+
+function sanitizeExecOpts(parsedOpts) {
+  const safe = {};
+  if (parsedOpts && typeof parsedOpts === 'object' && !Array.isArray(parsedOpts)) {
+    if (typeof parsedOpts.timeout === 'number' && Number.isFinite(parsedOpts.timeout) && parsedOpts.timeout > 0) {
+      safe.timeout = Math.floor(parsedOpts.timeout);
+    }
+    if (parsedOpts.cwd !== undefined) {
+      safe.cwd = resolveConfinedQuickJSCwd(parsedOpts.cwd);
+    }
+  }
+  return safe;
+}
+
 export async function executeInQuickJSInProcess({
   source,
   args = {},
   callTool,
   listTools,
+  execTool = null,
+  execJson = null,
+  allowExec = false,
   spill,
   sessionState = null,
   stateRpc = null,
@@ -244,6 +291,7 @@ export async function executeInQuickJSInProcess({
   onLog,
   onDisposeStatus,
 }) {
+  const enableExec = Boolean(allowExec && typeof execTool === 'function');
   const QuickJS = await loadQuickJSModule(
     sandboxOptions?.provider !== undefined || sandboxOptions?.importer !== undefined
       ? { provider: sandboxOptions.provider, importer: sandboxOptions.importer }
@@ -504,11 +552,52 @@ export async function executeInQuickJSInProcess({
     }));
     vm.setProp(vm.global, '__host_state', stateFnHandle);
 
+    if (enableExec) {
+      const registerExecBridge = (hostName, fn, asJson) => {
+        const handle = trackHandle(vm.newFunction(hostName, (toolNameHandle, cmdHandle, cmdArgsJsonHandle, optsJsonHandle) => {
+          const toolName = vm.getString(toolNameHandle);
+          const cmd = vm.getString(cmdHandle);
+          const cmdArgsJson = cmdArgsJsonHandle ? vm.getString(cmdArgsJsonHandle) : '[]';
+          const optsJson = optsJsonHandle ? vm.getString(optsJsonHandle) : '{}';
+
+          const deferred = vm.newPromise();
+          activeDeferreds.add(deferred);
+
+          Promise.resolve()
+            .then(async () => {
+              assertBridgeBytes(cmdArgsJson, `${asJson ? 'execJson' : 'execTool'}.args`);
+              assertBridgeBytes(optsJson, `${asJson ? 'execJson' : 'execTool'}.opts`);
+              if (typeof fn !== 'function') {
+                throw new ToolCallError(toolName, `${asJson ? 'execJson' : 'execTool'} is not available in this execution`);
+              }
+              const cmdArgs = cmdArgsJson ? JSON.parse(cmdArgsJson) : [];
+              const parsedOpts = optsJson ? JSON.parse(optsJson) : {};
+              const safeOpts = { ...sanitizeExecOpts(parsedOpts), signal: hostController.signal };
+              const res = await fn(toolName, cmd, cmdArgs, safeOpts);
+              const serialized = asJson ? safeJsonStringify(res ?? null) : String(res ?? '');
+              assertBridgeBytes(serialized, `${asJson ? 'execJson' : 'execTool'}.result`);
+              return serialized;
+            })
+            .then(
+              (serialized) => settleDeferred(deferred, true, serialized),
+              (err) => settleDeferred(deferred, false, serializeHostError(err)),
+            )
+            .catch((err) => onFatalGuestError?.(err));
+
+          return deferred.handle;
+        }));
+        vm.setProp(vm.global, hostName, handle);
+      };
+      registerExecBridge('__host_execTool', execTool, false);
+      registerExecBridge('__host_execJson', execJson, true);
+    }
+
     // Evaluate guest bootstrap (captures host fns, deletes them from globalThis, defines frozen API).
     const bootstrapSource = buildGuestBootstrapSource({
       maxBridgeBytes,
       maxLogChars: MAX_SANDBOX_LOG_CHARS,
       toolErrNonce,
+      allowExec: enableExec,
     });
     const bootRes = vm.evalCode(bootstrapSource, '<codemode-bootstrap>');
     if (bootRes.error) {

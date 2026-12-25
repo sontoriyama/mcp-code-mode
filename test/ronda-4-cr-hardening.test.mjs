@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -177,7 +177,7 @@ test('Ronda 4 CR: Windows batch resolution checks the working directory before P
     rmSync(join(cwdDir, 'tool.exe'));
     writeFileSync(join(cwdDir, 'tool.cmd'), 'cmd');
     writeFileSync(join(pathDir, 'tool.exe'), 'exe');
-    assert.equal(resolveWindowsBatchTarget('tool', env, cwdDir), join(cwdDir, 'tool.cmd'));
+    assert.equal(resolveWindowsBatchTarget('tool', env, cwdDir), realpathSync(join(cwdDir, 'tool.cmd')));
 
     // cwd has no match: PATH resolution still works.
     const emptyCwd = mkdtempSync(join(tmpdir(), 'cm-cr-empty-'));
@@ -187,7 +187,7 @@ test('Ronda 4 CR: Windows batch resolution checks the working directory before P
       writeFileSync(join(pathOnly, 'tool.cmd'), 'cmd');
       assert.equal(
         resolveWindowsBatchTarget('tool', { PATH: pathOnly, PATHEXT: '.EXE;.CMD' }, emptyCwd),
-        join(pathOnly, 'tool.cmd'),
+        realpathSync(join(pathOnly, 'tool.cmd')),
       );
     } finally {
       rmSync(emptyCwd, { recursive: true, force: true });

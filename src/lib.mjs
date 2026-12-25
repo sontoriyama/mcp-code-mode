@@ -122,9 +122,9 @@ export async function runProgram(options = {}) {
     throw new TypeError(`config.redactPatterns: ${e instanceof Error ? e.message : String(e)}`);
   }
   // Validate exec & readonly-tool policies eagerly before spawning any MCP server.
-  makeReadOnlyToolMatcher(cfg.readOnlyTools ?? null, 'config.readOnlyTools');
-  makeExecMatcher(cfg.allowExec ?? null, 'config.allowExec');
-  makeExecMatcher(cfg.denyExec ?? null, 'config.denyExec');
+  const compiledReadOnlyTools = makeReadOnlyToolMatcher(cfg.readOnlyTools ?? null, 'config.readOnlyTools');
+  const compiledAllowExec = makeExecMatcher(cfg.allowExec ?? null, 'config.allowExec');
+  const compiledDenyExec = makeExecMatcher(cfg.denyExec ?? null, 'config.denyExec');
   const effectiveCompact = cfg.verbose === true
     ? false
     : (typeof cfg.compact === 'boolean' ? cfg.compact : policyMode === 'readonly');
@@ -223,16 +223,18 @@ export async function runProgram(options = {}) {
 
   // B5/B6: call trace and destructive policy, both host-owned (never run_code arguments).
   const callTrace = createCallTrace({ limit: callTraceLimit });
-  const mergedReadOnlyTools = [
-    ...(mcpBridge && typeof mcpBridge.getReadOnlyToolSpecs === 'function' ? mcpBridge.getReadOnlyToolSpecs() : []),
-    ...(Array.isArray(cfg.readOnlyTools) ? cfg.readOnlyTools : (cfg.readOnlyTools ? [cfg.readOnlyTools] : [])),
-  ];
+  const bridgeReadOnlySpecs = mcpBridge && typeof mcpBridge.getReadOnlyToolSpecs === 'function'
+    ? mcpBridge.getReadOnlyToolSpecs()
+    : [];
+  const effectiveReadOnlyTools = bridgeReadOnlySpecs.length > 0
+    ? makeReadOnlyToolMatcher([...bridgeReadOnlySpecs, compiledReadOnlyTools], 'config.readOnlyTools')
+    : compiledReadOnlyTools;
   const policy = createPolicyState({
     allowDestructive: cfg.allowDestructive === true,
     policy: policyMode,
-    readOnlyTools: mergedReadOnlyTools.length > 0 ? mergedReadOnlyTools : null,
-    allowExec: cfg.allowExec ?? null,
-    denyExec: cfg.denyExec ?? null,
+    readOnlyTools: effectiveReadOnlyTools,
+    allowExec: compiledAllowExec,
+    denyExec: compiledDenyExec,
   });
   const staticAnnotations = new Map();
   for (const entry of registry.describe()) staticAnnotations.set(entry.name, entry?.annotations ?? null);

@@ -87,6 +87,7 @@ parentPort.on('message', async (msg) => {
     label = 'inline',
     maxChars,
     timeoutMs,
+    allowExec = false,
     sandboxOptions = {},
     spillConfig = null,
     interruptBuffer = null,
@@ -167,6 +168,20 @@ parentPort.on('message', async (msg) => {
 
   const listTools = (filter) => sendRpc(runId, pendingRpcs, 'listTools', { filter }, controller.signal);
 
+  const enableExec = allowExec === true;
+  const execTool = enableExec
+    ? (toolName, cmd, cmdArgs, opts) => {
+      const { signal: callSignal, ...restOpts } = opts && typeof opts === 'object' ? opts : {};
+      return sendRpc(runId, pendingRpcs, 'execTool', { toolName, cmd, cmdArgs, opts: restOpts }, callSignal ?? controller.signal);
+    }
+    : null;
+  const execJson = enableExec
+    ? (toolName, cmd, cmdArgs, opts) => {
+      const { signal: callSignal, ...restOpts } = opts && typeof opts === 'object' ? opts : {};
+      return sendRpc(runId, pendingRpcs, 'execJson', { toolName, cmd, cmdArgs, opts: restOpts }, callSignal ?? controller.signal);
+    }
+    : null;
+
   const logs = [];
   try {
     const result = await executeInQuickJSInProcess({
@@ -174,6 +189,9 @@ parentPort.on('message', async (msg) => {
       args,
       callTool,
       listTools,
+      execTool,
+      execJson,
+      allowExec: enableExec,
       spill: runSpill,
       stateRpc,
       logs,

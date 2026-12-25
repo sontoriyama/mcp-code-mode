@@ -355,7 +355,14 @@ export function createDispatcher({
   } catch (e) {
     throw new TypeError(`redactPatterns: ${e instanceof Error ? e.message : String(e)}`);
   }
-  const baseInstructions = sandbox === 'quickjs' ? SERVER_INSTRUCTIONS_SANDBOX : SERVER_INSTRUCTIONS;
+  const compiledAllowExec = makeExecMatcher(allowExec, '--allow-exec');
+  const compiledDenyExec = makeExecMatcher(denyExec, '--deny-exec');
+  const compiledReadOnlyTools = makeReadOnlyToolMatcher(readOnlyTools, '--readonly-tools');
+  const baseInstructions = sandbox === 'quickjs'
+    ? (compiledAllowExec
+      ? `${SERVER_INSTRUCTIONS_SANDBOX} Direct execTool/execJson are enabled strictly for host-enforced --allow-exec executables (canonical anti-TOCTOU resolution).`
+      : SERVER_INSTRUCTIONS_SANDBOX)
+    : SERVER_INSTRUCTIONS;
   const serverInstructions = policyMode === 'readonly'
     ? `${baseInstructions} Policy mode is readonly (--policy readonly): only tools declaring annotations.readOnlyHint: true may run; all other calls fail before dispatch with READONLY_POLICY_BLOCKED.`
     : baseInstructions;
@@ -632,11 +639,12 @@ export function createDispatcher({
     return formatEntrySignature(entry, { getInferredType: mcpBridge?.getInferredType });
   }
 
-  const mergedReadOnlyTools = [
-    ...(mcpBridge && typeof mcpBridge.getReadOnlyToolSpecs === 'function' ? mcpBridge.getReadOnlyToolSpecs() : []),
-    ...(Array.isArray(readOnlyTools) ? readOnlyTools : (readOnlyTools ? [readOnlyTools] : [])),
-  ];
-  const isReadOnlyOverride = makeReadOnlyToolMatcher(mergedReadOnlyTools.length > 0 ? mergedReadOnlyTools : null, '--readonly-tools');
+  const bridgeReadOnlySpecs = mcpBridge && typeof mcpBridge.getReadOnlyToolSpecs === 'function'
+    ? mcpBridge.getReadOnlyToolSpecs()
+    : [];
+  const isReadOnlyOverride = bridgeReadOnlySpecs.length > 0
+    ? makeReadOnlyToolMatcher([...bridgeReadOnlySpecs, compiledReadOnlyTools], '--readonly-tools')
+    : compiledReadOnlyTools;
 
   function toolPolicyAndReadOnlyFlags(name) {
     const annotations = annotationsFor(name);
@@ -724,9 +732,13 @@ export function createDispatcher({
   async function wireTools() {
     const base = sandbox === 'quickjs'
       ? [
-        'Run a plain JavaScript program (no TypeScript annotations) inside an isolated QuickJS-WASM sandbox (no fs/child_process/network) and get one bounded envelope back.',
+        compiledAllowExec
+          ? 'Run a plain JavaScript program (no TypeScript annotations) inside an isolated QuickJS-WASM sandbox (no fs/network; execTool/execJson restricted to host-enforced --allow-exec) and get one bounded envelope back.'
+          : 'Run a plain JavaScript program (no TypeScript annotations) inside an isolated QuickJS-WASM sandbox (no fs/child_process/network) and get one bounded envelope back.',
         'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
-        'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) ({ settle: true } collects per-item results), state.get/set/delete/keys/clear (RAM session scratchpad), spill.read()/grep()/list()/save(payload, label?) (save keeps a raw artifact on disk and returns its path, so return only a summary), await listTools(filter), await callTool(name, args, opts).',
+        compiledAllowExec
+          ? 'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) ({ settle: true } collects per-item results), state.get/set/delete/keys/clear (RAM session scratchpad), await execTool, await execJson (--allow-exec only), spill.read()/grep()/list()/save(payload, label?) (save keeps a raw artifact on disk and returns its path, so return only a summary), await listTools(filter), await callTool(name, args, opts).'
+          : 'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) ({ settle: true } collects per-item results), state.get/set/delete/keys/clear (RAM session scratchpad), spill.read()/grep()/list()/save(payload, label?) (save keeps a raw artifact on disk and returns its path, so return only a summary), await listTools(filter), await callTool(name, args, opts).',
         'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n')
       : [
@@ -910,9 +922,9 @@ export function createDispatcher({
           const runPolicy = createPolicyState({
             allowDestructive,
             policy: policyMode,
-            readOnlyTools: mergedReadOnlyTools.length > 0 ? mergedReadOnlyTools : null,
-            allowExec,
-            denyExec,
+            readOnlyTools: isReadOnlyOverride,
+            allowExec: compiledAllowExec,
+            denyExec: compiledDenyExec,
           });
           // Per-run, per-alias catalog cache: a failed listing fails closed for that alias for this
           // run without a re-list storm, while notifications/tools/list_changed invalidates only the
@@ -1581,9 +1593,9 @@ export async function runMcpServer({
   const quotaLimits = normalizeQuotaLimits(quotas);
   const policyMode = validatePolicyConfig({ policy, allowDestructive });
   makeDenyMatcher(denyTools);
-  makeReadOnlyToolMatcher(readOnlyTools, '--readonly-tools');
-  makeExecMatcher(allowExec, '--allow-exec');
-  makeExecMatcher(denyExec, '--deny-exec');
+  const compiledReadOnlyTools = makeReadOnlyToolMatcher(readOnlyTools, '--readonly-tools');
+  const compiledAllowExec = makeExecMatcher(allowExec, '--allow-exec');
+  const compiledDenyExec = makeExecMatcher(denyExec, '--deny-exec');
   let compiledRedactPatterns;
   try {
     compiledRedactPatterns = parseRedactPatterns(redactPatterns);
@@ -1635,9 +1647,9 @@ export async function runMcpServer({
     includeStack,
     allowTools,
     denyTools,
-    readOnlyTools,
-    allowExec,
-    denyExec,
+    readOnlyTools: compiledReadOnlyTools,
+    allowExec: compiledAllowExec,
+    denyExec: compiledDenyExec,
     policy: policyMode,
     allowDestructive,
     callTraceLimit,

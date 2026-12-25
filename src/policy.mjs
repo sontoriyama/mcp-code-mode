@@ -5,8 +5,12 @@
 // - readonly (--policy readonly): allows ONLY tools declaring annotations.readOnlyHint: true
 //   (and not destructiveHint: true); every other call fails before dispatch with
 //   READONLY_POLICY_BLOCKED. Incompatible with --allow-destructive.
-import { basename, extname, posix } from 'node:path';
-import { ToolCallError } from './core.mjs';
+import { realpathSync } from 'node:fs';
+import { basename, extname, isAbsolute, posix, resolve, win32 } from 'node:path';
+import { resolveExecutable, ToolCallError } from './core.mjs';
+
+const COMPILED_READONLY_REGEXES = Symbol('codemode.compiledReadOnlyRegexes');
+const COMPILED_EXEC_MATCHER = Symbol('codemode.compiledExecMatcher');
 
 export const VALID_POLICIES = Object.freeze(['default', 'readonly']);
 export const DESTRUCTIVE_TOOL_BLOCKED = 'DESTRUCTIVE_TOOL_BLOCKED';
@@ -125,13 +129,43 @@ export function parseReadOnlyToolSpecs(raw, source = '--readonly-tools') {
 }
 
 export function makeReadOnlyToolMatcher(raw, source = '--readonly-tools') {
-  const specs = parseReadOnlyToolSpecs(raw, source);
-  if (specs.length === 0) return () => false;
-  const regexes = specs.map((spec) => globToRegExp(spec));
-  return (toolName) => {
-    const name = String(toolName ?? '');
-    return regexes.some((re) => re.test(name));
-  };
+  if (typeof raw === 'function' && Array.isArray(raw[COMPILED_READONLY_REGEXES])) {
+    return raw;
+  }
+  let regexes;
+  if (Array.isArray(raw)) {
+    const precompiled = [];
+    const rawStrings = [];
+    for (const item of raw) {
+      if (typeof item === 'function' && Array.isArray(item[COMPILED_READONLY_REGEXES])) {
+        precompiled.push(item);
+      } else {
+        rawStrings.push(item);
+      }
+    }
+    const specs = rawStrings.length > 0 ? parseReadOnlyToolSpecs(rawStrings, source) : [];
+    if (precompiled.length === 1 && specs.length === 0) {
+      return precompiled[0];
+    }
+    regexes = [];
+    for (const fn of precompiled) {
+      for (const re of fn[COMPILED_READONLY_REGEXES]) regexes.push(re);
+    }
+    for (const spec of specs) {
+      regexes.push(globToRegExp(spec));
+    }
+  } else {
+    const specs = parseReadOnlyToolSpecs(raw, source);
+    regexes = specs.map((spec) => globToRegExp(spec));
+  }
+  const matcher = regexes.length === 0
+    ? () => false
+    : (toolName) => {
+      const name = String(toolName ?? '');
+      return regexes.some((re) => re.test(name));
+    };
+  matcher[COMPILED_READONLY_REGEXES] = Object.freeze(regexes);
+  return matcher;
 }
 
 export function parseExecPolicyList(raw, source = '--allow-exec') {
@@ -161,10 +195,10 @@ const WIN_EXEC_EXTS = new Set(['.exe', '.cmd', '.bat', '.com']);
 function normalizeExecName(rawCmd, platform = process.platform) {
   const str = String(rawCmd ?? '').trim();
   const win = platform === 'win32';
-  // POSIX path rules are matched against a normalized path so `/bin/./node` and
-  // `/bin/../bin/node` cannot slip past a `/bin/node` deny rule.
+  // Path rules are matched against a normalized path so `/bin/./node`,
+  // `/bin/../bin/node`, and `C:\bin\..\bin\node.exe` cannot slip past a deny rule.
   const normalizedPath = win
-    ? str.replaceAll('/', '\\').toLowerCase()
+    ? (str ? win32.normalize(str).toLowerCase() : str)
     : (str ? posix.normalize(str) : str);
   const baseRaw = win
     ? (str.split(/[\\/]/).pop() || '')
@@ -178,14 +212,36 @@ function normalizeExecName(rawCmd, platform = process.platform) {
 }
 
 export function makeExecMatcher(raw, source = '--allow-exec', platform = process.platform) {
+  if (typeof raw === 'function' && raw[COMPILED_EXEC_MATCHER]) {
+    if (raw[COMPILED_EXEC_MATCHER].platform === platform) return raw;
+    raw = raw[COMPILED_EXEC_MATCHER].list;
+  }
   const list = parseExecPolicyList(raw, source);
   if (!list) return null;
   const win = platform === 'win32';
   const rules = list.map((pattern) => {
     const hasSep = pattern.includes('/') || pattern.includes('\\');
     if (hasSep) {
-      const norm = win ? pattern.replaceAll('/', '\\').toLowerCase() : posix.normalize(pattern);
-      return { kind: 'path', re: globToRegExp(norm, { caseInsensitive: win }) };
+      const norm = win ? win32.normalize(pattern).toLowerCase() : posix.normalize(pattern);
+      const regexes = [globToRegExp(norm, { caseInsensitive: win })];
+      const absRule = !pattern.includes('*') && isAbsolute(pattern);
+      if (absRule && platform === process.platform) {
+        try {
+          const real = realpathSync(pattern);
+          const canonNorm = win ? win32.normalize(real).toLowerCase() : posix.normalize(real);
+          if (canonNorm !== norm) {
+            regexes.push(globToRegExp(canonNorm, { caseInsensitive: win }));
+          }
+        } catch {
+          // Synthetic or non-existent path rule: keep normalized pattern match only.
+        }
+      }
+      // Relative non-wildcard path rules are resolved lazily against the effective call `cwd`
+      // instead of freezing compile-time process.cwd() (important for --serve-mcp / --http).
+      const relativePattern = !pattern.includes('*') && !isAbsolute(pattern) && platform === process.platform
+        ? pattern
+        : null;
+      return { kind: 'path', regexes, relativePattern };
     }
     const norm = win ? pattern.toLowerCase() : pattern;
     const ext = extname(norm).toLowerCase();
@@ -196,14 +252,30 @@ export function makeExecMatcher(raw, source = '--allow-exec', platform = process
       reBare: globToRegExp(stripped, { caseInsensitive: win }),
     };
   });
-  return (cmd) => {
+  const matcher = (cmd, callCwd = process.cwd()) => {
     const { normalizedPath, base, bare } = normalizeExecName(cmd, platform);
     if (!base) return false;
     return rules.some((rule) => {
-      if (rule.kind === 'path') return rule.re.test(normalizedPath);
+      if (rule.kind === 'path') {
+        if (rule.regexes.some((re) => re.test(normalizedPath))) return true;
+        if (rule.relativePattern) {
+          const effectiveBase = typeof callCwd === 'string' && callCwd.trim() ? callCwd : process.cwd();
+          const abs = resolve(effectiveBase, rule.relativePattern);
+          try {
+            const real = realpathSync(abs);
+            const canonNorm = win ? win32.normalize(real).toLowerCase() : posix.normalize(real);
+            if (canonNorm === normalizedPath) return true;
+          } catch {
+            // Non-existent relative target at callCwd: no match.
+          }
+        }
+        return false;
+      }
       return rule.reExact.test(base) || rule.reBare.test(bare);
     });
   };
+  matcher[COMPILED_EXEC_MATCHER] = { platform, list };
+  return matcher;
 }
 
 export function isDestructiveAnnotations(annotations) {
@@ -241,6 +313,7 @@ export function createPolicyState({
   return {
     mode,
     allowDestructive: allowed,
+    hasAllowExec: Boolean(allowExecMatcher),
     isReadOnlyOverride,
     check(toolName, annotations) {
       if (mode === 'readonly') {
@@ -256,30 +329,50 @@ export function createPolicyState({
       }
       destructiveCalls += 1;
     },
-    checkExec(toolName, cmd) {
+    checkExec(toolName, cmd, { env = process.env, cwd = process.cwd(), platform = process.platform } = {}) {
       // Deterministic precedence: deny-exec > allow-exec > --policy.
-      // Matches by real executable (cmd), never by toolName/label.
-      if (denyExecMatcher && denyExecMatcher(cmd)) {
-        execDenied.push(String(cmd));
-        throw new ExecPolicyDeniedError(
-          toolName,
-          cmd,
-          `executable "${cmd}" is blocked by --deny-exec`,
-        );
+      // Matches by canonical resolved executable (realpath + PATH/PATHEXT + regular file),
+      // never by toolName/label, and returns that exact resolution for spawn/execFile.
+      if (mode === 'readonly' && !denyExecMatcher && !allowExecMatcher) {
+        blocked.push(toolName);
+        throw new ReadOnlyPolicyBlockedError(toolName);
+      }
+      const validCmd = typeof cmd === 'string' && cmd.trim().length > 0;
+      const resolved = validCmd ? resolveExecutable(cmd, { env, cwd, platform }) : null;
+      if (denyExecMatcher) {
+        const denyHit = (resolved?.canonicalPath && denyExecMatcher(resolved.canonicalPath, cwd))
+          || (resolved?.resolvedPath && denyExecMatcher(resolved.resolvedPath, cwd))
+          || (validCmd && denyExecMatcher(cmd, cwd));
+        if (denyHit) {
+          execDenied.push(String(cmd));
+          const detail = resolved?.canonicalPath && resolved.canonicalPath !== cmd
+            ? `executable "${cmd}" (resolved to "${resolved.canonicalPath}") is blocked by --deny-exec`
+            : `executable "${cmd}" is blocked by --deny-exec`;
+          throw new ExecPolicyDeniedError(toolName, cmd, detail);
+        }
       }
       if (allowExecMatcher) {
-        if (allowExecMatcher(cmd)) return;
+        if (!resolved?.canonicalPath) {
+          execDenied.push(String(cmd));
+          throw new ExecPolicyDeniedError(
+            toolName,
+            cmd,
+            `executable "${cmd}" could not be resolved to an existing regular file permitted by --allow-exec`,
+          );
+        }
+        if (allowExecMatcher(resolved.canonicalPath, cwd)) return resolved;
         execDenied.push(String(cmd));
         throw new ExecPolicyDeniedError(
           toolName,
           cmd,
-          `executable "${cmd}" is not permitted by --allow-exec`,
+          `executable "${cmd}" (resolved to "${resolved.canonicalPath}") is not permitted by --allow-exec`,
         );
       }
       if (mode === 'readonly') {
         blocked.push(toolName);
         throw new ReadOnlyPolicyBlockedError(toolName);
       }
+      return resolved;
     },
     unverified(toolName) {
       if (mode === 'readonly') {

@@ -1527,3 +1527,41 @@ test('real QuickJS-WASM: stack overflow, spill FS traversal, non-configurable tr
     rmSync(spillDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
+
+test('real QuickJS-WASM: --allow-exec enables host-enforced execTool/execJson while keeping other escapes blocked', realOpts, async () => {
+  const execName = process.execPath.split(/[\\/]/).pop().replace(/\.(?:exe|cmd|bat)$/i, '');
+  const okRun = await runProgram({
+    code: `
+      const raw = await execTool('node.raw', args.node, ['-e', 'process.stdout.write("hi-qjs")']);
+      const obj = await execJson('node.json', args.node, ['-e', 'process.stdout.write(JSON.stringify({ ok: 42 }))']);
+      let procErr = null;
+      try { void globalThis.process; } catch (e) { procErr = e?.code ?? e?.name; }
+      let fetchErr = null;
+      try { await fetch('https://example.com'); } catch (e) { fetchErr = e?.code ?? e?.name; }
+      return { raw, obj, procErr, fetchErr };
+    `,
+    args: { node: process.execPath },
+    config: { sandbox: 'quickjs', allowExec: [execName] },
+  });
+  assert.equal(okRun.envelope.ok, true, JSON.stringify(okRun.envelope.error));
+  assert.equal(okRun.envelope.result.raw, 'hi-qjs');
+  assert.deepEqual(okRun.envelope.result.obj, { ok: 42 });
+  assert.equal(okRun.envelope.result.procErr, 'SANDBOX_ESCAPE_BLOCKED');
+  assert.equal(okRun.envelope.result.fetchErr, 'SANDBOX_ESCAPE_BLOCKED');
+
+  const deniedRun = await runProgram({
+    code: `return await execTool('fake.git', args.node, ['-e', 'process.stdout.write("no")']);`,
+    args: { node: process.execPath },
+    config: { sandbox: 'quickjs', allowExec: ['git'] },
+  });
+  assert.equal(deniedRun.envelope.ok, false);
+  assert.equal(deniedRun.envelope.error.code, 'EXEC_POLICY_DENIED');
+
+  const denyWins = await runProgram({
+    code: `return await execTool('node.denied', args.node, ['-e', 'process.stdout.write("no")']);`,
+    args: { node: process.execPath },
+    config: { sandbox: 'quickjs', allowExec: [execName], denyExec: [execName] },
+  });
+  assert.equal(denyWins.envelope.ok, false);
+  assert.equal(denyWins.envelope.error.code, 'EXEC_POLICY_DENIED');
+});

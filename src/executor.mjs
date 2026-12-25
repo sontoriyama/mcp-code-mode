@@ -11,7 +11,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
 import vm from 'node:vm';
-import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
+import { stripInheritedAuditKey } from './audit.mjs';
+import { findClosestMatch, mergeSignals, RESOLVED_EXEC_SYM, resolveExecutable, tokenEstimate } from './core.mjs';
 import { QUOTA_BUDGET, isQuotaErrorCode } from './quota.mjs';
 import { createSessionState, isStateLimitErrorCode } from './session-state.mjs';
 import { EXEC_POLICY_DENIED, READONLY_POLICY_BLOCKED } from './policy.mjs';
@@ -279,7 +280,7 @@ function maskJsSourceForModuleScan(src) {
   return { masked: out.join(''), depths };
 }
 
-function prepareQuickJSSingleFileModule(fileSource) {
+function prepareQuickJSSingleFileModule(fileSource, { allowExec = false } = {}) {
   let cleaned = String(fileSource ?? '').replace(/^\uFEFF/, '');
   if (cleaned.startsWith('#!')) {
     cleaned = cleaned.replace(/^#![^\r\n]*/, (m) => ' '.repeat(m.length));
@@ -337,8 +338,11 @@ function prepareQuickJSSingleFileModule(fileSource) {
     exportBinding = '__codemode_default_export__';
   }
 
+  const ctxMembers = allowExec
+    ? 'tools, args, mapBounded, execTool, execJson, spill, state, listTools, callTool, console'
+    : 'tools, args, mapBounded, spill, state, listTools, callTool, console';
   return [
-    'const __codemode_ctx__ = { tools, args, mapBounded, spill, state, listTools, callTool, console };',
+    `const __codemode_ctx__ = { ${ctxMembers} };`,
     'const __codemode_entry__ = await (async () => {',
     rewritten,
     `;return ${exportBinding};`,
@@ -2330,6 +2334,7 @@ export function validateProgram({
   sourceError,
   includeStack = false,
   sandbox = null,
+  allowExec = false,
 } = {}) {
   let isModuleSyntax = mode === 'file';
   let validatedSource = source;
@@ -2339,8 +2344,11 @@ export function validateProgram({
       const resolvedPath = resolve(programPath);
       const fileSource = readFileSync(resolvedPath, 'utf8');
       validatedSource = fileSource;
-      const quickjsSource = prepareQuickJSSingleFileModule(fileSource);
-      new AsyncFunction('tools', 'args', 'mapBounded', 'spill', 'state', 'listTools', 'callTool', 'console', `"use strict";\n${quickjsSource}`);
+      const quickjsSource = prepareQuickJSSingleFileModule(fileSource, { allowExec });
+      const params = allowExec
+        ? ['tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'state', 'listTools', 'callTool', 'console']
+        : ['tools', 'args', 'mapBounded', 'spill', 'state', 'listTools', 'callTool', 'console'];
+      new AsyncFunction(...params, `"use strict";\n${quickjsSource}`);
       return { ok: true, valid: true, syntax: 'module' };
     }
     if (mode === 'file') {
@@ -2591,18 +2599,40 @@ function makeReadOnlyPolicyError(message) {
   return err;
 }
 
-function shouldUseInlineWorker({ mode, enabled, args, policyMode = 'default' }) {
-  if (mode !== 'code' && mode !== 'file') return false;
-  if (!enabled && policyMode !== 'readonly') return false;
+function evaluateInlineWorker({
+  mode,
+  enabled,
+  args,
+  policyMode = 'default',
+  workerScriptExists = inlineWorkerScriptAvailable,
+}) {
+  if (mode !== 'code' && mode !== 'file') {
+    return { use: false, reason: 'unsupported-mode' };
+  }
+  if (!enabled && policyMode !== 'readonly') {
+    return { use: false, reason: 'disabled' };
+  }
   const flag = String(process.env.CODEMODE_INPROCESS ?? '').trim().toLowerCase();
-  if (policyMode !== 'readonly' && (flag === '1' || flag === 'true' || flag === 'yes')) return false;
-  if (!inlineWorkerScriptAvailable()) return false;
+  if (policyMode !== 'readonly' && (flag === '1' || flag === 'true' || flag === 'yes')) {
+    return { use: false, reason: 'inprocess-env' };
+  }
+  const scriptAvailable = typeof workerScriptExists === 'function' ? workerScriptExists() : Boolean(workerScriptExists);
+  if (!scriptAvailable) {
+    return { use: false, reason: 'missing-worker-script' };
+  }
   try {
     structuredClone(args);
-    return true;
+    return { use: true, reason: null };
   } catch {
-    return false;
+    return { use: false, reason: 'non-cloneable-args' };
   }
+}
+
+function readonlyWorkerUnavailableDetail(reason) {
+  if (reason === 'missing-worker-script') return 'inline worker script is missing (e.g. compiled standalone binary)';
+  if (reason === 'non-cloneable-args') return 'non-cloneable args';
+  if (reason === 'unsupported-mode') return 'unsupported execution mode';
+  return 'worker thread is disabled';
 }
 
 function reviveInlineWorkerError(payload, label, revive) {
@@ -2675,6 +2705,7 @@ export async function executeProgram({
   isolateProcess = false,
   // Library callers want the worker but must not let a fallback hijack host globals.
   inlineWorker = isolateProcess,
+  workerScriptExists = inlineWorkerScriptAvailable,
   sandbox = 'none',
   sandboxOptions = {},
   emptySourceMessage,
@@ -2735,28 +2766,37 @@ export async function executeProgram({
   );
   const scopedDirectExec = async (run, toolName, cmd, cmdArgs, opts) => {
     const name = typeof toolName === 'string' && toolName.trim() ? toolName : 'execTool';
-    // D4/R4: evaluate exec policy (deny-exec > allow-exec > --policy) by real executable,
-    // never by toolName/label, before dispatch or counter updates.
+    const env = stripInheritedAuditKey({ ...process.env });
+    const effectiveCwd = (opts && typeof opts === 'object' && !Array.isArray(opts) && typeof opts.cwd === 'string' && opts.cwd.trim())
+      ? opts.cwd
+      : process.cwd();
+    // D4/R5: resolve executable canonically ONCE (realpath + PATH/PATHEXT + regular file),
+    // evaluate exec policy (deny-exec > allow-exec > --policy) against that canonical path,
+    // and pass that exact resolution to execFile/spawn via RESOLVED_EXEC_SYM (anti-TOCTOU).
+    let resolvedExec = null;
     if (typeof policy?.checkExec === 'function') {
-      policy.checkExec(name, cmd);
+      resolvedExec = policy.checkExec(name, cmd, { env, cwd: effectiveCwd });
     } else {
       policy?.check(name, null);
+      if (typeof cmd === 'string' && cmd.trim()) {
+        resolvedExec = resolveExecutable(cmd, { env, cwd: effectiveCwd });
+      }
     }
     const baseOpts = withRunSignal(opts);
     // Direct CLI helpers are dispatched through the same host boundary as registry tools,
     // so an audited run cannot execute a subprocess without a receipt.
     const invoke = (snapshot, extraSignal, budget) => {
       directExecCalls += 1;
-      let callOpts = baseOpts;
+      const isObject = baseOpts !== undefined && baseOpts !== null && typeof baseOpts === 'object' && !Array.isArray(baseOpts);
+      let callOpts = { ...(isObject ? baseOpts : {}) };
       if (extraSignal) {
-        const isObject = callOpts !== undefined && callOpts !== null && typeof callOpts === 'object' && !Array.isArray(callOpts);
-        const baseSignal = isObject ? callOpts.signal : runSignal;
-        callOpts = { ...(isObject ? callOpts : {}), signal: mergeSignals(baseSignal, extraSignal) };
+        const baseSignal = isObject ? baseOpts.signal : runSignal;
+        callOpts.signal = mergeSignals(baseSignal, extraSignal);
       }
       if (budget !== null && budget !== undefined) {
-        const isObject = callOpts !== undefined && callOpts !== null && typeof callOpts === 'object' && !Array.isArray(callOpts);
-        callOpts = { ...(isObject ? callOpts : {}), [QUOTA_BUDGET]: budget };
+        callOpts[QUOTA_BUDGET] = budget;
       }
+      callOpts[RESOLVED_EXEC_SYM] = resolvedExec ? { ...resolvedExec, env } : null;
       return run(name, snapshot.cmd, snapshot.args, callOpts);
     };
     const input = { cmd, args: cmdArgs };
@@ -2798,12 +2838,22 @@ export async function executeProgram({
   const execMeta = { isModuleSyntax: mode === 'file' };
 
   try {
+    const inlineWorkerCheck = sandboxMode === 'quickjs'
+      ? null
+      : evaluateInlineWorker({
+        mode,
+        enabled: ctx.inlineWorker,
+        args,
+        policyMode: policy?.mode ?? 'default',
+        workerScriptExists,
+      });
     if (sandboxMode === 'quickjs') {
       if (sourceError) throw sourceError;
+      const allowQuickJSExec = Boolean(policy?.hasAllowExec);
       let quickjsSource = source;
       if (mode === 'file') {
         const fileSource = readFileSync(resolve(programPath), 'utf8');
-        quickjsSource = prepareQuickJSSingleFileModule(fileSource);
+        quickjsSource = prepareQuickJSSingleFileModule(fileSource, { allowExec: allowQuickJSExec });
       } else if (emptySourceMessage && String(source ?? '').trim().length === 0) {
         throw new Error(emptySourceMessage);
       }
@@ -2821,6 +2871,9 @@ export async function executeProgram({
         args,
         callTool,
         listTools,
+        execTool: allowQuickJSExec ? scopedExecTool : null,
+        execJson: allowQuickJSExec ? scopedExecJson : null,
+        allowExec: allowQuickJSExec,
         spill: runSpill,
         spillConfig: trackedSpillConfig ? { ...trackedSpillConfig, savePolicy: runSavePolicy } : null,
         sessionState: runState,
@@ -2833,12 +2886,12 @@ export async function executeProgram({
         maxChars,
         sandboxOptions,
       });
-    } else if (policy?.mode === 'readonly' && !shouldUseInlineWorker({ mode, enabled: ctx.inlineWorker, args, policyMode: policy?.mode ?? 'default' })) {
+    } else if (policy?.mode === 'readonly' && !inlineWorkerCheck.use) {
       // Fail closed: the readonly guard only exists inside the worker thread, so a readonly run
-      // that cannot use one (non-cloneable args, missing worker script) must not fall back to
-      // in-process execution. Default policy keeps its documented in-process fallback.
-      throw makeReadOnlyPolicyError('--policy readonly cannot run this program in-process: the worker thread is unavailable (non-cloneable args or missing worker script)');
-    } else if (shouldUseInlineWorker({ mode, enabled: ctx.inlineWorker, args, policyMode: policy?.mode ?? 'default' })) {
+      // that cannot use one (non-cloneable args, missing worker script / compiled binary) must
+      // not fall back to in-process execution. Default policy keeps its documented fallback.
+      throw makeReadOnlyPolicyError(`--policy readonly cannot run this program in-process: worker thread unavailable (${readonlyWorkerUnavailableDetail(inlineWorkerCheck.reason)})`);
+    } else if (inlineWorkerCheck.use) {
       // Round 1 (v2.10.0): run the program in a killable worker so the host timeout can stop a
       // synchronous loop and an uncaught timer error cannot crash the CLI or the gateway.
       if (sourceError) throw sourceError;

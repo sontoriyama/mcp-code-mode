@@ -55,6 +55,7 @@ const BLOCKED_OPS = new Set([
   'createWriteStream',
   'write', 'writeSync', 'writev', 'writevSync',
   'utimes', 'utimesSync', 'futimes', 'futimesSync', 'lutimes', 'lutimesSync',
+  'watch', 'watchFile', 'unwatchFile',
 ]);
 
 const blocked = (op) => (..._args) => { throw readonlyError(op); };
@@ -110,6 +111,9 @@ export const futimes = blocked('futimes');
 export const futimesSync = blocked('futimesSync');
 export const lutimes = blocked('lutimes');
 export const lutimesSync = blocked('lutimesSync');
+export const watch = blocked('watch');
+export const watchFile = blocked('watchFile');
+export const unwatchFile = blocked('unwatchFile');
 
 export function open(path, flags, ...rest) {
   if (typeof flags !== 'function' && isWriteOpenFlag(flags)) {
@@ -163,7 +167,6 @@ export const {
   realpath, realpathSync,
   stat, statSync,
   statfs, statfsSync,
-  watch, watchFile, unwatchFile,
   Dirent, Stats,
 } = realFs;
 

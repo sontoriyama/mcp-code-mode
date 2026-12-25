@@ -27,7 +27,7 @@ function isWriteOpenFlag(flags) {
 const BLOCKED_OPS = new Set([
   'writeFile', 'appendFile', 'rm', 'unlink', 'rmdir', 'mkdir', 'rename',
   'copyFile', 'cp', 'chmod', 'lchmod', 'chown', 'lchown', 'truncate',
-  'symlink', 'link', 'mkdtemp', 'utimes', 'lutimes',
+  'symlink', 'link', 'mkdtemp', 'utimes', 'lutimes', 'watch',
 ]);
 
 function assertReadOptions(options, op) {
@@ -75,6 +75,10 @@ export const link = blocked('link');
 export const mkdtemp = blocked('mkdtemp');
 export const utimes = blocked('utimes');
 export const lutimes = blocked('lutimes');
+// fs.promises.watch() returns an AsyncIterable synchronously, not a Promise.
+// Throw synchronously so both `for await (const e of watch(dir))` and `await watch(dir)`
+// fail cleanly with READONLY_POLICY_BLOCKED.
+export const watch = () => { throw readonlyError('watch'); };
 
 export async function open(path, flags, ...rest) {
   if (isWriteOpenFlag(flags)) {
@@ -98,14 +102,14 @@ export const {
   realpath,
   stat,
   statfs,
-  watch,
 } = realFsp;
 
 const defaultExport = Object.create(null);
 for (const key of Object.keys(realFsp)) {
   // Never re-export the original module through `default` (fs/promises bypass).
   if (key === 'default') continue;
-  if (BLOCKED_OPS.has(key)) defaultExport[key] = blocked(key);
+  if (key === 'watch') defaultExport.watch = watch;
+  else if (BLOCKED_OPS.has(key)) defaultExport[key] = blocked(key);
   else if (key === 'open') defaultExport.open = open;
   else if (key === 'readFile') defaultExport.readFile = readFile;
   else defaultExport[key] = realFsp[key];

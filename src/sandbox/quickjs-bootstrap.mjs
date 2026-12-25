@@ -11,6 +11,7 @@ export function buildGuestBootstrapSource({
   maxBridgeBytes = 10 * 1024 * 1024,
   maxLogChars = 16384,
   toolErrNonce = '',
+  allowExec = false,
 } = {}) {
   const safeBridgeLimit = Number.isInteger(maxBridgeBytes) && maxBridgeBytes > 0
     ? maxBridgeBytes
@@ -20,6 +21,10 @@ export function buildGuestBootstrapSource({
     ? maxLogChars
     : 16384;
   const safeToolErrNonce = typeof toolErrNonce === 'string' ? toolErrNonce : '';
+  const enableExec = Boolean(allowExec);
+  const effectiveBlockedGlobals = enableExec
+    ? SANDBOX_BLOCKED_GLOBALS.filter((g) => g !== 'execTool' && g !== 'execJson')
+    : SANDBOX_BLOCKED_GLOBALS;
 
   return `(function __codemodeBootstrap() {
   'use strict';
@@ -73,6 +78,7 @@ export function buildGuestBootstrapSource({
   const _log = globalThis.__host_log;
   const _argsJson = globalThis.__host_argsJson;
   const _userSource = globalThis.__host_userSource;
+  ${enableExec ? 'const _execTool = globalThis.__host_execTool;\n  const _execJson = globalThis.__host_execJson;' : ''}
 
   delete globalThis.__host_callTool;
   delete globalThis.__host_listTools;
@@ -81,6 +87,7 @@ export function buildGuestBootstrapSource({
   delete globalThis.__host_log;
   delete globalThis.__host_argsJson;
   delete globalThis.__host_userSource;
+  ${enableExec ? 'delete globalThis.__host_execTool;\n  delete globalThis.__host_execJson;' : ''}
 
   function makeSandboxEscapeError(surface) {
     const err = new _Error('Sandbox escape blocked: "' + surface + '" is not available inside --sandbox quickjs');
@@ -101,7 +108,7 @@ export function buildGuestBootstrapSource({
     return err;
   }
 
-  const blockedGlobals = ${JSON.stringify(SANDBOX_BLOCKED_GLOBALS)};
+  const blockedGlobals = ${JSON.stringify(effectiveBlockedGlobals)};
   for (let i = 0; i < blockedGlobals.length; i++) {
     const surface = blockedGlobals[i];
     const block = () => {
@@ -680,6 +687,70 @@ export function buildGuestBootstrapSource({
     return results;
   }
 
+  ${enableExec ? `
+  function validateExecCall(toolName, cmd, cmdArgs, opts) {
+    const safeName = typeof toolName === 'string' && _call.call(_strTrim, toolName).length > 0 ? toolName : 'execTool';
+    let allStrings = _arrayIsArray(cmdArgs);
+    if (allStrings) {
+      for (let i = 0; i < cmdArgs.length; i++) {
+        if (typeof cmdArgs[i] !== 'string') { allStrings = false; break; }
+      }
+    }
+    if (
+      typeof toolName !== 'string'
+      || _call.call(_strTrim, toolName).length === 0
+      || typeof cmd !== 'string'
+      || _call.call(_strTrim, cmd).length === 0
+      || !allStrings
+      || (opts !== undefined && opts !== null && (typeof opts !== 'object' || _arrayIsArray(opts)))
+    ) {
+      throw new ToolCallError(
+        safeName,
+        'expected signature: execTool(toolName, cmd, args: string[], opts?)',
+      );
+    }
+    const safeOpts = {};
+    if (opts && typeof opts === 'object') {
+      const sig = assertValidSignal(opts.signal);
+      if (sig && sig.aborted) {
+        throw sig.reason || new _Error('aborted');
+      }
+      if (typeof opts.timeout === 'number' && _numberIsFinite(opts.timeout) && opts.timeout > 0) {
+        safeOpts.timeout = _mathFloor(opts.timeout);
+      }
+      if (typeof opts.cwd === 'string' && _call.call(_strTrim, opts.cwd).length > 0) {
+        safeOpts.cwd = opts.cwd;
+      }
+    }
+    return {
+      argsJson: safeJsonStringify(cmdArgs, MAX_BRIDGE_BYTES),
+      optsJson: _jsonStringify(safeOpts),
+    };
+  }
+
+  async function execTool(toolName, cmd, cmdArgs, opts) {
+    const { argsJson, optsJson } = validateExecCall(toolName, cmd, cmdArgs, opts);
+    let raw;
+    try {
+      raw = await _execTool(toolName, cmd, argsJson, optsJson);
+    } catch (err) {
+      throw reviveHostError(err);
+    }
+    return raw === undefined || raw === null ? '' : String(raw);
+  }
+
+  async function execJson(toolName, cmd, cmdArgs, opts) {
+    const { argsJson, optsJson } = validateExecCall(toolName, cmd, cmdArgs, opts);
+    let raw;
+    try {
+      raw = await _execJson(toolName, cmd, argsJson, optsJson);
+    } catch (err) {
+      throw reviveHostError(err);
+    }
+    return raw === '' || raw === undefined ? null : _jsonParse(raw);
+  }
+  ` : ''}
+
   const args = deepFreeze(_jsonParse(_argsJson || '{}'));
 
   const globals = {
@@ -690,6 +761,7 @@ export function buildGuestBootstrapSource({
     listTools,
     callTool,
     mapBounded,
+    ${enableExec ? 'execTool,\n    execJson,' : ''}
     console: sandboxConsole,
     ToolCallError,
   };
@@ -718,10 +790,11 @@ export function buildGuestBootstrapSource({
         'callTool',
         'mapBounded',
         'console',
+        ${enableExec ? "'execTool',\n        'execJson'," : ''}
         "'use strict';\\n" + _userSource,
       );
       try {
-        const value = await userFn(tools, args, spill, state, listTools, callTool, mapBounded, sandboxConsole);
+        const value = await userFn(tools, args, spill, state, listTools, callTool, mapBounded, sandboxConsole${enableExec ? ', execTool, execJson' : ''});
         return safeJsonStringify(value, MAX_BRIDGE_BYTES);
       } catch (err) {
         const hostMeta = (err && (typeof err === 'object' || typeof err === 'function'))
