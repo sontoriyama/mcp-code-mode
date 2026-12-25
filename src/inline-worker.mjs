@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { mapBounded } from './core.mjs';
 import { applyErrorExtras, serializeErrorPayload } from './inline-worker-errors.mjs';
-import { redactDeep } from './redact.mjs';
+import { parseRedactPatterns, redactDeep } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import { buildUserProgramBody, CODE_FUNCTION_PARAMS } from './program-wrapper.mjs';
 
@@ -32,9 +32,15 @@ const {
 } = workerData;
 
 const workerRedactionEnabled = redactEnabled !== false;
-const workerPatterns = Array.isArray(redactPatterns)
-  ? redactPatterns.map((entry) => new RegExp(entry.source, entry.flags))
-  : [];
+const workerPatterns = (() => {
+  if (!Array.isArray(redactPatterns) || redactPatterns.length === 0) return [];
+  try {
+    // Validate and normalise exactly like the host (drops stateful /y, rejects bad flags).
+    return parseRedactPatterns(redactPatterns.map((entry) => new RegExp(entry.source, entry.flags)));
+  } catch {
+    return [];
+  }
+})();
 let workerRedactionTotal = 0;
 
 function redactWorkerValue(value) {
