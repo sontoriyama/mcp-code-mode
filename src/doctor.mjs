@@ -447,15 +447,20 @@ export function runDoctor({
   const skillsUnavailable = !skillsBundled();
   if (skillsPolicy !== 'off' && !skillsUnavailable) {
     let matchedKnown = false;
-    const rawSkills = KNOWN_SKILL_LOCATIONS.map(({ target, relPath }) => {
+    const rawSkills = KNOWN_SKILL_LOCATIONS.map((entry) => {
+      const { target, relPath } = entry;
       const fullPath = resolve(join(homeDir, relPath));
       const isExplicitMatch = explicitKey !== null && normalizeKey(fullPath) === explicitKey;
       if (isExplicitMatch) matchedKnown = true;
-      return checkSkillFile({
+      const checked = checkSkillFile({
         target: isExplicitMatch && skillTarget && Object.hasOwn(SKILL_FILES, skillTarget) ? skillTarget : target,
         filePath: fullPath,
         explicit: isExplicitMatch,
       });
+      if (checked.status === 'missing' && !isExplicitMatch && entry.requireDetected && !isSkillHarnessDetected(entry, homeDir)) {
+        return { ...checked, status: 'not-detected' };
+      }
+      return checked;
     });
 
     if (resolvedExplicitPath && !matchedKnown) {
@@ -471,7 +476,7 @@ export function runDoctor({
 
     skills = rawSkills.map((entry) => {
       const isFailingStatus = entry.status !== 'ok'
-        && !(entry.status === 'missing' && !entry.explicit)
+        && !((entry.status === 'missing' || entry.status === 'not-detected') && !entry.explicit)
         && !(entry.status === 'drift' && skillsPolicy !== 'strict');
       const inBlockingScope = (skillsPolicy === 'error' || skillsPolicy === 'strict')
         && (!hasExplicitSkill || Boolean(entry.explicit));

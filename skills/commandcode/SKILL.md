@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode
-skill_version: "11"
+skill_version: "12"
 description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits, targeted single-file reads, and writes/side effects on native tools."
 ---
 
@@ -59,7 +59,7 @@ Program modes & scope:
 
 Save each block to a file and run it with `--body-file` (a `.mjs` file is an ES module, where top-level `return` is a `SyntaxError`). On failure, search `logPath` with `spill.grep({ path, pattern })` instead of re-running.
 
-**1. Noisy test triage** (Node test runner; `pass`/`fail` are `null` when the output has no totals):
+**1. Noisy test triage** (Node test runner; `pass`/`fail` are `null` when the output has no totals; pass `--timeout-ms 300000` for slow full suites):
 
 ```js
 // triage.js - mcp-code-mode --body-file triage.js '{"files":["test/a.test.mjs"]}' --compact
@@ -105,7 +105,7 @@ Maintenance: run `mcp-code-mode --doctor` (defaults to `--skills warn`; also pri
 
 ## Rules
 
-1. Prefer `-e` or `stdin` (`-`) for one-off batches so you do not leave throwaway `.mjs` files on disk. On Windows `cmd.exe` and PowerShell 5.1, npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting (PowerShell 7 uses the `.ps1` shim where multiline `-e` works) — in `cmd.exe`/PS 5.1, pipe via `stdin` (`-`, using `node -e "process.stdout.write('...')" | mcp-code-mode -` in `cmd.exe` where `echo` breaks on `()`/`=>`), or pass `--body-file <file>` / `<program.mjs>` instead.
+1. Prefer one batched `mcp-code-mode` call over spawning N subagents (avoids cold-cache startup overhead), and prefer `-e` or `stdin` (`-`) for one-off batches so you do not leave throwaway `.mjs` files on disk. On Windows `cmd.exe` and PowerShell 5.1, npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting (PowerShell 7 uses the `.ps1` shim where multiline `-e` works) — in `cmd.exe`/PS 5.1, pipe via `stdin` (`-`, using `node -e "process.stdout.write('...')" | mcp-code-mode -` in `cmd.exe` where `echo` breaks on `()`/`=>`), or pass `--body-file <file>` / `<program.mjs>` instead.
 2. Always pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` to `tools.mcp.*` / `tools.*` so failures cancel in-flight work immediately.
 3. Return compact summaries (counts, statuses, 80-char excerpts), never raw unedited payloads. Treat `null` or `UNKNOWN` fields (e.g. GitHub PR `mergeable` / `mergeStateStatus`) as unverified — never summarize them as clean, false, or unblocked.
 4. Keep programs strictly read-only: writes and external side effects (comment, push, merge, delete) belong in explicit visible tool calls.
@@ -113,7 +113,6 @@ Maintenance: run `mcp-code-mode --doctor` (defaults to `--skills warn`; also pri
 6. By default spills are stored outside your repo in `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` only when truncated (or with `--always-spill`) and pruned automatically (`CODEMODE_SPILL_MAX_FILES=50`, `CODEMODE_SPILL_TTL_MS=604800000`; set either to `0` to disable).
 7. **Streams, PowerShell CSV, and unfamiliar MCPs:** `stdout` is pure JSON and `stderr` carries the `[codemode]` diagnostic line (never mix `2>&1` before `JSON.parse`, or set `CODEMODE_QUIET=1`). In PowerShell, always quote CSV flag values (`--plugins "gh,engram"`, `--allow-tools "a,b"`) because an unquoted comma `,` is parsed as an array. Before batching against an unfamiliar MCP server, run `--list-tools <alias>` (or `await listTools()` inside `run_code`) to check required parameters.
 8. **Host limits, redaction, and policy (host-side):** the host may set `--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`, `--call-trace-limit 0` (to omit `stats.calls`), `--deny-tools <csv>` (always overrides `--allow-tools`, rejects with `TOOL_DENIED`), `--policy readonly` (only `readOnlyHint: true` tools pass; others fail with `READONLY_POLICY_BLOCKED`), and/or `--audit-log <file>`. An exceeded limit rejects that sub-call before dispatch with a stable code (`QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, `QUOTA_INFLIGHT`, `SUBCALL_TIMEOUT`); do not retry in a loop or widen fan-out — report the code and finish with fewer calls. Receipts never include payloads. Spills, previews, worker error stacks, and `run_code` errors scrub secrets by default (`--redact`, opt out with `--redact=off`; add project formats with repeatable `--redact-pattern <regex>`; sensitive field names and known prefixes including `tvly-`, `gsk_`, `hf_` and `BSA`-prefixed keys are covered, while UUIDs, hex/SRI hashes, printable base64 and segmented identifiers stay intact; paths stay intact in general, but an individual high-entropy path component can still be redacted, so a returned path may no longer open the original file), `--deny-tools`/`--allow-tools` match MCP/bridge tool names only (`execTool`/`execJson` command labels are not gated), and upstream MCP tools declaring `annotations.destructiveHint: true` are rejected by default (`DESTRUCTIVE_TOOL_BLOCKED` / `DESTRUCTIVE_POLICY_UNVERIFIED`; invoke them as native MCP tools or opt in via `--allow-destructive`).
-9. **Self-testing bootstrap:** never validate a tool with the build under change — when a project tests the tool it is editing, run the test suite from a stable copy of the last published tag kept outside the repo (extracted with `git archive`, never modified there, refreshed only after CI and publish are green; keep it at a project-local path such as a sibling stable directory), and never let the tool under test run its own tests.
 
 ## Hosts that speak MCP
 

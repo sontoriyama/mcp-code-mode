@@ -1565,6 +1565,12 @@ function enrichExecutionErrorCore(err, normalized, { mode, source, registry, isM
         `strict mode is enabled; use "return ..." or declare "const ${ident} = ..."`,
       );
     }
+    if (ident === 'log' || ident === 'logs') {
+      return appendHint(
+        normalized,
+        `use console.log(...) to emit logs; available scope helpers: ${CODE_FUNCTION_PARAMS.join(', ')}`,
+      );
+    }
   }
   if (!(err instanceof TypeError) || typeof source !== 'string' || !registry || typeof registry !== 'object') {
     return normalized;
