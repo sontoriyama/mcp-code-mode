@@ -64,9 +64,10 @@ function post(message) {
   } catch {
     if (!('value' in message)) throw new TypeError('codemode: value cannot be sent to the host (not structured-cloneable)');
     const raw = message.value;
-    // Primitives are always structured-cloneable; if one reaches this fallback it is already
-    // transportable, so the JSON round trip is skipped.
-    if (raw === null || (typeof raw !== 'object' && typeof raw !== 'function')) {
+    // Primitives other than Symbol are always structured-cloneable; if one reaches this
+    // fallback it is already transportable, so the JSON round trip is skipped. Symbol is
+    // primitive but not cloneable, so it takes the JSON normalization path (result null).
+    if (raw === null || (typeof raw !== 'object' && typeof raw !== 'function' && typeof raw !== 'symbol')) {
       try {
         parentPort.postMessage(message);
         return;

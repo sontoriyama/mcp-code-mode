@@ -382,7 +382,7 @@ export function renderSlimSkill(_target = 'default') {
     '- `spill.read(path)` / `spill.read({ path, offset?, maxChars? })` / `spill.grep({ pattern, path, maxMatches?, offsetsOnly? })` (sync; pass `spill.path`)',
     '',
     '## Spill contract',
-    '- Oversized output returns `truncated: true`, `resultShape`, `resultHead`, `truncation: { head, tail, omittedChars, omittedBytes }`, and `spill.path` (`0600`). Recover with `spill.grep`/`spill.read`.',
+    '- Oversized output: `truncated: true`, `resultShape`, `resultHead`, `spill.path` (`0600`), plus `truncation: { head, tail, omittedChars, omittedBytes }` when the budget permits. Recover with `spill.grep`/`spill.read`.',
     '- Parallelize reads only; keep writes and side effects in explicit tool calls.',
     '',
   ].join('\n');

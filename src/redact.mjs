@@ -752,12 +752,24 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
       const out = new Map();
       for (const [rawKey, item] of value.entries()) {
         let key = rawKey;
+        // Sensitivity is decided on the ORIGINAL key: redacting the key text (e.g. a custom
+        // `token` pattern turning it into `[redacted]`) must not disable value protection.
+        const keySensitive = typeof rawKey === 'string' && isSensitiveFieldName(rawKey);
         if (typeof rawKey === 'string') {
-          const keyRes = redactText(rawKey, { patterns });
-          key = keyRes.text;
-          if (keyRes.count > 0) {
-            count += keyRes.count;
-            changed = true;
+          // A sensitive parent field forces every string key through the force-redact path.
+          if (forceRedact) {
+            if (rawKey !== REDACTED && rawKey !== '') {
+              key = REDACTED;
+              count += 1;
+              changed = true;
+            }
+          } else {
+            const keyRes = redactText(rawKey, { patterns });
+            key = keyRes.text;
+            if (keyRes.count > 0) {
+              count += keyRes.count;
+              changed = true;
+            }
           }
         } else {
           const keyRes = redactDeepWithPatterns(rawKey, patterns, forceRedact, stack, depth + 1);
@@ -768,7 +780,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
           }
         }
         const outputKey = uniqueMapKey(out, key);
-        const sensitive = typeof key === 'string' && isSensitiveFieldName(key);
+        const sensitive = keySensitive;
         if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
           if (item === REDACTED || item === '') {
             out.set(outputKey, item);

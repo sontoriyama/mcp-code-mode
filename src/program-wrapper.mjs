@@ -15,7 +15,10 @@ export function buildUserProgramBody(source) {
 }
 
 // Standalone function wrapper used only to ask the JS parser for a caret position.
-const SYNTAX_PROBE_HEADER = 'async function anonymous(tools, args) {\n"use strict";\n';
+// The parameter list mirrors the compiled AsyncFunction parameters (src/inline-worker.mjs
+// and the in-process runner) so duplicate declarations such as `let execTool = 1;` fail
+// in the probe exactly as they fail at compile time.
+const SYNTAX_PROBE_HEADER = 'async function anonymous(tools, args, mapBounded, execTool, execJson, spill, state, listTools, callTool, signal, console) {\n"use strict";\n';
 
 // Header lines before user line 1 in the probe below: the function line and the
 // `"use strict";` line (2).

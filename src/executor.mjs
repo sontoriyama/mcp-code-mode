@@ -1387,9 +1387,27 @@ function locateBodySyntaxPosition(source) {
     new vm.Script(buildSyntaxProbeProgram(source));
   } catch (err) {
     const detail = typeof err?.stack === 'string' ? err.stack : String(err?.message ?? '');
-    return locateCaretPosition(detail, SYNTAX_PROBE_WRAPPER_LINES);
+    return clampToSource(locateCaretPosition(detail, SYNTAX_PROBE_WRAPPER_LINES), source);
   }
   return null;
+}
+
+// Diagnostics may point into the synthetic wrapper (for example the closing `}` appended after
+// a truncated statement such as `const a =`); never report a position outside the user source.
+function clampToSource(pos, source) {
+  if (!pos || typeof source !== 'string') return pos;
+  if (!Number.isInteger(pos.line) || pos.line < 1) return null;
+  const lines = source.split(/\r\n|\r|\n/);
+  const lineCount = Math.max(1, lines.length);
+  if (pos.line <= lineCount) return pos;
+  const lastLine = lines[lineCount - 1] ?? '';
+  return { line: lineCount, column: lastLine.length + 1 };
+}
+
+// Only real stack frame lines (`at ...`) count for runtime positions: a thrown message that
+// happens to contain a file URL or `codemode-program.js:<line>:<col>` must not shift the result.
+function frameLinesOf(stack) {
+  return stack.split(/\r\n|\r|\n/).filter((line) => /^\s*at\s/.test(line)).join('\n');
 }
 
 function findLineColAfter(text, needle, { requireBoundary = false } = {}) {
@@ -1426,12 +1444,12 @@ function locateFileFrame(stack, programPath) {
 function locateRuntimePosition(err, { mode, programPath } = {}) {
   const stack = typeof err?.stack === 'string' ? stripAnsi(err.stack) : '';
   if (!stack) return null;
+  const frames = frameLinesOf(stack);
   // Only real stack frames count: a thrown message that happens to mention
   // `codemode-program.js:<line>:<col>` must not shift the reported position.
   const bodyRe = /(?<![\w.-])codemode-program\.js:(\d+):(\d+)/;
   // First user frame in the stack wins: later frames are callers, not the failure site.
-  for (const frameLine of stack.split(/\r\n|\r|\n/)) {
-    if (!/^\s*at\s/.test(frameLine)) continue;
+  for (const frameLine of frames.split('\n')) {
     const body = bodyRe.exec(frameLine);
     if (!body) continue;
     const line = Number(body[1]) - CODE_BODY_WRAPPER_LINES;
@@ -1439,22 +1457,23 @@ function locateRuntimePosition(err, { mode, programPath } = {}) {
     if (line >= 1) return Number.isInteger(column) && column >= 1 ? { line, column } : { line };
   }
   if (mode === 'file') {
-    const filePos = locateFileFrame(stack, programPath);
+    const filePos = locateFileFrame(frames, programPath);
     if (filePos) return filePos;
   }
-  const modulePos = /data:text\/javascript;base64,[^:\s]+:(\d+):(\d+)/.exec(stack);
+  const modulePos = /data:text\/javascript;base64,[^:\s]+:(\d+):(\d+)/.exec(frames);
   if (modulePos) return { line: Number(modulePos[1]), column: Number(modulePos[2]) };
   return null;
 }
 
 function locateSyntaxPosition(err, { mode, source, programPath, isModuleSyntax } = {}) {
+  const clamp = (pos) => (mode === 'code' && !isModuleSyntax ? clampToSource(pos, source) : pos);
   if (mode === 'code' && !isModuleSyntax) {
     const bodyPos = locateBodySyntaxPosition(source);
     if (bodyPos) return bodyPos;
   }
   const text = `${typeof err?.message === 'string' ? err.message : ''}\n${typeof err?.stack === 'string' ? err.stack : ''}`;
   const caretPos = locateCaretPosition(text, 0);
-  if (caretPos) return caretPos;
+  if (caretPos) return clamp(caretPos);
   if (mode === 'file' || isModuleSyntax) {
     const filePos = locateFileFrame(text, programPath);
     if (filePos) return filePos;

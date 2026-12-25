@@ -51,6 +51,39 @@ function cloneable(value) {
   }
 }
 
+// The worker's non-cloneable fallback sends tagged JSON text ({$type:'Map'|'Set'}). Reviving
+// those tags here restores Map/Set semantics before host redaction runs, so sensitive Map
+// keys (e.g. 'password') keep protecting their values exactly as on the structured-clone path.
+function reviveSerializedPayload(value, active = new Set()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (active.has(value)) return value;
+  active.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) value[i] = reviveSerializedPayload(value[i], active);
+      return value;
+    }
+    const keys = Object.keys(value);
+    if (keys.length === 2 && value.$type === 'Map' && Array.isArray(value.entries)) {
+      const map = new Map();
+      for (const pair of value.entries) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        map.set(reviveSerializedPayload(pair[0], active), reviveSerializedPayload(pair[1], active));
+      }
+      return map;
+    }
+    if (keys.length === 2 && value.$type === 'Set' && Array.isArray(value.values)) {
+      const set = new Set();
+      for (const item of value.values) set.add(reviveSerializedPayload(item, active));
+      return set;
+    }
+    for (const key of keys) value[key] = reviveSerializedPayload(value[key], active);
+    return value;
+  } finally {
+    active.delete(value);
+  }
+}
+
 function resolvePath(root, path) {
   let parent = null;
   let node = root;
@@ -264,7 +297,7 @@ export function runInWorker({
           // applied here so the worker and in-process paths bound the result identically later.
           let parsed;
           try {
-            parsed = JSON.parse(msg.valueText);
+            parsed = reviveSerializedPayload(JSON.parse(msg.valueText));
           } catch {
             settle(rejectRun, new Error('codemode: worker result could not be parsed (invalid JSON text)'));
             return;

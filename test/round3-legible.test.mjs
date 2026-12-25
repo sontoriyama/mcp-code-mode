@@ -548,3 +548,163 @@ test('S2: ESM program file with CRLF and spaces in its path reports the file lin
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('S7: a file program message mentioning its own URL does not shift line/column', async () => {
+  const { runProgram } = await import('../src/lib.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'cm r3 frame '));
+  try {
+    const file = join(dir, 'prog with spaces.mjs');
+    writeFileSync(
+      file,
+      'export default async function run() {\n  const a = 1;\n  throw new Error("see " + import.meta.url + ":999:7");\n}\n',
+    );
+    const { envelope } = await runProgram({ file, config: { outDir: dir } });
+    assert.equal(envelope.ok, false);
+    assert.equal(envelope.error.kind, 'exception');
+    assert.equal(envelope.error.line, 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S8: returning a Symbol normalizes to null instead of a serialization error', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-symbol-'));
+  try {
+    const res = await runCli(['--compact', '-e', 'return Symbol("x");'], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.result, null);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S9: the non-cloneable worker fallback keeps Map key redaction', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-mapfallback-'));
+  try {
+    const res = await runCli(
+      ['--compact', '-e', 'return { fn: () => 1, m: new Map([["password", "short"]]) };'],
+      { env: { CODEMODE_OUT_DIR: outDir } },
+    );
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(res.stdout.includes('short'), false);
+    assert.deepEqual(parsed.result.m, { $type: 'Map', entries: [['password', '[redacted]']] });
+    assert.ok(parsed.redacted >= 1);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S10: the syntax probe uses the same parameters as the compiled program', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-probeparams-'));
+  try {
+    const res = await runCli(['--compact', '-e', 'let execTool = 1; return 2;'], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(res.code, 1);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.error.name, 'SyntaxError');
+    assert.equal(parsed.error.line, 1);
+    assert.ok(Number.isInteger(parsed.error.column) && parsed.error.column > 0);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S11: a syntax error at the synthetic closing brace stays inside the user program', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-probebrace-'));
+  try {
+    const res = await runCli(['--compact', '-e', 'const a ='], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(res.code, 1);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.error.name, 'SyntaxError');
+    assert.equal(parsed.error.line, 1);
+    assert.equal(parsed.error.column, 10);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S12: forceRedact applies to string Map keys under a sensitive parent field', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-mapforce-'));
+  try {
+    const res = await runCli(
+      ['--compact', '-e', 'return { secret: new Map([["short-secret", "value"]]) };'],
+      { env: { CODEMODE_OUT_DIR: outDir } },
+    );
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(res.stdout.includes('short-secret'), false);
+    assert.deepEqual(parsed.result.secret, { $type: 'Map', entries: [['[redacted]', '[redacted]']] });
+    assert.equal(parsed.redacted, 2);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S13: Map value protection follows the original string key, not the redacted key', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-mapkey-'));
+  try {
+    const res = await runCli(
+      ['--compact', '--redact-pattern', 'token', '-e', 'return { m: new Map([["token", "short"]]) };'],
+      { env: { CODEMODE_OUT_DIR: outDir } },
+    );
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(res.stdout.includes('short'), false);
+    assert.deepEqual(parsed.result.m, { $type: 'Map', entries: [['[redacted]', '[redacted]']] });
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S14: a throwing Error getter serializes to a readable Error shape', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-errorgetter-'));
+  try {
+    const code = 'const e = new Error("boom"); Object.defineProperty(e, "message", { get() { throw new Error("nope"); }, enumerable: false, configurable: true }); return e;';
+    const res = await runCli(['--compact', '-e', code], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.result.name, 'Error');
+    assert.equal(parsed.result.message, '');
+    assert.equal(typeof parsed.result.stack, 'string');
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S15: boxed primitives keep their native JSON representation', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-boxed-'));
+  try {
+    const res = await runCli(
+      ['--compact', '-e', 'return { a: new Number(3), b: new Boolean(false), c: new String("hi") };'],
+      { env: { CODEMODE_OUT_DIR: outDir } },
+    );
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.deepEqual(parsed.result, { a: 3, b: false, c: 'hi' });
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S16: __proto__ is kept as an own data property', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-proto-'));
+  try {
+    const res = await runCli(
+      ['--compact', '-e', 'return JSON.parse("{\\"__proto__\\":{\\"x\\":1},\\"ok\\":2}");'],
+      { env: { CODEMODE_OUT_DIR: outDir } },
+    );
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.stdout.includes('"__proto__"'), true);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(Object.hasOwn(parsed.result, '__proto__'), true);
+    assert.equal(parsed.result.ok, 2);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});

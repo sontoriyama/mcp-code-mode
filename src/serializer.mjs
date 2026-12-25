@@ -46,10 +46,40 @@ function toJsonValue(value, active, key, depth = 0) {
     if (converted !== value) return toJsonValue(converted, active, key, depth + 1);
   }
 
+  // Boxed primitives keep their native JSON representation: new Number(3) -> 3,
+  // new Boolean(false) -> false, new String('hi') -> "hi".
+  if (value instanceof Number || value instanceof Boolean || value instanceof String) {
+    return value.valueOf();
+  }
+
   if (isError) {
-    const name = typeof value.name === 'string' && value.name ? value.name : 'Error';
-    const message = typeof value.message === 'string' ? value.message : String(value.message ?? '');
-    const stack = typeof value.stack === 'string' ? value.stack : `${name}: ${message}`;
+    // Field reads are guarded: a throwing getter on an Error must not abort serialization.
+    let name = 'Error';
+    try {
+      if (typeof value.name === 'string' && value.name) name = value.name;
+    } catch {
+      // Keep the default name.
+    }
+    let message = '';
+    try {
+      const rawMessage = value.message;
+      if (typeof rawMessage === 'string') message = rawMessage;
+      else if (rawMessage !== undefined && rawMessage !== null) {
+        try {
+          message = String(rawMessage);
+        } catch {
+          message = '';
+        }
+      }
+    } catch {
+      // Keep the empty message.
+    }
+    let stack;
+    try {
+      stack = typeof value.stack === 'string' ? value.stack : `${name}: ${message}`;
+    } catch {
+      stack = `${name}: ${message}`;
+    }
     return { name, message, stack };
   }
 
@@ -118,7 +148,9 @@ function toJsonValue(value, active, key, depth = 0) {
       }
       const converted = toJsonValue(propValue, active, prop, depth + 1);
       if (converted === undefined || typeof converted === 'function' || typeof converted === 'symbol') continue;
-      out[prop] = converted;
+      // defineProperty keeps own data properties such as "__proto__" instead of
+      // invoking Object.prototype's setter and dropping the entry.
+      Object.defineProperty(out, prop, { value: converted, enumerable: true, configurable: true, writable: true });
     }
     return out;
   } finally {
