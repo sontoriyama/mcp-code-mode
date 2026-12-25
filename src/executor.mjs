@@ -541,9 +541,10 @@ export function boundOutput(text, maxChars = parseMaxChars(), maxBytes = null) {
   let output = headStr + markerFor(omitted) + tailStr;
   // Surrogate/byte clipping or a digit-count bump on the last pass can leave the
   // result a few units over budget; shrink the preview while keeping the prefix and
-  // suffix and recompute the exact omitted count in the marker.
+  // suffix balanced and recompute the exact omitted count in the marker.
   while (exceedsOutputLimit(output, limit, byteLimit) && (headStr.length > 0 || tailStr.length > 0)) {
-    if (tailStr.length > 0) {
+    // Trim the longer side so head and tail stay balanced while the marker is recomputed.
+    if (tailStr.length > 0 && (headStr.length === 0 || tailStr.length >= headStr.length)) {
       let cut = 1;
       if (tailStr.length > 1) {
         const first = tailStr.charCodeAt(0);
@@ -551,13 +552,15 @@ export function boundOutput(text, maxChars = parseMaxChars(), maxBytes = null) {
         if (first >= 0xd800 && first <= 0xdbff && second >= 0xdc00 && second <= 0xdfff) cut = 2;
       }
       tailStr = tailStr.slice(cut);
-    } else {
+    } else if (headStr.length > 0) {
       let end = headStr.length - 1;
       if (end > 0) {
         const last = headStr.charCodeAt(end - 1);
         if (last >= 0xd800 && last <= 0xdbff) end -= 1;
       }
       headStr = headStr.slice(0, end);
+    } else {
+      break;
     }
     omitted = Math.max(0, text.length - headStr.length - tailStr.length);
     output = headStr + markerFor(omitted) + tailStr;
