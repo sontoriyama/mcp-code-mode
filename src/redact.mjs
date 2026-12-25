@@ -669,23 +669,54 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
       ? stackRead.value
       : `${name}: ${rawMessage}`;
     if (forceRedact) {
-      // The forced copy drops cause and extras; still count them so stats.redaction.count
-      // reflects everything that was scrubbed from the Error shape.
-      let extraCount = 0;
+      // Forced copy: name/message/stack collapse to [redacted], while cause and own extras are
+      // kept redacted in depth exactly like the non-forced path, so a direct caller never sees an
+      // unredacted cause/extra and the count reflects everything that was scrubbed.
+      stack.add(value);
       try {
-        extraCount = Object.keys(value).filter((k) => !['name', 'message', 'stack', 'cause'].includes(k)).length;
-      } catch {
-        extraCount = 0;
+        let count = 1;
+        let hasCause = false;
+        let causeValue;
+        if ('cause' in value) {
+          const causeRead = safeReadProperty(value, 'cause');
+          if (causeRead.ok && causeRead.value !== undefined) {
+            const causeRes = redactDeepWithPatterns(causeRead.value, patterns, true, stack, depth + 1);
+            count += Math.max(1, causeRes.count);
+            hasCause = true;
+            causeValue = causeRes.value;
+          }
+        }
+        let extraKeys = [];
+        try {
+          extraKeys = Object.keys(value);
+        } catch {
+          extraKeys = [];
+        }
+        const extras = [];
+        for (const key of extraKeys) {
+          if (key === 'name' || key === 'message' || key === 'stack' || key === 'cause') continue;
+          const itemRead = safeReadProperty(value, key);
+          if (!itemRead.ok) continue;
+          const extraRes = redactDeepWithPatterns(itemRead.value, patterns, true, stack, depth + 1);
+          count += Math.max(1, extraRes.count);
+          extras.push([key, extraRes.value]);
+        }
+        return {
+          value: redactedErrorCopy(
+            value,
+            {
+              name,
+              message: REDACTED,
+              stack: REDACTED,
+              ...(hasCause ? { cause: causeValue } : {}),
+            },
+            extras,
+          ),
+          count,
+        };
+      } finally {
+        stack.delete(value);
       }
-      let causeCount = 0;
-      if ('cause' in value) {
-        const causeRead = safeReadProperty(value, 'cause');
-        if (causeRead.ok && causeRead.value !== undefined) causeCount = 1;
-      }
-      return {
-        value: redactedErrorCopy(value, { name, message: REDACTED, stack: REDACTED }, []),
-        count: 1 + causeCount + extraCount,
-      };
     }
     stack.add(value);
     try {
