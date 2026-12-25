@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildSkillContent, renderSlimSkill, SKILL_TARGETS } from '../src/skills-source.mjs';
 import { projectCompactDoctor, runDoctor, SKILL_FILES } from '../src/doctor.mjs';
+import { reviveWorkerError } from '../src/sandbox/quickjs-runner.mjs';
 
 const RUNNER = fileURLToPath(new URL('../src/run.mjs', import.meta.url));
 const AGENTS_MD = fileURLToPath(new URL('../AGENTS.md', import.meta.url));
@@ -45,8 +46,8 @@ test('M1: generated skills omit repo-local self-testing bootstrap rule while AGE
 });
 
 test('M3: ReferenceError for log/logs includes console.log and scope helpers hint without shadowing const log', async () => {
-  for (const extraEnv of [{}, { CODEMODE_INPROCESS: '1' }]) {
-    const modeLabel = extraEnv.CODEMODE_INPROCESS ? 'in-process' : 'worker';
+  for (const extraEnv of [{ CODEMODE_INPROCESS: '0' }, { CODEMODE_INPROCESS: '1' }]) {
+    const modeLabel = extraEnv.CODEMODE_INPROCESS === '1' ? 'in-process' : 'worker';
 
     const logErr = await runCli(['-e', 'log("hi")', '--compact'], extraEnv);
     assert.notEqual(logErr.code, 0, `${modeLabel}: log() should fail`);
@@ -62,11 +63,36 @@ test('M3: ReferenceError for log/logs includes console.log and scope helpers hin
     assert.equal(logsParsed.ok, false);
     assert.match(logsParsed.error.message, /use console\.log\(\.\.\.\) to emit logs/);
 
+    // ESM module syntax: helpers like tools/args are run() arguments, not globals.
+    const esmLogErr = await runCli(['-e', 'export default async function run() { log("hi"); }', '--compact'], extraEnv);
+    assert.notEqual(esmLogErr.code, 0, `${modeLabel}: ESM log() should fail`);
+    const esmLogParsed = JSON.parse(esmLogErr.stdout);
+    assert.equal(esmLogParsed.ok, false);
+    assert.match(esmLogParsed.error.message, /use console\.log\(\.\.\.\) to emit logs/);
+    assert.match(esmLogParsed.error.message, /arguments of export default async function run.*not globals/);
+    assert.doesNotMatch(esmLogParsed.error.message, /available scope helpers:/);
+
+    // QuickJS-style single-quoted ReferenceError (and revived generic Error with name='ReferenceError').
+    const qjsStyledErr = await runCli(
+      ['-e', "throw Object.assign(new Error(\"'log' is not defined\"), { name: 'ReferenceError' });", '--compact'],
+      extraEnv,
+    );
+    assert.notEqual(qjsStyledErr.code, 0, `${modeLabel}: QuickJS-styled ReferenceError should fail`);
+    const qjsStyledParsed = JSON.parse(qjsStyledErr.stdout);
+    assert.equal(qjsStyledParsed.ok, false);
+    assert.match(qjsStyledParsed.error.message, /use console\.log\(\.\.\.\) to emit logs/);
+
     // Must not inject a global `log` that would collide with user code declaring `const log = ...`.
     const userLog = await runCli(['-e', 'const log = 42; return log;', '--compact'], extraEnv);
     assert.equal(userLog.code, 0, `${modeLabel}: const log must still work: ${userLog.stderr}`);
     assert.equal(JSON.parse(userLog.stdout).result, 42);
   }
+
+  // QuickJS worker error revival must preserve ReferenceError instance type.
+  const revived = reviveWorkerError({ name: 'ReferenceError', message: "'log' is not defined" });
+  assert.ok(revived instanceof ReferenceError, 'reviveWorkerError must revive ReferenceError');
+  assert.equal(revived.name, 'ReferenceError');
+  assert.equal(revived.message, "'log' is not defined");
 });
 
 test('M4: doctor marks requireDetected target (muse) as not-detected when detectDirs are absent, and missing when present', () => {

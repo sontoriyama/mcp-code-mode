@@ -108,11 +108,13 @@ function reviveGuestError(dumped, { interrupted, timeoutMs, signal, label, toolE
       ? new SyntaxError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
       : dumped.name === 'TypeError'
         ? new TypeError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
-        : dumped.name === 'SessionStateLimitError'
-          ? new SessionStateLimitError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
-          : dumped.name === 'RangeError'
-            ? new RangeError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
-            : new Error(typeof dumped.message === 'string' ? dumped.message : String(dumped));
+        : dumped.name === 'ReferenceError'
+          ? new ReferenceError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
+          : dumped.name === 'SessionStateLimitError'
+            ? new SessionStateLimitError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
+            : dumped.name === 'RangeError'
+              ? new RangeError(typeof dumped.message === 'string' ? dumped.message : String(dumped))
+              : new Error(typeof dumped.message === 'string' ? dumped.message : String(dumped));
     if (typeof dumped.name === 'string' && dumped.name) err.name = dumped.name;
     if (typeof dumped.stack === 'string' && dumped.stack) err.stack = dumped.stack;
     if (dumped.code !== undefined) err.code = dumped.code;
@@ -210,6 +212,8 @@ export function reviveWorkerError(payload, fallbackLabel = 'run_code') {
     err = new SessionStateLimitError(payload.message || 'Session state limit exceeded');
   } else if (payload.name === 'RangeError') {
     err = new RangeError(payload.message || 'Range error');
+  } else if (payload.name === 'ReferenceError') {
+    err = new ReferenceError(payload.message || 'Reference error');
   } else if (payload.name === 'TypeError') {
     err = new TypeError(payload.message || 'Type error');
   } else {

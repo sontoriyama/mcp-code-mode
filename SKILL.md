@@ -66,7 +66,7 @@ Save each block to a file and run it with `--body-file` (a `.mjs` file is an ES 
 
 ```js
 // triage.js - mcp-code-mode --body-file triage.js '{"files":["test/a.test.mjs"]}' --compact
-const run = await execTool('test', 'node', ['--test', '--test-reporter=tap', ...args.files])
+const run = await execTool('test', 'node', ['--test', '--test-reporter=tap', ...args.files], { timeout: 300000 })
   .then((out) => ({ exitCode: 0, out }), (e) => {
     const { code, stdout = '', stderr = '' } = e.cause ?? {};
     if (typeof code !== 'number') throw e; // timeout or spawn failure, not a test result
