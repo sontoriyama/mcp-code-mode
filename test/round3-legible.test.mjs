@@ -444,6 +444,21 @@ test('S1: redactDeep keeps Error cause and extras redacted while the serializer 
   assert.equal(Object.prototype.propertyIsEnumerable.call(res.value, 'cause'), false);
 });
 
+test('S1: redactDeep also redacts an Error cause inherited from the prototype', () => {
+  const secret = 'tvly-FAKE_' + 'F'.repeat(24);
+  class InheritedCauseError extends Error {}
+  Object.defineProperty(InheritedCauseError.prototype, 'cause', {
+    value: { token: secret },
+    enumerable: false,
+    configurable: true,
+  });
+  const err = new InheritedCauseError('boom');
+  const res = redactDeep(err);
+  assert.ok(res.count >= 1);
+  assert.equal(res.value.cause.token, '[redacted]');
+  assert.equal(JSON.stringify(res.value.cause).includes(secret), false);
+});
+
 test('S1: redacted Map keys that collide keep every entry', () => {
   const secretA = 'tvly-FAKE_' + 'C'.repeat(24);
   const secretB = 'tvly-FAKE_' + 'D'.repeat(24);

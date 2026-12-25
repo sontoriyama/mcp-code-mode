@@ -19,6 +19,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Truncation preview with head, tail, omitted counts and spill path (`src/executor.mjs`, `schemas/compact-envelope.schema.json`, `types.d.ts`):** truncated envelopes (CLI and `--serve-mcp` `run_code`, compact or full) now carry `truncation: { head, tail, omittedChars, omittedBytes }` alongside the existing `truncated: true`, `totalChars` and `spill.path` (read the full payload with `spill.read`/`read_spill`). The preview source is the raw result string or serialized result (or the error message on failure); `omittedChars` counts UTF-16 code units and `omittedBytes` counts UTF-8 bytes of that preview source, not the outer envelope JSON. The preview source is computed once per truncated envelope and reused for `resultHead`; slicing is UTF-8/surrogate-safe, sized to the budget and degrades gracefully on very tight limits so existing `hint`/`resultShape`/`resultHead` priorities are preserved; the last-resort non-compact fallback keeps valid JSON instead of slicing JSON mid-token, trying the preview envelope, the bare envelope and finally `{ spill, ok, truncated }`; only when `maxBytes` cannot fit even that minimal envelope does the output exceed it, keeping valid JSON and the intact `spill.path`. `--no-spill` raw bounded text keeps the `code mode output truncated` marker with the exact omitted character count between head and tail, converging the marker/byte budget on the final preview and trimming the longer side so head and tail stay balanced.
 - **Docs and contracts:** `README.md`, `docs/lib.md`, `SKILL.md` and generated skills (`src/skills-source.mjs`) document the new result shapes, `error.line`/`error.column`, and `truncation`; `schemas/compact-envelope.schema.json` adds additive `truncation` and error `line`/`column` properties (still strict `additionalProperties: false`); `types.d.ts` adds `TruncationPreview`, `EnvelopeError.line/column`, and envelope `truncation`.
 
+### Fixed
+
+- **Inherited `Error` cause is redacted too (`src/redact.mjs`):** `redactDeep` now traverses a `cause` reached through the prototype chain (not only an own `cause`), so a subclass-provided cause is scrubbed and counted like an own one.
+
+### Notes (non-blocking, accepted as-is)
+
+- The synchronous syntax probe is bounded to 32 KiB of source; above that size `error.line`/`error.column` from syntax errors is best-effort. Within the bound, caret layout is also best-effort: tab expansion assumes tabstop 8 and single-line V8/Bun carets.
+- A non-cloneable worker result crosses the boundary as JSON text with no extra cap, the same payload the structured clone would have carried; the host-side parse is guarded.
+- `--no-spill` head/tail trimming converges in a bounded loop; on very tight byte limits one side can end up empty while the marker still reports the exact omitted count.
+- Redacted `Map` keys that collapse to the same text are suffixed `#2`, `#3`…; the original key identity is intentionally not recoverable and a literal `[redacted]#2` key is never overwritten.
+- When `maxBytes` cannot fit even the minimal `{ ok, truncated[, spill] }` envelope, valid JSON with the intact `spill.path` is returned slightly over `maxBytes`.
+- Shared non-circular subgraphs are expanded in the output, and a `Map` key whose `toString` throws is labelled `"[UnserializableKey]"`.
+
 ### Added
 
 - **Round 3 tests (`test/round3-legible.test.mjs`):** exact serialization output per type (Map, Set, Error, BigInt, circular), runtime line 3 and syntax line/column relative to the user program (execution and `--validate`), and truncation head/tail/omittedChars/omittedBytes/spill path in both CLI and `--serve-mcp` `run_code` with `read_spill` recovery.

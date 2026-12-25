@@ -683,7 +683,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
       // documented name/message/stack shape.
       let hasCause = false;
       let causeValue;
-      if (Object.hasOwn(value, 'cause')) {
+      if ('cause' in value) {
         const causeRead = safeReadProperty(value, 'cause');
         if (causeRead.ok && causeRead.value !== undefined) {
           const causeRes = redactDeepWithPatterns(causeRead.value, patterns, forceRedact, stack, depth + 1);
