@@ -259,6 +259,9 @@ export function runInWorker({
           settle(resolveRun, { toJSON() { throw revived; } });
         } else if (msg.ok && typeof msg.valueText === 'string') {
           // Non-cloneable result: the worker sent JSON text instead of parsing and re-cloning it.
+          // The text is produced by safeJsonStringify from a value already resident in the worker,
+          // so its size matches what the structured clone would have carried; no extra cap is
+          // applied here so the worker and in-process paths bound the result identically later.
           let parsed;
           try {
             parsed = JSON.parse(msg.valueText);

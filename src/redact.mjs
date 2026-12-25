@@ -666,7 +666,10 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
       ? stackRead.value
       : `${name}: ${rawMessage}`;
     if (forceRedact) {
-      return { value: { name, message: REDACTED, stack: REDACTED }, count: 1 };
+      return {
+        value: redactedErrorCopy(value, { name, message: REDACTED, stack: REDACTED }, []),
+        count: 1,
+      };
     }
     stack.add(value);
     try {

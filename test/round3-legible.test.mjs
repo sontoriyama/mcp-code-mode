@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -376,6 +376,10 @@ test('S3: multibyte truncation counts UTF-8 bytes of the preview source accurate
   );
   assert.equal(/[\uD800-\uDBFF]$/.test(parsed.truncation.head), false);
   assert.equal(/^[\uDC00-\uDFFF]/.test(parsed.truncation.tail), false);
+  const noSpill = formatBoundedEnvelope({ ...outcome, spillPath: null, maxChars: 300 });
+  assert.match(noSpill.text, /code mode output truncated/);
+  assert.match(noSpill.text, /\d+ chars omitted/);
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(noSpill.text), false);
 });
 
 test('S1: depth guard and hostile getters do not crash serialization or redaction', async () => {
@@ -429,6 +433,9 @@ test('S1: redactDeep keeps Error cause and extras redacted while the serializer 
   assert.deepEqual(res.value.extra, { note: 'token=[redacted]' });
   const serialized = JSON.parse(safeJsonStringify(res.value));
   assert.deepEqual(Object.keys(serialized), ['name', 'message', 'stack']);
+  const forced = redactDeep({ secret: err });
+  assert.ok(forced.value.secret instanceof Error);
+  assert.equal(forced.value.secret.message, '[redacted]');
 });
 
 test('S1: redacted Map keys that collide keep every entry', () => {
@@ -483,5 +490,21 @@ test('S1: worker path JSON-normalizes a non-cloneable result', async () => {
     assert.deepEqual(parsed.result, { a: 1, m: { $type: 'Map', entries: [['k', 1]] } });
   } finally {
     rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S2: ESM program file with CRLF and spaces in its path reports the file line', async () => {
+  const { runProgram } = await import('../src/lib.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'cm r3 esm '));
+  try {
+    const file = join(dir, 'my program.mjs');
+    writeFileSync(file, 'export default async function run() {\r\n  const a = 1;\r\n  throw new Error("boom");\r\n}\r\n');
+    const { envelope } = await runProgram({ file, config: { outDir: dir } });
+    assert.equal(envelope.ok, false);
+    assert.equal(envelope.error.kind, 'exception');
+    assert.equal(envelope.error.message, 'boom');
+    assert.equal(envelope.error.line, 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

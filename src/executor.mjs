@@ -1372,7 +1372,7 @@ function caretColumn(caretLine, sourceLine) {
 
 // Parsing a probe is synchronous; keep it bounded so bursts of invalid large programs
 // cannot stall the event loop. Line/column is best-effort above this size.
-const MAX_SYNTAX_PROBE_CHARS = 64 * 1024;
+const MAX_SYNTAX_PROBE_CHARS = 32 * 1024;
 
 function locateBodySyntaxPosition(source) {
   if (typeof source !== 'string' || source.length > MAX_SYNTAX_PROBE_CHARS) return null;
