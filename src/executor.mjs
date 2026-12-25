@@ -543,22 +543,26 @@ export function boundOutput(text, maxChars = parseMaxChars(), maxBytes = null) {
   // result a few units over budget; shrink the preview while keeping the prefix and
   // suffix balanced and recompute the exact omitted count in the marker.
   while (exceedsOutputLimit(output, limit, byteLimit) && (headStr.length > 0 || tailStr.length > 0)) {
+    const excessChars = Math.max(1, output.length - limit);
+    const excessBytes = byteLimit === null ? 0 : Math.max(0, Buffer.byteLength(output, 'utf8') - byteLimit);
+    const cutTarget = Math.max(1, excessChars, excessBytes);
     // Trim the longer side so head and tail stay balanced while the marker is recomputed.
     if (tailStr.length > 0 && (headStr.length === 0 || tailStr.length >= headStr.length)) {
-      let cut = 1;
-      if (tailStr.length > 1) {
-        const first = tailStr.charCodeAt(0);
-        const second = tailStr.charCodeAt(1);
-        if (first >= 0xd800 && first <= 0xdbff && second >= 0xdc00 && second <= 0xdfff) cut = 2;
+      let cut = Math.min(tailStr.length, cutTarget);
+      if (cut < tailStr.length) {
+        const last = tailStr.charCodeAt(cut - 1);
+        const next = tailStr.charCodeAt(cut);
+        if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) cut += 1;
       }
       tailStr = tailStr.slice(cut);
     } else if (headStr.length > 0) {
-      let end = headStr.length - 1;
-      if (end > 0) {
-        const last = headStr.charCodeAt(end - 1);
-        if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+      let cut = Math.min(headStr.length, cutTarget);
+      if (cut < headStr.length) {
+        const beforeIt = headStr.charCodeAt(headStr.length - cut - 1);
+        const firstKept = headStr.charCodeAt(headStr.length - cut);
+        if (beforeIt >= 0xd800 && beforeIt <= 0xdbff && firstKept >= 0xdc00 && firstKept <= 0xdfff) cut += 1;
       }
-      headStr = headStr.slice(0, end);
+      headStr = headStr.slice(0, headStr.length - cut);
     } else {
       break;
     }
