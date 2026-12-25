@@ -42,11 +42,8 @@ let workerRedactionTotal = 0;
 
 function redactWorkerValue(value) {
   if (!workerRedactionEnabled) return { value, count: 0 };
-  try {
-    return redactDeep(value, { patterns: workerPatterns });
-  } catch {
-    return { value, count: 0 };
-  }
+  // Throws on a hostile value or policy failure: callers decide fail-closed behaviour.
+  return redactDeep(value, { patterns: workerPatterns });
 }
 
 const MODULE_SYNTAX_RE = new RegExp(moduleSyntaxRe.source, moduleSyntaxRe.flags);
@@ -104,7 +101,14 @@ function post(message) {
     // degrading to untyped text on the host.
     let prepared = raw;
     if (workerRedactionEnabled) {
-      const res = redactWorkerValue(raw);
+      let res;
+      try {
+        res = redactWorkerValue(raw);
+      } catch (err) {
+        // Fail closed: a value that cannot be redacted must not cross as raw JSON text.
+        parentPort.postMessage({ ...message, value: undefined, serializationError: serializeError(err), workerRedactionCount: workerRedactionTotal });
+        return;
+      }
       workerRedactionTotal += res.count;
       if (res.count > 0) prepared = res.value;
     }
@@ -254,9 +258,13 @@ const formatPart = (part) => {
   if (typeof part === 'string') return part;
   let prepared = part;
   if (workerRedactionEnabled) {
-    const res = redactWorkerValue(part);
-    workerRedactionTotal += res.count;
-    if (res.count > 0) prepared = res.value;
+    try {
+      const res = redactWorkerValue(part);
+      workerRedactionTotal += res.count;
+      if (res.count > 0) prepared = res.value;
+    } catch {
+      return '[log redaction failed]';
+    }
   }
   try {
     const text = safeJsonStringify(prepared);
@@ -271,9 +279,14 @@ for (const method of ['log', 'info', 'debug']) {
 console.dir = (obj, opts) => {
   let prepared = obj;
   if (workerRedactionEnabled) {
-    const res = redactWorkerValue(obj);
-    workerRedactionTotal += res.count;
-    if (res.count > 0) prepared = res.value;
+    try {
+      const res = redactWorkerValue(obj);
+      workerRedactionTotal += res.count;
+      if (res.count > 0) prepared = res.value;
+    } catch {
+      sendLog('[log redaction failed]');
+      return;
+    }
   }
   sendLog(inspect(prepared, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
 };
