@@ -14,11 +14,18 @@ export function buildUserProgramBody(source) {
   return `"use strict";\n${source}${CODE_SOURCE_URL}`;
 }
 
+// Parameters injected into the compiled user program (one single source of truth for
+// the AsyncFunction parameter list and the parser probe below).
+export const CODE_FUNCTION_PARAMS = Object.freeze([
+  'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'state',
+  'listTools', 'callTool', 'signal', 'console',
+]);
+
 // Standalone function wrapper used only to ask the JS parser for a caret position.
-// The parameter list mirrors the compiled AsyncFunction parameters (src/inline-worker.mjs
-// and the in-process runner) so duplicate declarations such as `let execTool = 1;` fail
-// in the probe exactly as they fail at compile time.
-const SYNTAX_PROBE_HEADER = 'async function anonymous(tools, args, mapBounded, execTool, execJson, spill, state, listTools, callTool, signal, console) {\n"use strict";\n';
+// The parameter list mirrors the compiled AsyncFunction parameters so duplicate
+// declarations such as `let execTool = 1;` fail in the probe exactly as they fail at
+// compile time.
+const SYNTAX_PROBE_HEADER = `async function anonymous(${CODE_FUNCTION_PARAMS.join(', ')}) {\n"use strict";\n`;
 
 // Header lines before user line 1 in the probe below: the function line and the
 // `"use strict";` line (2).

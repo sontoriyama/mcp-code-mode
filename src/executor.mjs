@@ -20,6 +20,7 @@ import {
   buildSyntaxProbeProgram,
   buildUserProgramBody,
   CODE_BODY_WRAPPER_LINES,
+  CODE_FUNCTION_PARAMS,
   SYNTAX_PROBE_WRAPPER_LINES,
 } from './program-wrapper.mjs';
 import {
@@ -2227,17 +2228,7 @@ async function executeSourceCode(code, scope, meta = null) {
   let fn;
   try {
     fn = new AsyncFunction(
-      'tools',
-      'args',
-      'mapBounded',
-      'execTool',
-      'execJson',
-      'spill',
-      'state',
-      'listTools',
-      'callTool',
-      'signal',
-      'console',
+      ...CODE_FUNCTION_PARAMS,
       buildUserProgramBody(code),
     );
   } catch (err) {
@@ -2319,17 +2310,7 @@ export function validateProgram({
     }
     try {
       new AsyncFunction(
-        'tools',
-        'args',
-        'mapBounded',
-        'execTool',
-        'execJson',
-        'spill',
-        'state',
-        'listTools',
-        'callTool',
-        'signal',
-        'console',
+        ...CODE_FUNCTION_PARAMS,
         buildUserProgramBody(source),
       );
       return { ok: true, valid: true, syntax: 'body' };

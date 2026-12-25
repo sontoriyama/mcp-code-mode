@@ -10,7 +10,7 @@ import { inspect } from 'node:util';
 import { mapBounded } from './core.mjs';
 import { applyErrorExtras, serializeErrorPayload } from './inline-worker-errors.mjs';
 import { safeJsonStringify } from './serializer.mjs';
-import { buildUserProgramBody } from './program-wrapper.mjs';
+import { buildUserProgramBody, CODE_FUNCTION_PARAMS } from './program-wrapper.mjs';
 
 const {
   source,
@@ -294,8 +294,7 @@ async function runProgram() {
   let fn;
   try {
     fn = new AsyncFunction(
-      'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'state',
-      'listTools', 'callTool', 'signal', 'console',
+      ...CODE_FUNCTION_PARAMS,
       buildUserProgramBody(source),
     );
   } catch (err) {

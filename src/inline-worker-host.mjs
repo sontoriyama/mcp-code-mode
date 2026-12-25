@@ -54,13 +54,14 @@ function cloneable(value) {
 // The worker's non-cloneable fallback sends tagged JSON text ({$type:'Map'|'Set'}). Reviving
 // those tags here restores Map/Set semantics before host redaction runs, so sensitive Map
 // keys (e.g. 'password') keep protecting their values exactly as on the structured-clone path.
-function reviveSerializedPayload(value, active = new Set()) {
+function reviveSerializedPayload(value, active = new Set(), depth = 0) {
   if (value === null || typeof value !== 'object') return value;
   if (active.has(value)) return value;
+  if (depth > 256) return value;
   active.add(value);
   try {
     if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i += 1) value[i] = reviveSerializedPayload(value[i], active);
+      for (let i = 0; i < value.length; i += 1) value[i] = reviveSerializedPayload(value[i], active, depth + 1);
       return value;
     }
     const keys = Object.keys(value);
@@ -68,16 +69,16 @@ function reviveSerializedPayload(value, active = new Set()) {
       const map = new Map();
       for (const pair of value.entries) {
         if (!Array.isArray(pair) || pair.length !== 2) continue;
-        map.set(reviveSerializedPayload(pair[0], active), reviveSerializedPayload(pair[1], active));
+        map.set(reviveSerializedPayload(pair[0], active, depth + 1), reviveSerializedPayload(pair[1], active, depth + 1));
       }
       return map;
     }
     if (keys.length === 2 && value.$type === 'Set' && Array.isArray(value.values)) {
       const set = new Set();
-      for (const item of value.values) set.add(reviveSerializedPayload(item, active));
+      for (const item of value.values) set.add(reviveSerializedPayload(item, active, depth + 1));
       return set;
     }
-    for (const key of keys) value[key] = reviveSerializedPayload(value[key], active);
+    for (const key of keys) value[key] = reviveSerializedPayload(value[key], active, depth + 1);
     return value;
   } finally {
     active.delete(value);
