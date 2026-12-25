@@ -794,3 +794,15 @@ test('S12: a boxed scalar under a sensitive Map key is redacted before serializa
     rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+test('S3: bounded byte limits stay honored and well-formed with 4-byte emoji at odd limits', async () => {
+  const { boundOutput } = await import('../src/executor.mjs');
+  const text = '😀'.repeat(200);
+  for (const maxBytes of [61, 62, 63, 101, 128, 255]) {
+    const res = boundOutput(text, 100000, maxBytes);
+    assert.equal(res.truncated, true);
+    assert.ok(Buffer.byteLength(res.text, 'utf8') <= maxBytes, `bytes over limit ${maxBytes}`);
+    assert.equal(res.text.isWellFormed(), true);
+    assert.equal(res.text.includes('code mode output truncated'), true);
+  }
+});
