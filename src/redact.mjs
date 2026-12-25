@@ -624,15 +624,18 @@ function redactedErrorCopy(original, fields, extras) {
 
 // Map keys are unique before redaction; two distinct keys can collapse to the same redacted
 // value (e.g. both strings become "[redacted]"). Rename the later key so no entry is lost.
-function uniqueMapKey(out, key) {
+function uniqueMapKey(out, key, nextSuffix = null) {
   if (!out.has(key)) return key;
   const base = typeof key === 'string' ? key : String(key);
-  let n = 2;
+  // Remember the next free suffix per base key so repeated collisions on the same base
+  // stay O(1) amortized instead of rescanning from #2 every time.
+  let n = nextSuffix?.get(base) ?? 2;
   let candidate = `${base}#${n}`;
   while (out.has(candidate)) {
     n += 1;
     candidate = `${base}#${n}`;
   }
+  nextSuffix?.set(base, n + 1);
   return candidate;
 }
 
@@ -666,9 +669,22 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
       ? stackRead.value
       : `${name}: ${rawMessage}`;
     if (forceRedact) {
+      // The forced copy drops cause and extras; still count them so stats.redaction.count
+      // reflects everything that was scrubbed from the Error shape.
+      let extraCount = 0;
+      try {
+        extraCount = Object.keys(value).filter((k) => !['name', 'message', 'stack', 'cause'].includes(k)).length;
+      } catch {
+        extraCount = 0;
+      }
+      let causeCount = 0;
+      if ('cause' in value) {
+        const causeRead = safeReadProperty(value, 'cause');
+        if (causeRead.ok && causeRead.value !== undefined) causeCount = 1;
+      }
       return {
         value: redactedErrorCopy(value, { name, message: REDACTED, stack: REDACTED }, []),
-        count: 1,
+        count: 1 + causeCount + extraCount,
       };
     }
     stack.add(value);
@@ -750,6 +766,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
       let count = 0;
       let changed = false;
       const out = new Map();
+      const nextSuffix = new Map();
       for (const [rawKey, item] of value.entries()) {
         let key = rawKey;
         // Sensitivity is decided on the ORIGINAL key: redacting the key text (e.g. a custom
@@ -779,7 +796,7 @@ function redactDeepWithPatterns(value, patterns, forceRedact = false, ancestors 
             changed = true;
           }
         }
-        const outputKey = uniqueMapKey(out, key);
+        const outputKey = uniqueMapKey(out, key, nextSuffix);
         const sensitive = keySensitive;
         if (sensitive && (typeof item === 'string' || typeof item === 'number')) {
           if (item === REDACTED || item === '') {

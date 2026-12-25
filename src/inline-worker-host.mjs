@@ -78,7 +78,12 @@ function reviveSerializedPayload(value, active = new Set(), depth = 0) {
       for (const item of value.values) set.add(reviveSerializedPayload(item, active, depth + 1));
       return set;
     }
-    for (const key of keys) value[key] = reviveSerializedPayload(value[key], active, depth + 1);
+    for (const key of keys) {
+      const revived = reviveSerializedPayload(value[key], active, depth + 1);
+      // defineProperty keeps an own data property named "__proto__" (JSON.parse creates
+      // one) instead of invoking Object.prototype's setter.
+      Object.defineProperty(value, key, { value: revived, enumerable: true, configurable: true, writable: true });
+    }
     return value;
   } finally {
     active.delete(value);

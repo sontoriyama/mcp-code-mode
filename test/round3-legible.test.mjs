@@ -460,6 +460,7 @@ test('S1: redactDeep keeps Error cause and extras redacted while the serializer 
   const forced = redactDeep({ secret: err });
   assert.ok(forced.value.secret instanceof Error);
   assert.equal(forced.value.secret.message, '[redacted]');
+  assert.equal(forced.count, 3);
   assert.equal(Object.prototype.propertyIsEnumerable.call(res.value, 'cause'), false);
 });
 
@@ -704,6 +705,32 @@ test('S16: __proto__ is kept as an own data property', async () => {
     const parsed = JSON.parse(res.stdout);
     assert.equal(Object.hasOwn(parsed.result, '__proto__'), true);
     assert.equal(parsed.result.ok, 2);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S12: uniqueMapKey keeps many colliding Map keys distinct in linear time', () => {
+  const entries = [];
+  for (let i = 0; i < 2000; i += 1) entries.push(['tvly-FAKE_' + String(i).padStart(6, '0') + 'A'.repeat(20), i]);
+  const res = redactDeep(new Map(entries));
+  assert.equal(res.value.size, 2000);
+  const keys = [...res.value.keys()];
+  assert.equal(keys[0], '[redacted]');
+  assert.equal(keys[1], '[redacted]#2');
+  assert.equal(keys[1999], '[redacted]#2000');
+  assert.equal(new Set(keys).size, 2000);
+});
+
+test('S16: the non-cloneable fallback keeps an own __proto__ key', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'cm-r3-fallbackproto-'));
+  try {
+    const code = 'const p = JSON.parse(\'{"__proto__":{"x":1},"ok":2}\'); return { fn: () => 1, p };';
+    const res = await runCli(['--compact', '-e', code], { env: { CODEMODE_OUT_DIR: outDir } });
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.stdout.includes('"__proto__"'), true);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.result.p.ok, 2);
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
