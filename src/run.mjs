@@ -1555,6 +1555,9 @@ async function main() {
       });
       const finalPayload = opts.redact ? redactDeep(result.payload, { patterns: opts.redactPatterns }).value : result.payload;
       console.log(safeJsonStringify(finalPayload));
+      if (result.payload?.spillDegraded) {
+        console.error(`[codemode] spill write failed: ${result.payload.spill?.error ?? 'unknown error'}`);
+      }
       process.exitCode = result.exitCode;
     } catch (e) {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);

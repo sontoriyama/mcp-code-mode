@@ -1,33 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RECIPE_NAMES, executeRecipe, recipeHelpText, summarizeGhCi, summarizeGhPrs } from '../src/recipes.mjs';
+import { RECIPE_NAMES, executeRecipe, recipeHelpText, summarizeBuildOutput, summarizeGhCi, summarizeGhPrs } from '../src/recipes.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const RUN = join(ROOT, 'src', 'run.mjs');
 
-function cli(args, { env = {} } = {}) {
-  const child = execFileSync(process.execPath, [RUN, ...args], {
+function cliResult(args, { env = {} } = {}) {
+  const res = spawnSync(process.execPath, [RUN, ...args], {
     cwd: ROOT,
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, ...env },
-    ...{},
   });
-  return child;
-}
-
-function cliResult(args, { env = {} } = {}) {
-  try {
-    const stdout = cli(args, { env });
-    return { code: 0, stdout, stderr: '' };
-  } catch (e) {
-    return { code: e.status, stdout: String(e.stdout ?? ''), stderr: String(e.stderr ?? '') };
-  }
+  return { code: res.status, stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') };
 }
 
 function tempSpillDir() {
@@ -262,4 +251,47 @@ test('recipes: a command killed by a signal reports exitCode 1 and the signal, n
   // Windows reports a numeric code instead of a signal name; never a pass either way.
   assert.ok(payload.signal === undefined || typeof payload.signal === 'string');
   assert.equal(payload.recipe, 'test');
+});
+
+test('recipes: mcp-batch previews and spills circular and BigInt results without throwing', async () => {
+  const dir = tempSpillDir();
+  const argsFile = join(dir, 'odd.jsonl');
+  writeFileSync(argsFile, '{"query":"circular"}\n{"query":"bigint"}');
+  const circular = { name: 'node' };
+  circular.self = circular;
+  const outcome = await executeRecipe({
+    name: 'mcp-batch',
+    operands: ['engram', 'search', argsFile],
+    spillDir: dir,
+    runtime: { registry: { call: async (_n, input) => (input.query === 'bigint' ? { big: 10n } : circular) } },
+  });
+  assert.equal(outcome.exitCode, 0, 'serializable results stay ok');
+  const payload = outcome.payload;
+  assert.equal(payload.counts.ok, 2);
+  assert.ok(existsSync(payload.spill.path));
+  const spilled = readFileSync(payload.spill.path, 'utf8');
+  assert.match(spilled, /\[Circular\]/, 'circular values are marked in the spill');
+  assert.match(spilled, /10n|"10"/, 'BigInt survives serialization');
+});
+
+test('recipes: build ignores lines that report the absence of problems', () => {
+  const summary = summarizeBuildOutput(
+    'Build finished with 0 errors and no warnings\n0 errors\nwarning-free output\nERROR in main.ts:3\nwarning: unused var\n',
+    '',
+  );
+  assert.deepEqual(summary.counts, { lines: 5, issues: 2, errors: 1, warnings: 1 });
+  assert.deepEqual(summary.issues, ['ERROR in main.ts:3', 'warning: unused var']);
+});
+
+test('recipes: a spill write failure is reported as degraded, not silent', () => {
+  const dir = tempSpillDir();
+  const fileAsDir = join(dir, 'not-a-dir');
+  writeFileSync(fileAsDir, 'x');
+  const res = cliResult(['test', '--spill-dir', fileAsDir, '--', process.execPath, '-e', "console.log('ok 1')"]);
+  assert.equal(res.code, 0, 'command exit code still wins');
+  const payload = JSON.parse(res.stdout);
+  assert.equal(payload.spillDegraded, true);
+  assert.equal(payload.spill.path, null);
+  assert.ok(payload.spill.error);
+  assert.match(res.stderr, /spill/);
 });

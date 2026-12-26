@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { redactText } from './redact.mjs';
+import { safeJsonStringify } from './serializer.mjs';
 import { writeSpillArtifact } from './spill.mjs';
 
 export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch']);
@@ -9,6 +10,7 @@ export const RECIPE_DEFAULT_MAX_ITEMS = 12;
 // Bounds so a verbose command cannot exhaust the host heap or the spill budget.
 export const RECIPE_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 export const RECIPE_MAX_BATCH_LINES = 500;
+export const RECIPE_MAX_BATCH_BYTES = 2 * 1024 * 1024; // 2 MiB of JSONL per batch
 
 export function isRecipeName(value) {
   return typeof value === 'string' && RECIPE_NAMES.includes(value);
@@ -110,6 +112,15 @@ export function spawnRecipeCommand(command, args, { cwd = process.cwd(), maxOutp
     }
     const out = collect(child.stdout);
     const err = collect(child.stderr);
+    // Forward host interruption to the child so no orphan keeps descriptors open.
+    const forward = (sig) => { try { child.kill(sig); } catch { /* already gone */ } };
+    process.once('SIGINT', forward);
+    process.once('SIGTERM', forward);
+    const dropForward = () => {
+      process.removeListener('SIGINT', forward);
+      process.removeListener('SIGTERM', forward);
+    };
+    child.on('exit', dropForward);
     child.on('error', (failure) => {
       if (failure && failure.code === 'ENOENT' && index + 1 < candidates.length) return resolvePromise(attempt(index + 1));
       resolvePromise({ exitCode: 127, signal: null, stdout: out.text(), stderr: `${err.text()}${failure instanceof Error ? failure.message : String(failure)}` });
@@ -127,7 +138,9 @@ export function spawnRecipeCommand(command, args, { cwd = process.cwd(), maxOutp
 }
 
 const TEST_FAILURE_RE = /^(not ok\b|--- FAIL:|FAILED\b|FAIL\b|✗|✕|×)/;
-const BUILD_ISSUE_RE = /\b(error|errors|warning|warnings|warn)\b/i;
+const BUILD_ISSUE_RE = /\b(error|errors|warning|warnings)\b/i;
+// Lines that explicitly report an absence of problems are noise, not findings.
+const BUILD_NOISE_RE = /\b(?:0|no|zero|without)\s+(?:errors?|warnings?)\b|\b(?:error|warning)-free\b/i;
 
 function allLines(stdout, stderr) {
   return [...normalizeText(stdout).split('\n'), ...normalizeText(stderr).split('\n')]
@@ -161,8 +174,8 @@ export function summarizeTestOutput(stdout, stderr) {
 
 export function summarizeBuildOutput(stdout, stderr) {
   const lines = allLines(stdout, stderr);
-  const issues = lines.filter((line) => BUILD_ISSUE_RE.test(line));
-  const errors = issues.filter((line) => /\berror/i.test(line)).length;
+  const issues = lines.filter((line) => BUILD_ISSUE_RE.test(line) && !BUILD_NOISE_RE.test(line));
+  const errors = issues.filter((line) => /\berrors?\b/i.test(line)).length;
   return {
     counts: { lines: lines.length, issues: issues.length, errors, warnings: issues.length - errors },
     issues,
@@ -250,6 +263,7 @@ export async function executeRecipe({
       : summarizeBuildOutput(outcome.stdout, outcome.stderr);
     const raw = `${normalizeText(outcome.stdout)}${outcome.stderr ? `\n${normalizeText(outcome.stderr)}` : ''}`;
     const spill = spillFullOutput({ text: raw, label: name, spillDir, redact, patterns });
+    const spillDegraded = spill.path === null;
     const boundedList = bounded(summary[name === 'test' ? 'failures' : 'issues'].map((l) => scrub(l, redact, patterns)), maxItems);
     const payload = {
       ok: outcome.exitCode === 0,
@@ -262,6 +276,7 @@ export async function executeRecipe({
       [name === 'test' ? 'failures' : 'issues']: boundedList.items,
       omitted: boundedList.omitted,
       spill,
+      ...(spillDegraded ? { spillDegraded: true } : {}),
     };
     return { payload, exitCode: outcome.exitCode };
   }
@@ -300,12 +315,16 @@ export async function executeRecipe({
       ? summarizeGhPrs(parsed, { maxItems })
       : summarizeGhCi(parsed, { maxItems });
     const spill = spillFullOutput({ text: normalizeText(outcome.stdout), label: name, spillDir, redact, patterns });
-    return { payload: { ok: true, recipe: name, repo, ...summary, spill }, exitCode: 0 };
+    return { payload: { ok: true, recipe: name, repo, ...summary, spill, ...(spill.path === null ? { spillDegraded: true } : {}) }, exitCode: 0 };
   }
   if (name === 'mcp-batch') {
     const [server, tool, argsFile] = operands;
     if (!server || !tool || !argsFile) throw new Error('mcp-batch requires <server> <tool> <args.jsonl>');
     const filePath = resolve(argsFile);
+    const size = statSync(filePath).size;
+    if (size > RECIPE_MAX_BATCH_BYTES) {
+      throw new Error(`mcp-batch args file is ${size} bytes, over the ${RECIPE_MAX_BATCH_BYTES}-byte limit`);
+    }
     const lines = normalizeText(readFileSync(filePath, 'utf8')).split('\n').map((l) => l.trim()).filter(Boolean);
     if (lines.length > RECIPE_MAX_BATCH_LINES) {
       throw new Error(`mcp-batch accepts at most ${RECIPE_MAX_BATCH_LINES} JSON lines (got ${lines.length})`);
@@ -337,9 +356,13 @@ export async function executeRecipe({
       .map((r, i) => (r.status === 'fulfilled' ? { line: i + 1, result: r.value } : null))
       .filter(Boolean)
       .slice(0, maxItems);
-    const full = JSON.stringify(results.map((r, i) => (r.status === 'fulfilled'
+    // safeJsonStringify keeps Map/Set/Error/circular/BigInt results serializable.
+    const stringify = (value) => {
+      try { return safeJsonStringify(value); } catch { return JSON.stringify(String(value)); }
+    };
+    const full = safeJsonStringify(results.map((r, i) => (r.status === 'fulfilled'
       ? { line: i + 1, ok: true, result: r.value }
-      : { line: i + 1, ok: false, error: r.reason instanceof Error ? r.reason.message : String(r.reason) })), null, 2);
+      : { line: i + 1, ok: false, error: r.reason instanceof Error ? r.reason.message : String(r.reason) })));
     const spill = spillFullOutput({ text: full, label: 'mcp-batch', spillDir, redact, patterns });
     return {
       payload: {
@@ -347,7 +370,7 @@ export async function executeRecipe({
         recipe: 'mcp-batch',
         tool: qName,
         counts: { calls: lines.length, ok: okCount, errors: results.length - okCount },
-        results: preview.map((p) => ({ line: p.line, result: scrub(JSON.stringify(p.result), redact, patterns) })),
+        results: preview.map((p) => ({ line: p.line, result: scrub(stringify(p.result), redact, patterns) })),
         omitted: Math.max(0, okCount - preview.length),
         errors: errors.map((e) => ({ line: e.line, error: scrub(e.error, redact, patterns) })),
         spill,
