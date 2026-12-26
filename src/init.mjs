@@ -245,10 +245,21 @@ function mergeHostHook({ target, homeDir, env, enforceMode, force, dryRun }) {
   const desiredGroup = desiredPayload.hooks.PreToolUse[0];
 
   let text = null;
+  let fileLstat = null;
   try {
-    text = lstatSync(filePath) ? readFileSync(filePath, 'utf8') : null;
+    fileLstat = lstatSync(filePath);
   } catch (e) {
     if (e?.code !== 'ENOENT') {
+      return { status: 'differs', ok: false, path: filePath, written: false, message: `could not inspect ${filePath}: ${e instanceof Error ? e.message : String(e)}` };
+    }
+  }
+  if (fileLstat) {
+    if (fileLstat.isSymbolicLink()) {
+      return { status: 'differs', action: 'differs', ok: false, path: filePath, written: false, message: `refusing to modify symbolic link at ${filePath}` };
+    }
+    try {
+      text = readFileSync(filePath, 'utf8');
+    } catch (e) {
       return { status: 'differs', ok: false, path: filePath, written: false, message: `could not read ${filePath}: ${e instanceof Error ? e.message : String(e)}` };
     }
   }
@@ -472,7 +483,6 @@ export function runInit({
     detected,
     ...(results.length === 0 ? { message: 'no supported host configuration was detected; pass --agents claude,codex,gemini (or --target generic --dir <dir>)' } : {}),
     results,
-    hosts: results,
     summary,
   };
 }

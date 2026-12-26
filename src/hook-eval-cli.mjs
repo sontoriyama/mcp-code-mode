@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Fast PreToolUse hook evaluator (--hook-eval). Imports only Node builtins + hook-enforce.mjs
 // so the module graph of the full CLI (MCP bridge, sandbox, plugins) is never evaluated.
+import { writeSync } from 'node:fs';
 import { ENFORCE_HOOK_TARGETS, VALID_ENFORCE_MODES, evaluatePreToolUseHook } from './hook-enforce.mjs';
 
 const STDIN_CAP_BYTES = 256 * 1024;
@@ -69,11 +70,24 @@ async function readStdinCapped(maxBytes = STDIN_CAP_BYTES) {
     const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
     total += buf.length;
     if (total > maxBytes) {
+      // Stop the upstream producer before reporting: the rest of the payload is never read.
+      process.stdin.destroy();
       throw new Error(`stdin exceeds limit of ${maxBytes} bytes`);
     }
     chunks.push(buf);
   }
   return Buffer.concat(chunks).toString('utf8');
+}
+
+// Synchronous write to fd 1: precedence over `await` so a closed consumer pipe (EPIPE) exits
+// with the evaluated code instead of crashing the hook. Backpressure is a no-op for a blocking write.
+function writeStdout(text) {
+  try {
+    writeSync(1, text);
+  } catch (e) {
+    if (e?.code === 'EPIPE') return;
+    throw e;
+  }
 }
 
 export async function runHookEvalCli(argv = process.argv.slice(2)) {
@@ -84,7 +98,8 @@ export async function runHookEvalCli(argv = process.argv.slice(2)) {
     const msg = e instanceof Error ? e.message : String(e);
     console.error(`[codemode] ${msg}`);
     console.error('[codemode] Run "mcp-code-mode --help" for usage.');
-    process.exit(EXIT_USAGE);
+    process.exitCode = EXIT_USAGE;
+    return;
   }
 
   const rawInput = await readStdinCapped();
@@ -93,7 +108,7 @@ export async function runHookEvalCli(argv = process.argv.slice(2)) {
     env: process.env,
   });
   if (evaluated.output !== null) {
-    process.stdout.write(`${JSON.stringify(evaluated.output)}\n`);
+    writeStdout(`${JSON.stringify(evaluated.output)}\n`);
   }
   process.exitCode = evaluated.exitCode;
 }

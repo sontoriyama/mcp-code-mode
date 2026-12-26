@@ -8,7 +8,13 @@ function isBareHookEval(args) {
   let expectValue = false;
   let sawHook = false;
   for (const arg of args) {
-    if (expectValue) { expectValue = false; continue; }
+    if (expectValue) {
+      // A value-taking flag whose next token is another flag is a malformed invocation; run.mjs
+      // owns the baseline error text for those, so fall back instead of evaluating.
+      if (arg.startsWith('-')) return false;
+      expectValue = false;
+      continue;
+    }
     if (arg === '--hook-eval' || arg === '--enforce-mode') {
       if (arg === '--hook-eval') sawHook = true;
       expectValue = true;

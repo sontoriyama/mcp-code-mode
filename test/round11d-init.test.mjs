@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  classifyNoisyCommand,
   evaluatePreToolUseHook,
   renderHookConfig,
 } from '../src/hook-enforce.mjs';
@@ -26,10 +25,13 @@ function runNode(script, args = [], opts = {}) {
     stdio: ['pipe', 'pipe', 'pipe'],
     timeout: 20000,
   });
+  const spawnFailure = res.error
+    ? `\n[runNode error] ${res.error.message}`
+    : (res.signal ? `\n[runNode signal] ${res.signal}` : '');
   return {
     status: res.status ?? 1,
     stdout: String(res.stdout ?? ''),
-    stderr: String(res.stderr ?? ''),
+    stderr: `${String(res.stderr ?? '')}${spawnFailure}`,
   };
 }
 
@@ -48,13 +50,15 @@ function isolatedEnv(home, { binDir = null, extra = {} } = {}) {
   const env = { ...process.env };
   delete env.CODEX_HOME;
   delete env.CODEMODE_ENFORCE;
+  delete env.XDG_CONFIG_HOME;
+  delete env.CLAUDE_CONFIG_DIR;
+  delete env.NODE_OPTIONS;
+  delete env.Path;
   env.HOME = home;
   env.USERPROFILE = home;
   env.CODEMODE_ENFORCE = '';
   if (binDir) {
-    const path = `${binDir}${delimiter}${process.env.PATH ?? ''}`;
-    env.PATH = path;
-    env.Path = path;
+    env.PATH = `${binDir}${delimiter}${process.env.PATH ?? ''}`;
   }
   return { ...env, ...extra };
 }
@@ -159,6 +163,24 @@ test('R11d S1: init subcommand parses, rejects positionals, and is documented in
   assert.match(badFlag.stderr, /--agents requires/);
 });
 
+test('R11d S1: init rejects program flags instead of letting them override the init mode', () => {
+  const cases = [
+    [['init', '-e', 'x'], /--code cannot be combined with init/],
+    [['init', '--code', 'x'], /--code cannot be combined with init/],
+    [['init', '--code=x'], /--code cannot be combined with init/],
+    [['init', '--body-file', 'f.js'], /--body-file cannot be combined with init/],
+    [['init', '--body-file=f.js'], /--body-file cannot be combined with init/],
+    [['init', '-'], /--stdin cannot be combined with init/],
+    [['init', '--stdin'], /--stdin cannot be combined with init/],
+  ];
+  for (const [args, pattern] of cases) {
+    const res = runNode(RUN_MJS, args);
+    assert.equal(res.status, 2, `${args.join(' ')} should exit 2: ${res.stdout}${res.stderr}`);
+    assert.match(res.stderr, pattern, `${args.join(' ')} stderr`);
+    assert.match(res.stderr, /Run "mcp-code-mode --help" for usage\./);
+  }
+});
+
 test('R11d S1 package bin points at the cli dispatcher while run.mjs stays directly runnable', () => {
   assert.equal(PKG.bin['mcp-code-mode'], 'src/cli.mjs');
   assert.equal(existsSync(CLI_MJS), true);
@@ -173,44 +195,57 @@ test('R11d S5: cli.mjs fast path matches run.mjs --hook-eval and dispatches othe
     tool_name: 'Bash',
     tool_input: { command: 'npm test' },
   });
-  const env = isolatedEnv(tmpdir(), { extra: { CODEMODE_ENFORCE: '' } });
+  const ws = makeWorkspace('cm-r11d-parity-');
+  try {
+    const env = isolatedEnv(ws.home, { binDir: ws.bin, extra: { CODEMODE_ENFORCE: '' } });
 
-  for (const args of [['--hook-eval', 'claude'], ['--hook-eval=claude'], ['--hook-eval', 'codex'], ['--hook-eval', 'codex', '--enforce-mode', 'rewrite']]) {
-    const fast = runNode(CLI_MJS, args, { env, input: noisy });
-    const slow = runNode(RUN_MJS, args, { env, input: noisy });
-    assert.equal(fast.status, slow.status, `${args.join(' ')} exit code mismatch`);
-    assert.equal(fast.stdout, slow.stdout, `${args.join(' ')} stdout mismatch`);
-    assert.ok(fast.stdout.length > 0);
+    for (const args of [['--hook-eval', 'claude'], ['--hook-eval=claude'], ['--hook-eval', 'codex'], ['--hook-eval', 'codex', '--enforce-mode', 'rewrite']]) {
+      const fast = runNode(CLI_MJS, args, { cwd: ws.cwd, env, input: noisy });
+      const slow = runNode(RUN_MJS, args, { cwd: ws.cwd, env, input: noisy });
+      assert.equal(fast.status, slow.status, `${args.join(' ')} exit code mismatch`);
+      assert.equal(fast.stdout, slow.stdout, `${args.join(' ')} stdout mismatch`);
+      assert.ok(fast.stdout.length > 0);
+    }
+
+    // Bypass parity: no stdout, exit 0.
+    const bypassEnv = isolatedEnv(ws.home, { binDir: ws.bin, extra: { CODEMODE_ENFORCE: '0' } });
+    const bypass = runNode(CLI_MJS, ['--hook-eval', 'codex'], { cwd: ws.cwd, env: bypassEnv, input: noisy });
+    assert.equal(bypass.status, 0);
+    assert.equal(bypass.stdout, '');
+
+    // Unknown target and invalid mode error messages match run.mjs. A value-taking flag whose
+    // next token starts with '-' must fall back to run.mjs so the baseline error text is kept.
+    for (const args of [
+      ['--hook-eval', 'gemini'],
+      ['--hook-eval', 'claude', '--enforce-mode', 'bogus'],
+      ['--hook-eval'],
+      ['--hook-eval', 'claude', '--compact'],
+      ['--hook-eval', 'claude', '--enforce-mode', '--help'],
+      ['--hook-eval', '--help'],
+    ]) {
+      const fast = runNode(CLI_MJS, args, { cwd: ws.cwd, env, input: noisy });
+      const slow = runNode(RUN_MJS, args, { cwd: ws.cwd, env, input: noisy });
+      assert.equal(fast.status, 2, `${args.join(' ')} should exit 2`);
+      assert.equal(fast.status, slow.status);
+      assert.equal(fast.stderr, slow.stderr, `${args.join(' ')} stderr mismatch`);
+    }
+
+    // Non-hook arguments dispatch through run.mjs.
+    const fastVersion = runNode(CLI_MJS, ['--version'], { cwd: ws.cwd, env });
+    const slowVersion = runNode(RUN_MJS, ['--version'], { cwd: ws.cwd, env });
+    assert.equal(fastVersion.status, 0);
+    assert.equal(fastVersion.stdout, slowVersion.stdout);
+    assert.equal(fastVersion.stdout.trim(), PKG.version);
+
+    // stdin cap is identical (256 KiB) for the fast path.
+    const big = 'x'.repeat(300 * 1024);
+    const fastBig = runNode(CLI_MJS, ['--hook-eval', 'claude'], { cwd: ws.cwd, env, input: big });
+    const slowBig = runNode(RUN_MJS, ['--hook-eval', 'claude'], { cwd: ws.cwd, env, input: big });
+    assert.equal(fastBig.status, slowBig.status);
+    assert.match(fastBig.stderr, /stdin exceeds limit of 262144 bytes/);
+  } finally {
+    cleanup(ws);
   }
-
-  // Bypass parity: no stdout, exit 0.
-  const bypassEnv = isolatedEnv(tmpdir(), { extra: { CODEMODE_ENFORCE: '0' } });
-  const bypass = runNode(CLI_MJS, ['--hook-eval', 'codex'], { env: bypassEnv, input: noisy });
-  assert.equal(bypass.status, 0);
-  assert.equal(bypass.stdout, '');
-
-  // Unknown target and invalid mode error messages match run.mjs.
-  for (const args of [['--hook-eval', 'gemini'], ['--hook-eval', 'claude', '--enforce-mode', 'bogus'], ['--hook-eval'], ['--hook-eval', 'claude', '--compact']]) {
-    const fast = runNode(CLI_MJS, args, { env, input: noisy });
-    const slow = runNode(RUN_MJS, args, { env, input: noisy });
-    assert.equal(fast.status, 2, `${args.join(' ')} should exit 2`);
-    assert.equal(fast.status, slow.status);
-    assert.equal(fast.stderr, slow.stderr, `${args.join(' ')} stderr mismatch`);
-  }
-
-  // Non-hook arguments dispatch through run.mjs.
-  const fastVersion = runNode(CLI_MJS, ['--version'], { env });
-  const slowVersion = runNode(RUN_MJS, ['--version'], { env });
-  assert.equal(fastVersion.status, 0);
-  assert.equal(fastVersion.stdout, slowVersion.stdout);
-  assert.equal(fastVersion.stdout.trim(), PKG.version);
-
-  // stdin cap is identical (256 KiB) for the fast path.
-  const big = 'x'.repeat(300 * 1024);
-  const fastBig = runNode(CLI_MJS, ['--hook-eval', 'claude'], { env, input: big });
-  const slowBig = runNode(RUN_MJS, ['--hook-eval', 'claude'], { env, input: big });
-  assert.equal(fastBig.status, slowBig.status);
-  assert.match(fastBig.stderr, /stdin exceeds limit of 262144 bytes/);
 });
 
 test('R11d S2/S3: init writes MCP, slim skill, hook and probe per host, idempotently', () => {
@@ -233,6 +268,7 @@ test('R11d S2/S3: init writes MCP, slim skill, hook and probe per host, idempote
     const report = JSON.parse(first.stdout);
     assert.equal(report.ok, true);
     assert.equal(report.dryRun, false);
+    assert.equal(Object.hasOwn(report, 'hosts'), false, 'report must not carry the redundant hosts alias');
     assert.deepEqual(report.results.map((r) => r.target), ['claude', 'codex', 'gemini']);
     const byHost = Object.fromEntries(report.results.map((r) => [r.target, r]));
 
@@ -454,6 +490,96 @@ test('R11d S2/S3: init conflict handling (--force), skill conflicts, backups, an
     } finally {
       cleanup(dry);
     }
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test('R11d S2: init --force conflict coverage for codex, gemini stays advisory with no skill', () => {
+  const ws = makeWorkspace('cm-r11d-codex-');
+  try {
+    mkdirSync(join(ws.home, '.codex'), { recursive: true });
+    mkdirSync(join(ws.home, '.gemini'), { recursive: true });
+    const env = isolatedEnv(ws.home, { binDir: ws.bin });
+    const conflictingHook = JSON.stringify({
+      keep: true,
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [{ type: 'command', command: 'node custom.mjs --hook-eval codex' }] },
+        ],
+      },
+    }, null, 2) + '\n';
+    const codexHooksPath = join(ws.home, '.codex', 'hooks.json');
+    writeFileSync(codexHooksPath, conflictingHook, 'utf8');
+
+    const blocked = runNode(
+      RUN_MJS,
+      ['init', '--agents', 'codex,gemini', '--json', '--no-direct-node'],
+      { cwd: ws.cwd, env },
+    );
+    assert.equal(blocked.status, 1, blocked.stderr + blocked.stdout);
+    const blockedReport = JSON.parse(blocked.stdout);
+    assert.equal(blockedReport.ok, false);
+    const blockedByHost = Object.fromEntries(blockedReport.results.map((r) => [r.target, r]));
+    assert.equal(blockedByHost.codex.hook.status, 'differs');
+    assert.match(blockedByHost.codex.hook.message, /--force/);
+    assert.equal(readFileSync(codexHooksPath, 'utf8'), conflictingHook);
+    // gemini stays advisory (never enforce) and still gets no skill.
+    assert.equal(blockedByHost.gemini.hook.status, 'advisory');
+    assert.equal(blockedByHost.gemini.skill.status, 'unsupported');
+    assert.equal(existsSync(join(ws.home, '.gemini', 'skills')), false);
+    assert.equal(blockedReport.summary.at(-1), 'init: failed');
+
+    const forced = runNode(
+      RUN_MJS,
+      ['init', '--agents', 'codex,gemini', '--json', '--force', '--no-direct-node'],
+      { cwd: ws.cwd, env },
+    );
+    assert.equal(forced.status, 0, forced.stderr + forced.stdout);
+    const forcedReport = JSON.parse(forced.stdout);
+    assert.equal(forcedReport.ok, true);
+    const forcedByHost = Object.fromEntries(forcedReport.results.map((r) => [r.target, r]));
+    assert.equal(forcedByHost.codex.hook.status, 'updated');
+    assert.ok(forcedByHost.codex.hook.backup && existsSync(forcedByHost.codex.hook.backup));
+    const forcedHooks = readJson(codexHooksPath);
+    assert.equal(forcedHooks.keep, true);
+    assert.deepEqual(forcedHooks.hooks.PreToolUse, [{
+      matcher: 'Bash',
+      hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval codex' }],
+    }]);
+    assert.equal(forcedByHost.gemini.hook.status, 'advisory');
+    assert.equal(forcedByHost.gemini.skill.status, 'unsupported');
+    assert.equal(existsSync(join(ws.home, '.gemini', 'skills')), false);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test('R11d S2: init refuses to write through a symlinked host settings file', (t) => {
+  const ws = makeWorkspace('cm-r11d-symlink-');
+  try {
+    mkdirSync(join(ws.home, '.claude'), { recursive: true });
+    const realTarget = join(ws.root, 'real-settings.json');
+    const realContent = JSON.stringify({ theme: 'light' }, null, 2) + '\n';
+    writeFileSync(realTarget, realContent, 'utf8');
+    const linkPath = join(ws.home, '.claude', 'settings.json');
+    try {
+      symlinkSync(realTarget, linkPath, 'file');
+    } catch (e) {
+      t.skip(`symlinks unavailable: ${e.code || e.message}`);
+      return;
+    }
+    const env = isolatedEnv(ws.home, { binDir: ws.bin });
+    const res = runNode(RUN_MJS, ['init', '--agents', 'claude', '--json', '--no-direct-node'], { cwd: ws.cwd, env });
+    assert.equal(res.status, 1, res.stderr + res.stdout);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.ok, false);
+    const host = report.results[0];
+    assert.equal(host.hook.status, 'differs');
+    assert.equal(host.hook.ok, false);
+    assert.equal(host.hook.message, `refusing to modify symbolic link at ${linkPath}`);
+    assert.equal(readFileSync(realTarget, 'utf8'), realContent, 'symlink target must be untouched');
+    assert.equal(report.summary.at(-1), 'init: failed');
   } finally {
     cleanup(ws);
   }

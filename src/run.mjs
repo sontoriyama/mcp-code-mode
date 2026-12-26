@@ -388,21 +388,30 @@ export function parseCliArgs(argv, env = process.env) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--code' || arg === '-e') {
+      if (opts.mode === 'init') throw new Error('--code cannot be combined with init');
       if (i + 1 >= argv.length) throw new Error(`${arg} requires a code string`);
       opts.mode = 'code';
       opts.code = argv[++i];
     } else if (arg.startsWith('--code=')) {
+      if (opts.mode === 'init') throw new Error('--code cannot be combined with init');
       opts.mode = 'code';
       opts.code = arg.slice('--code='.length);
-    } else if (arg === '--stdin' || (arg === '-' && opts.mode === null && positional.length === 0)) {
-      opts.mode = 'stdin';
+    } else if (arg === '--stdin' || arg === '-') {
+      if (opts.mode === 'init') throw new Error('--stdin cannot be combined with init');
+      if (arg === '--stdin' || (opts.mode === null && positional.length === 0)) {
+        opts.mode = 'stdin';
+      } else {
+        positional.push(arg);
+      }
     } else if (arg === '--body-file') {
+      if (opts.mode === 'init') throw new Error('--body-file cannot be combined with init');
       if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
         throw new Error('--body-file requires a file path');
       }
       opts.mode = 'body-file';
       opts.programPath = argv[++i];
     } else if (arg.startsWith('--body-file=')) {
+      if (opts.mode === 'init') throw new Error('--body-file cannot be combined with init');
       const bodyFile = arg.slice('--body-file='.length);
       if (bodyFile.trim() === '' || bodyFile.startsWith('-')) {
         throw new Error('--body-file requires a file path');
