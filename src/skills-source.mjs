@@ -2,7 +2,7 @@
 // Generates SKILL.md, skills/commandcode/SKILL.md, skills/antigravity/SKILL.md, and skills/pig/SKILL.md.
 // Zero external dependencies.
 
-export const CANONICAL_SKILL_VERSION = '17';
+export const CANONICAL_SKILL_VERSION = '18';
 
 export const SKILL_TARGETS = Object.freeze(['default', 'commandcode', 'antigravity', 'pig']);
 
@@ -43,7 +43,7 @@ const RECIPES_MARKDOWN = [
   '',
   'Save each block to a file and run it with `--body-file` (a `.mjs` file is an ES module, where top-level `return` is a `SyntaxError`). On failure, search `logPath` with `spill.grep({ path, pattern })` instead of re-running.',
   '',
-  'Built-in one-line recipe subcommands: `mcp-code-mode test [--rerun-failed] -- <cmd>`, `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]`, `mcp-batch <server> <tool> <args.jsonl>`, `wrap [--diff] [--threshold <bytes>] [--grep <regex>] [--head <n>] [--tail <n>] [--max-line-chars <n>] -- <cmd>` (each supports `--help`; see `docs/cli-recipes.md`). `wrap` passes the command\'s raw stdout/stderr through unchanged when the combined output fits under `--threshold` (no JSON wrapper there; do not `JSON.parse` it), and only switches to the JSON summary plus spill file above it (or when `--diff` is set). `test` detects `node --test`, `go test -json`, `pytest` (`--junitxml`), and `cargo test` for native counts and `failingTests` with `file:line`.',
+  'Built-in one-line recipe subcommands: `mcp-code-mode test [--rerun-failed] -- <cmd>`, `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]`, `mcp-batch <server> <tool> <args.jsonl>`, `wrap [--diff] [--threshold <bytes>] [--grep <regex>] [--head <n>] [--tail <n>] [--max-line-chars <n>] -- <cmd>` (each supports `--help`; see `docs/cli-recipes.md`). `wrap` passes the command\'s raw stdout/stderr through unchanged when the combined output fits under `--threshold` (no JSON wrapper there; do not `JSON.parse` it), and only switches to the JSON summary plus spill file above it (or when `--diff` is set). `test` detects `node --test`, `go test -json`, `pytest` (`--junitxml`), and `cargo test` for native counts and `failingTests` with `file:line`. Optional `PreToolUse` enforcement for noisy test/build/log commands is available via `--print-hook <claude|codex> --enforce [--enforce-mode deny|rewrite]` (`CODEMODE_ENFORCE=0` bypasses; verify live with `--doctor`).',
   '',
   '**1. Noisy test triage** (Node test runner; `pass`/`fail` are `null` when the output has no totals; pass `--timeout-ms 300000` for slow full suites):',
   '',

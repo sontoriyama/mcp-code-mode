@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { loadMcpConfig } from './mcp-client.mjs';
 import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { describeMcpEntry, KNOWN_MCP_TARGETS } from './setup.mjs';
+import { probeInstalledHooks } from './hook-enforce.mjs';
 import { probeQuickJSSandbox } from './sandbox/index.mjs';
 import { normalizeSkillTarget } from './skills-source.mjs';
 import { resolveOutDirConfig, safeRealpath } from './spill.mjs';
@@ -361,6 +362,7 @@ export function runDoctor({
   skillTarget = null,
   skillsPolicy = skillPath ? 'error' : 'warn',
   homeDir = homedir(),
+  cwd = process.cwd(),
   env = process.env,
   telemetryDisabled = isTelemetryDisabled(env),
 } = {}) {
@@ -530,6 +532,7 @@ export function runDoctor({
   });
 
   const sandbox = probeQuickJSSandbox();
+  const hooks = probeInstalledHooks({ homeDir, cwd, env });
   const globalMismatch = detectGlobalVersionMismatch(version, env);
   const pathShadowing = detectPathShadowing(version, env);
   const savings = readLocalSavingsSummary({ outDir, env, disabled: Boolean(telemetryDisabled) });
@@ -572,6 +575,15 @@ export function runDoctor({
       ...(pathShadowing.hint ? { fix: pathShadowing.hint } : {}),
     });
   }
+  for (const hook of Object.values(hooks)) {
+    if (hook.status === 'failed') {
+      warnings.push({
+        code: 'HOOK_LIVE_PROBE_FAILED',
+        target: hook.target,
+        message: `PreToolUse hook live probe failed for "${hook.target}": ${hook.liveProbe?.error ?? 'unknown error'}`,
+      });
+    }
+  }
   if (warningIds.size > 0) {
     warnings.push({
       code: 'MCP_WRAPPER_WARNING',
@@ -586,6 +598,7 @@ export function runDoctor({
     node: nodeCheck,
     entrypoint: getEntrypointInfo(),
     sandbox,
+    hooks,
     catalogTimeoutMs,
     outDir: outDirCheck,
     savings,
@@ -636,6 +649,12 @@ export function projectCompactDoctor(report) {
       }
       : { enabled: false },
     agents: countBy(report.mcpEntries),
+    ...(report.hooks ? {
+      hooks: {
+        claude: report.hooks.claude?.status ?? 'not-installed',
+        codex: report.hooks.codex?.status ?? 'not-installed',
+      },
+    } : {}),
   };
   // Long fix commands are the only unbounded part: drop them (then extra warnings) to stay small.
   const tooBig = () => JSON.stringify(compact).length > COMPACT_DOCTOR_MAX_CHARS;

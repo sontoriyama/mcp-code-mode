@@ -157,3 +157,32 @@ mcp-code-mode -e "return spill.grep({ path: args.path, pattern: 'NEEDLE_MIDDLE_4
 - **Spill failures are visible:** when the spill file cannot be written the payload carries `spillDegraded: true` and stderr explains why; the summary is still printed and the command exit code still wins.
 - **Redaction before disk:** the summary excerpts and the spill text are both scrubbed by `redactText` over the complete combined output before anything is written or split into lines, so a secret in a failing test or a tool response (including multiline quoted values and PEM blocks) never reaches the spill file or the summary.
 - **Reproducible size figure:** the 60-PR reduction quoted above is produced by the fixed fixture in `test/round6-recetas.test.mjs` (`gh-prs keeps one compact row per PR and spills the raw listing`), which asserts the summary stays over 95% smaller than the raw `gh` JSON.
+
+## Optional `PreToolUse` enforcement (`--print-hook --enforce`)
+
+Recipes define *how* noisy commands are filtered; `--print-hook <claude|codex> --enforce` defines
+*when* they are intercepted. Without `--enforce`, `--print-hook` output stays advisory-only and
+byte-for-byte identical for `claude` and `gemini`.
+
+- **Why enforce when harnesses already cap output?** Claude Code spills large tool output to a file
+  above ~25k tokens / 50k chars and Codex truncates around ~10k tokens. Enforcement filters by
+  *content* before those caps: failing tests with `file:line`, `--diff` against the previous run,
+  `--rerun-failed`, and a redacted searchable spill.
+- **Limits:** narrow, conservative list of noisy commands (test, build, and verbose log commands
+  such as `npm test`, `node --test`, `go test`, `pytest`, `cargo test`, `tsc`, `docker logs`,
+  `kubectl logs`, `journalctl`). It never intercepts all Bash, skips already-wrapped
+  `mcp-code-mode` commands, and is deterministic only while the hook is active and healthy — not an
+  absolute guarantee. Escape hatch: `CODEMODE_ENFORCE=0`.
+- **Modes:** `--enforce-mode deny` (default) blocks with a copy-paste recipe suggestion;
+  `--enforce-mode rewrite` returns `allow` + `updatedInput.command` for simple commands and falls
+  back to `deny` when compound shell operators (`&&`, `||`, `;`, `|`, redirects, `$(...)`) are
+  present.
+- **Claude Code:** hook errors and timeouts fail open by default; set `onFailure: "block"`
+  (Claude Code v2.1.295+) to harden to fail-closed.
+- **Codex:** configure in `$CODEX_HOME/hooks.json`, `~/.codex/hooks.json`, or `.codex/hooks.json`.
+  `ask` is unsupported (it marks the hook failed and the tool continues), so this hook only uses
+  `deny` (exit `2`) or `allow` + `updatedInput`. Unmanaged hooks require hash-based trust review
+  (changing the hook reopens review), and the public plugin directory does not support lifecycle
+  hooks (manual install only).
+- **Verify live:** installed does not mean active. Run `mcp-code-mode --doctor` to execute a live
+  probe against both `claude` and `codex` hook configs and confirm `status: "verified"`.
