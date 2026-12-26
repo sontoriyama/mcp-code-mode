@@ -6,7 +6,6 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildSpawnSpec, resolveExecutable } from './core.mjs';
 
 const OWN_RUN_MJS = resolve(fileURLToPath(new URL('./run.mjs', import.meta.url)));
 
@@ -16,7 +15,7 @@ export const VALID_ENFORCE_MODES = Object.freeze(['deny', 'rewrite']);
 
 const HOOK_ADVISORY_TEXT = 'Advisory: for multi-step reads, fan-outs, pagination, or verbose CLI/MCP outputs (> 8-16 KB), prefer mcp-code-mode (run_code + mapBounded / spill.grep) instead of chaining raw tool calls.';
 
-const COMPOUND_SHELL_RE = /&&|\|\||[;|<>`]|\$\(|[\r\n]/;
+const COMPOUND_SHELL_RE = /&&|\|\||[;|<>`&]|\$\(|[\r\n]/;
 
 const ALREADY_WRAPPED_RE = /(?:^|[\s/\\])mcp-code-mode(?:\.(?:cmd|ps1|bat|exe))?(?:\s|$)|(?:^|\s)node(?:\.exe)?\s+\S*run\.mjs\s+(?:test|build|wrap|gh-prs|gh-ci|mcp-batch)\b/i;
 
@@ -45,7 +44,7 @@ const NOISY_RULES = Object.freeze([
   Object.freeze({ recipe: 'wrap', re: /^journalctl(?:\s|$)/ }),
 ]);
 
-const VERSION_OR_HELP_ONLY_RE = /\s(?:--version|-v|--help|-h)(?:\s|$)/;
+const VERSION_OR_HELP_ONLY_RE = /\s(?:--version|--help|-h)(?:\s|$)/;
 
 const BYPASS_VALUES = new Set(['0', 'off', 'false', 'no']);
 
@@ -87,7 +86,7 @@ function findFirstUnquotedCompoundIndex(str) {
     if (
       ch === ';' || ch === '<' || ch === '>' || ch === '`' || ch === '\r' || ch === '\n'
       || ch === '|'
-      || (ch === '&' && str[i + 1] === '&')
+      || ch === '&'
       || (ch === '$' && str[i + 1] === '(')
     ) {
       return i;
@@ -369,12 +368,12 @@ function validateEnforceInvocation(tokens, expectedTarget) {
   }
   if (rest[0] !== '--hook-eval') return null;
   if (rest[1] !== expectedTarget) return null;
-  if (rest.length === 2) return tokens;
+  if (rest.length === 2) return rest;
   if (rest.length === 4 && rest[2] === '--enforce-mode' && VALID_ENFORCE_MODES.includes(rest[3])) {
-    return tokens;
+    return rest;
   }
   if (rest.length === 3 && rest[2].startsWith('--enforce-mode=') && VALID_ENFORCE_MODES.includes(rest[2].slice('--enforce-mode='.length))) {
-    return tokens;
+    return rest;
   }
   return null;
 }
@@ -411,8 +410,8 @@ function runLiveHookProbe(target, command, { cwd, env, timeoutMs = 5000 }) {
   }
 
   const tokens = tokenizeCommand(command);
-  const safeTokens = validateEnforceInvocation(tokens, target);
-  if (!safeTokens) {
+  const safeArgs = validateEnforceInvocation(tokens, target);
+  if (!safeArgs) {
     return {
       ok: false,
       untrusted: true,
@@ -428,15 +427,12 @@ function runLiveHookProbe(target, command, { cwd, env, timeoutMs = 5000 }) {
   const cleanEnv = { ...env };
   delete cleanEnv.CODEMODE_ENFORCE;
 
-  const [rawBin, ...rawArgs] = safeTokens;
-  const resolved = resolveExecutable(rawBin, { env: cleanEnv, cwd, platform: process.platform });
-  const spec = buildSpawnSpec(rawBin, rawArgs, cleanEnv, cwd, process.platform, resolved);
-  const bin = spec.cmd;
-  const args = spec.args;
-
+  // Never execute the executable named by workspace configuration: pin the probe to this
+  // package's own entrypoint under the running runtime. The configured command is used only
+  // to validate the invocation shape (--hook-eval <target> [--enforce-mode <mode>]).
   let res;
   try {
-    res = spawnSync(bin, args, {
+    res = spawnSync(process.execPath, [OWN_RUN_MJS, ...safeArgs], {
       input: samplePayload,
       encoding: 'utf8',
       cwd,
@@ -444,7 +440,6 @@ function runLiveHookProbe(target, command, { cwd, env, timeoutMs = 5000 }) {
       timeout: timeoutMs,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -494,6 +489,15 @@ function probeTargetHooks(target, paths, { cwd, env, timeoutMs }) {
 
     // Prefer enforce hooks if multiple entries exist.
     const enforceEntry = found.commands.find((c) => /--hook-eval/i.test(c.command)) ?? found.commands[0];
+    if (isEnforceBypassed(env)) {
+      return {
+        target,
+        path: filePath,
+        command: enforceEntry.command,
+        status: 'bypassed',
+        liveProbe: { ok: false, bypassed: true, decision: 'allow', exitCode: 0 },
+      };
+    }
     const probe = runLiveHookProbe(target, enforceEntry.command, { cwd, env, timeoutMs });
     if (probe.ok) {
       return {

@@ -588,6 +588,12 @@ export function runDoctor({
         target: hook.target,
         message: `Skipped live probe for unrecognized PreToolUse hook command in "${hook.target}"`,
       });
+    } else if (hook.status === 'bypassed') {
+      warnings.push({
+        code: 'HOOK_ENFORCE_BYPASSED',
+        target: hook.target,
+        message: `Enforcement is bypassed for "${hook.target}" (CODEMODE_ENFORCE disables the hook)`,
+      });
     }
   }
   if (warningIds.size > 0) {

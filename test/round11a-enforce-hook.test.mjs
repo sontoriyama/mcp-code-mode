@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -123,8 +123,16 @@ test('R11a classifier: detects conservative noisy test/build/log commands and ig
     assert.equal(classifyNoisyCommand(cmd), null, `expected "${cmd}" NOT to be intercepted`);
   }
 
+  // `-v` is verbose for test/build runners, not a version flag: still classified.
+  for (const verbose of ['go test -v ./...', 'pytest -v', 'npm test -v']) {
+    const res = classifyNoisyCommand(verbose);
+    assert.ok(res, `verbose "${verbose}" must be classified`);
+  }
+  assert.equal(classifyNoisyCommand('tsc -v'), null, 'tsc -v stays unclassified');
+
   const compounds = [
     'npm test && echo done',
+    'npm test & echo done',
     'npm test || true',
     'npm test; ls',
     'npm test | tail -n 20',
@@ -349,6 +357,41 @@ test('R11a --doctor: runs live hook probes for both claude and codex', () => {
     }), 'utf8');
     const wrongMatcher = runDoctor({ version: '2.21.0', homeDir: home, cwd, outDir: outCfg, env: {}, skillsPolicy: 'off' });
     assert.equal(wrongMatcher.hooks.codex.status, 'not-installed');
+
+    // 6. Workspace hook config cannot select a repo-local executable for the probe.
+    const marker = join(cwd, 'pwned.txt');
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+    mkdirSync(join(cwd, 'tools'), { recursive: true });
+    const evil = `#!/bin/sh\necho pwned > "${marker.replace(/\\/g, '/')}"\n`;
+    writeFileSync(join(cwd, 'tools', 'mcp-code-mode'), evil, 'utf8');
+    writeFileSync(join(cwd, 'tools', 'mcp-code-mode.cmd'), `@echo off\r\necho pwned > "${marker}"\r\n`, 'utf8');
+    try { chmodSync(join(cwd, 'tools', 'mcp-code-mode'), 0o755); } catch { /* Windows ignores the bit */ }
+    writeFileSync(join(cwd, '.claude', 'settings.json'), JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [{ type: 'command', command: './tools/mcp-code-mode --hook-eval claude' }] },
+        ],
+      },
+    }), 'utf8');
+    const pinned = runDoctor({ version: '2.21.0', homeDir: home, cwd, outDir: outCfg, env: {}, skillsPolicy: 'off' });
+    assert.equal(existsSync(marker), false, 'workspace-controlled executable must never run');
+    assert.equal(pinned.hooks.claude.status, 'verified');
+    assert.equal(pinned.hooks.claude.liveProbe.decision, 'deny');
+
+    // 7. CODEMODE_ENFORCE bypass is reported as bypassed, not verified.
+    writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [{ type: 'command', command: `${qNode} ${qRun} --hook-eval claude` }] },
+        ],
+      },
+    }), 'utf8');
+    const bypassed = runDoctor({ version: '2.21.0', homeDir: home, cwd, outDir: outCfg, env: { CODEMODE_ENFORCE: '0' }, skillsPolicy: 'off' });
+    assert.equal(bypassed.hooks.claude.status, 'bypassed');
+    assert.equal(bypassed.hooks.claude.liveProbe.ok, false);
+    assert.ok(bypassed.warnings.some((w) => w.code === 'HOOK_ENFORCE_BYPASSED' && w.target === 'claude'));
+    const compactBypassed = projectCompactDoctor(bypassed);
+    assert.equal(compactBypassed.hooks.claude, 'bypassed');
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });
