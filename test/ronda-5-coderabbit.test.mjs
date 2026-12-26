@@ -155,8 +155,10 @@ test('CR #2 (Minor): resolveExecutable resolves relative PATH entries against ef
     assert.notEqual(resolvedChild?.canonicalPath, hostBin);
 
     // Explicit win32 probe resolves relative PATH entry against childDir, leaving absolute entries unchanged
-    const winRes = resolveExecutable('r5reltool', { env: relEnv, cwd: childDir, platform: 'win32' });
-    assert.equal(winRes?.canonicalPath, childBin);
+    const winFixture = join(childDir, 'bin', 'r5wintool.cmd');
+    writeFileSync(winFixture, '@echo off\r\necho FROM_WIN_CHILD\r\n', 'utf8');
+    const winRes = resolveExecutable('r5wintool', { env: relEnv, cwd: childDir, platform: 'win32' });
+    assert.equal(winRes?.canonicalPath, realpathSync(winFixture));
     const absRes = resolveExecutable('r5abstool', { env: { PATH: absDir, PATHEXT: '.CMD;.EXE' }, cwd: childDir });
     assert.equal(absRes?.canonicalPath, absBin);
 
