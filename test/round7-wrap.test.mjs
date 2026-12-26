@@ -36,6 +36,10 @@ test('wrap: --help works and exits 0', () => {
   assert.match(res.stdout, /^usage: mcp-code-mode wrap/);
   assert.match(res.stdout, /--threshold/);
   assert.match(res.stdout, /--grep/);
+  assert.match(res.stdout, /--head/);
+  assert.match(res.stdout, /--tail/);
+  assert.match(res.stdout, /--max-line-chars/);
+  assert.match(res.stdout, /not ok/);
   assert.ok(RECIPE_NAMES.includes('wrap'));
 });
 
@@ -349,4 +353,83 @@ test('wrap --redact=off passthrough preserves raw non-UTF-8 bytes', () => {
   );
   assert.equal(res.status, 0);
   assert.deepEqual([...res.stdout], [0xff, 0x41]);
+});
+
+// --- Round 8 wrap tuning (PR #17) ---
+
+test('wrap: --head, --tail, and --max-line-chars control summary budget while keeping defaults', () => {
+  const spillDir = tempSpillDir();
+  const script = [
+    'for (let i = 1; i <= 25; i++) {',
+    '  console.log("line_" + i + "_" + "x".repeat(80));',
+    '}',
+  ].join('\n');
+
+  const custom = cliResult([
+    'wrap',
+    '--threshold', '32',
+    '--head', '3',
+    '--tail=2',
+    '--max-line-chars', '20',
+    '--spill-dir', spillDir,
+    '--',
+    process.execPath, '-e', script,
+  ]);
+  assert.equal(custom.code, 0, custom.stderr);
+  const payload = JSON.parse(custom.stdout);
+  assert.equal(payload.head.length, 3);
+  assert.equal(payload.tail.length, 2);
+  assert.match(payload.head[0], /^line_1_/);
+  assert.match(payload.tail[1], /^line_25_/);
+  for (const line of [...payload.head, ...payload.tail]) {
+    assert.ok(line.length <= 23, `expected clipped line <= 23 chars, got ${line.length}: ${line}`);
+    assert.ok(line.endsWith('...'));
+  }
+
+  const zero = cliResult([
+    'wrap',
+    '--threshold=32',
+    '--head=0',
+    '--tail', '0',
+    '--max-line-chars=15',
+    '--spill-dir', spillDir,
+    '--',
+    process.execPath, '-e', script,
+  ]);
+  assert.equal(zero.code, 0, zero.stderr);
+  const zeroPayload = JSON.parse(zero.stdout);
+  assert.deepEqual(zeroPayload.head, []);
+  assert.deepEqual(zeroPayload.tail, []);
+});
+
+test('wrap: invalid --head, --tail, --max-line-chars or using them outside wrap exit 2', () => {
+  assert.equal(cliResult(['wrap', '--head', '-1', '--', process.execPath, '-e', '']).code, 2);
+  assert.equal(cliResult(['wrap', '--head', '201', '--', process.execPath, '-e', '']).code, 2);
+  assert.equal(cliResult(['wrap', '--tail', 'abc', '--', process.execPath, '-e', '']).code, 2);
+  assert.equal(cliResult(['wrap', '--tail=201', '--', process.execPath, '-e', '']).code, 2);
+  assert.equal(cliResult(['wrap', '--max-line-chars', '0', '--', process.execPath, '-e', '']).code, 2);
+  assert.equal(cliResult(['wrap', '--max-line-chars=4001', '--', process.execPath, '-e', '']).code, 2);
+  assert.equal(cliResult(['test', '--head', '3', '--', process.execPath, '-e', '']).code, 2);
+  assert.equal(cliResult(['test', '--tail', '3', '--', process.execPath, '-e', '']).code, 2);
+  assert.equal(cliResult(['test', '--max-line-chars', '80', '--', process.execPath, '-e', '']).code, 2);
+});
+
+test('wrap: default WRAP_DEFAULT_GREP catches unindented and indented TAP not ok without false positives', () => {
+  const output = [
+    'TAP version 13',
+    'ok 1 - passes',
+    'not ok 1 - fails at top level',
+    '    not ok 2 - nested subtest failure',
+    'NOT OK 3 - uppercase failure',
+    'cannot ok this line',
+    'knot okay either',
+    'ok 4 - done',
+  ].join('\n');
+  const summary = summarizeWrapOutput(output, '', { grep: WRAP_DEFAULT_GREP });
+  assert.deepEqual(summary.matches, [
+    'not ok 1 - fails at top level',
+    '    not ok 2 - nested subtest failure',
+    'NOT OK 3 - uppercase failure',
+  ]);
+  assert.equal(summary.counts.matches, 3);
 });

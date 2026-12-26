@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.18.0] - 2026-12-26
+
+### Added
+
+- **`wrap` summary budget flags:** added `--head <n>` (default `10`, max `200`), `--tail <n>` (default `10`, max `200`), and `--max-line-chars <n>` (default `300`, max `4000`) to `mcp-code-mode wrap` (and `maxLineChars` option to `summarizeWrapOutput`). Defaults remain unchanged (`10`/`10`/`300`).
+
+### Changed
+
+- **`wrap` default grep matches TAP `not ok`:** expanded `WRAP_DEFAULT_GREP` from `error|fail|warn` to `error|fail|warn|\bnot ok\b` (case-insensitive, bounded by `maxMatches = 12`) so both top-level and indented TAP subtest failures are captured.
+
+### Documentation
+
+- Split the six one-line CLI recipes (`test`, `build`, `gh-prs`, `gh-ci`, `mcp-batch`, `wrap`) out of `docs/recipes.md` (which now focuses on `--serve-mcp` host recipes) into `docs/cli-recipes.md`. Updated `README.md`, `docs/pig.md`, `wrap --help`, and `SKILL.md` / `skills/*/SKILL.md` (`skill_version` `15`).
+
 ## [2.17.0] - 2026-12-26
 
 ### Added

@@ -28,6 +28,11 @@ import {
   RECIPE_DEFAULT_MAX_ITEMS,
   WRAP_DEFAULT_GREP,
   WRAP_DEFAULT_THRESHOLD_BYTES,
+  WRAP_HEAD_LINES,
+  WRAP_MAX_EXCERPT_LINES,
+  WRAP_MAX_LINE_CHARS,
+  WRAP_MAX_LINE_CHARS_LIMIT,
+  WRAP_TAIL_LINES,
   compileWrapGrep,
   executeRecipe,
   isRecipeName,
@@ -110,14 +115,14 @@ const SUPPORTED_CLI_FLAGS = [
   '--agents', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
   '--always-spill', '--args-file', '--audit-actor', '--audit-log', '--body-file', '--cache', '--cache-ttl',
   '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
-  '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--grep', '--help',
+  '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--grep', '--head', '--help',
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--limit', '--list-tools', '--manifest',
-  '--max-inflight', '--max-items', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
+  '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
   '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset',
   '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
-  '--subcall-timeout-ms', '--target', '--threshold', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
+  '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
   '-e', '-h', '-v',
 ];
 
@@ -374,6 +379,9 @@ export function parseCliArgs(argv, env = process.env) {
     recipeMaxItems: null,
     recipeGrep: null,
     recipeThresholdBytes: null,
+    recipeHeadLines: null,
+    recipeTailLines: null,
+    recipeMaxLineChars: null,
   };
   let hasCliCatalogLimit = false;
   let hasCliPlugins = false;
@@ -963,6 +971,27 @@ export function parseCliArgs(argv, env = process.env) {
       opts.recipeThresholdBytes = parsePositiveIntFlag('--threshold', argv[++i]);
     } else if (arg.startsWith('--threshold=')) {
       opts.recipeThresholdBytes = parsePositiveIntFlag('--threshold', arg.slice('--threshold='.length));
+    } else if (arg === '--head') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error(`--head requires an integer between 0 and ${WRAP_MAX_EXCERPT_LINES}`);
+      }
+      opts.recipeHeadLines = parseBoundedIntFlag('--head', argv[++i], { min: 0, max: WRAP_MAX_EXCERPT_LINES });
+    } else if (arg.startsWith('--head=')) {
+      opts.recipeHeadLines = parseBoundedIntFlag('--head', arg.slice('--head='.length), { min: 0, max: WRAP_MAX_EXCERPT_LINES });
+    } else if (arg === '--tail') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error(`--tail requires an integer between 0 and ${WRAP_MAX_EXCERPT_LINES}`);
+      }
+      opts.recipeTailLines = parseBoundedIntFlag('--tail', argv[++i], { min: 0, max: WRAP_MAX_EXCERPT_LINES });
+    } else if (arg.startsWith('--tail=')) {
+      opts.recipeTailLines = parseBoundedIntFlag('--tail', arg.slice('--tail='.length), { min: 0, max: WRAP_MAX_EXCERPT_LINES });
+    } else if (arg === '--max-line-chars') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error(`--max-line-chars requires an integer between 1 and ${WRAP_MAX_LINE_CHARS_LIMIT}`);
+      }
+      opts.recipeMaxLineChars = parseBoundedIntFlag('--max-line-chars', argv[++i], { min: 1, max: WRAP_MAX_LINE_CHARS_LIMIT });
+    } else if (arg.startsWith('--max-line-chars=')) {
+      opts.recipeMaxLineChars = parseBoundedIntFlag('--max-line-chars', arg.slice('--max-line-chars='.length), { min: 1, max: WRAP_MAX_LINE_CHARS_LIMIT });
     } else if (arg.startsWith('--')) {
       const unknownErr = new Error(`unknown flag: ${arg}${suggestUnknownFlag(arg)}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
@@ -1260,6 +1289,18 @@ export function parseCliArgs(argv, env = process.env) {
     throw new Error('--threshold requires the wrap subcommand');
   }
 
+  if (opts.recipeHeadLines !== null && opts.recipeName !== 'wrap') {
+    throw new Error('--head requires the wrap subcommand');
+  }
+
+  if (opts.recipeTailLines !== null && opts.recipeName !== 'wrap') {
+    throw new Error('--tail requires the wrap subcommand');
+  }
+
+  if (opts.recipeMaxLineChars !== null && opts.recipeName !== 'wrap') {
+    throw new Error('--max-line-chars requires the wrap subcommand');
+  }
+
   if (opts.mode === 'recipe') {
     opts.recipeOperands = positional;
     if ((opts.recipeName === 'test' || opts.recipeName === 'build' || opts.recipeName === 'wrap') && opts.recipeOperands.length > 0) {
@@ -1315,6 +1356,18 @@ function parseNonNegativeIntFlag(flag, raw) {
   const n = Number(s);
   if (!Number.isSafeInteger(n)) {
     throw new Error(`${flag} requires a non-negative integer, got: ${raw}`);
+  }
+  return n;
+}
+
+function parseBoundedIntFlag(flag, raw, { min, max }) {
+  const s = String(raw ?? '').trim();
+  if (!/^(0|[1-9]\d*)$/.test(s)) {
+    throw new Error(`${flag} requires an integer between ${min} and ${max}, got: ${raw}`);
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`${flag} requires an integer between ${min} and ${max}, got: ${raw}`);
   }
   return n;
 }
@@ -1656,6 +1709,9 @@ async function main() {
         dispatch,
         grep: opts.recipeGrep ?? WRAP_DEFAULT_GREP,
         thresholdBytes: opts.recipeThresholdBytes ?? WRAP_DEFAULT_THRESHOLD_BYTES,
+        headLines: opts.recipeHeadLines ?? WRAP_HEAD_LINES,
+        tailLines: opts.recipeTailLines ?? WRAP_TAIL_LINES,
+        maxLineChars: opts.recipeMaxLineChars ?? WRAP_MAX_LINE_CHARS,
       });
       if (result.passthrough) {
         // Unredacted passthrough writes the original captured bytes so binary output survives.
