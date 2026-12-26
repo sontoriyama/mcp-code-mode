@@ -22,7 +22,7 @@ Not just an MCP proxy: portable JS code mode (`Node.js >= 20` & `Bun`, `0` core 
 
 | Sandbox mode | Isolation | `--allow-tools` | Available API | When to use |
 | :--- | :--- | :--- | :--- | :--- |
-| `--sandbox quickjs` *(optional; recommended for unreviewed model code)* | QuickJS-ng WASM (`-s FILESYSTEM=0`), **fail-closed** (`SANDBOX_UNAVAILABLE` if peers missing); escapes fail with `SANDBOX_ESCAPE_BLOCKED` | **Host-enforced** across a narrow JSON bridge | Only `tools`, `callTool`, `listTools`, `spill`, `state`, `mapBounded`, `args` — no `fs`, `child_process`, network (`fetch`), `process`, `require`, or `import()` | Untrusted / model-written snippets ([Sandbox Boundary](#sandbox-boundary)) |
+| `--sandbox quickjs` *(optional; recommended for unreviewed model code)* | QuickJS-ng WASM (`-s FILESYSTEM=0`), **fail-closed** (`SANDBOX_UNAVAILABLE` if peers missing); escapes fail with `SANDBOX_ESCAPE_BLOCKED` | **Host-enforced** across a narrow JSON bridge | Only `tools`, `callTool`, `listTools`, `spill`, `state`, `mapBounded`, `args` — no `fs`, `child_process`, network (`fetch`), `process`, `require`, or `import()`. `execTool`/`execJson` are omitted (blocked with `SANDBOX_ESCAPE_BLOCKED`) unless `--allow-exec` is configured; `mapBounded`'s callback `{ signal }` propagates per-call cancellation. | Untrusted / model-written snippets ([Sandbox Boundary](#sandbox-boundary)) |
 | `--sandbox none` *(default)* | Host Node.js / Bun (**NOT a sandbox**; same OS privileges as local `node`) | Tool-registry guardrail (does not block `node:fs` / `node:child_process`) | All helpers (`tools`, `callTool`, `listTools`, `spill`, `state`, `mapBounded`, `args`) + `execTool`, `execJson`, full Node APIs | Trusted local programs with full host access ([Sandbox Boundary](#sandbox-boundary)) |
 
 > **Doesn't Claude Code or `pi` already do this?**
@@ -210,7 +210,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.15.0",
+  "version": "2.15.1",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -296,7 +296,7 @@ Only claims this repository can reproduce:
 
 | Dimension | `--sandbox none` (default — host Node.js / Bun) | `--sandbox quickjs` (QuickJS-WASM) |
 | :--- | :--- | :--- |
-| **Trust & isolation boundary** | **Trusted programs with full OS/user access (NOT a sandbox):** fresh killable `worker_threads` Worker (crash/timeout isolation only; `CODEMODE_INPROCESS=1` restores in-process). | **Untrusted snippets:** isolated QuickJS-ng WASM (`-s FILESYSTEM=0`), fresh `Runtime` + `Context` per run, worker two-layer watchdog (`SharedArrayBuffer` interrupt + `worker.terminate()`). |
+| **Trust & isolation boundary** | **Trusted programs with full OS/user access (NOT a sandbox):** fresh killable `worker_threads` Worker (crash/timeout isolation only; `CODEMODE_INPROCESS=1` restores in-process under default policy, but is ignored under `--policy readonly`, where an unavailable worker fails closed with `READONLY_POLICY_BLOCKED`). | **Untrusted snippets:** isolated QuickJS-ng WASM (`-s FILESYSTEM=0`), fresh `Runtime` + `Context` per run, worker two-layer watchdog (`SharedArrayBuffer` interrupt + `worker.terminate()`). |
 | **Filesystem** | Full `node:fs` access. Under `--policy readonly`, worker guard blocks writes/mutations and `fs.watch*` (`READONLY_POLICY_BLOCKED`, defense-in-depth, NOT a cryptographic/OS sandbox; fails closed if worker unavailable; Bun has no ESM loader hooks). | No host FS syscalls in WASM. `spill.read`/`spill.grep`/`spill.list`/`spill.save` are host-confined to `<spillDir>` realpath. |
 | **Subprocesses (`execTool`/`execJson`)** | Enabled; gated by canonical anti-TOCTOU `--allow-exec`/`--deny-exec` (`realpath` + `PATH`/`PATHEXT` + regular file; precedence `deny-exec > allow-exec > --policy`, error `EXEC_POLICY_DENIED`). | **Blocked by default (`SANDBOX_ESCAPE_BLOCKED`).** Opt-in only via host-enforced `--allow-exec` (canonical anti-TOCTOU resolution; `--deny-exec` always wins; `--plugins` remain disabled without `--allow-cli-plugins`). |
 | **Network & host globals** | Full network (`fetch`, `http`, `net`, ...) unless guarded by `--policy readonly` worker guard. | No `fetch`, `process`, `require`, `WebAssembly`, or dynamic `import()` (`SANDBOX_ESCAPE_BLOCKED`). Static/file-mode ESM imports fail with `SANDBOX_IMPORT_ERROR`. |
@@ -330,7 +330,7 @@ Where this project is weak, unverified, or deliberately out of scope — the sam
 - **Token counts are estimates.** The bench divides characters by 4 and reports `avoidedChars` as a lower bound on
   payload never sent. Real tokenizer counts differ; treat the ratios as like-for-like between two shapes, not as a
   promise about your model's bill.
-- **Host mode isolates each run in a worker thread.** Under the default `--sandbox none`, every inline, file-mode and library (`runProgram`) program executes in a fresh killable `worker_threads` Worker. The host enforces `--timeout-ms` (default `120000` ms) with `worker.terminate()`, so a synchronous loop (`while (true) {}`) ends with a `TIMEOUT` envelope, and uncaught exceptions or unhandled rejections inside the worker (for example a `throw` inside `setTimeout`) become normal error envelopes instead of killing the CLI or the `--serve-mcp` process. Tool calls still round-trip through the host, so quotas, audit receipts, policy and redaction behave as before. The worker starts with `execArgv: []` (host Node flags are not inherited), `CODEMODE_INPROCESS=1` restores the in-process runner, and `--sandbox quickjs` still runs user code in a reusable `worker_threads` pool with a watchdog (`--serve-mcp`) and a per-sub-call timeout (`--subcall-timeout-ms`).
+- **Host mode isolates each run in a worker thread.** Under the default `--sandbox none`, every inline, file-mode and library (`runProgram`) program executes in a fresh killable `worker_threads` Worker. The host enforces `--timeout-ms` (default `120000` ms) with `worker.terminate()`, so a synchronous loop (`while (true) {}`) ends with a `TIMEOUT` envelope, and uncaught exceptions or unhandled rejections inside the worker (for example a `throw` inside `setTimeout`) become normal error envelopes instead of killing the CLI or the `--serve-mcp` process. Tool calls still round-trip through the host, so quotas, audit receipts, policy and redaction behave as before. The worker starts with `execArgv: []` (host Node flags are not inherited), `CODEMODE_INPROCESS=1` restores the in-process runner (ignored under `--policy readonly`, which fails closed with `READONLY_POLICY_BLOCKED` if no worker is available or `args` are non-cloneable), and `--sandbox quickjs` still runs user code in a reusable `worker_threads` pool with a watchdog (`--serve-mcp`) and a per-sub-call timeout (`--subcall-timeout-ms`).
 - **The HTTP server has no authentication** (`--serve-mcp --http`): bind it to loopback, or put a reverse proxy with
   auth in front of it before it faces anything else.
 - **`--setup` proves nothing about the host.** It writes a file; whether that host boots the server is answered by
@@ -388,7 +388,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.15.0",
+  "version": "2.15.1",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",

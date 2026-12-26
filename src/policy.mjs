@@ -6,7 +6,7 @@
 //   (and not destructiveHint: true); every other call fails before dispatch with
 //   READONLY_POLICY_BLOCKED. Incompatible with --allow-destructive.
 import { realpathSync } from 'node:fs';
-import { basename, extname, isAbsolute, posix, resolve, win32 } from 'node:path';
+import { basename, extname, posix, win32 } from 'node:path';
 import { resolveExecutable, ToolCallError } from './core.mjs';
 
 const COMPILED_READONLY_REGEXES = Symbol('codemode.compiledReadOnlyRegexes');
@@ -89,9 +89,16 @@ export class ExecPolicyDeniedError extends ToolCallError {
   }
 }
 
+function escapeRegexLiteral(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function globToRegExpSource(pattern) {
+  return pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+}
+
 function globToRegExp(pattern, { caseInsensitive = false } = {}) {
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${escaped}$`, caseInsensitive ? 'i' : '');
+  return new RegExp(`^${globToRegExpSource(pattern)}$`, caseInsensitive ? 'i' : '');
 }
 
 export function parseReadOnlyToolSpecs(raw, source = '--readonly-tools') {
@@ -211,6 +218,26 @@ function normalizeExecName(rawCmd, platform = process.platform) {
   return { normalizedPath, base: baseLower, bare };
 }
 
+function splitPathGlob(pattern, win) {
+  const segs = pattern.split(/[\\/]/);
+  const firstWild = segs.findIndex((s) => s.includes('*'));
+  if (firstWild === -1) return null;
+  const prefixSegs = segs.slice(0, firstWild);
+  const suffixSegs = segs.slice(firstWild);
+  const sepChar = win ? '\\' : '/';
+  let literalPrefix;
+  if (prefixSegs.length === 0) {
+    literalPrefix = '.';
+  } else if (prefixSegs.length === 1 && prefixSegs[0] === '') {
+    literalPrefix = sepChar;
+  } else if (win && prefixSegs.length === 1 && /^[A-Za-z]:$/.test(prefixSegs[0])) {
+    literalPrefix = `${prefixSegs[0]}\\`;
+  } else {
+    literalPrefix = prefixSegs.join(sepChar);
+  }
+  return { literalPrefix, globSuffix: suffixSegs.join(sepChar) };
+}
+
 export function makeExecMatcher(raw, source = '--allow-exec', platform = process.platform) {
   if (typeof raw === 'function' && raw[COMPILED_EXEC_MATCHER]) {
     if (raw[COMPILED_EXEC_MATCHER].platform === platform) return raw;
@@ -219,29 +246,21 @@ export function makeExecMatcher(raw, source = '--allow-exec', platform = process
   const list = parseExecPolicyList(raw, source);
   if (!list) return null;
   const win = platform === 'win32';
+  const pathMod = win ? win32 : posix;
   const rules = list.map((pattern) => {
     const hasSep = pattern.includes('/') || pattern.includes('\\');
     if (hasSep) {
       const norm = win ? win32.normalize(pattern).toLowerCase() : posix.normalize(pattern);
-      const regexes = [globToRegExp(norm, { caseInsensitive: win })];
-      const absRule = !pattern.includes('*') && isAbsolute(pattern);
-      if (absRule && platform === process.platform) {
-        try {
-          const real = realpathSync(pattern);
-          const canonNorm = win ? win32.normalize(real).toLowerCase() : posix.normalize(real);
-          if (canonNorm !== norm) {
-            regexes.push(globToRegExp(canonNorm, { caseInsensitive: win }));
-          }
-        } catch {
-          // Synthetic or non-existent path rule: keep normalized pattern match only.
-        }
-      }
-      // Relative non-wildcard path rules are resolved lazily against the effective call `cwd`
-      // instead of freezing compile-time process.cwd() (important for --serve-mcp / --http).
-      const relativePattern = !pattern.includes('*') && !isAbsolute(pattern) && platform === process.platform
-        ? pattern
-        : null;
-      return { kind: 'path', regexes, relativePattern };
+      const isAbs = pathMod.isAbsolute(pattern);
+      const hasWild = pattern.includes('*');
+      // Never compile a raw relative glob (e.g. `./*` normalizes to `*`, which matches every path).
+      const regexes = (hasWild && !isAbs) ? [] : [globToRegExp(norm, { caseInsensitive: win })];
+      // Resolve exact absolute symlinks and relative paths/globs lazily per call so reused
+      // gateway matchers track symlink rotation and effective call cwd without recompilation.
+      const absPathRule = (!hasWild && isAbs && platform === process.platform) ? pattern : null;
+      const relativePattern = (!hasWild && !isAbs && platform === process.platform) ? pattern : null;
+      const pathGlob = hasWild ? { ...splitPathGlob(pattern, win), isAbsolute: isAbs } : null;
+      return { kind: 'path', regexes, absPathRule, relativePattern, pathGlob };
     }
     const norm = win ? pattern.toLowerCase() : pattern;
     const ext = extname(norm).toLowerCase();
@@ -258,9 +277,18 @@ export function makeExecMatcher(raw, source = '--allow-exec', platform = process
     return rules.some((rule) => {
       if (rule.kind === 'path') {
         if (rule.regexes.some((re) => re.test(normalizedPath))) return true;
+        if (rule.absPathRule) {
+          try {
+            const real = realpathSync(rule.absPathRule);
+            const canonNorm = win ? win32.normalize(real).toLowerCase() : posix.normalize(real);
+            if (canonNorm === normalizedPath) return true;
+          } catch {
+            // Missing or dangling symlink target: fail closed.
+          }
+        }
         if (rule.relativePattern) {
           const effectiveBase = typeof callCwd === 'string' && callCwd.trim() ? callCwd : process.cwd();
-          const abs = resolve(effectiveBase, rule.relativePattern);
+          const abs = pathMod.resolve(effectiveBase, rule.relativePattern);
           try {
             const real = realpathSync(abs);
             const canonNorm = win ? win32.normalize(real).toLowerCase() : posix.normalize(real);
@@ -268,6 +296,27 @@ export function makeExecMatcher(raw, source = '--allow-exec', platform = process
           } catch {
             // Non-existent relative target at callCwd: no match.
           }
+        }
+        if (rule.pathGlob) {
+          const effectiveBase = typeof callCwd === 'string' && callCwd.trim() ? callCwd : process.cwd();
+          const absPrefix = rule.pathGlob.isAbsolute
+            ? pathMod.resolve(rule.pathGlob.literalPrefix)
+            : pathMod.resolve(effectiveBase, rule.pathGlob.literalPrefix);
+          let resolvedPrefix = absPrefix;
+          if (platform === process.platform) {
+            try {
+              resolvedPrefix = realpathSync(absPrefix);
+            } catch {
+              return false;
+            }
+          }
+          const canonPrefix = win ? win32.normalize(resolvedPrefix).toLowerCase() : posix.normalize(resolvedPrefix);
+          const sepChar = win ? '\\' : '/';
+          const suffix = win ? rule.pathGlob.globSuffix.toLowerCase() : rule.pathGlob.globSuffix;
+          // The resolved prefix is filesystem-derived and may contain glob metacharacters
+          // (e.g. a symlink target with a literal `*`); keep it literal so it cannot widen the grant.
+          const prefixSource = escapeRegexLiteral(canonPrefix.endsWith(sepChar) ? canonPrefix : `${canonPrefix}${sepChar}`);
+          if (new RegExp(`^${prefixSource}${globToRegExpSource(suffix)}$`, win ? 'i' : '').test(normalizedPath)) return true;
         }
         return false;
       }

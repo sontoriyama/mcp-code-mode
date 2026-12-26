@@ -57,6 +57,7 @@ function runOnWorker(worker, {
     : DEFAULT_HARD_KILL_GRACE_MS;
 
   const rpcController = new AbortController();
+  const inflightExecs = new Map();
   let settled = false;
   let hardKilled = false;
   let softCancelled = false;
@@ -87,6 +88,10 @@ function runOnWorker(worker, {
       if (!rpcController.signal.aborted) {
         rpcController.abort(new Error('run finished'));
       }
+      for (const ctrl of inflightExecs.values()) {
+        if (!ctrl.signal.aborted) ctrl.abort(new Error('run finished'));
+      }
+      inflightExecs.clear();
     };
 
     const finishReject = (err, { clean = false, poisoned = false } = {}) => {
@@ -222,16 +227,26 @@ function runOnWorker(worker, {
         return;
       }
 
+      if (msg.type === 'rpcCancel') {
+        const ctrl = inflightExecs.get(msg.reqId);
+        if (ctrl && !ctrl.signal.aborted) {
+          ctrl.abort(new Error('exec call aborted'));
+        }
+        return;
+      }
+
       if (msg.type === 'execTool' || msg.type === 'execJson') {
         const isJson = msg.type === 'execJson';
         const fn = isJson ? execJson : execTool;
+        const callController = new AbortController();
+        inflightExecs.set(msg.reqId, callController);
         Promise.resolve()
           .then(async () => {
             if (!enableExec || typeof fn !== 'function') {
               throw new Error(`${msg.type} is not enabled inside --sandbox quickjs (requires --allow-exec)`);
             }
             const rawOpts = msg.opts && typeof msg.opts === 'object' && !Array.isArray(msg.opts) ? msg.opts : {};
-            const safeOpts = { signal: rpcController.signal };
+            const safeOpts = { signal: mergeSignals(rpcController.signal, callController.signal) };
             if (typeof rawOpts.timeout === 'number' && Number.isFinite(rawOpts.timeout) && rawOpts.timeout > 0) {
               safeOpts.timeout = Math.floor(rawOpts.timeout);
             }
@@ -257,7 +272,13 @@ function runOnWorker(worker, {
                 try { worker.postMessage({ type: 'rpcResult', runId, reqId: msg.reqId, ok: false, error: serializeWorkerError(err) }); } catch {}
               }
             },
-          );
+          )
+          .finally(() => {
+            inflightExecs.delete(msg.reqId);
+            if (!callController.signal.aborted) {
+              callController.abort(new Error('exec call finished'));
+            }
+          });
         return;
       }
 

@@ -31,6 +31,7 @@ Same job, different runtime. The differences that bite when you port a script:
 | `mapBounded(items, n, fn)` + `{ signal }` | `Promise.allSettled([...])` — there is **no** `mapBounded` |
 | `tools.mcp.github.get_issue(...)` | `tools.mcp__github__get_issue({...})` (double underscore) |
 | `tools.gh.*`, `tools.engram.*` plugins | `tools.bash({ command })`, or an MCP server's tools |
+| `execTool` / `execJson` (under `--sandbox quickjs`, omitted/blocked with `SANDBOX_ESCAPE_BLOCKED` unless `--allow-exec` is configured; `mapBounded`'s callback `{ signal }` cancels in-flight calls) | `tools.bash({ command })` (host-privileged; no `--allow-exec` gate) |
 | `--mcp-config .mcp.json` / `--mcp "alias=cmd"` | `mcp.json` managed by `pig` / `/mcp`; exposure `codemode` by default |
 | `--list-tools [filter]` | `searchTools(q)`, `describeTool(name)`, `describeNamespace(ns)`, `ALL_TOOLS` |
 | `--manifest tools.json` | no equivalent — see *Where the runner still wins* |

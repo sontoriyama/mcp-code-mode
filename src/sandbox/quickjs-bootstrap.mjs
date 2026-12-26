@@ -78,7 +78,7 @@ export function buildGuestBootstrapSource({
   const _log = globalThis.__host_log;
   const _argsJson = globalThis.__host_argsJson;
   const _userSource = globalThis.__host_userSource;
-  ${enableExec ? 'const _execTool = globalThis.__host_execTool;\n  const _execJson = globalThis.__host_execJson;' : ''}
+  ${enableExec ? 'const _execTool = globalThis.__host_execTool;\n  const _execJson = globalThis.__host_execJson;\n  const _cancelExec = globalThis.__host_cancelExec;' : ''}
 
   delete globalThis.__host_callTool;
   delete globalThis.__host_listTools;
@@ -87,7 +87,7 @@ export function buildGuestBootstrapSource({
   delete globalThis.__host_log;
   delete globalThis.__host_argsJson;
   delete globalThis.__host_userSource;
-  ${enableExec ? 'delete globalThis.__host_execTool;\n  delete globalThis.__host_execJson;' : ''}
+  ${enableExec ? 'delete globalThis.__host_execTool;\n  delete globalThis.__host_execJson;\n  delete globalThis.__host_cancelExec;' : ''}
 
   function makeSandboxEscapeError(surface) {
     const err = new _Error('Sandbox escape blocked: "' + surface + '" is not available inside --sandbox quickjs');
@@ -688,6 +688,8 @@ export function buildGuestBootstrapSource({
   }
 
   ${enableExec ? `
+  let _nextExecCallId = 1;
+
   function validateExecCall(toolName, cmd, cmdArgs, opts) {
     const safeName = typeof toolName === 'string' && _call.call(_strTrim, toolName).length > 0 ? toolName : 'execTool';
     let allStrings = _arrayIsArray(cmdArgs);
@@ -710,43 +712,63 @@ export function buildGuestBootstrapSource({
       );
     }
     const safeOpts = {};
+    let sig;
     if (opts && typeof opts === 'object') {
-      const sig = assertValidSignal(opts.signal);
+      sig = assertValidSignal(opts.signal);
       if (sig && sig.aborted) {
         throw sig.reason || new _Error('aborted');
       }
       if (typeof opts.timeout === 'number' && _numberIsFinite(opts.timeout) && opts.timeout > 0) {
         safeOpts.timeout = _mathFloor(opts.timeout);
       }
-      if (typeof opts.cwd === 'string' && _call.call(_strTrim, opts.cwd).length > 0) {
+      if (opts.cwd !== undefined) {
+        if (typeof opts.cwd !== 'string' || _call.call(_strTrim, opts.cwd).length === 0) {
+          throw new _TypeError('execTool: opts.cwd must be a non-empty string');
+        }
         safeOpts.cwd = opts.cwd;
       }
     }
     return {
       argsJson: safeJsonStringify(cmdArgs, MAX_BRIDGE_BYTES),
       optsJson: _jsonStringify(safeOpts),
+      signal: sig,
     };
   }
 
-  async function execTool(toolName, cmd, cmdArgs, opts) {
-    const { argsJson, optsJson } = validateExecCall(toolName, cmd, cmdArgs, opts);
-    let raw;
+  async function runGuestExec(hostFn, toolName, cmd, cmdArgs, opts) {
+    const { argsJson, optsJson, signal } = validateExecCall(toolName, cmd, cmdArgs, opts);
+    const callId = String(_nextExecCallId++);
+    const canCancel = Boolean(signal && typeof signal.addEventListener === 'function' && typeof _cancelExec === 'function');
+    const onAbort = () => {
+      try { _cancelExec(callId); } catch {}
+    };
+    if (canCancel) {
+      signal.addEventListener('abort', onAbort);
+      if (signal.aborted) {
+        try {
+          if (typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
+        } catch {}
+        throw signal.reason || new _Error('aborted');
+      }
+    }
     try {
-      raw = await _execTool(toolName, cmd, argsJson, optsJson);
+      return await hostFn(toolName, cmd, argsJson, optsJson, callId);
     } catch (err) {
       throw reviveHostError(err);
+    } finally {
+      if (canCancel && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
+  }
+
+  async function execTool(toolName, cmd, cmdArgs, opts) {
+    const raw = await runGuestExec(_execTool, toolName, cmd, cmdArgs, opts);
     return raw === undefined || raw === null ? '' : String(raw);
   }
 
   async function execJson(toolName, cmd, cmdArgs, opts) {
-    const { argsJson, optsJson } = validateExecCall(toolName, cmd, cmdArgs, opts);
-    let raw;
-    try {
-      raw = await _execJson(toolName, cmd, argsJson, optsJson);
-    } catch (err) {
-      throw reviveHostError(err);
-    }
+    const raw = await runGuestExec(_execJson, toolName, cmd, cmdArgs, opts);
     return raw === '' || raw === undefined ? null : _jsonParse(raw);
   }
   ` : ''}

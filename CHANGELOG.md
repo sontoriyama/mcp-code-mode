@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.15.1] - 2026-12-26
+
+### Fixed
+
+- **Preserve invocation `argv0` when spawning canonical executables (`src/core.mjs`, `src/mcp-client.mjs`):** `buildSpawnSpec` now retains the resolved invocation path as `argv0` (for non-batch targets), `execTool` spawns via `child_process.spawn` directly (since Node's `execFile` silently drops `options.argv0`) while preserving `execFile` semantics (`maxBuffer`, `timeout`, `AbortSignal`, Windows batch tree termination), and `McpStdioClient` forwards `argv0`. Fixes executables such as virtualenv Python that inspect `argv[0]`.
+- **Resolve relative `PATH` entries against the child working directory (`src/core.mjs`):** `resolveExecutable` now resolves relative `PATH` directories against the effective child `cwd` on both POSIX and Windows before probing and canonicalizing, leaving absolute `PATH` entries unchanged.
+- **Validate `execTool`/`execJson` `opts` before copying (`src/executor.mjs`):** `scopedDirectExec` now rejects non-object or array `opts` (e.g. `123`, `[]`) with `ToolCallError` before `withRunSignal` or internal field attachment converts them into `{}`.
+- **Resolve relative allowlist/denylist path globs against call `cwd` (`src/policy.mjs`):** relative globs such as `./scripts/*` and `./*` now resolve their literal prefix lazily against the effective call `cwd` (and canonicalize it via `realpathSync`) instead of matching a raw normalized relative pattern against canonical paths.
+- **Dynamic symlink resolution on reused exec matchers (`src/policy.mjs`):** exact absolute path rules no longer freeze compile-time `realpathSync` targets when compiled; reused `--serve-mcp`/`--http` matchers re-resolve symlinks per call so symlink rotation takes effect without restarting the gateway (retired targets are denied immediately).
+- **Reject invalid supplied `opts.cwd` in QuickJS (`src/sandbox/quickjs-bootstrap.mjs`):** `execTool`/`execJson` now reject non-string or empty supplied `cwd` values with `TypeError` instead of silently dropping them; omitted `cwd` remains valid.
+- **Propagate per-call `AbortSignal` cancellation through the QuickJS exec bridge (`src/sandbox/quickjs-bootstrap.mjs`, `src/sandbox/quickjs-runner.mjs`, `src/sandbox/quickjs-worker.mjs`, `src/sandbox/quickjs-worker-host.mjs`):** `mapBounded` callback signals now cancel in-flight `execTool`/`execJson` subprocesses via `__host_cancelExec` (in-process) and `rpcCancel` (worker thread) while preserving run-wide cancellation.
+
+### Documentation
+
+- **Clarify readonly fallback and QuickJS exec availability (`README.md`, `SECURITY.md`, `docs/sandbox.md`, `docs/security-threat-model.md`, `docs/pig.md`, `SKILL.md`, `skills/*/SKILL.md`):** qualified `CODEMODE_INPROCESS=1` and non-cloneable `args` fallback instructions (ignored / fail closed with `READONLY_POLICY_BLOCKED` under `--policy readonly`), qualified QuickJS `execTool`/`execJson` blocking claims with "without `--allow-exec`", documented dynamic symlink resolution and least-privilege guidance for reused matchers, and aligned `SKILL.md` and `docs/pig.md` with the `--allow-exec` contract.
+
+### Tests
+
+- **PR #13 CodeRabbit regression suite (`test/ronda-5-coderabbit.test.mjs`):** pins `argv0` preservation (including `McpStdioClient`), child-`cwd` relative `PATH` resolution, `opts` validation in-process and worker, relative glob resolution (`./scripts/*`, `./*`, `denyExec`, symlink escape), QuickJS invalid `cwd` rejection, per-call `AbortSignal` cancellation (vm bridge + real QuickJS when installed), and dynamic symlink rotation on reused matchers.
+
 ## [2.15.0] - 2026-12-26
 
 ### Added

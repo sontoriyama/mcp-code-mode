@@ -1,11 +1,8 @@
 // Core runtime primitives for local code-mode programs.
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { accessSync, constants as fsConstants, realpathSync, statSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { extname, isAbsolute, join, resolve } from 'node:path';
 import { stripInheritedAuditKey } from './audit.mjs';
-
-const execFileAsync = promisify(execFile);
 
 export const RESOLVED_EXEC_SYM = Symbol('codemode.resolvedExec');
 
@@ -49,6 +46,7 @@ export function resolveExecutable(command, { env = process.env, cwd = process.cw
   if (typeof command !== 'string' || !command.trim()) return null;
   const cmd = command.trim();
   const pathSep = platform === 'win32' ? ';' : ':';
+  const effectiveCwd = (typeof cwd === 'string' && cwd.trim()) ? cwd : process.cwd();
 
   if (platform === 'win32') {
     const rawPathext = getEnvVar(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD';
@@ -68,7 +66,7 @@ export function resolveExecutable(command, { env = process.env, cwd = process.cw
 
     let resolvedPath = null;
     if (hasPathSep) {
-      const base = cwd ? resolve(cwd, cmd) : resolve(cmd);
+      const base = resolve(effectiveCwd, cmd);
       if (hasExt && isRegularFile(base)) {
         resolvedPath = base;
       } else if (!hasExt || !pathextSet.has(cmdExt)) {
@@ -83,9 +81,11 @@ export function resolveExecutable(command, { env = process.env, cwd = process.cw
     } else {
       // Search the effective working directory first: a shell-less `execFile('tool')` resolves
       // `cwd\tool.exe` before PATH, so a PATH `tool.cmd` must not win over it.
-      const dirs = [];
-      if (cwd) dirs.push(cwd);
-      for (const dir of pathDirs) dirs.push(dir);
+      const dirs = [effectiveCwd];
+      for (const dir of pathDirs) {
+        const resolvedDir = isAbsolute(dir) ? dir : resolve(effectiveCwd, dir);
+        dirs.push(resolvedDir);
+      }
       outer: for (const dir of dirs) {
         if (hasExt) {
           const direct = join(dir, cmd);
@@ -117,14 +117,15 @@ export function resolveExecutable(command, { env = process.env, cwd = process.cw
   // POSIX resolution
   let resolvedPath = null;
   if (cmd.includes('/')) {
-    const full = cwd ? resolve(cwd, cmd) : resolve(cmd);
+    const full = resolve(effectiveCwd, cmd);
     if (!isRegularFile(full)) return null;
     resolvedPath = full;
   } else {
     const pathEnv = getEnvVar(env, 'PATH') || '';
     for (const dir of pathEnv.split(pathSep)) {
       if (!dir) continue;
-      const full = join(dir, cmd);
+      const resolvedDir = isAbsolute(dir) ? dir : resolve(effectiveCwd, dir);
+      const full = join(resolvedDir, cmd);
       if (isExecutableOnPosix(full)) {
         resolvedPath = full;
         break;
@@ -166,7 +167,12 @@ export function buildSpawnSpec(command, args, env, cwd, platform = process.platf
       batch: true,
     };
   }
-  return { cmd: resolved?.canonicalPath ?? command, args, windowsVerbatimArguments: false };
+  return {
+    cmd: resolved?.canonicalPath ?? command,
+    args,
+    ...(resolved?.resolvedPath ? { argv0: resolved.resolvedPath } : {}),
+    windowsVerbatimArguments: false,
+  };
 }
 
 export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -360,30 +366,178 @@ export async function execTool(toolName, cmd, args, opts) {
   } catch (e) {
     throw new ToolCallError(toolName, e instanceof Error ? e.message : String(e), { cause: e });
   }
+  const MAX_BUFFER = 64 * 1024 * 1024;
   let childPid;
   try {
     const stdout = await new Promise((resolvePromise, rejectPromise) => {
-      const child = execFile(spec.cmd, spec.args, {
-        encoding: 'utf8',
-        maxBuffer: 64 * 1024 * 1024,
-        timeout,
-        signal,
-        env,
-        ...(cwd !== undefined ? { cwd } : {}),
-        windowsHide: true,
-        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-      }, (error, out, errOut) => {
-        if (error) {
-          // promisify(execFile) attaches stdout/stderr to the rejection; the plain callback
-          // error does not carry them, so copy them before rejecting.
-          error.stdout = out;
-          error.stderr = errOut;
-          rejectPromise(error);
+      if (signal?.aborted) {
+        const abortErr = new Error('The operation was aborted');
+        abortErr.name = 'AbortError';
+        abortErr.code = 'ABORT_ERR';
+        abortErr.cause = signal.reason;
+        abortErr.stdout = '';
+        abortErr.stderr = '';
+        rejectPromise(abortErr);
+        return;
+      }
+      let settled = false;
+      let timedOut = false;
+      let maxBufferErr = null;
+      let stdoutLen = 0;
+      let stderrLen = 0;
+      const stdoutChunks = [];
+      const stderrChunks = [];
+      let timeoutTimer = null;
+      let child = null;
+
+      const collectOut = () => Buffer.concat(stdoutChunks).toString('utf8');
+      const collectErr = () => Buffer.concat(stderrChunks).toString('utf8');
+
+      const stopChild = () => {
+        try { child?.kill('SIGTERM'); } catch {}
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+        if (spec.batch && process.platform === 'win32') {
+          terminateProcessTree(childPid);
+        }
+      };
+
+      const onAbort = () => {
+        stopChild();
+      };
+
+      const cleanup = () => {
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const settleResolve = (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolvePromise(value);
+      };
+
+      const settleReject = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        err.stdout = collectOut();
+        err.stderr = collectErr();
+        rejectPromise(err);
+      };
+
+      const isNativeSignal = typeof AbortSignal === 'function' && signal instanceof AbortSignal;
+      try {
+        // Use spawn directly: Node's execFile silently drops options.argv0.
+        child = spawn(spec.cmd, spec.args, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env,
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(spec.argv0 && spec.argv0 !== spec.cmd ? { argv0: spec.argv0 } : {}),
+          windowsHide: true,
+          ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+          ...(isNativeSignal ? { signal } : {}),
+        });
+      } catch (spawnErr) {
+        settleReject(spawnErr);
+        return;
+      }
+      childPid = child.pid;
+
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      if (Number.isFinite(timeout) && timeout > 0) {
+        timeoutTimer = setTimeout(() => {
+          timedOut = true;
+          stopChild();
+        }, timeout);
+        timeoutTimer.unref?.();
+      }
+
+      child.stdout?.on('data', (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+        stdoutLen += buf.length;
+        if (stdoutLen > MAX_BUFFER) {
+          if (!maxBufferErr) {
+            maxBufferErr = new RangeError('stdout maxBuffer length exceeded');
+            maxBufferErr.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+            maxBufferErr.killed = true;
+            stopChild();
+          }
           return;
         }
-        resolvePromise(out);
+        stdoutChunks.push(buf);
       });
-      childPid = child.pid;
+
+      child.stderr?.on('data', (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+        stderrLen += buf.length;
+        if (stderrLen > MAX_BUFFER) {
+          if (!maxBufferErr) {
+            maxBufferErr = new RangeError('stderr maxBuffer length exceeded');
+            maxBufferErr.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+            maxBufferErr.killed = true;
+            stopChild();
+          }
+          return;
+        }
+        stderrChunks.push(buf);
+      });
+
+      child.on('error', (err) => {
+        if (maxBufferErr) {
+          settleReject(maxBufferErr);
+          return;
+        }
+        settleReject(err);
+      });
+
+      child.on('close', (code, childSignal) => {
+        if (maxBufferErr) {
+          settleReject(maxBufferErr);
+          return;
+        }
+        if (signal?.aborted) {
+          const abortErr = new Error('The operation was aborted');
+          abortErr.name = 'AbortError';
+          abortErr.code = 'ABORT_ERR';
+          abortErr.cause = signal.reason;
+          abortErr.killed = true;
+          if (childSignal) abortErr.signal = childSignal;
+          settleReject(abortErr);
+          return;
+        }
+        if (timedOut) {
+          const toErr = new Error(`Command failed: ${spec.cmd}`);
+          toErr.code = 'ETIMEDOUT';
+          toErr.killed = true;
+          if (childSignal) toErr.signal = childSignal;
+          settleReject(toErr);
+          return;
+        }
+        if (code === 0 && !childSignal) {
+          settleResolve(collectOut());
+          return;
+        }
+        const failErr = new Error(`Command failed: ${spec.cmd}`);
+        if (Number.isInteger(code)) {
+          failErr.code = code;
+          failErr.exitCode = code;
+        }
+        if (childSignal) {
+          failErr.signal = childSignal;
+          failErr.killed = true;
+        }
+        settleReject(failErr);
+      });
     });
     return stdout;
   } catch (e) {
