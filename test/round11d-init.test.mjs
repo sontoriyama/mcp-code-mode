@@ -207,11 +207,13 @@ test('R11d S5: cli.mjs fast path matches run.mjs --hook-eval and dispatches othe
       assert.ok(fast.stdout.length > 0);
     }
 
-    // Bypass parity: no stdout, exit 0.
+    // Bypass parity: no stdout, exit 0, for both the fast entry and run.mjs.
     const bypassEnv = isolatedEnv(ws.home, { binDir: ws.bin, extra: { CODEMODE_ENFORCE: '0' } });
-    const bypass = runNode(CLI_MJS, ['--hook-eval', 'codex'], { cwd: ws.cwd, env: bypassEnv, input: noisy });
-    assert.equal(bypass.status, 0);
-    assert.equal(bypass.stdout, '');
+    for (const entry of [CLI_MJS, RUN_MJS]) {
+      const bypass = runNode(entry, ['--hook-eval', 'codex'], { cwd: ws.cwd, env: bypassEnv, input: noisy });
+      assert.equal(bypass.status, 0);
+      assert.equal(bypass.stdout, '');
+    }
 
     // Unknown target and invalid mode error messages match run.mjs. A value-taking flag whose
     // next token starts with '-' must fall back to run.mjs so the baseline error text is kept.
@@ -577,8 +579,13 @@ test('R11d S2: init refuses to write through a symlinked host settings file', (t
     const host = report.results[0];
     assert.equal(host.hook.status, 'differs');
     assert.equal(host.hook.ok, false);
-    assert.equal(host.hook.message, `refusing to modify symbolic link at ${linkPath}`);
+    assert.match(host.hook.message, /refusing to modify symbolic link/);
     assert.equal(readFileSync(realTarget, 'utf8'), realContent, 'symlink target must be untouched');
+    assert.equal(
+      readdirSync(join(ws.home, '.claude')).some((f) => f.includes('.bak-')),
+      false,
+      'no backup may be written for a refused symlink',
+    );
     assert.equal(report.summary.at(-1), 'init: failed');
   } finally {
     cleanup(ws);
