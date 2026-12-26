@@ -82,7 +82,24 @@ const scrub = (text, redact = true, patterns = []) => (redact
   ? redactText(normalizeText(text), { patterns }).text
   : normalizeText(text));
 
+// Children currently running: one module-level signal bridge forwards a host interrupt to all
+// of them, so sequential calls (gh-ci views, mcp-batch) are all covered, not just the first.
+const activeChildren = new Set();
+let signalsBridged = false;
+function bridgeHostSignals() {
+  if (signalsBridged) return;
+  signalsBridged = true;
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      for (const child of activeChildren) {
+        try { child.kill(sig); } catch { /* already gone */ }
+      }
+    });
+  }
+}
+
 export function spawnRecipeCommand(command, args, { cwd = process.cwd(), maxOutputBytes = RECIPE_MAX_OUTPUT_BYTES } = {}) {
+  bridgeHostSignals();
   const collect = (stream) => {
     let text = '';
     let bytes = 0;
@@ -112,15 +129,8 @@ export function spawnRecipeCommand(command, args, { cwd = process.cwd(), maxOutp
     }
     const out = collect(child.stdout);
     const err = collect(child.stderr);
-    // Forward host interruption to the child so no orphan keeps descriptors open.
-    const forward = (sig) => { try { child.kill(sig); } catch { /* already gone */ } };
-    process.once('SIGINT', forward);
-    process.once('SIGTERM', forward);
-    const dropForward = () => {
-      process.removeListener('SIGINT', forward);
-      process.removeListener('SIGTERM', forward);
-    };
-    child.on('exit', dropForward);
+    activeChildren.add(child);
+    child.on('exit', () => activeChildren.delete(child));
     child.on('error', (failure) => {
       if (failure && failure.code === 'ENOENT' && index + 1 < candidates.length) return resolvePromise(attempt(index + 1));
       resolvePromise({ exitCode: 127, signal: null, stdout: out.text(), stderr: `${err.text()}${failure instanceof Error ? failure.message : String(failure)}` });
@@ -268,7 +278,7 @@ export async function executeRecipe({
     const payload = {
       ok: outcome.exitCode === 0,
       recipe: name,
-      command: label,
+      command: scrub(label, redact, patterns),
       exitCode: outcome.exitCode,
       ...(outcome.signal ? { signal: outcome.signal } : {}),
       ...(outcome.truncated ? { outputTruncated: true } : {}),
@@ -299,14 +309,22 @@ export async function executeRecipe({
       return { payload: { ok: false, recipe: name, repo, error: 'gh returned invalid JSON' }, exitCode: 1 };
     }
     if (name === 'gh-ci') {
-      for (const run of parsed.slice(0, maxItems)) {
-        if (run.conclusion !== 'failure') continue;
-        const databaseId = run.databaseId;
-        if (!databaseId) continue;
-        const view = await spawnFn('gh', ['run', 'view', String(databaseId), ...(repo ? ['--repo', repo] : []), '--json', 'jobs'], { cwd });
-        if (view.exitCode !== 0) continue;
+      const failingRuns = parsed.slice(0, maxItems).filter((run) => run.conclusion === 'failure' && run.databaseId);
+      // Bounded fan-out: failed-job lookups run a few at a time, never serially.
+      const lookups = [];
+      for (let i = 0; i < failingRuns.length; i += 4) {
+        const chunk = failingRuns.slice(i, i + 4);
+        const settled = await Promise.allSettled(chunk.map((run) => spawnFn(
+          'gh',
+          ['run', 'view', String(run.databaseId), ...(repo ? ['--repo', repo] : []), '--json', 'jobs'],
+          { cwd },
+        )));
+        settled.forEach((entry, k) => lookups.push({ run: chunk[k], entry }));
+      }
+      for (const { run, entry } of lookups) {
+        if (entry.status !== 'fulfilled' || entry.value.exitCode !== 0) continue;
         try {
-          const jobs = JSON.parse(view.stdout).jobs ?? [];
+          const jobs = JSON.parse(entry.value.stdout).jobs ?? [];
           run.failedJobs = jobs.filter((job) => job.conclusion === 'failure').map((job) => job.name);
         } catch { /* leave failedJobs empty */ }
       }
@@ -314,6 +332,11 @@ export async function executeRecipe({
     const summary = name === 'gh-prs'
       ? summarizeGhPrs(parsed, { maxItems })
       : summarizeGhCi(parsed, { maxItems });
+    if (redact) {
+      for (const row of summary.rows) {
+        if (typeof row.title === 'string') row.title = scrub(row.title, redact, patterns);
+      }
+    }
     const spill = spillFullOutput({ text: normalizeText(outcome.stdout), label: name, spillDir, redact, patterns });
     return { payload: { ok: true, recipe: name, repo, ...summary, spill, ...(spill.path === null ? { spillDegraded: true } : {}) }, exitCode: 0 };
   }
@@ -374,6 +397,7 @@ export async function executeRecipe({
         omitted: Math.max(0, okCount - preview.length),
         errors: errors.map((e) => ({ line: e.line, error: scrub(e.error, redact, patterns) })),
         spill,
+        ...(spill.path === null ? { spillDegraded: true } : {}),
       },
       exitCode: okCount === lines.length ? 0 : 1,
     };

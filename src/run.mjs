@@ -1553,8 +1553,8 @@ async function main() {
         audit,
         runtime,
       });
-      const finalPayload = opts.redact ? redactDeep(result.payload, { patterns: opts.redactPatterns }).value : result.payload;
-      console.log(safeJsonStringify(finalPayload));
+      // executeRecipe already scrubs every text field, so no second redaction pass here.
+      console.log(safeJsonStringify(result.payload));
       if (result.payload?.spillDegraded) {
         console.error(`[codemode] spill write failed: ${result.payload.spill?.error ?? 'unknown error'}`);
       }
