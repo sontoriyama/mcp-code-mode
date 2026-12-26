@@ -46,7 +46,7 @@ function parseLocation(raw) {
   const cleaned = String(raw).trim().replace(/^['"]|['"]$/g, '');
   const m = /^(.*?):(\d+)(?::\d+)?$/.exec(cleaned);
   if (!m) return { file: null, line: null };
-  return { file: m[1].replace(/\\/g, '/'), line: Number(m[2]) };
+  return { file: m[1].replace(/\\\\/g, '\\').replace(/\\/g, '/'), line: Number(m[2]) };
 }
 
 function tapCount(lines, key) {
@@ -95,7 +95,33 @@ function parseNodeTest(stdout, stderr, scrubFn) {
         }
         const errM = /^error:\s*(.+)$/.exec(trimmed);
         if (errM) {
-          message = errM[1].replace(/^['"]|['"]$/g, '');
+          const val = errM[1].trim();
+          if (/^[|>](?:[+-]\d*|\d*[+-]?)$/.test(val)) {
+            const errIndent = lines[j].length - lines[j].trimStart().length;
+            const bodyLines = [];
+            let k = j + 1;
+            while (k < lines.length) {
+              const nextTrimmed = lines[k].trim();
+              if (nextTrimmed === '') {
+                k += 1;
+                continue;
+              }
+              // The block ends at the first line at or left of the `error:` indent, which also
+              // covers the YAML `...` document terminator. Indented `...` stays in the body.
+              const lineIndent = lines[k].length - lines[k].trimStart().length;
+              if (lineIndent <= errIndent) break;
+              bodyLines.push(nextTrimmed);
+              k += 1;
+            }
+            // Scrub while the original line breaks are intact so newline-sensitive rules still
+            // match, then collapse the block into one summary line.
+            message = bodyLines.length
+              ? scrubFn(bodyLines.join('\n')).replace(/\s*\n\s*/g, ' ').trim()
+              : '';
+            j = k - 1;
+          } else {
+            message = errM[1].replace(/^['"]|['"]$/g, '');
+          }
         }
       }
     }
