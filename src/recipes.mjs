@@ -117,6 +117,7 @@ export function spawnRecipeCommand(command, args, { cwd = process.cwd(), maxOutp
       if (bytes > maxOutputBytes) {
         over = true;
         text += `\n[codemode] output truncated at ${maxOutputBytes} bytes\n`;
+        stream.destroy();
         return;
       }
       text += chunk;
@@ -312,7 +313,10 @@ export async function executeRecipe({
       const message = scrub(outcome.stderr, redact, patterns).trim() || 'gh failed';
       const raw = `${normalizeText(outcome.stdout)}\n${normalizeText(outcome.stderr)}`;
       const spill = spillFullOutput({ text: raw, label: name, spillDir, redact, patterns });
-      return { payload: { ok: false, recipe: name, repo, exitCode: outcome.exitCode, error: message, spill }, exitCode: outcome.exitCode };
+      return {
+        payload: { ok: false, recipe: name, repo, exitCode: outcome.exitCode, error: message, spill, ...(spill.path === null ? { spillDegraded: true } : {}) },
+        exitCode: outcome.exitCode,
+      };
     }
     let parsed;
     try {
@@ -381,7 +385,10 @@ export async function executeRecipe({
     } finally {
       closeSync(fd);
     }
-    const lines = normalizeText(rawText).split('\n').map((l) => l.trim()).filter(Boolean);
+    // Keep the original line numbers: blank lines are skipped but not renumbered.
+    const numbered = normalizeText(rawText).split('\n').map((text, index) => ({ line: index + 1, text: text.trim() })).filter((entry) => entry.text !== '');
+    const lines = numbered;
+    const lineNumbers = lines.map((entry) => entry.line);
     if (lines.length > RECIPE_MAX_BATCH_LINES) {
       throw new Error(`mcp-batch accepts at most ${RECIPE_MAX_BATCH_LINES} JSON lines (got ${lines.length})`);
     }
@@ -394,10 +401,10 @@ export async function executeRecipe({
       const collected = [];
       for (let i = 0; i < lines.length; i += concurrency) {
         const batch = lines.slice(i, i + concurrency);
-        const settled = await Promise.allSettled(batch.map((line) => {
+        const settled = await Promise.allSettled(batch.map((entry) => {
           let parsed;
           try {
-            parsed = JSON.parse(line);
+            parsed = JSON.parse(entry.text);
           } catch {
             return Promise.reject(new Error('invalid JSON on this line'));
           }
@@ -413,10 +420,10 @@ export async function executeRecipe({
       : await runBatch();
     const okCount = results.filter((r) => r.status === 'fulfilled').length;
     const errors = results
-      .map((r, i) => (r.status === 'rejected' ? { line: i + 1, error: r.reason instanceof Error ? r.reason.message : String(r.reason) } : null))
+      .map((r, i) => (r.status === 'rejected' ? { line: lineNumbers[i] ?? i + 1, error: r.reason instanceof Error ? r.reason.message : String(r.reason) } : null))
       .filter(Boolean);
     const preview = results
-      .map((r, i) => (r.status === 'fulfilled' ? { line: i + 1, result: r.value } : null))
+      .map((r, i) => (r.status === 'fulfilled' ? { line: lineNumbers[i] ?? i + 1, result: r.value } : null))
       .filter(Boolean)
       .slice(0, maxItems);
     // safeJsonStringify keeps Map/Set/Error/circular/BigInt results serializable; each response is
@@ -431,8 +438,8 @@ export async function executeRecipe({
         : safe;
     };
     const fullParts = results.map((r, i) => stringify(r.status === 'fulfilled'
-      ? { line: i + 1, ok: true, result: r.value }
-      : { line: i + 1, ok: false, error: r.reason instanceof Error ? r.reason.message : String(r.reason) }));
+      ? { line: lineNumbers[i] ?? i + 1, ok: true, result: r.value }
+      : { line: lineNumbers[i] ?? i + 1, ok: false, error: r.reason instanceof Error ? r.reason.message : String(r.reason) }));
     // Keep the spill a valid JSON document: drop trailing entries past the budget and mark it.
     const kept = [];
     let used = 0;
