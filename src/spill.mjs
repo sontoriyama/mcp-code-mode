@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
+  constants,
   existsSync,
   fstatSync,
   lstatSync,
@@ -15,6 +16,7 @@ import {
   renameSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
@@ -490,6 +492,67 @@ export function writeSpillArtifact(outDirOrConfig, { label, text, maxBytes = par
     // Best-effort retention cleanup; never fail a completed save.
   }
   return { path: outPath, name, bytes };
+}
+
+// Streaming variant of writeSpillArtifact for bounded-memory writers such as mcp-batch.
+// Opens a private 0600 temp file exclusively, flushes chunks synchronously, and renames
+// atomically on finish() (or unlinks on abort()).
+export function createSpillStreamWriter(outDirOrConfig, { label, maxBytes = parseSpillSaveMaxBytes(), now = new Date() } = {}) {
+  const config = normalizeOutConfig(outDirOrConfig);
+  const realOutDir = ensureOutDir(config);
+  const stamp = now.toISOString().replace(/[:.]/g, '-');
+  const name = `save-${label}-${stamp}-${process.pid}-${randomBytes(4).toString('hex')}.json`;
+  const outPath = resolve(realOutDir, name);
+  const tmpPath = resolve(realOutDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
+  const fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+  let bytes = 0;
+  let closed = false;
+
+  const closeQuietly = () => {
+    if (closed) return;
+    closed = true;
+    try { closeSync(fd); } catch {}
+  };
+
+  const abort = () => {
+    if (closed) return;
+    closeQuietly();
+    try { unlinkSync(tmpPath); } catch {}
+  };
+
+  return {
+    write(chunk) {
+      if (closed) throw new Error('spill stream writer is already closed');
+      const buf = Buffer.from(String(chunk), 'utf8');
+      if (bytes + buf.length > maxBytes) {
+        abort();
+        throw new RangeError(`spill.save: payload is ${bytes + buf.length} bytes, over the ${maxBytes}-byte limit (CODEMODE_SPILL_SAVE_MAX_BYTES)`);
+      }
+      let offset = 0;
+      while (offset < buf.length) {
+        offset += writeSync(fd, buf, offset, buf.length - offset);
+      }
+      bytes += buf.length;
+    },
+    finish() {
+      if (closed) throw new Error('spill stream writer is already closed');
+      closeQuietly();
+      try {
+        renameSync(tmpPath, outPath);
+      } catch (err) {
+        try { unlinkSync(tmpPath); } catch {}
+        throw err;
+      }
+      try {
+        pruneSpillDir(config, { keepPath: outPath });
+      } catch {
+        // Best-effort retention cleanup; never fail a completed save.
+      }
+      return { path: outPath, name, bytes };
+    },
+    abort,
+    bytes: () => bytes,
+  };
 }
 
 export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardMaxFiles, now = Date.now(), keepPath } = {}) {

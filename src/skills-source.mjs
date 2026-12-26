@@ -2,7 +2,7 @@
 // Generates SKILL.md, skills/commandcode/SKILL.md, skills/antigravity/SKILL.md, and skills/pig/SKILL.md.
 // Zero external dependencies.
 
-export const CANONICAL_SKILL_VERSION = '16';
+export const CANONICAL_SKILL_VERSION = '17';
 
 export const SKILL_TARGETS = Object.freeze(['default', 'commandcode', 'antigravity', 'pig']);
 

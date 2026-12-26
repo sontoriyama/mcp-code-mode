@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { buildSpawnSpec } from './core.mjs';
 import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
-import { writeSpillArtifact } from './spill.mjs';
+import { createSpillStreamWriter, writeSpillArtifact } from './spill.mjs';
 import { computeWrapDiff, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory } from './recipe-history.mjs';
 import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput } from './recipe-runners.mjs';
 
@@ -80,7 +80,8 @@ const HELP = Object.freeze({
     'usage: mcp-code-mode mcp-batch <server> <tool> <args.jsonl> [--mcp-config <file>] [options]',
     '',
     'Calls one MCP tool once per JSON line of args.jsonl and prints a compact summary',
-    'of ok/error results plus the spill path holding every response.',
+    'of ok/error results plus the spill path holding every response (streamed incrementally',
+    'with redaction and per-entry/total caps; refuses symlinks and non-regular input files).',
     '',
     'example:',
     '  mcp-code-mode mcp-batch engram search queries.jsonl --mcp-config .mcp.json',
@@ -164,13 +165,53 @@ function releaseHostSignals() {
   signalHandler = null;
 }
 
+function readRegularBatchFile(filePath, maxBytes = RECIPE_MAX_BATCH_BYTES) {
+  const notRegularMsg = 'mcp-batch args must be a regular file (symlinks, FIFOs and devices are refused)';
+  const hasNoFollow = typeof constants.O_NOFOLLOW === 'number' && constants.O_NOFOLLOW !== 0;
+  const flags = constants.O_RDONLY
+    | (hasNoFollow ? constants.O_NOFOLLOW : 0)
+    | (typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0);
+  // Windows lacks atomic O_NOFOLLOW on openSync; lstatSync + post-open fstatSync(fd) narrows
+  // the TOCTOU window (see docs/security-threat-model.md for the OS limitation).
+  if (!hasNoFollow) {
+    const pre = lstatSync(filePath);
+    if (pre.isSymbolicLink() || !pre.isFile()) {
+      throw new Error(notRegularMsg);
+    }
+  }
+  let fd;
+  try {
+    fd = openSync(filePath, flags);
+  } catch (err) {
+    if (err?.code === 'ELOOP' || err?.code === 'ENOTSUP' || err?.code === 'EMLINK') {
+      throw new Error(notRegularMsg);
+    }
+    throw err;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) {
+      throw new Error(notRegularMsg);
+    }
+    const buffer = Buffer.alloc(maxBytes + 1);
+    let total = 0;
+    let read = 0;
+    while (total < buffer.length && (read = readSync(fd, buffer, total, buffer.length - total, null)) > 0) total += read;
+    if (total > maxBytes) {
+      throw new Error(`mcp-batch args file is over the ${maxBytes}-byte limit`);
+    }
+    return buffer.subarray(0, total).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function spawnRecipeCommand(command, args, {
   cwd = process.cwd(),
   maxOutputBytes = RECIPE_MAX_OUTPUT_BYTES,
   signal = null,
 } = {}) {
   bridgeHostSignals();
-  const collect = (stream) => {
+  const collect = (stream, onTruncate) => {
     const decoder = new StringDecoder('utf8');
     let text = '';
     let bytes = 0;
@@ -178,10 +219,11 @@ export function spawnRecipeCommand(command, args, {
     const chunks = [];
     stream?.on('data', (chunk) => {
       bytes += chunk.length;
-      if (over) return; // keep draining so the child never sees EPIPE on its next write
+      if (over) return;
       if (bytes > maxOutputBytes) {
         over = true;
         text += `\n[codemode] output truncated at ${maxOutputBytes} bytes\n`;
+        onTruncate?.();
         return;
       }
       chunks.push(chunk);
@@ -214,12 +256,10 @@ export function spawnRecipeCommand(command, args, {
       resolvePromise({ exitCode: 127, signal: null, stdout: '', stderr: e instanceof Error ? e.message : String(e) });
       return;
     }
-    const out = collect(child.stdout);
-    const err = collect(child.stderr);
-    activeChildren.add(child);
+    let truncated = false;
     let forceTimer = null;
-    const onAbort = () => {
-      killProcessTree(child, 'SIGTERM');
+    let settled = false;
+    const scheduleForceKill = () => {
       // A child that traps SIGTERM must not outlive the deadline: escalate to SIGKILL after a
       // bounded grace period. taskkill /F already forces termination on Windows.
       if (process.platform !== 'win32' && !forceTimer) {
@@ -229,11 +269,26 @@ export function spawnRecipeCommand(command, args, {
         forceTimer.unref?.();
       }
     };
+    const triggerTruncation = () => {
+      if (truncated) return;
+      truncated = true;
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      killProcessTree(child, 'SIGTERM');
+      scheduleForceKill();
+    };
+    const out = collect(child.stdout, triggerTruncation);
+    const err = collect(child.stderr, triggerTruncation);
+    activeChildren.add(child);
+    const onAbort = () => {
+      killProcessTree(child, 'SIGTERM');
+      scheduleForceKill();
+    };
     if (signal) {
       if (signal.aborted) onAbort();
       else signal.addEventListener('abort', onAbort, { once: true });
     }
-    let settled = false;
     const settle = (payload) => {
       if (settled) return;
       settled = true;
@@ -253,14 +308,17 @@ export function spawnRecipeCommand(command, args, {
     child.on('close', (code, rawSignal) => {
       activeChildren.delete(child);
       releaseHostSignals();
+      const isTruncated = truncated || out.over() || err.over();
+      const exitCode = isTruncated && code === 0 ? 1 : (typeof code === 'number' ? code : 1);
       settle({
-        exitCode: typeof code === 'number' ? code : 1,
+        exitCode,
         signal: rawSignal ?? null,
         stdout: out.text(),
         stderr: err.text(),
         stdoutBytes: out.buffer(),
         stderrBytes: err.buffer(),
-        truncated: out.over() || err.over(),
+        truncated: isTruncated,
+        outputTruncated: isTruncated,
       });
     });
   });
@@ -548,6 +606,8 @@ async function executeRecipeInner({
   maxLineChars = WRAP_MAX_LINE_CHARS,
   diff = false,
   rerunFailed = false,
+  maxResultChars = RECIPE_MAX_RESULT_CHARS,
+  maxSpillChars = RECIPE_MAX_SPILL_CHARS,
 } = {}, state) {
   if (!isRecipeName(name)) throw new Error(`unknown recipe: ${name}`);
   const scrubFn = (text) => scrub(text, redact, patterns);
@@ -831,29 +891,12 @@ async function executeRecipeInner({
     const [server, tool, argsFile] = operands;
     if (!server || !tool || !argsFile) throw new Error('mcp-batch requires <server> <tool> <args.jsonl>');
     const filePath = resolve(argsFile);
-    // lstat refuses symlinks outright; a bounded read never materializes more than the limit.
-    const stat = lstatSync(filePath);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new Error('mcp-batch args must be a regular file (symlinks, FIFOs and devices are refused)');
-    }
-    const fd = openSync(filePath, 'r');
-    let rawText = '';
-    try {
-      const buffer = Buffer.alloc(RECIPE_MAX_BATCH_BYTES + 1);
-      let total = 0;
-      let read = 0;
-      while (total < buffer.length && (read = readSync(fd, buffer, total, buffer.length - total, null)) > 0) total += read;
-      if (total > RECIPE_MAX_BATCH_BYTES) {
-        throw new Error(`mcp-batch args file is over the ${RECIPE_MAX_BATCH_BYTES}-byte limit`);
-      }
-      rawText = buffer.subarray(0, total).toString('utf8');
-    } finally {
-      closeSync(fd);
-    }
+    const rawText = readRegularBatchFile(filePath, RECIPE_MAX_BATCH_BYTES);
     // Keep the original line numbers: blank lines are skipped but not renumbered.
-    const numbered = normalizeText(rawText).split('\n').map((text, index) => ({ line: index + 1, text: text.trim() })).filter((entry) => entry.text !== '');
-    const lines = numbered;
-    const lineNumbers = lines.map((entry) => entry.line);
+    const lines = normalizeText(rawText)
+      .split('\n')
+      .map((text, index) => ({ line: index + 1, text: text.trim() }))
+      .filter((entry) => entry.text !== '');
     if (lines.length > RECIPE_MAX_BATCH_LINES) {
       throw new Error(`mcp-batch accepts at most ${RECIPE_MAX_BATCH_LINES} JSON lines (got ${lines.length})`);
     }
@@ -868,10 +911,74 @@ async function executeRecipeInner({
       // Quotas (max-tool-calls, max-inflight, upstream bytes, subcall timeout) apply per call.
       return dispatch ? dispatch.call(qName, input, invoke, callSignal ?? undefined) : invoke(input);
     };
+    // safeJsonStringify keeps Map/Set/Error/circular/BigInt results serializable; each response is
+    // capped so a verbose tool cannot build an unbounded string in the heap.
+    const stringifyValue = (value) => {
+      let text;
+      try { text = safeJsonStringify(value); } catch { text = JSON.stringify(String(value)); }
+      // Scrub before capping so a secret is never cut in half and left unredacted.
+      const safe = scrub(text, redact, patterns);
+      return safe.length > maxResultChars
+        ? `${safe.slice(0, maxResultChars)}...[codemode] result truncated at ${maxResultChars} chars`
+        : safe;
+    };
+    // Each spill entry is a complete JSON document on its own; a response over the per-entry
+    // budget becomes a valid object with a quoted preview and truncation metadata (never a
+    // clipped fragment spliced into the array).
+    const formatSpillEntry = (entry) => {
+      let text;
+      try { text = safeJsonStringify(entry); } catch {
+        text = JSON.stringify({ line: entry.line, ok: entry.ok, result: String(entry.result ?? entry.error ?? '') });
+      }
+      const safe = scrub(text, redact, patterns);
+      if (safe.length <= maxResultChars) return safe;
+      return JSON.stringify({
+        line: entry.line,
+        ok: entry.ok,
+        truncated: true,
+        preview: safe.slice(0, maxResultChars),
+      });
+    };
+    let writer = null;
+    let spillError = null;
+    let finalized = false;
+    let writtenEntries = 0;
+    let usedSpillChars = 0;
+    let omittedEntries = 0;
+    if (!noSpill) {
+      try {
+        writer = createSpillStreamWriter(spillDir ?? undefined, { label: 'mcp-batch' });
+        writer.write('[');
+      } catch (e) {
+        spillError = e instanceof Error ? e.message : String(e);
+        writer?.abort();
+        writer = null;
+      }
+    }
+    const writeEntryToSpill = (part) => {
+      if (!writer) return;
+      if (usedSpillChars + part.length > maxSpillChars) {
+        omittedEntries += 1;
+        return;
+      }
+      try {
+        writer.write(`${writtenEntries > 0 ? ',' : ''}${part}`);
+        writtenEntries += 1;
+        usedSpillChars += part.length + 1;
+      } catch (e) {
+        spillError = e instanceof Error ? e.message : String(e);
+        writer.abort();
+        writer = null;
+      }
+    };
     const concurrency = 4;
     let stopped = false;
+    let okCount = 0;
+    let errorCount = 0;
+    let dispatched = 0;
+    const errors = [];
+    const preview = [];
     const runBatch = async () => {
-      const collected = [];
       for (let i = 0; i < lines.length; i += concurrency) {
         if (hostInterrupt.signal || callSignal?.aborted) {
           stopped = true;
@@ -887,70 +994,61 @@ async function executeRecipeInner({
           }
           return call(parsed);
         }));
-        settled.forEach((entry) => collected.push(entry));
+        for (let k = 0; k < settled.length; k += 1) {
+          const entry = settled[k];
+          const lineNum = batch[k].line;
+          dispatched += 1;
+          if (entry.status === 'fulfilled') {
+            okCount += 1;
+            if (preview.length < maxItems) {
+              preview.push({ line: lineNum, result: stringifyValue(entry.value) });
+            }
+            writeEntryToSpill(formatSpillEntry({ line: lineNum, ok: true, result: entry.value }));
+          } else {
+            errorCount += 1;
+            const message = scrub(entry.reason instanceof Error ? entry.reason.message : String(entry.reason), redact, patterns);
+            errors.push({ line: lineNum, error: message });
+            writeEntryToSpill(formatSpillEntry({ line: lineNum, ok: false, error: message }));
+          }
+        }
       }
-      return collected;
+      return { okCount, errorCount, dispatched };
     };
     // The batch is audited as one receipt, like any other recipe tool call; a partial or
     // failing batch records an error receipt.
-    const results = await runAudited('mcp-batch', { tool: qName, calls: lines.length }, runBatch,
-      (rs) => (rs.length < lines.length || rs.some((r) => r.status === 'rejected') ? 1 : null));
-    stopped = stopped || results.length < lines.length;
-    const stopReason = stopped ? (state.timedOut ? 'timeout' : (hostInterrupt.signal ? 'interrupted' : 'aborted')) : null;
-    const okCount = results.filter((r) => r.status === 'fulfilled').length;
-    const errors = results
-      .map((r, i) => (r.status === 'rejected' ? { line: lineNumbers[i] ?? i + 1, error: r.reason instanceof Error ? r.reason.message : String(r.reason) } : null))
-      .filter(Boolean);
-    const preview = results
-      .map((r, i) => (r.status === 'fulfilled' ? { line: lineNumbers[i] ?? i + 1, result: r.value } : null))
-      .filter(Boolean)
-      .slice(0, maxItems);
-    // safeJsonStringify keeps Map/Set/Error/circular/BigInt results serializable; each response is
-    // capped so a verbose tool cannot build an unbounded string in the heap.
-    const stringifyValue = (value) => {
-      let text;
-      try { text = safeJsonStringify(value); } catch { text = JSON.stringify(String(value)); }
-      // Scrub before capping so a secret is never cut in half and left unredacted.
-      const safe = scrub(text, redact, patterns);
-      return safe.length > RECIPE_MAX_RESULT_CHARS
-        ? `${safe.slice(0, RECIPE_MAX_RESULT_CHARS)}...[codemode] result truncated at ${RECIPE_MAX_RESULT_CHARS} chars`
-        : safe;
-    };
-    // Each spill entry is a complete JSON document on its own; a response over the per-entry
-    // budget becomes a valid object with a quoted preview and truncation metadata (never a
-    // clipped fragment spliced into the array).
-    const entryText = (entry) => {
-      let text;
-      try { text = safeJsonStringify(entry); } catch {
-        text = JSON.stringify({ line: entry.line, ok: entry.ok, result: String(entry.result ?? entry.error ?? '') });
+    let spill;
+    try {
+      await runAudited('mcp-batch', { tool: qName, calls: lines.length }, runBatch,
+        (s) => (s.dispatched < lines.length || s.errorCount > 0 ? 1 : null));
+      stopped = stopped || dispatched < lines.length;
+      const stopReason = stopped ? (state.timedOut ? 'timeout' : (hostInterrupt.signal ? 'interrupted' : 'aborted')) : null;
+      if (noSpill) {
+        spill = { path: null, skipped: true };
+      } else if (writer) {
+        try {
+          if (omittedEntries > 0) {
+            writer.write(`${writtenEntries > 0 ? ',' : ''}{"truncated":true,"omittedEntries":${omittedEntries}}`);
+            writtenEntries += 1;
+          }
+          if (stopped) {
+            writer.write(`${writtenEntries > 0 ? ',' : ''}{"cancelled":true,"dispatched":${dispatched},"total":${lines.length},"reason":${JSON.stringify(stopReason)}}`);
+          }
+          writer.write(']');
+          const written = writer.finish();
+          finalized = true;
+          spill = { path: written.path, bytes: written.bytes };
+        } catch (e) {
+          spillError = e instanceof Error ? e.message : String(e);
+          writer.abort();
+          writer = null;
+          spill = { path: null, error: spillError };
+        }
+      } else {
+        spill = { path: null, error: spillError ?? 'spill stream failed' };
       }
-      const safe = scrub(text, redact, patterns);
-      if (safe.length <= RECIPE_MAX_RESULT_CHARS) return safe;
-      return JSON.stringify({
-        line: entry.line,
-        ok: entry.ok,
-        truncated: true,
-        preview: safe.slice(0, RECIPE_MAX_RESULT_CHARS),
-      });
-    };
-    const fullParts = results.map((r, i) => entryText(r.status === 'fulfilled'
-      ? { line: lineNumbers[i] ?? i + 1, ok: true, result: r.value }
-      : { line: lineNumbers[i] ?? i + 1, ok: false, error: r.reason instanceof Error ? r.reason.message : String(r.reason) }));
-    // Keep the spill a valid JSON document: drop trailing entries past the budget and mark it.
-    const kept = [];
-    let used = 0;
-    for (const part of fullParts) {
-      if (used + part.length > RECIPE_MAX_SPILL_CHARS) break;
-      kept.push(part);
-      used += part.length + 1;
+    } finally {
+      if (writer && !finalized) writer.abort();
     }
-    const omittedEntries = fullParts.length - kept.length;
-    const notes = [];
-    if (omittedEntries > 0) notes.push(`{"truncated":true,"omittedEntries":${omittedEntries}}`);
-    if (stopped) notes.push(`{"cancelled":true,"dispatched":${results.length},"total":${lines.length},"reason":${JSON.stringify(stopReason)}}`);
-    const full = `[${[...kept, ...notes].join(',')}]`;
-    // `full` is already scrubbed field by field above: no second pass over the JSON text.
-    const spill = spillFullOutput({ text: full, label: 'mcp-batch', spillDir, redact: false, patterns, noSpill });
     return {
       payload: {
         ok: okCount === lines.length && !stopped,
@@ -959,13 +1057,13 @@ async function executeRecipeInner({
         counts: {
           calls: lines.length,
           ok: okCount,
-          errors: results.length - okCount,
-          ...(stopped ? { dispatched: results.length } : {}),
+          errors: errorCount,
+          ...(stopped ? { dispatched } : {}),
         },
-        ...(stopped ? { cancelled: true, ...(stopReason === 'timeout' ? { timedOut: true } : {}) } : {}),
-        results: preview.map((p) => ({ line: p.line, result: scrub(stringifyValue(p.result), redact, patterns) })),
+        ...(stopped ? { cancelled: true, ...(state.timedOut ? { timedOut: true } : {}) } : {}),
+        results: preview,
         omitted: Math.max(0, okCount - preview.length),
-        errors: errors.map((e) => ({ line: e.line, error: scrub(e.error, redact, patterns) })),
+        errors,
         spill,
         ...(spillFailed(spill) ? { spillDegraded: true } : {}),
       },

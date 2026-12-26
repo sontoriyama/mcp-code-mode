@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.20.0] - 2026-12-26
+
+### Security & Hardening
+
+- **TOCTOU-safe `args.jsonl` loading in `mcp-batch` (`src/recipes.mjs`):** opens the batch input with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` on POSIX (refusing `ELOOP` / symlinks / FIFOs without blocking) and validates the opened descriptor via `fstatSync(fd).isFile()`. On Windows (where `openSync` lacks atomic `O_NOFOLLOW`), combines `lstatSync` with post-open `fstatSync(fd).isFile()` and documents the OS limitation in `docs/security-threat-model.md`.
+- **Backpressure termination in `spawnRecipeCommand` (`src/recipes.mjs`):** when `stdout` or `stderr` exceeds `RECIPE_MAX_OUTPUT_BYTES`, destroys `stdin`/`stdout`/`stderr`, kills the child process tree (`SIGTERM` + POSIX `SIGKILL` escalation after `ABORT_KILL_GRACE_MS`, or `taskkill /T /F` on Windows), and resolves with `truncated: true`, `outputTruncated: true`, and a non-zero exit code.
+- **Streaming spill writer for `mcp-batch` (`src/spill.mjs`, `src/recipes.mjs`):** added `createSpillStreamWriter` so `mcp-batch` serializes, redacts, truncates (`RECIPE_MAX_RESULT_CHARS`), and flushes each response to disk incrementally as chunks complete instead of materializing all raw responses in memory before enforcing `RECIPE_MAX_SPILL_CHARS`. Preserves valid JSON on truncation, cancellation, degraded spill directories, and `--no-spill`.
+
+### Documentation
+
+- Updated `docs/security-threat-model.md`, `docs/cli-recipes.md`, `README.md`, `package.json`, `server.json`, and `SKILL.md` / `skills/*/SKILL.md` (`skill_version` `17`).
+
 ## [2.19.0] - 2026-12-26
 
 ### Added
