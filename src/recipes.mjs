@@ -10,10 +10,12 @@ import { writeSpillArtifact } from './spill.mjs';
 export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch', 'wrap']);
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
 export const WRAP_DEFAULT_THRESHOLD_BYTES = 8 * 1024;
-export const WRAP_DEFAULT_GREP = 'error|fail|warn';
+export const WRAP_DEFAULT_GREP = 'error|fail|warn|\\bnot ok\\b';
 export const WRAP_HEAD_LINES = 10;
 export const WRAP_TAIL_LINES = 10;
+export const WRAP_MAX_EXCERPT_LINES = 200;
 export const WRAP_MAX_LINE_CHARS = 300;
+export const WRAP_MAX_LINE_CHARS_LIMIT = 4000;
 export const WRAP_MAX_GREP_PATTERN_CHARS = 200;
 // Bounds so a verbose command cannot exhaust the host heap or the spill budget.
 export const RECIPE_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -81,12 +83,15 @@ const HELP = Object.freeze({
     'fits under --threshold (default: 8192 bytes), redacting secrets unless --redact=off.',
     'Above the threshold, saves the full redacted output to the spill directory and prints',
     'a JSON summary with head, tail, line count, matching lines (--grep, default:',
-    'error|fail|warn), and the spill path.',
+    'error|fail|warn|\\bnot ok\\b), and the spill path.',
     'The exit code of the command is preserved in both cases.',
     '',
     'options:',
     '  --threshold <bytes>   Passthrough byte limit (default: 8192)',
-    '  --grep <regex>        Case-insensitive line filter (default: error|fail|warn)',
+    '  --grep <regex>        Case-insensitive line filter (default: error|fail|warn|\\bnot ok\\b)',
+    '  --head <n>            Leading lines in the summary (default: 10, max: 200)',
+    '  --tail <n>            Trailing lines in the summary (default: 10, max: 200)',
+    '  --max-line-chars <n>  Maximum characters per line in the summary (default: 300, max: 4000)',
     '  --max-items <n>       Maximum matching lines in the summary (default: 12)',
     '',
     'example:',
@@ -404,6 +409,7 @@ export function summarizeWrapOutput(stdout, stderr, {
   grep = WRAP_DEFAULT_GREP,
   headLines = WRAP_HEAD_LINES,
   tailLines = WRAP_TAIL_LINES,
+  maxLineChars = WRAP_MAX_LINE_CHARS,
   maxMatches = RECIPE_DEFAULT_MAX_ITEMS,
   scrubFn = identity,
 } = {}) {
@@ -414,7 +420,7 @@ export function summarizeWrapOutput(stdout, stderr, {
   const clipLine = (line) => {
     // Redact before clipping so no secret fragment survives the cut.
     const safe = scrubFn(line);
-    return safe.length > WRAP_MAX_LINE_CHARS ? `${safe.slice(0, WRAP_MAX_LINE_CHARS)}...` : safe;
+    return safe.length > maxLineChars ? `${safe.slice(0, maxLineChars)}...` : safe;
   };
   const head = split.slice(0, headLines).map(clipLine);
   const tailStart = Math.max(headLines, split.length - tailLines);
@@ -527,6 +533,9 @@ async function executeRecipeInner({
   dispatch = null,
   grep = WRAP_DEFAULT_GREP,
   thresholdBytes = WRAP_DEFAULT_THRESHOLD_BYTES,
+  headLines = WRAP_HEAD_LINES,
+  tailLines = WRAP_TAIL_LINES,
+  maxLineChars = WRAP_MAX_LINE_CHARS,
 } = {}, state) {
   if (!isRecipeName(name)) throw new Error(`unknown recipe: ${name}`);
   const scrubFn = (text) => scrub(text, redact, patterns);
@@ -849,7 +858,14 @@ async function executeRecipeInner({
     // Redact the whole combined output before splitting it into excerpts: multiline contexts
     // (quoted values, PEM blocks) are only recognized on the complete text, not per line.
     const summaryText = redact ? scrub(combined, true, patterns) : normalizeText(combined);
-    const summary = summarizeWrapOutput(summaryText, '', { grep, maxMatches: maxItems, scrubFn: identity });
+    const summary = summarizeWrapOutput(summaryText, '', {
+      grep,
+      headLines,
+      tailLines,
+      maxLineChars,
+      maxMatches: maxItems,
+      scrubFn: identity,
+    });
     return {
       passthrough: false,
       payload: {
