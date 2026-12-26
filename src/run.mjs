@@ -24,7 +24,16 @@ import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } 
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, parseExecPolicyList, parsePolicyMode, parseReadOnlyToolSpecs, validatePolicyConfig } from './policy.mjs';
 import { sortToolsForFilter } from './tool-search.mjs';
-import { RECIPE_DEFAULT_MAX_ITEMS, executeRecipe, isRecipeName, recipeHelpText, recipeUsageLines } from './recipes.mjs';
+import {
+  RECIPE_DEFAULT_MAX_ITEMS,
+  WRAP_DEFAULT_GREP,
+  WRAP_DEFAULT_THRESHOLD_BYTES,
+  compileWrapGrep,
+  executeRecipe,
+  isRecipeName,
+  recipeHelpText,
+  recipeUsageLines,
+} from './recipes.mjs';
 import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
 import {
   computeRunSavings,
@@ -101,14 +110,14 @@ const SUPPORTED_CLI_FLAGS = [
   '--agents', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
   '--always-spill', '--args-file', '--audit-actor', '--audit-log', '--body-file', '--cache', '--cache-ttl',
   '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
-  '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--help',
+  '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--grep', '--help',
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
   '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset',
   '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
-  '--subcall-timeout-ms', '--target', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
+  '--subcall-timeout-ms', '--target', '--threshold', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
   '-e', '-h', '-v',
 ];
 
@@ -363,6 +372,8 @@ export function parseCliArgs(argv, env = process.env) {
     recipeCommand: [],
     recipeOperands: [],
     recipeMaxItems: null,
+    recipeGrep: null,
+    recipeThresholdBytes: null,
   };
   let hasCliCatalogLimit = false;
   let hasCliPlugins = false;
@@ -938,6 +949,20 @@ export function parseCliArgs(argv, env = process.env) {
       opts.recipeMaxItems = parsePositiveIntFlag('--max-items', argv[++i]);
     } else if (arg.startsWith('--max-items=')) {
       opts.recipeMaxItems = parsePositiveIntFlag('--max-items', arg.slice('--max-items='.length));
+    } else if (arg === '--grep') {
+      if (i + 1 >= argv.length || argv[i + 1] === '--') {
+        throw new Error('--grep requires a non-empty regular expression');
+      }
+      opts.recipeGrep = argv[++i];
+    } else if (arg.startsWith('--grep=')) {
+      opts.recipeGrep = arg.slice('--grep='.length);
+    } else if (arg === '--threshold') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--threshold requires a positive integer');
+      }
+      opts.recipeThresholdBytes = parsePositiveIntFlag('--threshold', argv[++i]);
+    } else if (arg.startsWith('--threshold=')) {
+      opts.recipeThresholdBytes = parsePositiveIntFlag('--threshold', arg.slice('--threshold='.length));
     } else if (arg.startsWith('--')) {
       const unknownErr = new Error(`unknown flag: ${arg}${suggestUnknownFlag(arg)}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
@@ -1224,13 +1249,24 @@ export function parseCliArgs(argv, env = process.env) {
   }
 
   if (opts.mode !== 'recipe' && opts.recipeMaxItems !== null) {
-    throw new Error('--max-items requires a recipe (test, build, gh-prs, gh-ci, mcp-batch)');
+    throw new Error('--max-items requires a recipe (test, build, gh-prs, gh-ci, mcp-batch, wrap)');
+  }
+
+  if (opts.recipeGrep !== null && opts.recipeName !== 'wrap') {
+    throw new Error('--grep requires the wrap subcommand');
+  }
+
+  if (opts.recipeThresholdBytes !== null && opts.recipeName !== 'wrap') {
+    throw new Error('--threshold requires the wrap subcommand');
   }
 
   if (opts.mode === 'recipe') {
     opts.recipeOperands = positional;
-    if ((opts.recipeName === 'test' || opts.recipeName === 'build') && opts.recipeOperands.length > 0) {
+    if ((opts.recipeName === 'test' || opts.recipeName === 'build' || opts.recipeName === 'wrap') && opts.recipeOperands.length > 0) {
       throw new Error(`${opts.recipeName} takes its command after "--" (for example: mcp-code-mode ${opts.recipeName} -- npm test)`);
+    }
+    if (opts.recipeName === 'wrap' && opts.recipeGrep !== null) {
+      compileWrapGrep(opts.recipeGrep);
     }
     if (opts.compactExplicit) {
       throw new Error(`--compact cannot be combined with the ${opts.recipeName} recipe (the recipe summary is already compact)`);
@@ -1618,11 +1654,21 @@ async function main() {
         timeoutMs: opts.timeoutMsExplicit ? opts.timeoutMs : null,
         authorize,
         dispatch,
+        grep: opts.recipeGrep ?? WRAP_DEFAULT_GREP,
+        thresholdBytes: opts.recipeThresholdBytes ?? WRAP_DEFAULT_THRESHOLD_BYTES,
       });
-      // executeRecipe already scrubs every text field, so no second redaction pass here.
-      console.log(safeJsonStringify(result.payload));
-      if (result.payload?.spillDegraded) {
-        console.error(`[codemode] spill write failed: ${result.payload.spill?.error ?? 'unknown error'}`);
+      if (result.passthrough) {
+        // Unredacted passthrough writes the original captured bytes so binary output survives.
+        if (Buffer.isBuffer(result.stdoutBytes)) { if (result.stdoutBytes.length > 0) process.stdout.write(result.stdoutBytes); }
+        else if (result.stdout) process.stdout.write(result.stdout);
+        if (Buffer.isBuffer(result.stderrBytes)) { if (result.stderrBytes.length > 0) process.stderr.write(result.stderrBytes); }
+        else if (result.stderr) process.stderr.write(result.stderr);
+      } else {
+        // executeRecipe already scrubs every text field, so no second redaction pass here.
+        console.log(safeJsonStringify(result.payload));
+        if (result.payload?.spillDegraded) {
+          console.error(`[codemode] spill write failed: ${result.payload.spill?.error ?? 'unknown error'}`);
+        }
       }
       process.exitCode = result.exitCode;
     } catch (e) {

@@ -7,14 +7,22 @@ import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import { writeSpillArtifact } from './spill.mjs';
 
-export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch']);
+export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch', 'wrap']);
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
+export const WRAP_DEFAULT_THRESHOLD_BYTES = 8 * 1024;
+export const WRAP_DEFAULT_GREP = 'error|fail|warn';
+export const WRAP_HEAD_LINES = 10;
+export const WRAP_TAIL_LINES = 10;
+export const WRAP_MAX_LINE_CHARS = 300;
+export const WRAP_MAX_GREP_PATTERN_CHARS = 200;
 // Bounds so a verbose command cannot exhaust the host heap or the spill budget.
 export const RECIPE_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 export const RECIPE_MAX_BATCH_LINES = 500;
 export const RECIPE_MAX_BATCH_BYTES = 2 * 1024 * 1024; // 2 MiB of JSONL per batch
 export const RECIPE_MAX_RESULT_CHARS = 64 * 1024; // per tool response kept in the spill
 export const RECIPE_MAX_SPILL_CHARS = 4 * 1024 * 1024; // whole mcp-batch spill text
+// Grace period between SIGTERM and forced SIGKILL when a recipe child ignores the graceful signal.
+export const ABORT_KILL_GRACE_MS = 2000;
 
 export function isRecipeName(value) {
   return typeof value === 'string' && RECIPE_NAMES.includes(value);
@@ -66,6 +74,25 @@ const HELP = Object.freeze({
     'example:',
     '  mcp-code-mode mcp-batch engram search queries.jsonl --mcp-config .mcp.json',
   ].join('\n'),
+  wrap: [
+    'usage: mcp-code-mode wrap [options] -- <command> [args...]',
+    '',
+    'Runs a command and passes stdout/stderr through directly when the combined output',
+    'fits under --threshold (default: 8192 bytes), redacting secrets unless --redact=off.',
+    'Above the threshold, saves the full redacted output to the spill directory and prints',
+    'a JSON summary with head, tail, line count, matching lines (--grep, default:',
+    'error|fail|warn), and the spill path.',
+    'The exit code of the command is preserved in both cases.',
+    '',
+    'options:',
+    '  --threshold <bytes>   Passthrough byte limit (default: 8192)',
+    '  --grep <regex>        Case-insensitive line filter (default: error|fail|warn)',
+    '  --max-items <n>       Maximum matching lines in the summary (default: 12)',
+    '',
+    'example:',
+    '  mcp-code-mode wrap -- npm test',
+    '  mcp-code-mode wrap --threshold 4096 --grep "timeout|retry" -- node script.mjs',
+  ].join('\n'),
 });
 
 export function recipeHelpText(name) {
@@ -74,7 +101,7 @@ export function recipeHelpText(name) {
 
 export function recipeUsageLines() {
   return [
-    '  mcp-code-mode test|build|gh-prs|gh-ci|mcp-batch      One-line recipes (run one for its own --help)',
+    '  mcp-code-mode test|build|gh-prs|gh-ci|mcp-batch|wrap One-line recipes (run one for its own --help)',
   ];
 }
 
@@ -133,6 +160,7 @@ export function spawnRecipeCommand(command, args, {
     let text = '';
     let bytes = 0;
     let over = false;
+    const chunks = [];
     stream?.on('data', (chunk) => {
       bytes += chunk.length;
       if (over) return; // keep draining so the child never sees EPIPE on its next write
@@ -141,11 +169,12 @@ export function spawnRecipeCommand(command, args, {
         text += `\n[codemode] output truncated at ${maxOutputBytes} bytes\n`;
         return;
       }
+      chunks.push(chunk);
       text += decoder.write(chunk);
     });
     stream?.on('end', () => { if (!over) text += decoder.end(); });
     stream?.on('error', () => { /* the close event carries the final state */ });
-    return { text: () => text, over: () => over };
+    return { text: () => text, over: () => over, buffer: () => Buffer.concat(chunks) };
   };
   return new Promise((resolvePromise) => {
     let spec;
@@ -173,7 +202,18 @@ export function spawnRecipeCommand(command, args, {
     const out = collect(child.stdout);
     const err = collect(child.stderr);
     activeChildren.add(child);
-    const onAbort = () => { killProcessTree(child, 'SIGTERM'); };
+    let forceTimer = null;
+    const onAbort = () => {
+      killProcessTree(child, 'SIGTERM');
+      // A child that traps SIGTERM must not outlive the deadline: escalate to SIGKILL after a
+      // bounded grace period. taskkill /F already forces termination on Windows.
+      if (process.platform !== 'win32' && !forceTimer) {
+        forceTimer = setTimeout(() => {
+          if (!settled) killProcessTree(child, 'SIGKILL');
+        }, ABORT_KILL_GRACE_MS);
+        forceTimer.unref?.();
+      }
+    };
     if (signal) {
       if (signal.aborted) onAbort();
       else signal.addEventListener('abort', onAbort, { once: true });
@@ -182,6 +222,7 @@ export function spawnRecipeCommand(command, args, {
     const settle = (payload) => {
       if (settled) return;
       settled = true;
+      if (forceTimer) clearTimeout(forceTimer);
       signal?.removeEventListener?.('abort', onAbort);
       resolvePromise(payload);
     };
@@ -202,6 +243,8 @@ export function spawnRecipeCommand(command, args, {
         signal: rawSignal ?? null,
         stdout: out.text(),
         stderr: err.text(),
+        stdoutBytes: out.buffer(),
+        stderrBytes: err.buffer(),
         truncated: out.over() || err.over(),
       });
     });
@@ -268,6 +311,124 @@ export function summarizeBuildOutput(stdout, stderr) {
 
 const normRepo = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 const identity = (text) => String(text ?? '');
+
+// Structural nested-quantifier check: reject a quantifier applied to a group whose body already
+// contains one, including across nested groups like `((a+))+` that a flat regex cannot see.
+const QUANT_LEN_RE = { open: /^\{\d+(?:,\d*)?\}/ };
+function quantifierLength(pattern, idx) {
+  const ch = pattern[idx];
+  if (ch === '+' || ch === '*' || ch === '{') {
+    if (ch === '{') {
+      const m = QUANT_LEN_RE.open.exec(pattern.slice(idx));
+      return m ? m[0].length : 0;
+    }
+    return 1;
+  }
+  return 0;
+}
+function hasNestedQuantifier(pattern) {
+  const groups = [];
+  let inClass = false;
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === '\\') { i += 2; continue; }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '[') { inClass = true; i += 1; continue; }
+    if (ch === '(') {
+      i += 1;
+      if (pattern[i] === '?') {
+        i += 1;
+        if (pattern[i] === '<' && pattern[i + 1] !== '=' && pattern[i + 1] !== '!') {
+          const close = pattern.indexOf('>', i);
+          i = close === -1 ? pattern.length : close + 1;
+        } else if (pattern[i] === ':' || pattern[i] === '=' || pattern[i] === '!') {
+          i += 1;
+        } else if (pattern[i] === '<' && (pattern[i + 1] === '=' || pattern[i + 1] === '!')) {
+          i += 2;
+        }
+      }
+      groups.push(false);
+      continue;
+    }
+    if (ch === ')') {
+      const bodyQuant = groups.pop();
+      const quant = quantifierLength(pattern, i + 1);
+      if (quant > 0 && bodyQuant) return true;
+      if (bodyQuant && groups.length > 0) groups[groups.length - 1] = true;
+      if (quant > 0 && groups.length > 0) groups[groups.length - 1] = true;
+      i += 1 + quant;
+      continue;
+    }
+    const quant = quantifierLength(pattern, i);
+    if (quant > 0) {
+      if (groups.length > 0) groups[groups.length - 1] = true;
+      i += quant;
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+export function compileWrapGrep(pattern = WRAP_DEFAULT_GREP) {
+  if (typeof pattern !== 'string' || pattern.length === 0) {
+    throw new Error('--grep requires a non-empty regular expression');
+  }
+  if (pattern.length > WRAP_MAX_GREP_PATTERN_CHARS) {
+    throw new Error(`--grep pattern is too long (max ${WRAP_MAX_GREP_PATTERN_CHARS} chars)`);
+  }
+  if (/\\[1-9]/.test(pattern) || hasNestedQuantifier(pattern)) {
+    throw new Error('--grep pattern rejected: nested quantifiers or backreferences are not allowed');
+  }
+  try {
+    return new RegExp(pattern, 'i');
+  } catch (e) {
+    throw new Error(`--grep is not a valid regular expression: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+function combineOutput(stdout, stderr) {
+  const out = String(stdout ?? '');
+  const err = String(stderr ?? '');
+  if (!err) return out;
+  if (!out) return err;
+  return out.endsWith('\n') ? `${out}${err}` : `${out}\n${err}`;
+}
+
+export function summarizeWrapOutput(stdout, stderr, {
+  grep = WRAP_DEFAULT_GREP,
+  headLines = WRAP_HEAD_LINES,
+  tailLines = WRAP_TAIL_LINES,
+  maxMatches = RECIPE_DEFAULT_MAX_ITEMS,
+  scrubFn = identity,
+} = {}) {
+  const re = compileWrapGrep(grep);
+  const combined = normalizeText(combineOutput(stdout, stderr));
+  const split = combined === '' ? [] : combined.split('\n');
+  if (split.length > 0 && split[split.length - 1] === '') split.pop();
+  const clipLine = (line) => {
+    // Redact before clipping so no secret fragment survives the cut.
+    const safe = scrubFn(line);
+    return safe.length > WRAP_MAX_LINE_CHARS ? `${safe.slice(0, WRAP_MAX_LINE_CHARS)}...` : safe;
+  };
+  const head = split.slice(0, headLines).map(clipLine);
+  const tailStart = Math.max(headLines, split.length - tailLines);
+  const tail = split.slice(tailStart).map(clipLine);
+  const allMatches = split.filter((line) => re.test(line));
+  const boundedMatches = bounded(allMatches.map(clipLine), maxMatches);
+  return {
+    counts: { lines: split.length, matches: allMatches.length },
+    head,
+    tail,
+    matches: boundedMatches.items,
+    omittedMatches: boundedMatches.omitted,
+  };
+}
 
 // `scrubFn` runs BEFORE any clipping so a secret that straddles the clip point is still redacted.
 export function summarizeGhPrs(prs, { maxItems = RECIPE_DEFAULT_MAX_ITEMS, scrubFn = identity } = {}) {
@@ -364,6 +525,8 @@ async function executeRecipeInner({
   noSpill = false,
   authorize = null,
   dispatch = null,
+  grep = WRAP_DEFAULT_GREP,
+  thresholdBytes = WRAP_DEFAULT_THRESHOLD_BYTES,
 } = {}, state) {
   if (!isRecipeName(name)) throw new Error(`unknown recipe: ${name}`);
   const scrubFn = (text) => scrub(text, redact, patterns);
@@ -652,6 +815,62 @@ async function executeRecipeInner({
         ...(spillFailed(spill) ? { spillDegraded: true } : {}),
       },
       exitCode: okCount === lines.length && !stopped ? 0 : 1,
+    };
+  }
+  if (name === 'wrap') {
+    if (command.length === 0) throw new Error('wrap requires a command after "--"');
+    compileWrapGrep(grep);
+    const label = scrubFn(command.join(' ')).slice(0, 120);
+    const invoke = () => spawnFn(command[0], command.slice(1), { cwd, ...(callSignal ? { signal: callSignal } : {}) });
+    const outcome = await runAudited('wrap', { command }, invoke, (o) => (o && o.exitCode !== 0 ? (typeof o.exitCode === 'number' ? o.exitCode : 1) : null));
+    const rawOut = String(outcome.stdout ?? '');
+    const rawErr = String(outcome.stderr ?? '');
+    // Keep the original bytes so unredacted passthrough is byte-for-byte and the threshold counts
+    // real byte length (UTF-8 decoding cannot recover non-UTF-8 or invalid sequences).
+    const rawOutBytes = Buffer.isBuffer(outcome.stdoutBytes) ? outcome.stdoutBytes : Buffer.from(rawOut, 'utf8');
+    const rawErrBytes = Buffer.isBuffer(outcome.stderrBytes) ? outcome.stderrBytes : Buffer.from(rawErr, 'utf8');
+    // totalBytes measures raw output bytes against thresholdBytes; spill.bytes records the redacted bytes on disk.
+    const totalBytes = rawOutBytes.length + rawErrBytes.length;
+    const exitCode = typeof outcome.exitCode === 'number' ? outcome.exitCode : 1;
+    if (totalBytes <= thresholdBytes && !outcome.truncated) {
+      // Do not normalize line endings in passthrough mode so output stays identical to direct execution.
+      const safeStdout = redact ? redactText(rawOut, { patterns }).text : rawOut;
+      const safeStderr = redact ? redactText(rawErr, { patterns }).text : rawErr;
+      return {
+        passthrough: true,
+        stdout: safeStdout,
+        stderr: safeStderr,
+        ...(redact ? {} : { stdoutBytes: rawOutBytes, stderrBytes: rawErrBytes }),
+        exitCode,
+      };
+    }
+    const combined = combineOutput(rawOut, rawErr);
+    const spill = spillFullOutput({ text: combined, label: 'wrap', spillDir, redact, patterns, noSpill });
+    // Redact the whole combined output before splitting it into excerpts: multiline contexts
+    // (quoted values, PEM blocks) are only recognized on the complete text, not per line.
+    const summaryText = redact ? scrub(combined, true, patterns) : normalizeText(combined);
+    const summary = summarizeWrapOutput(summaryText, '', { grep, maxMatches: maxItems, scrubFn: identity });
+    return {
+      passthrough: false,
+      payload: {
+        ok: exitCode === 0,
+        recipe: 'wrap',
+        command: label,
+        exitCode,
+        ...(outcome.signal ? { signal: outcome.signal } : {}),
+        ...(outcome.truncated ? { outputTruncated: true } : {}),
+        ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+        thresholdBytes,
+        bytes: totalBytes,
+        counts: summary.counts,
+        head: summary.head,
+        tail: summary.tail,
+        matches: summary.matches,
+        omittedMatches: summary.omittedMatches,
+        spill,
+        ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+      },
+      exitCode,
     };
   }
   throw new Error(`unknown recipe: ${name}`);

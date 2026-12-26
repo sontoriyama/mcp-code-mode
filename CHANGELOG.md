@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.17.0] - 2026-12-26
+
+### Added
+
+- **Automatic command wrapper (`mcp-code-mode wrap -- <cmd> [args]`):** passes stdout and stderr through directly (no JSON wrapper, no spill file, original line endings and raw bytes preserved, including non-UTF-8 output) when the combined output fits under `--threshold` (default: `8192` bytes), redacting secrets unless `--redact=off` is passed. Above the threshold (or when one stream exceeds the 8 MiB capture cap, in which case the spill holds only the captured output and the summary sets `outputTruncated: true`), writes the captured redacted output to the spill directory and prints a compact JSON summary with `head`, `tail`, `counts` (`lines`, `matches`), case-insensitive `--grep` matches (default `error|fail|warn`), `omittedMatches`, and the `spill` path; when the combined output exceeds the 8 MiB spill-save limit the spill write fails and `spill.path` is `null` with `spillDegraded: true`. Excerpts are derived only after redacting the complete combined output, so multiline secrets (quoted values, PEM blocks) never leak into the summary. Preserves the command exit code in both modes, force-kills a `SIGTERM`-trapping child after a 2 s grace period when the deadline expires, strips `MCP_AUDIT_HMAC_KEY(S)` from children, records a `recipe.wrap` audit receipt when `--audit-log` is set, and honours `--no-spill`, `--timeout-ms`, and `--max-items`.
+
+### Documentation
+
+- Added `wrap` to `README.md`, `docs/recipes.md`, `docs/pig.md`, `SKILL.md` / `skills/*/SKILL.md` (`skill_version` 14), and `wrap --help`.
+
 ## [2.16.0] - 2026-12-26
 
 ### Added

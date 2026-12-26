@@ -62,7 +62,7 @@ Limits worth knowing: 256 MB per VM, at most two live VMs per `pig` process
 
 ## One-line recipes
 
-The runner's `test -- <cmd>`, `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]` and `mcp-batch`
+The runner's `test -- <cmd>`, `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]`, `mcp-batch` and `wrap -- <cmd>`
 recipes (`docs/recipes.md`) are subcommands of this Node runner, not of PiG's native `codemode`.
 With `codemode` on, do the same triage in the script via `tools.bash` + a `// @options` output
 budget; with `codemode` off, run the recipe through the fallback CLI.

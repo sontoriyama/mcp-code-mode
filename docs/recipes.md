@@ -218,8 +218,9 @@ No `initialize` is needed on the stateless path: `tools/list` answers with `_met
 
 ## One-line CLI recipes
 
-Five positional subcommands cover the daily jobs without writing a program: `test`, `build`,
-`gh-prs`, `gh-ci` and `mcp-batch`. Each one prints a small JSON summary on stdout, writes the
+Six positional subcommands cover the daily jobs without writing a program: `test`, `build`,
+`gh-prs`, `gh-ci`, `mcp-batch` and `wrap`. Each one prints a small JSON summary on stdout
+(for `wrap`, only when the output exceeds `--threshold`), writes the
 complete (redacted) output to the spill directory, and honours `--audit-log`, `--spill-dir`,
 `--redact` / `--redact-pattern` exactly like a normal program run. Every recipe has its own
 `--help` and accepts `--max-items <n>` to bound the printed list.
@@ -289,13 +290,55 @@ mcp-code-mode mcp-batch engram search queries.jsonl --mcp-config .mcp.json
 
 Exit code is `0` only when every call succeeded.
 
+### `wrap -- <cmd>`
+
+Runs any command and passes stdout/stderr through directly when combined output is at or below
+`--threshold` (default `8192` bytes), redacting secrets unless `--redact=off` is passed (pass
+`--redact=off` when byte-for-byte identity is required; passthrough then writes the original
+captured bytes, including non-UTF-8 output). Above the threshold, writes the captured redacted
+output to the spill file and prints a compact JSON summary with `head`, `tail`, line count, matching
+lines for `--grep` (case-insensitive, default `error|fail|warn`), and the spill path. The command's
+exit code is preserved in both cases.
+
+Spill limits: each stream is captured up to 8 MiB (`RECIPE_MAX_OUTPUT_BYTES`), so when a stream is
+capped the spill holds only the captured part and the summary sets `outputTruncated: true`. The
+spill writer refuses payloads over 8 MiB (`CODEMODE_SPILL_SAVE_MAX_BYTES`): two streams that each
+fit the capture cap can combine over that limit, in which case the spill write fails, `spill.path`
+is `null` and the payload carries `spillDegraded: true` (the command still exits with its own code).
+With `--timeout-ms`, a child that ignores `SIGTERM` is force-killed after a 2 s grace period
+(`ABORT_KILL_GRACE_MS`) so the deadline bounds the whole shutdown.
+
+```bash
+# Small output -> direct passthrough (no JSON wrapper, no spill file; secrets redacted unless --redact=off)
+mcp-code-mode wrap -- git status -sb
+
+# Large output -> JSON summary + spill path
+mcp-code-mode wrap -- npm test
+mcp-code-mode wrap --threshold 4096 --grep "timeout|retry" -- node script.mjs
+```
+
+```json
+{"ok":true,"recipe":"wrap","command":"node script.mjs","exitCode":0,
+ "thresholdBytes":8192,"bytes":12480,"counts":{"lines":200,"matches":2},
+ "head":["..."],"tail":["..."],
+ "matches":["ERROR: something broke at step 80","WARN: deprecated flag at step 120"],
+ "omittedMatches":0,
+ "spill":{"path":".../save-wrap-2026-12-26T05-20-00-000Z-1234-abcd1234.json","bytes":12480}}
+```
+
+Follow up on any line in the saved file without re-running the command:
+
+```bash
+mcp-code-mode -e "return spill.grep({ path: args.path, pattern: 'NEEDLE_MIDDLE_42' });" '{"path":"<spill.path>"}'
+```
+
 ### Guardrails shared by every recipe
 
 - **No shell:** the command is spawned with `shell: false` and the argument vector is passed verbatim, so nothing is interpolated by a shell.
 - **Signals never look like a pass:** when the command is terminated by a signal (`code === null`), the recipe reports `exitCode: 1` (and `signal` when the platform names it), never `ok: true`.
 - **Bounded capture:** each stream is capped at 8 MiB (`RECIPE_MAX_OUTPUT_BYTES`); past that the captured text stops with an explicit marker and the payload carries `outputTruncated: true`.
 - **Bounded batch:** `mcp-batch` accepts at most 500 JSON lines (`RECIPE_MAX_BATCH_LINES`) and 2 MiB of JSONL (`RECIPE_MAX_BATCH_BYTES`, checked before the file is read); an invalid JSON line is reported as that line's error instead of aborting the batch, and circular/BigInt tool results go through the shared serializer.
-- **Host interruption is forwarded:** `SIGINT`/`SIGTERM` received by the CLI are forwarded to the child, so no orphan process keeps descriptors open.
+- **Host interruption is forwarded:** `SIGINT`/`SIGTERM` received by the CLI are forwarded to the child, so no orphan process keeps descriptors open. After an abort, a child that traps `SIGTERM` is escalated to `SIGKILL` after a 2 s grace period on POSIX (`taskkill /F` already forces it on Windows).
 - **Spill failures are visible:** when the spill file cannot be written the payload carries `spillDegraded: true` and stderr explains why; the summary is still printed and the command exit code still wins.
-- **Redaction before disk:** the summary and the spill text are both scrubbed by `redactText` before anything is written, so a secret in a failing test or a tool response never reaches the spill file.
+- **Redaction before disk:** the summary excerpts and the spill text are both scrubbed by `redactText` over the complete combined output before anything is written or split into lines, so a secret in a failing test or a tool response (including multiline quoted values and PEM blocks) never reaches the spill file or the summary.
 - **Reproducible size figure:** the 60-PR reduction quoted above is produced by the fixed fixture in `test/round6-recetas.test.mjs` (`gh-prs keeps one compact row per PR and spills the raw listing`), which asserts the summary stays over 95% smaller than the raw `gh` JSON.

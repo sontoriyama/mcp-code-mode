@@ -210,7 +210,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.16.0",
+  "version": "2.17.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -388,7 +388,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.16.0",
+  "version": "2.17.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -464,7 +464,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 
 ### One-Line Recipes
 
-Five positional subcommands cover the daily jobs without writing a program. Each one redacts its output, writes the full text to the spill directory and appends an audit receipt when `--audit-log` is set, exactly like a normal program run.
+Six positional subcommands cover the daily jobs without writing a program. Each one redacts its output, writes the full text to the spill directory (when `wrap` exceeds `--threshold`) and appends an audit receipt when `--audit-log` is set, exactly like a normal program run.
 
 | Command | What it prints |
 |---|---|
@@ -473,6 +473,7 @@ Five positional subcommands cover the daily jobs without writing a program. Each
 | `mcp-code-mode gh-prs [repo]` | Open PRs: number, title, checks, review decision, last activity |
 | `mcp-code-mode gh-ci [repo]` | Recent CI runs with status and the failed jobs of failing runs |
 | `mcp-code-mode mcp-batch <server> <tool> <args.jsonl>` | Batch MCP calls: ok/error counts, bounded preview and spill of every response |
+| `mcp-code-mode wrap [--threshold <bytes>] [--grep <regex>] -- <cmd>` | Passthrough when output <= threshold (default 8 KB); otherwise summary (head, tail, counts, `--grep` matches) + spill path; keeps exit code |
 
 Each recipe takes `--help` and `--max-items <n>`, honours `--no-spill` and an explicit `--timeout-ms` (with `--validate`/`--dry-run` rejected), and enforces the same allow/deny policy and quotas as a program; full examples live in [`docs/recipes.md`](./docs/recipes.md#one-line-cli-recipes).
 

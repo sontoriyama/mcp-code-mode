@@ -236,11 +236,11 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
 });
 
 test('skill_version frontmatter prevents false outdated drift and --doctor reports Windows direct entrypoint', () => {
-  // All 4 packaged skills share unified skill_version "13" from src/skills-source.mjs.
-  assert.equal(parseSkillVersion(renderSkill('default')), '13');
-  assert.equal(parseSkillVersion(renderSkill('commandcode')), '13');
-  assert.equal(parseSkillVersion(renderSkill('antigravity')), '13');
-  assert.equal(parseSkillVersion(renderSkill('pig')), '13');
+  // All 4 packaged skills share unified skill_version "14" from src/skills-source.mjs.
+  assert.equal(parseSkillVersion(renderSkill('default')), '14');
+  assert.equal(parseSkillVersion(renderSkill('commandcode')), '14');
+  assert.equal(parseSkillVersion(renderSkill('antigravity')), '14');
+  assert.equal(parseSkillVersion(renderSkill('pig')), '14');
 
   const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-v010-skillver-'));
   try {
@@ -257,7 +257,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     assert.match(report.entrypoint.directCommand, /run\.mjs/);
     const ccEntry = report.skills.find((s) => s.target === 'commandcode');
     assert.equal(ccEntry.status, 'drift');
-    assert.equal(ccEntry.skillVersion, '13');
+    assert.equal(ccEntry.skillVersion, '14');
     assert.equal(ccEntry.contentDrift, true);
     assert.match(ccEntry.fix, /--install-skill commandcode --force/);
     assert.equal(ccEntry.blocking, false);
@@ -281,7 +281,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     const oldEntry = oldReport.skills.find((s) => s.target === 'commandcode');
     assert.equal(oldEntry.status, 'outdated');
     assert.equal(oldEntry.skillVersion, '1');
-    assert.equal(oldEntry.expectedSkillVersion, '13');
+    assert.equal(oldEntry.expectedSkillVersion, '14');
     assert.equal(oldEntry.blocking, true);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
