@@ -1220,6 +1220,10 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
+  if (opts.mode !== 'recipe' && opts.recipeMaxItems !== null) {
+    throw new Error('--max-items requires a recipe (test, build, gh-prs, gh-ci, mcp-batch)');
+  }
+
   if (opts.mode === 'recipe') {
     opts.recipeOperands = positional;
     if ((opts.recipeName === 'test' || opts.recipeName === 'build') && opts.recipeOperands.length > 0) {
@@ -1227,9 +1231,6 @@ export function parseCliArgs(argv, env = process.env) {
     }
     if (opts.compactExplicit) {
       throw new Error(`--compact cannot be combined with the ${opts.recipeName} recipe (the recipe summary is already compact)`);
-    }
-    if (opts.recipeMaxItems !== null && !['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch'].includes(opts.recipeName)) {
-      throw new Error('--max-items requires a recipe');
     }
     return opts;
   }
@@ -1535,13 +1536,14 @@ async function main() {
 
   if (opts.mode === 'recipe') {
     let auditor = null;
+    let runtime = null;
     try {
       if (opts.auditLog) {
         auditor = createAuditor({ logPath: opts.auditLog, actor: opts.auditActor, hmacKey: resolveAuditKey({ env: process.env }) });
       }
       const auditRun = auditor ? auditor.forRun({ noCache: true }) : null;
       const audit = auditRun ? (label, input, fn) => auditRun.call(`recipe.${label}`, input, fn) : null;
-      const runtime = opts.recipeName === 'mcp-batch' ? buildRuntime(opts) : null;
+      runtime = opts.recipeName === 'mcp-batch' ? buildRuntime(opts) : null;
       const result = await executeRecipe({
         name: opts.recipeName,
         command: opts.recipeCommand,
@@ -1563,6 +1565,9 @@ async function main() {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
       process.exit(EXIT_CODES.USAGE_ERROR);
     } finally {
+      if (runtime?.mcpBridge?.closeAll) {
+        try { await runtime.mcpBridge.closeAll(); } catch { /* best-effort shutdown */ }
+      }
       if (auditor) await auditor.close();
     }
     return;

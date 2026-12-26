@@ -11,6 +11,8 @@ export const RECIPE_DEFAULT_MAX_ITEMS = 12;
 export const RECIPE_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 export const RECIPE_MAX_BATCH_LINES = 500;
 export const RECIPE_MAX_BATCH_BYTES = 2 * 1024 * 1024; // 2 MiB of JSONL per batch
+export const RECIPE_MAX_RESULT_CHARS = 64 * 1024; // per tool response kept in the spill
+export const RECIPE_MAX_SPILL_CHARS = 4 * 1024 * 1024; // whole mcp-batch spill text
 
 export function isRecipeName(value) {
   return typeof value === 'string' && RECIPE_NAMES.includes(value);
@@ -85,17 +87,22 @@ const scrub = (text, redact = true, patterns = []) => (redact
 // Children currently running: one module-level signal bridge forwards a host interrupt to all
 // of them, so sequential calls (gh-ci views, mcp-batch) are all covered, not just the first.
 const activeChildren = new Set();
-let signalsBridged = false;
+let signalHandler = null;
 function bridgeHostSignals() {
-  if (signalsBridged) return;
-  signalsBridged = true;
-  for (const sig of ['SIGINT', 'SIGTERM']) {
-    process.on(sig, () => {
-      for (const child of activeChildren) {
-        try { child.kill(sig); } catch { /* already gone */ }
-      }
-    });
-  }
+  if (signalHandler) return;
+  signalHandler = (sig) => {
+    for (const child of activeChildren) {
+      try { child.kill(sig); } catch { /* already gone */ }
+    }
+  };
+  process.on('SIGINT', signalHandler);
+  process.on('SIGTERM', signalHandler);
+}
+function releaseHostSignals() {
+  if (!signalHandler || activeChildren.size > 0) return;
+  process.removeListener('SIGINT', signalHandler);
+  process.removeListener('SIGTERM', signalHandler);
+  signalHandler = null;
 }
 
 export function spawnRecipeCommand(command, args, { cwd = process.cwd(), maxOutputBytes = RECIPE_MAX_OUTPUT_BYTES } = {}) {
@@ -130,7 +137,7 @@ export function spawnRecipeCommand(command, args, { cwd = process.cwd(), maxOutp
     const out = collect(child.stdout);
     const err = collect(child.stderr);
     activeChildren.add(child);
-    child.on('exit', () => activeChildren.delete(child));
+    child.on('exit', () => { activeChildren.delete(child); releaseHostSignals(); });
     child.on('error', (failure) => {
       if (failure && failure.code === 'ENOENT' && index + 1 < candidates.length) return resolvePromise(attempt(index + 1));
       resolvePromise({ exitCode: 127, signal: null, stdout: out.text(), stderr: `${err.text()}${failure instanceof Error ? failure.message : String(failure)}` });
@@ -186,8 +193,9 @@ export function summarizeBuildOutput(stdout, stderr) {
   const lines = allLines(stdout, stderr);
   const issues = lines.filter((line) => BUILD_ISSUE_RE.test(line) && !BUILD_NOISE_RE.test(line));
   const errors = issues.filter((line) => /\berrors?\b/i.test(line)).length;
+  const warnings = issues.filter((line) => /\bwarnings?\b/i.test(line) && !/\berrors?\b/i.test(line)).length;
   return {
-    counts: { lines: lines.length, issues: issues.length, errors, warnings: issues.length - errors },
+    counts: { lines: lines.length, issues: issues.length, errors, warnings },
     issues,
   };
 }
@@ -300,7 +308,9 @@ export async function executeRecipe({
     const outcome = audit ? await audit(label, { repo, args }, invoke) : await invoke();
     if (outcome.exitCode !== 0) {
       const message = scrub(outcome.stderr, redact, patterns).trim() || 'gh failed';
-      return { payload: { ok: false, recipe: name, repo, exitCode: outcome.exitCode, error: message }, exitCode: outcome.exitCode };
+      const raw = `${normalizeText(outcome.stdout)}\n${normalizeText(outcome.stderr)}`;
+      const spill = spillFullOutput({ text: raw, label: name, spillDir, redact, patterns });
+      return { payload: { ok: false, recipe: name, repo, exitCode: outcome.exitCode, error: message, spill }, exitCode: outcome.exitCode };
     }
     let parsed;
     try {
@@ -344,7 +354,9 @@ export async function executeRecipe({
     const [server, tool, argsFile] = operands;
     if (!server || !tool || !argsFile) throw new Error('mcp-batch requires <server> <tool> <args.jsonl>');
     const filePath = resolve(argsFile);
-    const size = statSync(filePath).size;
+    const stat = statSync(filePath);
+    if (!stat.isFile()) throw new Error('mcp-batch args must be a regular file (symlinks to FIFOs or devices are refused)');
+    const size = stat.size;
     if (size > RECIPE_MAX_BATCH_BYTES) {
       throw new Error(`mcp-batch args file is ${size} bytes, over the ${RECIPE_MAX_BATCH_BYTES}-byte limit`);
     }
@@ -379,13 +391,22 @@ export async function executeRecipe({
       .map((r, i) => (r.status === 'fulfilled' ? { line: i + 1, result: r.value } : null))
       .filter(Boolean)
       .slice(0, maxItems);
-    // safeJsonStringify keeps Map/Set/Error/circular/BigInt results serializable.
+    // safeJsonStringify keeps Map/Set/Error/circular/BigInt results serializable; each response is
+    // capped so a verbose tool cannot build an unbounded string in the heap.
     const stringify = (value) => {
-      try { return safeJsonStringify(value); } catch { return JSON.stringify(String(value)); }
+      let text;
+      try { text = safeJsonStringify(value); } catch { text = JSON.stringify(String(value)); }
+      return text.length > RECIPE_MAX_RESULT_CHARS
+        ? `${text.slice(0, RECIPE_MAX_RESULT_CHARS)}...[codemode] result truncated at ${RECIPE_MAX_RESULT_CHARS} chars`
+        : text;
     };
-    const full = safeJsonStringify(results.map((r, i) => (r.status === 'fulfilled'
+    const fullParts = results.map((r, i) => stringify(r.status === 'fulfilled'
       ? { line: i + 1, ok: true, result: r.value }
-      : { line: i + 1, ok: false, error: r.reason instanceof Error ? r.reason.message : String(r.reason) })));
+      : { line: i + 1, ok: false, error: r.reason instanceof Error ? r.reason.message : String(r.reason) }));
+    let full = `[${fullParts.join(',')}]`;
+    if (full.length > RECIPE_MAX_SPILL_CHARS) {
+      full = `${full.slice(0, RECIPE_MAX_SPILL_CHARS)}\n[codemode] spill truncated at ${RECIPE_MAX_SPILL_CHARS} chars]`;
+    }
     const spill = spillFullOutput({ text: full, label: 'mcp-batch', spillDir, redact, patterns });
     return {
       payload: {
