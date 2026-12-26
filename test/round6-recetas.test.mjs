@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RECIPE_NAMES, executeRecipe, recipeHelpText, summarizeBuildOutput, summarizeGhCi, summarizeGhPrs } from '../src/recipes.mjs';
+import { RECIPE_NAMES, executeRecipe, recipeHelpText, spawnRecipeCommand, summarizeBuildOutput, summarizeGhCi, summarizeGhPrs } from '../src/recipes.mjs';
+import { createRunDispatch } from '../src/audit.mjs';
+import { normalizeQuotaLimits } from '../src/quota.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const RUN = join(ROOT, 'src', 'run.mjs');
@@ -353,4 +355,215 @@ test('recipes: mcp-batch refuses a symlink pointing outside the budget', () => {
   const res = cliResult(['mcp-batch', 'engram', 'search', link]);
   assert.equal(res.code, 2);
   assert.match(res.stderr, /regular file/);
+});
+
+test('recipes: gh-prs help no longer advertises the unsupported --limit flag', () => {
+  assert.doesNotMatch(recipeHelpText('gh-prs'), /--limit/);
+});
+
+test('recipes: build keeps mixed-count diagnostics and classifies them separately', () => {
+  const summary = summarizeBuildOutput('1 error and 0 warnings\n0 errors, 2 warnings\n', '');
+  assert.deepEqual(summary.counts, { lines: 2, issues: 2, errors: 1, warnings: 1 });
+  assert.deepEqual(summary.issues, ['1 error and 0 warnings', '0 errors, 2 warnings']);
+});
+
+test('recipes: multi-byte UTF-8 output survives chunk boundaries', async () => {
+  const out = await spawnRecipeCommand(process.execPath, ['-e', "process.stdout.write('€'.repeat(200000))"]);
+  assert.equal(out.exitCode, 0);
+  assert.equal(out.stdout.includes('\uFFFD'), false, 'no replacement characters across chunk splits');
+  assert.equal(out.stdout.length, 200000);
+});
+
+test('recipes: a command writing past the output cap still exits 0 (stream keeps draining)', async () => {
+  const out = await spawnRecipeCommand(process.execPath, ['-e',
+    "const line='x'.repeat(1024); for (let i=0;i<2000;i++) process.stdout.write(line); console.log('ok 1 - done')"
+  ], { maxOutputBytes: 1024 });
+  assert.equal(out.exitCode, 0, 'a drained pipe never shows EPIPE to the child');
+  assert.equal(out.truncated, true);
+  assert.ok(out.stdout.length < 4096, 'retained text stays bounded');
+});
+
+test('recipes: a secret that straddles the title clip point is still redacted', async () => {
+  const token = `ghp_${'B'.repeat(20)}`;
+  const title = `${'a'.repeat(48)} ${token}`;
+  assert.equal(title.length, 73);
+  const outcome = await executeRecipe({
+    name: 'gh-prs',
+    operands: ['meta/astryx'],
+    spawnFn: async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify([{ number: 1, title, reviewDecision: 'NONE', statusCheckRollup: [], updatedAt: '2026-12-26T00:00:00Z' }]),
+      stderr: '',
+    }),
+  });
+  const row = outcome.payload.rows[0];
+  assert.match(row.title, /\[redacted\]/);
+  assert.doesNotMatch(row.title, /ghp_/);
+});
+
+test('recipes: gh-ci scrubs every summary string, not only PR titles', async () => {
+  const token = `ghp_${'C'.repeat(24)}`;
+  const runs = [{
+    databaseId: 5, name: `CI ${token}`, status: 'completed', conclusion: 'failure', headBranch: `br-${token}`, updatedAt: '2026-12-26T00:00:00Z',
+  }];
+  const outcome = await executeRecipe({
+    name: 'gh-ci',
+    operands: ['meta/astryx'],
+    spawnFn: async (_cmd, args) => (args[1] === 'view'
+      ? { exitCode: 0, stdout: JSON.stringify({ jobs: [{ name: `job-${token}`, conclusion: 'failure' }] }), stderr: '' }
+      : { exitCode: 0, stdout: JSON.stringify(runs), stderr: '' }),
+  });
+  const row = outcome.payload.rows[0];
+  assert.doesNotMatch(JSON.stringify(outcome.payload), new RegExp(token));
+  assert.match(row.workflow, /\[redacted\]/);
+  assert.match(row.branch, /\[redacted\]/);
+  assert.match(row.failedJobs[0], /\[redacted\]/);
+});
+
+test('recipes: gh-ci marks an unavailable failed-job lookup instead of an empty list', async () => {
+  const runs = [{ databaseId: 77, name: 'Publish', status: 'completed', conclusion: 'failure', headBranch: 'main' }];
+  const outcome = await executeRecipe({
+    name: 'gh-ci',
+    operands: ['meta/astryx'],
+    spawnFn: async (_cmd, args) => (args[1] === 'view'
+      ? { exitCode: 1, stdout: '', stderr: 'lookup failed' }
+      : { exitCode: 0, stdout: JSON.stringify(runs), stderr: '' }),
+  });
+  assert.deepEqual(outcome.payload.failedJobsUnavailable, [77]);
+  assert.equal(outcome.payload.rows[0].failedJobsUnavailable, true);
+  assert.deepEqual(outcome.payload.rows[0].failedJobs, []);
+});
+
+test('recipes: gh-ci spill holds the enriched failedJobs of each run', async () => {
+  const spillDir = tempSpillDir();
+  const runs = [{ databaseId: 78, name: 'CI', status: 'completed', conclusion: 'failure', headBranch: 'main' }];
+  const outcome = await executeRecipe({
+    name: 'gh-ci',
+    operands: ['meta/astryx'],
+    spillDir,
+    spawnFn: async (_cmd, args) => (args[1] === 'view'
+      ? { exitCode: 0, stdout: JSON.stringify({ jobs: [{ name: 'windows-latest', conclusion: 'failure' }] }), stderr: '' }
+      : { exitCode: 0, stdout: JSON.stringify(runs), stderr: '' }),
+  });
+  const spilled = JSON.parse(readFileSync(outcome.payload.spill.path, 'utf8'));
+  assert.deepEqual(spilled[0].failedJobs, ['windows-latest']);
+});
+
+test('recipes: a batch response over the per-entry cap stays valid JSON in the spill', async () => {
+  const dir = tempSpillDir();
+  const argsFile = join(dir, 'big.jsonl');
+  writeFileSync(argsFile, '{"query":"big"}');
+  const outcome = await executeRecipe({
+    name: 'mcp-batch',
+    operands: ['engram', 'search', argsFile],
+    spillDir: dir,
+    runtime: { registry: { call: async () => ({ message: 'a'.repeat(70000) }) } },
+  });
+  assert.equal(outcome.exitCode, 0);
+  const spilled = JSON.parse(readFileSync(outcome.payload.spill.path, 'utf8'));
+  assert.equal(spilled.length, 1);
+  assert.equal(spilled[0].line, 1);
+  assert.equal(spilled[0].truncated, true);
+  assert.equal(typeof spilled[0].preview, 'string');
+});
+
+test('recipes: mcp-batch enforces the CLI policy before calling the tool', async () => {
+  const dir = tempSpillDir();
+  const argsFile = join(dir, 'denied.jsonl');
+  writeFileSync(argsFile, '{"query":"x"}');
+  let called = 0;
+  const outcome = await executeRecipe({
+    name: 'mcp-batch',
+    operands: ['filesystem', 'delete_file', argsFile],
+    spillDir: dir,
+    authorize: async () => { throw new Error('denied by policy'); },
+    runtime: { registry: { call: async () => { called += 1; return {}; } } },
+  });
+  assert.equal(called, 0, 'policy denial must happen before dispatch');
+  assert.equal(outcome.exitCode, 1);
+  assert.equal(outcome.payload.counts.ok, 0);
+  assert.match(outcome.payload.errors[0].error, /denied by policy/);
+});
+
+test('recipes: a failing run records an error audit receipt, not ok', () => {
+  const spillDir = tempSpillDir();
+  const auditLog = join(spillDir, 'audit.ndjson');
+  const res = cliResult(['test', '--spill-dir', spillDir, '--audit-log', auditLog, '--',
+    process.execPath, '-e', "console.log('not ok 1 - fails');process.exit(1)"]);
+  assert.equal(res.code, 1);
+  const receipts = readFileSync(auditLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].status, 'error');
+});
+
+test('recipes: --no-spill skips the recipe spill artifact', () => {
+  const spillDir = tempSpillDir();
+  const res = cliResult(['test', '--spill-dir', spillDir, '--no-spill', '--', process.execPath, '-e', "console.log('ok 1')"]);
+  assert.equal(res.code, 0, res.stderr);
+  const payload = JSON.parse(res.stdout);
+  assert.equal(payload.spill.path, null);
+  assert.equal(payload.spill.skipped, true);
+  assert.equal(payload.spillDegraded, undefined);
+  assert.deepEqual(readdirSync(spillDir), []);
+});
+
+test('recipes: --validate and --dry-run are rejected for recipes', () => {
+  const res = cliResult(['test', '--validate', '--', process.execPath, '-e', "console.log('ok 1')"]);
+  assert.equal(res.code, 2);
+  assert.match(res.stderr, /cannot be combined with the test recipe/);
+  assert.equal(res.stdout.trim(), '');
+});
+
+test('recipes: --timeout-ms stops a slow recipe command', () => {
+  const spillDir = tempSpillDir();
+  const started = Date.now();
+  const res = cliResult(['test', '--timeout-ms', '300', '--spill-dir', spillDir, '--',
+    process.execPath, '-e', 'setTimeout(() => {}, 15000)']);
+  assert.equal(res.code, 1, res.stderr);
+  const payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.timedOut, true);
+  assert.ok(Date.now() - started < 8000, 'timeout fired well before the command ended');
+});
+
+test('recipes: mcp-batch honours the configured per-run quotas', async () => {
+  const dir = tempSpillDir();
+  const argsFile = join(dir, 'quota.jsonl');
+  writeFileSync(argsFile, ['{"query":"a"}', '{"query":"b"}'].join('\n'));
+  const dispatch = createRunDispatch({ quotas: normalizeQuotaLimits({ maxToolCalls: 1 }) });
+  assert.ok(dispatch, 'quota dispatch is created');
+  const outcome = await executeRecipe({
+    name: 'mcp-batch',
+    operands: ['engram', 'search', argsFile],
+    spillDir: dir,
+    dispatch,
+    runtime: { registry: { call: async () => ({ hits: 1 }) } },
+  });
+  assert.equal(outcome.exitCode, 1);
+  assert.deepEqual(outcome.payload.counts, { calls: 2, ok: 1, errors: 1 });
+  assert.match(outcome.payload.errors[0].error, /quota exceeded/);
+});
+
+test('recipes: a timed-out mcp-batch stops dispatching and marks the spill partial', async () => {
+  const dir = tempSpillDir();
+  const argsFile = join(dir, 'slow.jsonl');
+  writeFileSync(argsFile, ['{"query":"a"}', '{"query":"b"}', '{"query":"c"}', '{"query":"d"}', '{"query":"e"}'].join('\n'));
+  const outcome = await executeRecipe({
+    name: 'mcp-batch',
+    operands: ['engram', 'search', argsFile],
+    spillDir: dir,
+    timeoutMs: 120,
+    runtime: { registry: { call: async () => { await new Promise((r) => setTimeout(r, 200)); return { ok: 1 }; } } },
+  });
+  assert.equal(outcome.exitCode, 1);
+  assert.equal(outcome.payload.cancelled, true);
+  assert.equal(outcome.payload.timedOut, true);
+  assert.equal(outcome.payload.counts.calls, 5);
+  assert.equal(outcome.payload.counts.dispatched, 4);
+  const spilled = JSON.parse(readFileSync(outcome.payload.spill.path, 'utf8'));
+  const note = spilled[spilled.length - 1];
+  assert.equal(note.cancelled, true);
+  assert.equal(note.dispatched, 4);
+  assert.equal(note.total, 5);
+  assert.equal(note.reason, 'timeout');
 });

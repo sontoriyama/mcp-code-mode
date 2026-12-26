@@ -261,8 +261,9 @@ repository defaults to the current directory.
 mcp-code-mode gh-prs meta/astryx
 ```
 
-Measured on a 60-PR fixture shaped like `meta/astryx` (5 rows shown, the rest in the spill):
-14,551 bytes of raw `gh pr list --json` down to 838 bytes of summary.
+Measured on the 60-row fixture in `test/round6-recetas.test.mjs`: 13,336 bytes of raw
+`gh pr list --json` down to 833 bytes of summary with `--max-items 5` (352 bytes with the default
+2-row preview used by the test); the full listing stays in the spill.
 
 ### `gh-ci [repo]`
 

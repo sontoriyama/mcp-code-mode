@@ -349,6 +349,7 @@ export function parseCliArgs(argv, env = process.env) {
     maxInflight: undefined,
     subcallTimeoutMs: undefined,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
+    timeoutMsExplicit: false,
     catalogLimit: DEFAULT_CATALOG_LIMIT_CHARS,
     hasCliMcpConfig: false,
     hasCliCatalogLimit: false,
@@ -749,8 +750,10 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--timeout-ms') {
       if (i + 1 >= argv.length) throw new Error('--timeout-ms requires a positive integer');
       opts.timeoutMs = parsePositiveIntFlag('--timeout-ms', argv[++i]);
+      opts.timeoutMsExplicit = true;
     } else if (arg.startsWith('--timeout-ms=')) {
       opts.timeoutMs = parsePositiveIntFlag('--timeout-ms', arg.slice('--timeout-ms='.length));
+      opts.timeoutMsExplicit = true;
     } else if (arg === '--catalog-limit') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
         throw new Error('--catalog-limit requires a non-negative integer');
@@ -1186,7 +1189,7 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
-  if (opts.validate && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode) && positional.length === 0) {
+  if (opts.validate && opts.mode !== 'recipe' && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode) && positional.length === 0) {
     throw new Error('--validate / --dry-run requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
   }
 
@@ -1231,6 +1234,10 @@ export function parseCliArgs(argv, env = process.env) {
     }
     if (opts.compactExplicit) {
       throw new Error(`--compact cannot be combined with the ${opts.recipeName} recipe (the recipe summary is already compact)`);
+    }
+    // Validation-only flags never execute work: reject them for recipes instead of dispatching.
+    if (opts.validate) {
+      throw new Error(`--validate / --dry-run cannot be combined with the ${opts.recipeName} recipe`);
     }
     return opts;
   }
@@ -1449,6 +1456,49 @@ function printUsage() {
   console.error(usageShortText());
 }
 
+// mcp-batch bypasses the program dispatcher (there is no program), so the CLI policy
+// (allow/deny lists, readonly mode, destructive-tool guard) is enforced here, before any
+// JSONL row reaches the upstream.
+function createRecipeBatchAuthorizer(opts, runtime) {
+  const isAllowed = makeAllowMatcher(opts.allowTools);
+  const isDenied = makeDenyMatcher(opts.denyTools);
+  const readOnlyTools = [
+    ...(runtime?.mcpBridge && typeof runtime.mcpBridge.getReadOnlyToolSpecs === 'function' ? runtime.mcpBridge.getReadOnlyToolSpecs() : []),
+    ...(Array.isArray(opts.readOnlyTools) ? opts.readOnlyTools : []),
+  ];
+  const policy = createPolicyState({
+    allowDestructive: opts.allowDestructive,
+    policy: opts.policy,
+    readOnlyTools: readOnlyTools.length > 0 ? readOnlyTools : null,
+    allowExec: opts.allowExec.length > 0 ? opts.allowExec : null,
+    denyExec: opts.denyExec.length > 0 ? opts.denyExec : null,
+  });
+  const staticAnnotations = new Map();
+  for (const entry of runtime?.registry?.describe?.() ?? []) {
+    staticAnnotations.set(entry.name, entry?.annotations ?? null);
+  }
+  const annotationsFor = (name) => (staticAnnotations.has(name)
+    ? staticAnnotations.get(name)
+    : (runtime?.mcpBridge && typeof runtime.mcpBridge.annotationsFor === 'function' ? runtime.mcpBridge.annotationsFor(name) : undefined));
+  const knownAliases = new Set(runtime?.mcpBridge?.aliases ?? []);
+  const listedByAlias = new Map();
+  const ensureAnnotations = (alias) => {
+    if (!runtime?.mcpBridge || typeof alias !== 'string' || alias.length === 0) return Promise.resolve(new Set());
+    if (!knownAliases.has(alias)) return Promise.resolve(new Set([alias]));
+    if (!listedByAlias.has(alias)) {
+      listedByAlias.set(alias, runtime.mcpBridge.listTools(alias, { timeout: parseCatalogTimeoutMs() })
+        .then(() => new Set())
+        .catch(() => new Set([alias])));
+    }
+    return listedByAlias.get(alias);
+  };
+  return async (toolName) => {
+    if (isDenied(toolName)) throw new ToolDeniedError(toolName);
+    if (!isAllowed(toolName)) throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
+    await gateUpstreamTool({ policy, name: toolName, annotationsFor, ensureAnnotations });
+  };
+}
+
 export function buildRuntime(opts, { callCache } = {}) {
   const mcpServers = Object.create(null);
   if (opts.mcpConfigPath) {
@@ -1541,9 +1591,19 @@ async function main() {
       if (opts.auditLog) {
         auditor = createAuditor({ logPath: opts.auditLog, actor: opts.auditActor, hmacKey: resolveAuditKey({ env: process.env }) });
       }
+      // Audit signing keys stay in this process: recipe children must never inherit them.
+      stripInheritedAuditKey(process.env);
       const auditRun = auditor ? auditor.forRun({ noCache: true }) : null;
       const audit = auditRun ? (label, input, fn) => auditRun.call(`recipe.${label}`, input, fn) : null;
+      const quotaLimits = normalizeQuotaLimits({
+        maxToolCalls: opts.maxToolCalls,
+        maxUpstreamBytes: opts.maxUpstreamBytes,
+        maxInflight: opts.maxInflight,
+        subcallTimeoutMs: opts.subcallTimeoutMs,
+      });
+      const dispatch = createRunDispatch({ quotas: quotaLimits });
       runtime = opts.recipeName === 'mcp-batch' ? buildRuntime(opts) : null;
+      const authorize = opts.recipeName === 'mcp-batch' ? createRecipeBatchAuthorizer(opts, runtime) : null;
       const result = await executeRecipe({
         name: opts.recipeName,
         command: opts.recipeCommand,
@@ -1554,6 +1614,10 @@ async function main() {
         patterns: opts.redactPatterns,
         audit,
         runtime,
+        noSpill: opts.noSpill,
+        timeoutMs: opts.timeoutMsExplicit ? opts.timeoutMs : null,
+        authorize,
+        dispatch,
       });
       // executeRecipe already scrubs every text field, so no second redaction pass here.
       console.log(safeJsonStringify(result.payload));

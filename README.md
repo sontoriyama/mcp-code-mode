@@ -474,7 +474,7 @@ Five positional subcommands cover the daily jobs without writing a program. Each
 | `mcp-code-mode gh-ci [repo]` | Recent CI runs with status and the failed jobs of failing runs |
 | `mcp-code-mode mcp-batch <server> <tool> <args.jsonl>` | Batch MCP calls: ok/error counts, bounded preview and spill of every response |
 
-Each recipe takes `--help` and `--max-items <n>`; full examples live in [`docs/recipes.md`](./docs/recipes.md#one-line-cli-recipes).
+Each recipe takes `--help` and `--max-items <n>`, honours `--no-spill` and an explicit `--timeout-ms` (with `--validate`/`--dry-run` rejected), and enforces the same allow/deny policy and quotas as a program; full examples live in [`docs/recipes.md`](./docs/recipes.md#one-line-cli-recipes).
 
 - `<program.mjs> [jsonArgs]`: execute a local ESM module exporting `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`; helpers are passed in the argument object, not as globals; supports relative `./` imports).
 - `--body-file <file> [jsonArgs]`: read an async JS body from a local file with the same injected helpers and top-level `return` semantics as `-e` / `stdin` (avoids shell quoting/newline issues on Windows without requiring an ESM `export default async function run` wrapper).

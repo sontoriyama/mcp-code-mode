@@ -11,6 +11,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **One-line CLI recipes (`src/recipes.mjs`, `src/run.mjs`):** five positional subcommands that avoid writing a program for the daily jobs. `mcp-code-mode test -- <cmd>` runs a test command and prints only failures, counts and the spill path while preserving the exit code of the command; `mcp-code-mode build -- <cmd>` prints only error and warning lines; `mcp-code-mode gh-prs [repo]` lists open pull requests with number, title, checks, review decision and last activity; `mcp-code-mode gh-ci [repo]` lists recent workflow runs with the failed jobs of failing runs; `mcp-code-mode mcp-batch <server> <tool> <args.jsonl>` calls one MCP tool per JSONL line and reports ok/error counts. Every recipe has `--help`, accepts `--max-items <n>`, redacts its summary and its spill, writes the full output to the spill directory, and appends an audit receipt (`recipe.<name>`) when `--audit-log` is set.
 
+### Fixed
+
+- **Recipe hardening from the PR #15 review (`src/recipes.mjs`, `src/run.mjs`):** `mcp-batch` enforces the CLI policy (allow/deny lists, readonly and destructive annotations) and per-run quotas before each JSONL row reaches the upstream, records an `error` audit receipt when the requested work fails, and stops dispatching remaining lines on a host interrupt or `--timeout-ms`, marking the payload and spill partial; recipe children never inherit `MCP_AUDIT_HMAC_KEY(S)`, run through the shared Windows batch launcher, decode UTF-8 across chunk boundaries, keep draining a capped pipe, and are torn down as a process tree on signals; `--no-spill` skips recipe spills and `--validate`/`--dry-run` are rejected for recipes; redaction runs before clipping in the recipe command label and every `gh-prs`/`gh-ci` summary string; `gh-ci` marks an unavailable failed-job lookup instead of reporting an empty list and spills the enriched job names; truncated `mcp-batch` entries stay valid JSON.
+
 ### Documentation
 
 - `README.md` gains a `One-Line Recipes` table and `docs/recipes.md` documents each recipe with examples and the measured 60-PR size reduction.
