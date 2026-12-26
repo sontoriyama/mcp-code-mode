@@ -89,9 +89,16 @@ export class ExecPolicyDeniedError extends ToolCallError {
   }
 }
 
+function escapeRegexLiteral(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function globToRegExpSource(pattern) {
+  return pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+}
+
 function globToRegExp(pattern, { caseInsensitive = false } = {}) {
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${escaped}$`, caseInsensitive ? 'i' : '');
+  return new RegExp(`^${globToRegExpSource(pattern)}$`, caseInsensitive ? 'i' : '');
 }
 
 export function parseReadOnlyToolSpecs(raw, source = '--readonly-tools') {
@@ -306,8 +313,10 @@ export function makeExecMatcher(raw, source = '--allow-exec', platform = process
           const canonPrefix = win ? win32.normalize(resolvedPrefix).toLowerCase() : posix.normalize(resolvedPrefix);
           const sepChar = win ? '\\' : '/';
           const suffix = win ? rule.pathGlob.globSuffix.toLowerCase() : rule.pathGlob.globSuffix;
-          const fullGlob = (canonPrefix.endsWith(sepChar) ? canonPrefix : `${canonPrefix}${sepChar}`) + suffix;
-          if (globToRegExp(fullGlob, { caseInsensitive: win }).test(normalizedPath)) return true;
+          // The resolved prefix is filesystem-derived and may contain glob metacharacters
+          // (e.g. a symlink target with a literal `*`); keep it literal so it cannot widen the grant.
+          const prefixSource = escapeRegexLiteral(canonPrefix.endsWith(sepChar) ? canonPrefix : `${canonPrefix}${sepChar}`);
+          if (new RegExp(`^${prefixSource}${globToRegExpSource(suffix)}$`, win ? 'i' : '').test(normalizedPath)) return true;
         }
         return false;
       }

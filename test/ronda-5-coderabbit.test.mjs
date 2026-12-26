@@ -491,3 +491,29 @@ test('CR #10 (Arch Minor): reused exec matcher resolves symlink rotation dynamic
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CR arch: a literal asterisk in a symlinked glob prefix stays literal', (t) => {
+  if (IS_WIN) {
+    t.skip('literal * is not a valid Windows filename character');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'cm-r5cr-globstar-'));
+  try {
+    const real = join(dir, 're*al');
+    const decoy = join(dir, 'reZZal');
+    mkdirSync(join(real, 'bin'), { recursive: true });
+    mkdirSync(join(decoy, 'bin'), { recursive: true });
+    writeFileSync(join(real, 'bin', 'tool'), '#!/bin/sh\nexit 0\n', 'utf8');
+    writeFileSync(join(decoy, 'bin', 'tool'), '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(join(real, 'bin', 'tool'), 0o755);
+    chmodSync(join(decoy, 'bin', 'tool'), 0o755);
+    const link = join(dir, 'link');
+    symlinkSync(real, link, 'dir');
+
+    const matcher = makeExecMatcher(`${link}/bin/*`, '--allow-exec');
+    assert.equal(matcher(join(real, 'bin', 'tool'), dir), true);
+    assert.equal(matcher(join(decoy, 'bin', 'tool'), dir), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
