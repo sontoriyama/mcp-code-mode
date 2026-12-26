@@ -382,6 +382,8 @@ export function parseCliArgs(argv, env = process.env) {
     recipeHeadLines: null,
     recipeTailLines: null,
     recipeMaxLineChars: null,
+    recipeDiff: false,
+    recipeRerunFailed: false,
   };
   let hasCliCatalogLimit = false;
   let hasCliPlugins = false;
@@ -992,6 +994,10 @@ export function parseCliArgs(argv, env = process.env) {
       opts.recipeMaxLineChars = parseBoundedIntFlag('--max-line-chars', argv[++i], { min: 1, max: WRAP_MAX_LINE_CHARS_LIMIT });
     } else if (arg.startsWith('--max-line-chars=')) {
       opts.recipeMaxLineChars = parseBoundedIntFlag('--max-line-chars', arg.slice('--max-line-chars='.length), { min: 1, max: WRAP_MAX_LINE_CHARS_LIMIT });
+    } else if (arg === '--diff') {
+      opts.recipeDiff = true;
+    } else if (arg === '--rerun-failed') {
+      opts.recipeRerunFailed = true;
     } else if (arg.startsWith('--')) {
       const unknownErr = new Error(`unknown flag: ${arg}${suggestUnknownFlag(arg)}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
@@ -1002,6 +1008,13 @@ export function parseCliArgs(argv, env = process.env) {
     } else {
       positional.push(arg);
     }
+  }
+
+  if (opts.recipeDiff && opts.recipeName !== 'wrap') {
+    throw new Error('--diff requires the wrap subcommand');
+  }
+  if (opts.recipeRerunFailed && opts.recipeName !== 'test') {
+    throw new Error('--rerun-failed requires the test subcommand');
   }
 
   if (opts.mode === 'version' || opts.mode === 'help' || opts.mode === 'help-all') {
@@ -1708,6 +1721,8 @@ async function main() {
         headLines: opts.recipeHeadLines ?? WRAP_HEAD_LINES,
         tailLines: opts.recipeTailLines ?? WRAP_TAIL_LINES,
         maxLineChars: opts.recipeMaxLineChars ?? WRAP_MAX_LINE_CHARS,
+        diff: opts.recipeDiff,
+        rerunFailed: opts.recipeRerunFailed,
       });
       if (result.passthrough) {
         // Unredacted passthrough writes the original captured bytes so binary output survives.

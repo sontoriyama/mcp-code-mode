@@ -1,0 +1,345 @@
+// Native test-runner detection, structured failure parsing, and safe --rerun-failed argv builders.
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
+
+const JUNIT_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_LINE_LEN = 300;
+
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function cmdName(bin) {
+  return basename(String(bin ?? '')).toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
+}
+
+export function detectTestRunner(command) {
+  if (!Array.isArray(command) || command.length === 0) return null;
+  const bin = cmdName(command[0]);
+  const args = command.slice(1).map(String);
+
+  if (bin === 'node' && args.some((a) => a === '--test' || a.startsWith('--test-'))) {
+    return 'node-test';
+  }
+  if (bin === 'go' && args[0] === 'test' && args.includes('-json')) {
+    return 'go-test-json';
+  }
+  if (bin === 'go' && args[0] === 'test') {
+    return 'go-test';
+  }
+  if (bin === 'pytest' || (bin.startsWith('python') && args[0] === '-m' && args[1] === 'pytest')) {
+    return 'pytest';
+  }
+  if (bin === 'cargo' && args[0] === 'test') {
+    return 'cargo-test';
+  }
+  return null;
+}
+
+function clip(text, scrubFn) {
+  const safe = scrubFn(String(text ?? ''));
+  return safe.length > MAX_LINE_LEN ? `${safe.slice(0, MAX_LINE_LEN)}...` : safe;
+}
+
+function parseLocation(raw) {
+  if (!raw) return { file: null, line: null };
+  const cleaned = String(raw).trim().replace(/^['"]|['"]$/g, '');
+  const m = /^(.*?):(\d+)(?::\d+)?$/.exec(cleaned);
+  if (!m) return { file: null, line: null };
+  return { file: m[1].replace(/\\/g, '/'), line: Number(m[2]) };
+}
+
+function tapCount(lines, key) {
+  const re = new RegExp(`^#?\\s*${key}\\s+(\\d+)\\s*$`, 'i');
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const m = re.exec(lines[i].trim());
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
+
+function parseNodeTest(stdout, stderr, scrubFn) {
+  const text = `${String(stdout ?? '')}\n${String(stderr ?? '')}`.replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  const failingTests = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^\s*not ok \d+\s*(?:-\s*)?(.*)$/.exec(lines[i]);
+    if (!m) continue;
+    const rawName = m[1].trim();
+    let file = null;
+    let line = null;
+    let message = '';
+    if (lines[i + 1]?.trim() === '---') {
+      for (let j = i + 2; j < lines.length; j += 1) {
+        const trimmed = lines[j].trim();
+        if (trimmed === '...') break;
+        const locM = /^location:\s*(.+)$/.exec(trimmed);
+        if (locM) {
+          const parsed = parseLocation(locM[1]);
+          file = parsed.file;
+          line = parsed.line;
+        }
+        const errM = /^error:\s*(.+)$/.exec(trimmed);
+        if (errM) {
+          message = errM[1].replace(/^['"]|['"]$/g, '');
+        }
+      }
+    }
+    failingTests.push({
+      name: clip(rawName, scrubFn),
+      rawName,
+      file: file ? clip(file, scrubFn) : null,
+      line,
+      message: message ? clip(message, scrubFn) : null,
+    });
+  }
+  const passed = tapCount(lines, 'pass');
+  const failed = tapCount(lines, 'fail');
+  const total = tapCount(lines, 'tests');
+  return {
+    counts: {
+      passed,
+      failed: failed ?? failingTests.length,
+      total: total ?? (passed !== null && failed !== null ? passed + failed : null),
+    },
+    failingTests,
+  };
+}
+
+function parseGoTestJson(stdout, stderr, scrubFn) {
+  const text = `${String(stdout ?? '')}\n${String(stderr ?? '')}`.replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  const outputs = new Map();
+  const failingTests = [];
+  let passed = 0;
+  let failed = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let ev;
+    try {
+      ev = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!ev || typeof ev !== 'object') continue;
+    const pkg = ev.Package ? String(ev.Package) : '';
+    const testName = ev.Test ? String(ev.Test) : '';
+    if (!testName) continue;
+    const key = pkg ? `${pkg}::${testName}` : testName;
+
+    if (ev.Action === 'output' && typeof ev.Output === 'string') {
+      const prev = outputs.get(key) ?? '';
+      if (prev.length < 4096) outputs.set(key, prev + ev.Output);
+    } else if (ev.Action === 'pass') {
+      passed += 1;
+    } else if (ev.Action === 'fail') {
+      failed += 1;
+      const out = outputs.get(key) ?? '';
+      const locM = /([A-Za-z0-9_./-]+\.go):(\d+):?\s*(.*)/.exec(out);
+      failingTests.push({
+        name: clip(key, scrubFn),
+        rawName: testName,
+        file: locM ? clip(locM[1], scrubFn) : null,
+        line: locM ? Number(locM[2]) : null,
+        message: locM && locM[3] ? clip(locM[3].trim(), scrubFn) : null,
+      });
+    }
+  }
+  return {
+    counts: { passed, failed, total: passed + failed },
+    failingTests,
+  };
+}
+
+function readSafeTextFile(filePath) {
+  const flags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0);
+  let fd;
+  try {
+    if (typeof constants.O_NOFOLLOW !== 'number') {
+      const st = lstatSync(filePath);
+      if (st.isSymbolicLink() || !st.isFile()) return null;
+    }
+    fd = openSync(filePath, flags);
+    if (!fstatSync(fd).isFile()) return null;
+    const buf = Buffer.alloc(JUNIT_MAX_BYTES + 1);
+    let total = 0;
+    let n = 0;
+    while (total < buf.length && (n = readSync(fd, buf, total, buf.length - total, null)) > 0) total += n;
+    if (total > JUNIT_MAX_BYTES) return null;
+    return buf.subarray(0, total).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function extractXmlAttr(attrs, name) {
+  const m = new RegExp(`\\b${name}="([^"]*)"`).exec(attrs);
+  return m ? m[1] : null;
+}
+
+function parsePytestJunitXml(xml, scrubFn) {
+  const failingTests = [];
+  let total = 0;
+  let failed = 0;
+  let skipped = 0;
+  const suiteM = /<testsuite\b([^>]*)>/.exec(xml);
+  if (suiteM) {
+    total = Number(extractXmlAttr(suiteM[1], 'tests') ?? 0);
+    failed = Number(extractXmlAttr(suiteM[1], 'failures') ?? 0) + Number(extractXmlAttr(suiteM[1], 'errors') ?? 0);
+    skipped = Number(extractXmlAttr(suiteM[1], 'skipped') ?? 0);
+  }
+  const caseRe = /<testcase\b([^>]*?)(?:\s*\/>|>([\s\S]*?)<\/testcase>)/g;
+  let m;
+  while ((m = caseRe.exec(xml)) !== null) {
+    const attrs = m[1];
+    const body = m[2] ?? '';
+    const failM = /<(?:failure|error)\b([^>]*)>([\s\S]*?)<\/(?:failure|error)>/.exec(body);
+    if (!failM) continue;
+    const name = extractXmlAttr(attrs, 'name') ?? 'unknown';
+    const classname = extractXmlAttr(attrs, 'classname');
+    const file = extractXmlAttr(attrs, 'file');
+    const lineRaw = extractXmlAttr(attrs, 'line');
+    const rawName = classname ? `${classname}::${name}` : name;
+    const message = extractXmlAttr(failM[1], 'message') ?? failM[2].trim();
+    failingTests.push({
+      name: clip(rawName, scrubFn),
+      rawName: name,
+      file: file ? clip(file, scrubFn) : null,
+      line: lineRaw ? Number(lineRaw) : null,
+      message: message ? clip(message, scrubFn) : null,
+    });
+  }
+  const finalFailed = failed || failingTests.length;
+  const passed = total > 0 ? Math.max(0, total - finalFailed - skipped) : null;
+  return {
+    counts: { passed, failed: finalFailed, total: total || null },
+    failingTests,
+  };
+}
+
+function parsePytest(command, stdout, stderr, cwd, scrubFn) {
+  let junitArg = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const arg = String(command[i]);
+    if (arg.startsWith('--junitxml=')) {
+      junitArg = arg.slice('--junitxml='.length);
+      break;
+    }
+    if (arg === '--junitxml' && i + 1 < command.length) {
+      junitArg = String(command[i + 1]);
+      break;
+    }
+  }
+  if (junitArg) {
+    const xml = readSafeTextFile(resolve(cwd, junitArg));
+    if (xml) return parsePytestJunitXml(xml, scrubFn);
+  }
+  const text = `${String(stdout ?? '')}\n${String(stderr ?? '')}`.replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  const failingTests = [];
+  for (const line of lines) {
+    const m = /^FAILED\s+(\S+?)(?:::(\S+))?(?:\s+-\s+(.*))?$/.exec(line.trim());
+    if (!m) continue;
+    const file = m[1];
+    const testName = m[2] ?? m[1];
+    const msg = m[3] ?? null;
+    failingTests.push({
+      name: clip(m[2] ? `${file}::${m[2]}` : file, scrubFn),
+      rawName: testName,
+      file: clip(file, scrubFn),
+      line: null,
+      message: msg ? clip(msg, scrubFn) : null,
+    });
+  }
+  const passedM = /(\d+)\s+passed\b/i.exec(text);
+  const failedM = /(\d+)\s+failed\b/i.exec(text);
+  const passed = passedM ? Number(passedM[1]) : null;
+  const failed = failedM ? Number(failedM[1]) : failingTests.length;
+  const total = passed !== null ? passed + failed : null;
+  return { counts: { passed, failed, total }, failingTests };
+}
+
+function parseCargoTest(stdout, stderr, scrubFn) {
+  const text = `${String(stdout ?? '')}\n${String(stderr ?? '')}`.replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  const failedNames = [];
+  const locations = new Map();
+
+  for (const line of lines) {
+    const m = /^test\s+(\S+)\s+\.\.\.\s+FAILED\s*$/.exec(line.trim());
+    if (m) failedNames.push(m[1]);
+    const p = /^thread '([^']+)' panicked at (.*?):(\d+)(?::\d+)?:?\s*(.*)$/.exec(line.trim());
+    if (p) {
+      locations.set(p[1], { file: p[2], line: Number(p[3]), message: p[4] || null });
+    }
+  }
+  const failingTests = failedNames.map((name) => {
+    const loc = locations.get(name);
+    return {
+      name: clip(name, scrubFn),
+      rawName: name,
+      file: loc?.file ? clip(loc.file, scrubFn) : null,
+      line: loc?.line ?? null,
+      message: loc?.message ? clip(loc.message, scrubFn) : null,
+    };
+  });
+  let passed = null;
+  let failed = failingTests.length;
+  const summaryM = /test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed/.exec(text);
+  if (summaryM) {
+    passed = Number(summaryM[1]);
+    failed = Number(summaryM[2]);
+  }
+  return {
+    counts: { passed, failed, total: passed !== null ? passed + failed : null },
+    failingTests,
+  };
+}
+
+export function parseRunnerOutput(runner, command, stdout, stderr, { cwd = process.cwd(), scrubFn = (t) => String(t ?? '') } = {}) {
+  if (runner === 'node-test') return parseNodeTest(stdout, stderr, scrubFn);
+  if (runner === 'go-test-json') return parseGoTestJson(stdout, stderr, scrubFn);
+  if (runner === 'pytest') return parsePytest(command, stdout, stderr, cwd, scrubFn);
+  if (runner === 'cargo-test') return parseCargoTest(stdout, stderr, scrubFn);
+  return null;
+}
+
+export function buildRerunCommand(runner, command, failingTests) {
+  const names = [...new Set((Array.isArray(failingTests) ? failingTests : [])
+    .map((entry) => (typeof entry === 'string' ? entry : (entry?.rawName ?? entry?.name ?? '')))
+    .map((s) => String(s).trim())
+    .filter(Boolean))];
+
+  if (!runner || names.length === 0) {
+    return { command, filtered: false, fallbackFullCommand: true };
+  }
+
+  if (runner === 'node-test') {
+    const pattern = `^(?:${names.map(escapeRegex).join('|')})$`;
+    const filtered = command.filter((a) => !String(a).startsWith('--test-name-pattern='));
+    return { command: [...filtered, `--test-name-pattern=${pattern}`], filtered: true, fallbackFullCommand: false };
+  }
+  if (runner === 'go-test' || runner === 'go-test-json') {
+    const pattern = `^(?:${names.map(escapeRegex).join('|')})$`;
+    return { command: [...command, '-run', pattern], filtered: true, fallbackFullCommand: false };
+  }
+  if (runner === 'pytest') {
+    const expr = names.join(' or ');
+    return { command: [...command, '-k', expr], filtered: true, fallbackFullCommand: false };
+  }
+  if (runner === 'cargo-test') {
+    const hasSep = command.includes('--');
+    return {
+      command: hasSep ? [...command, ...names] : [...command, '--', ...names],
+      filtered: true,
+      fallbackFullCommand: false,
+    };
+  }
+  return { command, filtered: false, fallbackFullCommand: true };
+}
