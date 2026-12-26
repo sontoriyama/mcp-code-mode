@@ -9,10 +9,17 @@
 ![Size: ~374.5 kB tarball](https://img.shields.io/badge/tarball-374.5_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-**Many tools. One turn. One bounded answer. Nothing lost.**
-*The envelope is always parseable JSON. Truncation is never blind.*
+**Collapse 200 MCP tools and verbose CLI output into one typed turn.**
+
+*Many tools. One turn. One bounded answer. Nothing lost — the envelope is always parseable JSON, and truncation is never blind.*
 
 Not just an MCP proxy: portable JS code mode (`Node.js >= 20` & `Bun`, `0` core npm deps, no Docker, no daemon) that lets your agent combine **MCP servers + local CLIs + searchable `spill.grep()` + cross-run caching + production host guardrails** in one turn.
+
+**Understand it in 15 seconds:**
+- **The problem it solves:** every MCP server you connect advertises its whole tool catalog on every turn, and fanning out 10 calls costs 10 round trips. `mcp-code-mode` replaces the catalog with 5 static tools (~1.9k tokens with `--catalog-limit 0`) and runs the entire fan-out as one bounded program.
+- **Use it when:** your MCP catalog is large (roughly 15+ real tools) or the work is a batch — many `gh`/`git`/API/MCP lookups, noisy test or build logs, cross-file sweeps that would otherwise flood context.
+- **Skip it when:** you connect one tiny server (< 8 simple tools) or run a single 1-step call — direct calls are cheaper (see the honest break-even rows in [Measured Savings](#measured-savings-npm-run-bench)).
+- **How it differs from the other two token-savers:** `rtk` filters CLI stdout, `context-mode` keeps session memory in SQLite FTS5, and `mcp-code-mode` removes the MCP schema tax plus the multi-turn round trip. They compose instead of competing — see [Honest Comparison](#honest-comparison).
 
 - **Mix MCP + local CLIs in 1 turn:** Collapse upstream stdio/HTTP/SSE MCP catalogs into 5 static tools (`run_code`, `read_spill`, `list_tools`, `search_tools`, `describe_tool`) at ~1.9k tokens (`--catalog-limit 0`, 0 upstream spawns until first use), and combine them with `execTool`/`execJson`, built-in plugins (`gh`, `engram`), or declarative CLI manifests (`--manifest`) in the same script.
 - **Searchable disk spill:** Oversized program outputs spill to `0600` disk files outside the repo (`spill.read()` / `spill.grep()`) so the agent searches exact offsets without blind truncation or re-running tools.
@@ -164,6 +171,12 @@ mcp-code-mode -e 'return spill.grep({ path: args.path, pattern: "error", context
 | **Native `codemode`** (`pi`, `cmdc`) | In-process MCP tools | No (harness-bound) | Built-in to host | Host-specific | Pure MCP fan-outs inside a harness that already enables it |
 | **`@cloudflare/codemode`** | Cloudflare Workers / SDK | No (edge/SDK runtime) | N/A (code-gen pattern) | No | Building custom Cloudflare-backed agent apps |
 | **MCP Gateways** (MetaMCP, Docker MCP Gateway) | Centralized MCP routing | No (server/container) | Yes (proxy/router) | No | Teams running managed multi-server MCP infrastructure |
+| **[`rtk-ai/rtk`](https://github.com/rtk-ai/rtk)** (~91k ★) | Transparent CLI stdout filter / proxy + `rtk init -g` hooks (Claude Code, Codex, Gemini CLI, Copilot, Cursor, OpenCode, Windsurf, Cline) | No (single Rust binary) | No (not an MCP proxy or server) | No (filters stdout; `rtk gain` reports its savings) | Trimming noisy CLI output at the process boundary with near-zero friction; **complements** `mcp-code-mode` for MCP catalog collapse and 1-turn batching. |
+| **[`mksglu/context-mode`](https://github.com/mksglu/context-mode)** (~44k ★, Elastic License 2.0) | Output sandboxing in 10+ languages + session memory in SQLite FTS5/BM25, distributed via the Claude Code Plugin Marketplace | No (Node + native SQLite) | No (does not collapse MCP catalogs) | Partial (SQLite FTS5/BM25 index, not flat redacted spill files) | Keeping context and continuity across compaction in Claude Code; **pairs with** `mcp-code-mode` where the bottleneck is schema bloat, typed batching, and host governance. |
+
+*Star counts observed on 2026-12-26 and used only as orientation; capability claims above are what the projects document for themselves.*
+
+**Coexistence, not a head-on race:** `rtk` and `context-mode` each have tens of thousands of stars and a different target: `rtk` attacks CLI stdout noise, `context-mode` attacks session context. `mcp-code-mode` attacks the **second token tax** — upstream MCP schemas plus the multi-turn round trip — and is MIT-licensed with zero core dependencies and no native modules. Recommending a competing tool when it fits the user better is the honest default.
 
 See [ADR 0001: Coexistence with Native `codemode`](./docs/adr/0001-coexistence-with-native-codemode.md) for the full boundary.
 
