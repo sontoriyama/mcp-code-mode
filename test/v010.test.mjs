@@ -11,6 +11,7 @@ import { tokenEstimate } from '../src/core.mjs';
 import { normalizeError } from '../src/executor.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from '../src/mcp-client.mjs';
 import { EXIT_CODES, formatBoundedEnvelope, parseCliArgs, parseQuietEnv } from '../src/run.mjs';
+import { CANONICAL_SKILL_VERSION } from '../src/skills-source.mjs';
 import { pruneSpillDir } from '../src/spill.mjs';
 
 const RUNNER = resolve('src/run.mjs');
@@ -236,11 +237,11 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
 });
 
 test('skill_version frontmatter prevents false outdated drift and --doctor reports Windows direct entrypoint', () => {
-  // All 4 packaged skills share unified skill_version "18" from src/skills-source.mjs.
-  assert.equal(parseSkillVersion(renderSkill('default')), '18');
-  assert.equal(parseSkillVersion(renderSkill('commandcode')), '18');
-  assert.equal(parseSkillVersion(renderSkill('antigravity')), '18');
-  assert.equal(parseSkillVersion(renderSkill('pig')), '18');
+  // All 4 packaged skills share unified CANONICAL_SKILL_VERSION from src/skills-source.mjs.
+  assert.equal(parseSkillVersion(renderSkill('default')), CANONICAL_SKILL_VERSION);
+  assert.equal(parseSkillVersion(renderSkill('commandcode')), CANONICAL_SKILL_VERSION);
+  assert.equal(parseSkillVersion(renderSkill('antigravity')), CANONICAL_SKILL_VERSION);
+  assert.equal(parseSkillVersion(renderSkill('pig')), CANONICAL_SKILL_VERSION);
 
   const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-v010-skillver-'));
   try {
@@ -257,7 +258,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     assert.match(report.entrypoint.directCommand, /run\.mjs/);
     const ccEntry = report.skills.find((s) => s.target === 'commandcode');
     assert.equal(ccEntry.status, 'drift');
-    assert.equal(ccEntry.skillVersion, '18');
+    assert.equal(ccEntry.skillVersion, CANONICAL_SKILL_VERSION);
     assert.equal(ccEntry.contentDrift, true);
     assert.match(ccEntry.fix, /--install-skill commandcode --force/);
     assert.equal(ccEntry.blocking, false);
@@ -281,7 +282,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     const oldEntry = oldReport.skills.find((s) => s.target === 'commandcode');
     assert.equal(oldEntry.status, 'outdated');
     assert.equal(oldEntry.skillVersion, '1');
-    assert.equal(oldEntry.expectedSkillVersion, '18');
+    assert.equal(oldEntry.expectedSkillVersion, CANONICAL_SKILL_VERSION);
     assert.equal(oldEntry.blocking, true);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });

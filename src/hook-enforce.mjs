@@ -2,10 +2,13 @@
 // stdin->stdout hook evaluator (--hook-eval), and live hook probe for --doctor.
 // Zero external dependencies; Node.js >=20 ESM.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildSpawnSpec, resolveExecutable } from './core.mjs';
+
+const OWN_RUN_MJS = resolve(fileURLToPath(new URL('./run.mjs', import.meta.url)));
 
 export const VALID_HOOK_TARGETS = Object.freeze(['claude', 'codex', 'gemini']);
 export const ENFORCE_HOOK_TARGETS = Object.freeze(['claude', 'codex']);
@@ -52,14 +55,56 @@ export function isEnforceBypassed(env = process.env) {
   return BYPASS_VALUES.has(String(raw).trim().toLowerCase());
 }
 
+function findFirstUnquotedCompoundIndex(str) {
+  let quote = null;
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < str.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      // Double-quoted command substitution and backticks are still evaluated by POSIX shells.
+      if (ch === '`' || (ch === '$' && str[i + 1] === '(')) return i;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < str.length) {
+      i += 1;
+      continue;
+    }
+    if (
+      ch === ';' || ch === '<' || ch === '>' || ch === '`' || ch === '\r' || ch === '\n'
+      || ch === '|'
+      || (ch === '&' && str[i + 1] === '&')
+      || (ch === '$' && str[i + 1] === '(')
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 export function classifyNoisyCommand(rawCommand) {
   if (typeof rawCommand !== 'string') return null;
   const trimmed = rawCommand.trim();
   if (!trimmed) return null;
   if (ALREADY_WRAPPED_RE.test(trimmed)) return null;
 
-  const canRewrite = !COMPOUND_SHELL_RE.test(trimmed);
-  const firstSegment = trimmed.split(COMPOUND_SHELL_RE)[0].trim();
+  const compoundIdx = findFirstUnquotedCompoundIndex(trimmed);
+  const canRewrite = compoundIdx === -1;
+  const firstSegment = (compoundIdx === -1 ? trimmed : trimmed.slice(0, compoundIdx)).trim();
   if (!firstSegment) return null;
   if (VERSION_OR_HELP_ONLY_RE.test(firstSegment)) return null;
 
@@ -198,10 +243,14 @@ export function evaluatePreToolUseHook(target, rawInput, { mode = 'deny', env = 
   }
 
   const shouldRewrite = mode === 'rewrite' && match.canRewrite;
-  const baseContext = 'mcp-code-mode filters noisy output before harness caps (Claude >25k tok/50k chars, Codex ~10k tok) and saves redacted searchable spill. Set CODEMODE_ENFORCE=0 to bypass.';
+  const baseContext = 'mcp-code-mode filters noisy output before harness caps (Claude >25k tok/50k chars, Codex ~10k tok) and saves redacted searchable spill. Set CODEMODE_ENFORCE=0 (or off/false/no) to bypass.';
 
-  if (shouldRewrite) {
-    const toolInput = payload.tool_input ?? payload.toolInput ?? payload.input ?? {};
+  const rawToolInput = payload.tool_input ?? payload.toolInput ?? payload.input;
+  const toolInput = (rawToolInput && typeof rawToolInput === 'object' && !Array.isArray(rawToolInput))
+    ? rawToolInput
+    : null;
+
+  if (shouldRewrite && toolInput) {
     const updatedInput = { ...toolInput, command: match.suggestedCommand };
     const message = `Rewrote noisy ${match.recipe} command to: ${match.suggestedCommand}`;
     const output = {
@@ -268,6 +317,68 @@ function tokenizeCommand(command) {
   return tokens;
 }
 
+function matcherAppliesToBash(matcher) {
+  if (typeof matcher !== 'string' || !matcher.trim() || matcher.trim() === '*' || matcher.trim() === '.*') {
+    return true;
+  }
+  const trimmed = matcher.trim();
+  if (trimmed === 'Bash') return true;
+  try {
+    return new RegExp(`^(?:${trimmed})$`).test('Bash');
+  } catch {
+    return false;
+  }
+}
+
+function isKnownAdvisoryCommand(rawCommand, target) {
+  const expected = JSON.parse(renderHookConfig(target)).hooks?.PreToolUse?.[0]?.hooks?.[0]?.command;
+  return typeof expected === 'string' && rawCommand.trim() === expected.trim();
+}
+
+function canonicalPathEquals(a, b) {
+  try {
+    const ra = realpathSync(a);
+    const rb = realpathSync(b);
+    return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+  } catch {
+    const ra = resolve(a);
+    const rb = resolve(b);
+    return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+  }
+}
+
+function isNodeBinaryToken(token) {
+  const base = basename(String(token ?? '')).toLowerCase();
+  return base === 'node' || base === 'node.exe';
+}
+
+function isMcpCodeModeToken(token) {
+  const base = basename(String(token ?? '')).toLowerCase();
+  return base === 'mcp-code-mode' || base === 'mcp-code-mode.cmd' || base === 'mcp-code-mode.ps1' || base === 'mcp-code-mode.exe';
+}
+
+function validateEnforceInvocation(tokens, expectedTarget) {
+  if (tokens.length < 3) return null;
+  let rest;
+  if (isMcpCodeModeToken(tokens[0])) {
+    rest = tokens.slice(1);
+  } else if (isNodeBinaryToken(tokens[0]) && canonicalPathEquals(tokens[1], OWN_RUN_MJS)) {
+    rest = tokens.slice(2);
+  } else {
+    return null;
+  }
+  if (rest[0] !== '--hook-eval') return null;
+  if (rest[1] !== expectedTarget) return null;
+  if (rest.length === 2) return tokens;
+  if (rest.length === 4 && rest[2] === '--enforce-mode' && VALID_ENFORCE_MODES.includes(rest[3])) {
+    return tokens;
+  }
+  if (rest.length === 3 && rest[2].startsWith('--enforce-mode=') && VALID_ENFORCE_MODES.includes(rest[2].slice('--enforce-mode='.length))) {
+    return tokens;
+  }
+  return null;
+}
+
 function findHookCommandsInFile(filePath) {
   if (!existsSync(filePath)) return null;
   let parsed;
@@ -280,22 +391,35 @@ function findHookCommandsInFile(filePath) {
   if (!Array.isArray(groups)) return { error: null, commands: [] };
   const commands = [];
   for (const group of groups) {
+    const matcher = typeof group?.matcher === 'string' ? group.matcher : '';
+    if (!matcherAppliesToBash(matcher)) continue;
     const entries = Array.isArray(group?.hooks) ? group.hooks : [];
     for (const entry of entries) {
       const cmd = entry?.command;
       if (typeof cmd === 'string' && /mcp-code-mode|--hook-eval/i.test(cmd)) {
-        commands.push({ command: cmd, matcher: typeof group?.matcher === 'string' ? group.matcher : '' });
+        commands.push({ command: cmd, matcher });
       }
     }
   }
   return { error: null, commands };
 }
 
-function runLiveHookProbe(command, { cwd, env, timeoutMs = 5000 }) {
-  const tokens = tokenizeCommand(command);
-  if (tokens.length === 0) {
-    return { ok: false, error: 'empty hook command' };
+function runLiveHookProbe(target, command, { cwd, env, timeoutMs = 5000 }) {
+  // Recognize our exact advisory template statically without ever executing arbitrary `node -e`.
+  if (isKnownAdvisoryCommand(command, target)) {
+    return { ok: false, advisoryOnly: true, decision: 'allow', exitCode: 0 };
   }
+
+  const tokens = tokenizeCommand(command);
+  const safeTokens = validateEnforceInvocation(tokens, target);
+  if (!safeTokens) {
+    return {
+      ok: false,
+      untrusted: true,
+      error: 'refusing to execute untrusted or unrecognized hook command in --doctor',
+    };
+  }
+
   const samplePayload = JSON.stringify({
     hook_event_name: 'PreToolUse',
     tool_name: 'Bash',
@@ -304,7 +428,7 @@ function runLiveHookProbe(command, { cwd, env, timeoutMs = 5000 }) {
   const cleanEnv = { ...env };
   delete cleanEnv.CODEMODE_ENFORCE;
 
-  const [rawBin, ...rawArgs] = tokens;
+  const [rawBin, ...rawArgs] = safeTokens;
   const resolved = resolveExecutable(rawBin, { env: cleanEnv, cwd, platform: process.platform });
   const spec = buildSpawnSpec(rawBin, rawArgs, cleanEnv, cwd, process.platform, resolved);
   const bin = spec.cmd;
@@ -370,7 +494,7 @@ function probeTargetHooks(target, paths, { cwd, env, timeoutMs }) {
 
     // Prefer enforce hooks if multiple entries exist.
     const enforceEntry = found.commands.find((c) => /--hook-eval/i.test(c.command)) ?? found.commands[0];
-    const probe = runLiveHookProbe(enforceEntry.command, { cwd, env, timeoutMs });
+    const probe = runLiveHookProbe(target, enforceEntry.command, { cwd, env, timeoutMs });
     if (probe.ok) {
       return {
         target,
@@ -386,6 +510,15 @@ function probeTargetHooks(target, paths, { cwd, env, timeoutMs }) {
         path: filePath,
         command: enforceEntry.command,
         status: 'advisory-only',
+        liveProbe: probe,
+      };
+    }
+    if (probe.untrusted) {
+      return {
+        target,
+        path: filePath,
+        command: enforceEntry.command,
+        status: 'untrusted',
         liveProbe: probe,
       };
     }

@@ -582,6 +582,12 @@ export function runDoctor({
         target: hook.target,
         message: `PreToolUse hook live probe failed for "${hook.target}": ${hook.liveProbe?.error ?? 'unknown error'}`,
       });
+    } else if (hook.status === 'untrusted') {
+      warnings.push({
+        code: 'HOOK_UNTRUSTED_COMMAND',
+        target: hook.target,
+        message: `Skipped live probe for unrecognized PreToolUse hook command in "${hook.target}"`,
+      });
     }
   }
   if (warningIds.size > 0) {

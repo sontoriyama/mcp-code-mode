@@ -137,6 +137,13 @@ test('R11a classifier: detects conservative noisy test/build/log commands and ig
     assert.ok(res, `compound "${cmd}" should still classify as noisy`);
     assert.equal(res.canRewrite, false, `compound "${cmd}" must NOT be rewritten`);
   }
+
+  // Operators inside quotes are literal arguments, not compound shell expressions.
+  for (const quoted of ['pytest -k "a || b"', 'docker logs --format "{{.ID}}" mycontainer']) {
+    const res = classifyNoisyCommand(quoted);
+    assert.ok(res, `quoted "${quoted}" should classify as noisy`);
+    assert.equal(res.canRewrite, true, `quoted "${quoted}" should remain rewritable`);
+  }
 });
 
 test('R11a classifier: CODEMODE_ENFORCE bypass values', () => {
@@ -318,7 +325,7 @@ test('R11a --doctor: runs live hook probes for both claude and codex', () => {
     assert.equal(advisory.hooks.claude.status, 'advisory-only');
     assert.equal(advisory.hooks.claude.liveProbe.ok, false);
 
-    // 4. Broken enforce hook triggers HOOK_LIVE_PROBE_FAILED warning
+    // 4. Untrusted hook command is NEVER executed and triggers HOOK_UNTRUSTED_COMMAND warning
     writeFileSync(join(home, '.codex', 'hooks.json'), JSON.stringify({
       hooks: {
         PreToolUse: [
@@ -326,10 +333,22 @@ test('R11a --doctor: runs live hook probes for both claude and codex', () => {
         ],
       },
     }), 'utf8');
-    const broken = runDoctor({ version: '2.21.0', homeDir: home, cwd, outDir: outCfg, env: {}, skillsPolicy: 'off' });
-    assert.equal(broken.hooks.codex.status, 'failed');
-    assert.equal(broken.hooks.codex.liveProbe.ok, false);
-    assert.ok(broken.warnings.some((w) => w.code === 'HOOK_LIVE_PROBE_FAILED' && w.target === 'codex'));
+    const untrusted = runDoctor({ version: '2.21.0', homeDir: home, cwd, outDir: outCfg, env: {}, skillsPolicy: 'off' });
+    assert.equal(untrusted.hooks.codex.status, 'untrusted');
+    assert.equal(untrusted.hooks.codex.liveProbe.ok, false);
+    assert.equal(untrusted.hooks.codex.liveProbe.untrusted, true);
+    assert.ok(untrusted.warnings.some((w) => w.code === 'HOOK_UNTRUSTED_COMMAND' && w.target === 'codex'));
+
+    // 5. Non-Bash matcher is ignored when probing Bash enforcement
+    writeFileSync(join(home, '.codex', 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Read', hooks: [{ type: 'command', command: `${qNode} ${qRun} --hook-eval codex` }] },
+        ],
+      },
+    }), 'utf8');
+    const wrongMatcher = runDoctor({ version: '2.21.0', homeDir: home, cwd, outDir: outCfg, env: {}, skillsPolicy: 'off' });
+    assert.equal(wrongMatcher.hooks.codex.status, 'not-installed');
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });

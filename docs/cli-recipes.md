@@ -172,7 +172,7 @@ byte-for-byte identical for `claude` and `gemini`.
   such as `npm test`, `node --test`, `go test`, `pytest`, `cargo test`, `tsc`, `docker logs`,
   `kubectl logs`, `journalctl`). It never intercepts all Bash, skips already-wrapped
   `mcp-code-mode` commands, and is deterministic only while the hook is active and healthy — not an
-  absolute guarantee. Escape hatch: `CODEMODE_ENFORCE=0`.
+  absolute guarantee. Escape hatch: `CODEMODE_ENFORCE=0` (also accepts `off`, `false`, `no`).
 - **Modes:** `--enforce-mode deny` (default) blocks with a copy-paste recipe suggestion;
   `--enforce-mode rewrite` returns `allow` + `updatedInput.command` for simple commands and falls
   back to `deny` when compound shell operators (`&&`, `||`, `;`, `|`, redirects, `$(...)`) are

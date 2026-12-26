@@ -1548,7 +1548,7 @@ function usageText() {
     '      Revalidates readOnlyHint preconditions with noCache: true, enforces host policy + anti-replay (--replay-store), executes once, and emits an out-of-band host receipt.',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
     `  mcp-code-mode --print-hook <${VALID_HOOK_TARGETS.join('|')}> [--enforce [--enforce-mode <${VALID_ENFORCE_MODES.join('|')}>]]`,
-    '      Prints an advisory-only PreToolUse hook JSON snippet by default (byte-for-byte unchanged for claude/gemini). Pass --enforce (claude, codex) for a conservative noisy-command gate calling --hook-eval (default mode: deny; CODEMODE_ENFORCE=0 bypasses).',
+    '      Prints an advisory-only PreToolUse hook JSON snippet by default (byte-for-byte unchanged for claude/gemini). Pass --enforce (claude, codex) for a conservative noisy-command gate calling --hook-eval (default mode: deny; CODEMODE_ENFORCE=0/off/false/no bypasses).',
     `  mcp-code-mode --hook-eval <${ENFORCE_HOOK_TARGETS.join('|')}> [--enforce-mode <${VALID_ENFORCE_MODES.join('|')}>]`,
     '      Evaluates a PreToolUse JSON payload from stdin against the narrow noisy-command classifier (exit 2 on codex deny; never emits ask).',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>] [--compact]',
