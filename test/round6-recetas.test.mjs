@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -323,4 +323,34 @@ test('recipes: a rejected mcp-batch input exits 2 without running the tool', () 
   const res = cliResult(['mcp-batch', 'engram', 'search', argsFile]);
   assert.equal(res.code, 2);
   assert.match(res.stderr, /over the .*byte limit/);
+});
+
+test('recipes: mcp-batch writes one audit receipt for the batch', () => {
+  const dir = tempSpillDir();
+  const argsFile = join(dir, 'audited.jsonl');
+  const auditLog = join(dir, 'audit.ndjson');
+  writeFileSync(argsFile, '{"query":"alpha"}');
+  const res = cliResult(['mcp-batch', 'engram', 'search', argsFile, '--audit-log', auditLog, '--audit-actor', 'tester']);
+  assert.equal(res.code, 1, 'no runtime configured, so the call fails but the batch still reports');
+  const payload = JSON.parse(res.stdout);
+  assert.equal(payload.recipe, 'mcp-batch');
+  assert.ok(existsSync(auditLog), 'audit log created for the batch');
+  const receipts = readFileSync(auditLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(receipts[0].toolName, 'recipe.mcp-batch');
+  assert.equal(receipts[0].actor, 'tester');
+});
+
+test('recipes: mcp-batch refuses a symlink pointing outside the budget', () => {
+  const dir = tempSpillDir();
+  const target = join(dir, 'real.jsonl');
+  writeFileSync(target, '{"query":"alpha"}');
+  const link = join(dir, 'link.jsonl');
+  try {
+    symlinkSync(target, link);
+  } catch {
+    return; // Windows without symlink privileges: nothing to assert here
+  }
+  const res = cliResult(['mcp-batch', 'engram', 'search', link]);
+  assert.equal(res.code, 2);
+  assert.match(res.stderr, /regular file/);
 });

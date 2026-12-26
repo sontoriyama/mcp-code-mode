@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
@@ -320,6 +320,12 @@ export async function executeRecipe({
     } catch (e) {
       return { payload: { ok: false, recipe: name, repo, error: 'gh returned invalid JSON' }, exitCode: 1 };
     }
+    if (!Array.isArray(parsed)) {
+      return {
+        payload: { ok: false, recipe: name, repo, error: 'gh returned an unexpected payload (expected a list)' },
+        exitCode: 1,
+      };
+    }
     if (name === 'gh-ci') {
       const failingRuns = parsed.slice(0, maxItems).filter((run) => run.conclusion === 'failure' && run.databaseId);
       // Bounded fan-out: failed-job lookups run a few at a time, never serially.
@@ -356,12 +362,24 @@ export async function executeRecipe({
     const [server, tool, argsFile] = operands;
     if (!server || !tool || !argsFile) throw new Error('mcp-batch requires <server> <tool> <args.jsonl>');
     const filePath = resolve(argsFile);
-    const stat = statSync(filePath);
-    if (!stat.isFile()) throw new Error('mcp-batch args must be a regular file (symlinks to FIFOs or devices are refused)');
-    const rawText = readFileSync(filePath, 'utf8');
-    const readBytes = Buffer.byteLength(rawText, 'utf8');
-    if (readBytes > RECIPE_MAX_BATCH_BYTES) {
-      throw new Error(`mcp-batch args file is ${readBytes} bytes, over the ${RECIPE_MAX_BATCH_BYTES}-byte limit`);
+    // lstat refuses symlinks outright; a bounded read never materializes more than the limit.
+    const stat = lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error('mcp-batch args must be a regular file (symlinks, FIFOs and devices are refused)');
+    }
+    const fd = openSync(filePath, 'r');
+    let rawText = '';
+    try {
+      const buffer = Buffer.alloc(RECIPE_MAX_BATCH_BYTES + 1);
+      let total = 0;
+      let read = 0;
+      while (total < buffer.length && (read = readSync(fd, buffer, total, buffer.length - total, null)) > 0) total += read;
+      if (total > RECIPE_MAX_BATCH_BYTES) {
+        throw new Error(`mcp-batch args file is over the ${RECIPE_MAX_BATCH_BYTES}-byte limit`);
+      }
+      rawText = buffer.subarray(0, total).toString('utf8');
+    } finally {
+      closeSync(fd);
     }
     const lines = normalizeText(rawText).split('\n').map((l) => l.trim()).filter(Boolean);
     if (lines.length > RECIPE_MAX_BATCH_LINES) {
@@ -371,21 +389,28 @@ export async function executeRecipe({
     const call = async (input) => (runtime?.registry
       ? runtime.registry.call(qName, input, {})
       : Promise.reject(new Error('mcp-batch requires a configured runtime')));
-    const results = [];
     const concurrency = 4;
-    for (let i = 0; i < lines.length; i += concurrency) {
-      const batch = lines.slice(i, i + concurrency);
-      const settled = await Promise.allSettled(batch.map((line) => {
-        let parsed;
-        try {
-          parsed = JSON.parse(line);
-        } catch {
-          return Promise.reject(new Error('invalid JSON on this line'));
-        }
-        return call(parsed);
-      }));
-      settled.forEach((entry) => results.push(entry));
-    }
+    const runBatch = async () => {
+      const collected = [];
+      for (let i = 0; i < lines.length; i += concurrency) {
+        const batch = lines.slice(i, i + concurrency);
+        const settled = await Promise.allSettled(batch.map((line) => {
+          let parsed;
+          try {
+            parsed = JSON.parse(line);
+          } catch {
+            return Promise.reject(new Error('invalid JSON on this line'));
+          }
+          return call(parsed);
+        }));
+        settled.forEach((entry) => collected.push(entry));
+      }
+      return collected;
+    };
+    // The batch is audited as one receipt, like any other recipe tool call.
+    const results = audit
+      ? await audit('mcp-batch', { tool: qName, calls: lines.length }, runBatch)
+      : await runBatch();
     const okCount = results.filter((r) => r.status === 'fulfilled').length;
     const errors = results
       .map((r, i) => (r.status === 'rejected' ? { line: i + 1, error: r.reason instanceof Error ? r.reason.message : String(r.reason) } : null))
@@ -399,9 +424,11 @@ export async function executeRecipe({
     const stringify = (value) => {
       let text;
       try { text = safeJsonStringify(value); } catch { text = JSON.stringify(String(value)); }
-      return text.length > RECIPE_MAX_RESULT_CHARS
-        ? `${text.slice(0, RECIPE_MAX_RESULT_CHARS)}...[codemode] result truncated at ${RECIPE_MAX_RESULT_CHARS} chars`
-        : text;
+      // Scrub before capping so a secret is never cut in half and left unredacted.
+      const safe = scrub(text, redact, patterns);
+      return safe.length > RECIPE_MAX_RESULT_CHARS
+        ? `${safe.slice(0, RECIPE_MAX_RESULT_CHARS)}...[codemode] result truncated at ${RECIPE_MAX_RESULT_CHARS} chars`
+        : safe;
     };
     const fullParts = results.map((r, i) => stringify(r.status === 'fulfilled'
       ? { line: i + 1, ok: true, result: r.value }
@@ -418,7 +445,8 @@ export async function executeRecipe({
     const full = omittedEntries > 0
       ? `[${kept.join(',')}${kept.length ? ',' : ''}{"truncated":true,"omittedEntries":${omittedEntries}}]`
       : `[${kept.join(',')}]`;
-    const spill = spillFullOutput({ text: full, label: 'mcp-batch', spillDir, redact, patterns });
+    // `full` is already scrubbed field by field above: no second pass over the JSON text.
+    const spill = spillFullOutput({ text: full, label: 'mcp-batch', spillDir, redact: false, patterns });
     return {
       payload: {
         ok: okCount === lines.length,
