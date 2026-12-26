@@ -1018,6 +1018,22 @@ export function parseCliArgs(argv, env = process.env) {
 
   validatePolicyConfig({ policy: opts.policy, allowDestructive: opts.allowDestructive });
 
+  if (opts.recipeGrep !== null && opts.recipeName !== 'wrap') {
+    throw new Error('--grep requires the wrap subcommand');
+  }
+  if (opts.recipeThresholdBytes !== null && opts.recipeName !== 'wrap') {
+    throw new Error('--threshold requires the wrap subcommand');
+  }
+  if (opts.recipeHeadLines !== null && opts.recipeName !== 'wrap') {
+    throw new Error('--head requires the wrap subcommand');
+  }
+  if (opts.recipeTailLines !== null && opts.recipeName !== 'wrap') {
+    throw new Error('--tail requires the wrap subcommand');
+  }
+  if (opts.recipeMaxLineChars !== null && opts.recipeName !== 'wrap') {
+    throw new Error('--max-line-chars requires the wrap subcommand');
+  }
+
   if (opts.setupAgents !== null && opts.mode !== 'setup') {
     throw new Error('--agents requires --setup');
   }
@@ -1279,26 +1295,6 @@ export function parseCliArgs(argv, env = process.env) {
 
   if (opts.mode !== 'recipe' && opts.recipeMaxItems !== null) {
     throw new Error('--max-items requires a recipe (test, build, gh-prs, gh-ci, mcp-batch, wrap)');
-  }
-
-  if (opts.recipeGrep !== null && opts.recipeName !== 'wrap') {
-    throw new Error('--grep requires the wrap subcommand');
-  }
-
-  if (opts.recipeThresholdBytes !== null && opts.recipeName !== 'wrap') {
-    throw new Error('--threshold requires the wrap subcommand');
-  }
-
-  if (opts.recipeHeadLines !== null && opts.recipeName !== 'wrap') {
-    throw new Error('--head requires the wrap subcommand');
-  }
-
-  if (opts.recipeTailLines !== null && opts.recipeName !== 'wrap') {
-    throw new Error('--tail requires the wrap subcommand');
-  }
-
-  if (opts.recipeMaxLineChars !== null && opts.recipeName !== 'wrap') {
-    throw new Error('--max-line-chars requires the wrap subcommand');
   }
 
   if (opts.mode === 'recipe') {

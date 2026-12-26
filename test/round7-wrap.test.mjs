@@ -412,24 +412,27 @@ test('wrap: invalid --head, --tail, --max-line-chars or using them outside wrap 
   assert.equal(cliResult(['test', '--head', '3', '--', process.execPath, '-e', '']).code, 2);
   assert.equal(cliResult(['test', '--tail', '3', '--', process.execPath, '-e', '']).code, 2);
   assert.equal(cliResult(['test', '--max-line-chars', '80', '--', process.execPath, '-e', '']).code, 2);
+  assert.equal(cliResult(['--code', 'return 1', '--head', '3']).code, 2);
+  assert.equal(cliResult(['--code', 'return 1', '--tail', '3']).code, 2);
+  assert.equal(cliResult(['--code', 'return 1', '--max-line-chars', '80']).code, 2);
 });
 
 test('wrap: default WRAP_DEFAULT_GREP catches unindented and indented TAP not ok without false positives', () => {
   const output = [
     'TAP version 13',
     'ok 1 - passes',
-    'not ok 1 - fails at top level',
-    '    not ok 2 - nested subtest failure',
-    'NOT OK 3 - uppercase failure',
+    'not ok 1 - adds',
+    '    not ok 2 - nested assertion',
+    'NOT OK 3 - uppercase assertion',
     'cannot ok this line',
     'knot okay either',
     'ok 4 - done',
   ].join('\n');
   const summary = summarizeWrapOutput(output, '', { grep: WRAP_DEFAULT_GREP });
   assert.deepEqual(summary.matches, [
-    'not ok 1 - fails at top level',
-    '    not ok 2 - nested subtest failure',
-    'NOT OK 3 - uppercase failure',
+    'not ok 1 - adds',
+    '    not ok 2 - nested assertion',
+    'NOT OK 3 - uppercase assertion',
   ]);
   assert.equal(summary.counts.matches, 3);
 });
