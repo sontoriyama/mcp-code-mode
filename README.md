@@ -473,7 +473,7 @@ Six positional subcommands cover the daily jobs without writing a program. Each 
 | `mcp-code-mode gh-prs [repo]` | Open PRs: number, title, checks, review decision, last activity |
 | `mcp-code-mode gh-ci [repo]` | Recent CI runs with status and the failed jobs of failing runs |
 | `mcp-code-mode mcp-batch <server> <tool> <args.jsonl>` | Batch MCP calls: ok/error counts, bounded preview and spill of every response |
-| `mcp-code-mode wrap [--diff] [--threshold <bytes>] [--grep <regex>] -- <cmd>` | Passthrough when output <= threshold (default 8 KB); otherwise summary (head, tail, counts, `--grep` matches) + spill path; `--diff` compares against the previous run (`new`/`fixed`/`stillFailing`/`notRun`/`flaky`/`identical`); keeps exit code |
+| `mcp-code-mode wrap [--diff] [--threshold <bytes>] [--grep <regex>] -- <cmd>` | Passthrough when output <= threshold (default 8 KB); otherwise summary (head, tail, counts, `--grep` matches) + spill path; `--diff` always returns a JSON summary (even below the threshold) and compares against the previous `--diff` run (`new`/`fixed`/`stillFailing`/`notRun`/`flaky`/`identical`); keeps exit code |
 
 Each recipe takes `--help` and `--max-items <n>`, honours `--no-spill` and an explicit `--timeout-ms` (with `--validate`/`--dry-run` rejected), and enforces the same allow/deny policy and quotas as a program; full examples live in [`docs/cli-recipes.md`](./docs/cli-recipes.md).
 

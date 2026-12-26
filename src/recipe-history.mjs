@@ -81,7 +81,9 @@ export function loadRecipeHistory(spillDir, key) {
     return null;
   }
   const filePath = join(historyDir, `${key}.json`);
-  const flags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0);
+  const flags = constants.O_RDONLY
+    | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0)
+    | (typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0);
   let fd;
   try {
     if (typeof constants.O_NOFOLLOW !== 'number') {
@@ -179,10 +181,12 @@ export function computeWrapDiff(prev, { exitCode, failingItems = [], seenItems =
     && exitCode === prev.exitCode
     && newItems.length === 0
     && fixedItems.length === 0
-    && stillFailing.length > 0;
+    && (stillFailing.length > 0 || failingItems.length === 0);
 
   const summary = identical
-    ? `identical to previous run: same ${stillFailing.length} ${stillFailing.length === 1 ? 'failure' : 'failures'}`
+    ? (stillFailing.length > 0
+      ? `identical to previous run: same ${stillFailing.length} ${stillFailing.length === 1 ? 'failure' : 'failures'}`
+      : 'identical to previous run: no failures')
     : null;
 
   return {

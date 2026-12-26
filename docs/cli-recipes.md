@@ -106,12 +106,15 @@ is `null` and the payload carries `spillDegraded: true` (the command still exits
 With `--timeout-ms`, a child that ignores `SIGTERM` is force-killed after a 2 s grace period
 (`ABORT_KILL_GRACE_MS`) so the deadline bounds the whole shutdown.
 
-Pass `--diff` to compare the redacted matching lines against the previous run for the same `cwd`
-and command (saved under `<spillDir>/history/` with private permissions, skipped when `--no-spill`
-is set). The diff payload classifies entries as `new`, `fixed`, `stillFailing` (with consecutive
-run count), `notRun`, and `flaky` (oscillating across recent runs). When nothing changed and the
-exit code matches, `identical: true` and a single-line summary (`identical to previous run: same N failures`)
-are returned.
+Pass `--diff` to compare the redacted matching lines against the previous `--diff` run for the same
+`cwd` and command (saved under `<spillDir>/history/` with private permissions, skipped when
+`--no-spill` is set; ordinary `wrap` runs do not update this comparison history). The diff payload
+classifies entries as `new`, `fixed`, `stillFailing` (with consecutive run count), `notRun`, and
+`flaky` (oscillating across recent runs), and bounds every list to `--max-items` (reporting the
+omitted counts under `diff.omitted`). With `--diff` the payload is always JSON, even when output is
+at or below the threshold. When nothing changed and the exit code matches, `identical: true` and a
+single-line summary (`identical to previous run: same N failures`, or `identical to previous run: no failures`
+for clean runs) are returned.
 
 ```bash
 # Small output -> direct passthrough (no JSON wrapper, no spill file; secrets redacted unless --redact=off)
