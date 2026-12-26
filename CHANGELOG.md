@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.19.0] - 2026-12-26
+
+### Added
+
+- **`wrap --diff` history comparison (`src/recipe-history.mjs`, `src/recipes.mjs`, `src/run.mjs`):** keys history by canonical `cwd` and command under `<spillDir>/history/` (`0700` dir, `0600` atomic files, symlink/size guarded, skipped when `--no-spill` is set). Compares redacted matching lines as `new`, `fixed`, `stillFailing` (with consecutive `runs`), `notRun`, and `flaky`, returning a single-line English `summary` (`identical to previous run: same N failure(s)`) when unchanged while preserving `exitCode`.
+- **`test --rerun-failed` (`src/recipe-runners.mjs`, `src/recipes.mjs`, `src/run.mjs`):** persists redacted failing tests from `test --` runs and re-runs only those failures using safe, shell-free per-runner filter args (`node --test`, `go test`, `pytest`, `cargo test`), falling back to the full command (`fallbackFullCommand: true`) for unrecognized runners.
+- **Native test-runner summaries in `test --` (`src/recipe-runners.mjs`):** detects `node --test`, `go test -json`, `pytest` (including `--junitxml`), and `cargo test` to report `runner`, native `passed`/`failed`/`total` counts, and redacted `failingTests` entries with `file:line`. Unrecognized commands keep the existing envelope unchanged.
+
+### Documentation
+
+- Updated `README.md`, `docs/cli-recipes.md`, `wrap --help`, `test --help`, and `SKILL.md` / `skills/*/SKILL.md` (`skill_version` `16`).
+
 ## [2.18.0] - 2026-12-26
 
 ### Added

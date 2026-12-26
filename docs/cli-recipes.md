@@ -13,10 +13,21 @@ and `--redact` / `--redact-pattern` exactly like a normal program run. Every rec
 ## `test -- <cmd>`
 
 Runs a test command and prints only the failures, the counts, and the spill path. The exit code of
-the command is preserved.
+the command is preserved. When the command is `node --test`, `go test -json`, `pytest` (including
+`--junitxml`), or `cargo test`, the summary also reports `runner`, native `passed`/`failed`/`total`
+counts, and `failingTests` entries with `file`, `line`, and redacted `message`. Unrecognized
+commands keep the existing envelope (`counts`, `failures`, `omitted`, `spill`).
+
+Pass `--rerun-failed` (`mcp-code-mode test --rerun-failed -- <cmd>` or `mcp-code-mode test -- --rerun-failed`)
+to re-run only the failures recorded by the previous run for the same `cwd` and command. Supported
+runners receive safe, shell-free filter arguments (`--test-name-pattern`, `-run`, `-k`, or cargo
+test names); unrecognized commands fall back to re-running the full command and mark
+`fallbackFullCommand: true`. History is stored redacted under `<spillDir>/history/` (`0700`/`0600`)
+and skipped when `--no-spill` is set.
 
 ```bash
 mcp-code-mode test -- npm test
+mcp-code-mode test --rerun-failed -- node --test test/a.test.mjs
 mcp-code-mode test --max-items 5 -- go test ./...
 ```
 
@@ -95,12 +106,23 @@ is `null` and the payload carries `spillDegraded: true` (the command still exits
 With `--timeout-ms`, a child that ignores `SIGTERM` is force-killed after a 2 s grace period
 (`ABORT_KILL_GRACE_MS`) so the deadline bounds the whole shutdown.
 
+Pass `--diff` to compare the redacted matching lines against the previous `--diff` run for the same
+`cwd` and command (saved under `<spillDir>/history/` with private permissions, skipped when
+`--no-spill` is set; ordinary `wrap` runs do not update this comparison history). The diff payload
+classifies entries as `new`, `fixed`, `stillFailing` (with consecutive run count), `notRun`, and
+`flaky` (oscillating across recent runs), and bounds every list to `--max-items` (reporting the
+omitted counts under `diff.omitted`). With `--diff` the payload is always JSON, even when output is
+at or below the threshold. When nothing changed and the exit code matches, `identical: true` and a
+single-line summary (`identical to previous run: same N failures`, or `identical to previous run: no failures`
+for clean runs) are returned.
+
 ```bash
 # Small output -> direct passthrough (no JSON wrapper, no spill file; secrets redacted unless --redact=off)
 mcp-code-mode wrap -- git status -sb
 
 # Large output -> JSON summary + spill path
 mcp-code-mode wrap -- npm test
+mcp-code-mode wrap --diff -- node check.mjs
 mcp-code-mode wrap --threshold 4096 --head 3 --tail 3 --max-line-chars 160 --grep "timeout|retry" -- node script.mjs
 ```
 

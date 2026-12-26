@@ -6,6 +6,8 @@ import { buildSpawnSpec } from './core.mjs';
 import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import { writeSpillArtifact } from './spill.mjs';
+import { computeWrapDiff, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory } from './recipe-history.mjs';
+import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput } from './recipe-runners.mjs';
 
 export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch', 'wrap']);
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
@@ -35,10 +37,17 @@ const HELP = Object.freeze({
     'usage: mcp-code-mode test [options] -- <command> [args...]',
     '',
     'Runs a test command and prints only failures, counts, and the spill path.',
+    'Recognizes node --test, go test -json, pytest (--junitxml), and cargo test',
+    'to report native counts and failingTests with file:line when available.',
     'The exit code of the command is preserved (0 pass, non-zero fail).',
+    '',
+    'options:',
+    '  --rerun-failed        Re-run only failures from the previous run (falls back to full command if unfilterable)',
+    '  --max-items <n>       Maximum failure entries in the summary (default: 12)',
     '',
     'example:',
     '  mcp-code-mode test -- npm test',
+    '  mcp-code-mode test --rerun-failed -- node --test test/a.test.mjs',
     '  mcp-code-mode test --max-items 5 -- go test ./...',
   ].join('\n'),
   build: [
@@ -93,6 +102,7 @@ const HELP = Object.freeze({
     '  --tail <n>            Trailing lines in the summary (default: 10, max: 200)',
     '  --max-line-chars <n>  Maximum characters per line in the summary (default: 300, max: 4000)',
     '  --max-items <n>       Maximum matching lines in the summary (default: 12)',
+    '  --diff                Compare against previous run (new, fixed, stillFailing, notRun, flaky, identical)',
     '',
     'example:',
     '  mcp-code-mode wrap -- npm test',
@@ -536,6 +546,8 @@ async function executeRecipeInner({
   headLines = WRAP_HEAD_LINES,
   tailLines = WRAP_TAIL_LINES,
   maxLineChars = WRAP_MAX_LINE_CHARS,
+  diff = false,
+  rerunFailed = false,
 } = {}, state) {
   if (!isRecipeName(name)) throw new Error(`unknown recipe: ${name}`);
   const scrubFn = (text) => scrub(text, redact, patterns);
@@ -562,17 +574,147 @@ async function executeRecipeInner({
     }
   };
   if (name === 'test' || name === 'build') {
-    if (command.length === 0) throw new Error(`${name} requires a command after "--"`);
+    let effectiveCommand = command;
+    let isRerun = Boolean(name === 'test' && rerunFailed);
+    if (name === 'test' && effectiveCommand[0] === '--rerun-failed') {
+      isRerun = true;
+      effectiveCommand = effectiveCommand.slice(1);
+    }
+    if (effectiveCommand.length === 0 && isRerun && !noSpill) {
+      const last = loadRecipeHistory(spillDir, lastTestKey(cwd));
+      if (Array.isArray(last?.command) && last.command.length > 0) {
+        effectiveCommand = last.command;
+      }
+    }
+    if (effectiveCommand.length === 0) throw new Error(`${name} requires a command after "--"`);
+
+    // Resolved base command (before rerun filters or reporter flags); persisted for commandless reruns.
+    const baseCommand = effectiveCommand;
+    const runner = name === 'test' ? detectTestRunner(baseCommand) : null;
+    const baseHistKey = name === 'test' ? historyKey(cwd, 'test', baseCommand) : null;
+    let rerunMeta = null;
+
+    if (isRerun) {
+      if (noSpill) {
+        return {
+          payload: {
+            ok: false,
+            recipe: 'test',
+            command: scrubFn(baseCommand.join(' ')).slice(0, 120),
+            exitCode: 1,
+            rerunFailed: true,
+            historyUnavailable: true,
+            error: 'test history is disabled when --no-spill is set',
+          },
+          exitCode: 1,
+        };
+      }
+      const prev = loadRecipeHistory(spillDir, baseHistKey);
+      const prevFailures = Array.isArray(prev?.failingTests) ? prev.failingTests : [];
+      const prevFailed = Boolean(prev) && typeof prev.exitCode === 'number' && prev.exitCode !== 0;
+      if (!prev || (!prevFailed && prevFailures.length === 0)) {
+        return {
+          payload: {
+            ok: true,
+            recipe: 'test',
+            command: scrubFn(baseCommand.join(' ')).slice(0, 120),
+            exitCode: 0,
+            rerunFailed: true,
+            noPreviousFailures: true,
+            counts: { lines: 0, failures: 0, passed: null, failed: 0, total: null },
+            failures: [],
+            omitted: 0,
+          },
+          exitCode: 0,
+        };
+      }
+      const unfilterable = prevFailed && prevFailures.length === 0
+        || prev?.truncated === true
+        || prevFailures.some((entry) => entry && entry.identityChanged === true);
+      if (unfilterable) {
+        rerunMeta = { rerunFailed: true, filtered: false, fallbackFullCommand: true };
+      } else {
+        const rebuilt = buildRerunCommand(runner, effectiveCommand, prevFailures);
+        effectiveCommand = rebuilt.command;
+        rerunMeta = {
+          rerunFailed: true,
+          filtered: rebuilt.filtered,
+          ...(rebuilt.fallbackFullCommand ? { fallbackFullCommand: true } : {}),
+        };
+      }
+    }
+
+    // Node's default spec reporter is not TAP-parseable; request TAP for this recipe run only.
+    const execCommand = runner === 'node-test' ? ensureNodeTapReporter(effectiveCommand) : effectiveCommand;
+
     // Redact the complete command first, then clip, so no credential fragment survives the cut.
-    const label = scrubFn(command.join(' ')).slice(0, 120);
-    const invoke = () => spawnFn(command[0], command.slice(1), { cwd, ...(callSignal ? { signal: callSignal } : {}) });
-    const outcome = await runAudited(name, { command }, invoke, (o) => (o && o.exitCode !== 0 ? (typeof o.exitCode === 'number' ? o.exitCode : 1) : null));
+    const label = scrubFn(execCommand.join(' ')).slice(0, 120);
+    const invoke = () => spawnFn(execCommand[0], execCommand.slice(1), { cwd, ...(callSignal ? { signal: callSignal } : {}) });
+    const outcome = await runAudited(name, { command: execCommand }, invoke, (o) => (o && o.exitCode !== 0 ? (typeof o.exitCode === 'number' ? o.exitCode : 1) : null));
     const summary = name === 'test'
       ? summarizeTestOutput(outcome.stdout, outcome.stderr)
       : summarizeBuildOutput(outcome.stdout, outcome.stderr);
+    const native = name === 'test' && runner && runner !== 'go-test'
+      ? parseRunnerOutput(runner, execCommand, outcome.stdout, outcome.stderr, { cwd, scrubFn })
+      : null;
     const raw = `${normalizeText(outcome.stdout)}${outcome.stderr ? `\n${normalizeText(outcome.stderr)}` : ''}`;
     const spill = spillFullOutput({ text: raw, label: name, spillDir, redact, patterns, noSpill });
     const boundedList = bounded(summary[name === 'test' ? 'failures' : 'issues'].map((l) => scrubFn(l)), maxItems);
+
+    const nativeFailing = native
+      ? native.failingTests.map(({ rawName: _raw, ...rest }) => rest)
+      : null;
+    const boundedNative = nativeFailing ? bounded(nativeFailing, maxItems) : null;
+
+    if (name === 'test' && !noSpill) {
+      const historyFailures = native
+        ? native.failingTests.map((entry) => {
+          const savedRaw = scrubFn(entry.rawName);
+          return {
+            name: entry.name,
+            rawName: savedRaw,
+            ...(savedRaw !== entry.rawName ? { identityChanged: true } : {}),
+            file: entry.file,
+            line: entry.line,
+            message: entry.message,
+          };
+        })
+        : summary.failures.map((line) => {
+          const saved = scrubFn(line);
+          return {
+            name: saved,
+            rawName: saved,
+            ...(saved !== line ? { identityChanged: true } : {}),
+          };
+        });
+      const truncatedHistory = historyFailures.length > 200;
+      try {
+        saveRecipeHistory(spillDir, baseHistKey, {
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          exitCode: outcome.exitCode,
+          runner,
+          ...(truncatedHistory ? { truncated: true } : {}),
+          failingTests: historyFailures.slice(0, 200),
+        });
+        saveRecipeHistory(spillDir, lastTestKey(cwd), {
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          command: baseCommand,
+        });
+      } catch { /* non-fatal history persistence error */ }
+    }
+
+    const counts = native
+      ? {
+        lines: summary.counts.lines,
+        failures: native.failingTests.length || summary.counts.failures,
+        passed: native.counts.passed,
+        failed: native.counts.failed,
+        total: native.counts.total,
+      }
+      : summary.counts;
+
     const payload = {
       ok: outcome.exitCode === 0,
       recipe: name,
@@ -581,8 +723,12 @@ async function executeRecipeInner({
       ...(outcome.signal ? { signal: outcome.signal } : {}),
       ...(outcome.truncated ? { outputTruncated: true } : {}),
       ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
-      counts: summary.counts,
+      ...(rerunMeta ?? {}),
+      ...(native ? { runner } : {}),
+      counts,
       [name === 'test' ? 'failures' : 'issues']: boundedList.items,
+      ...(boundedNative ? { failingTests: boundedNative.items } : {}),
+      ...(boundedNative && boundedNative.omitted > 0 ? { omittedFailingTests: boundedNative.omitted } : {}),
       omitted: boundedList.omitted,
       spill,
       ...(spillFailed(spill) ? { spillDegraded: true } : {}),
@@ -841,7 +987,7 @@ async function executeRecipeInner({
     // totalBytes measures raw output bytes against thresholdBytes; spill.bytes records the redacted bytes on disk.
     const totalBytes = rawOutBytes.length + rawErrBytes.length;
     const exitCode = typeof outcome.exitCode === 'number' ? outcome.exitCode : 1;
-    if (totalBytes <= thresholdBytes && !outcome.truncated) {
+    if (!diff && totalBytes <= thresholdBytes && !outcome.truncated) {
       // Do not normalize line endings in passthrough mode so output stays identical to direct execution.
       const safeStdout = redact ? redactText(rawOut, { patterns }).text : rawOut;
       const safeStderr = redact ? redactText(rawErr, { patterns }).text : rawErr;
@@ -866,6 +1012,67 @@ async function executeRecipeInner({
       maxMatches: maxItems,
       scrubFn: identity,
     });
+    if (diff) {
+      const re = compileWrapGrep(grep);
+      const splitLines = summaryText === '' ? [] : summaryText.split('\n').filter((l) => l.trim() !== '');
+      const failingItems = [...new Set(splitLines.filter((line) => re.test(line)))];
+      const seenItems = [...new Set(splitLines.filter((line) => /^\s*(?:ok|pass)\b/i.test(line)))];
+      const key = historyKey(cwd, 'wrap', command);
+      const prev = noSpill ? null : loadRecipeHistory(spillDir, key);
+      const computed = computeWrapDiff(prev, { exitCode, failingItems, seenItems });
+      if (!noSpill) {
+        try {
+          saveRecipeHistory(spillDir, key, computed.nextRecord);
+        } catch { /* non-fatal history persistence error */ }
+      }
+      const clipDiffLine = (line) => (line.length > maxLineChars ? `${line.slice(0, maxLineChars)}...` : line);
+      const boundList = (list, mapFn) => ({
+        items: list.slice(0, maxItems).map(mapFn),
+        omitted: Math.max(0, list.length - maxItems),
+      });
+      const diffNew = boundList(computed.diff.new, clipDiffLine);
+      const diffFixed = boundList(computed.diff.fixed, clipDiffLine);
+      const diffStill = boundList(computed.diff.stillFailing, (entry) => ({ item: clipDiffLine(entry.item), runs: entry.runs }));
+      const diffNotRun = boundList(computed.diff.notRun, clipDiffLine);
+      const diffFlaky = boundList(computed.diff.flaky, clipDiffLine);
+      const diffOmitted = {
+        new: diffNew.omitted,
+        fixed: diffFixed.omitted,
+        stillFailing: diffStill.omitted,
+        notRun: diffNotRun.omitted,
+        flaky: diffFlaky.omitted,
+      };
+      const diffPayload = {
+        hasPrevious: computed.diff.hasPrevious,
+        identical: computed.diff.identical,
+        new: diffNew.items,
+        fixed: diffFixed.items,
+        stillFailing: diffStill.items,
+        notRun: diffNotRun.items,
+        flaky: diffFlaky.items,
+        ...(Object.values(diffOmitted).some((n) => n > 0) ? { omitted: diffOmitted } : {}),
+      };
+      return {
+        passthrough: false,
+        payload: {
+          ok: exitCode === 0,
+          recipe: 'wrap',
+          command: label,
+          exitCode,
+          ...(outcome.signal ? { signal: outcome.signal } : {}),
+          ...(outcome.truncated ? { outputTruncated: true } : {}),
+          ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+          ...(noSpill ? { historyUnavailable: true } : {}),
+          identical: computed.identical,
+          ...(computed.summary ? { summary: computed.summary } : {}),
+          diff: diffPayload,
+          counts: summary.counts,
+          spill,
+          ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+        },
+        exitCode,
+      };
+    }
     return {
       passthrough: false,
       payload: {
