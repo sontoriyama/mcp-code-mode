@@ -24,6 +24,7 @@ import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } 
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, parseExecPolicyList, parsePolicyMode, parseReadOnlyToolSpecs, validatePolicyConfig } from './policy.mjs';
 import { sortToolsForFilter } from './tool-search.mjs';
+import { RECIPE_DEFAULT_MAX_ITEMS, executeRecipe, isRecipeName, recipeHelpText, recipeUsageLines } from './recipes.mjs';
 import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
 import {
   computeRunSavings,
@@ -102,7 +103,7 @@ const SUPPORTED_CLI_FLAGS = [
   '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
   '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--help',
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--limit', '--list-tools', '--manifest',
-  '--max-inflight', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
+  '--max-inflight', '--max-items', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
   '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset',
   '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
@@ -357,6 +358,10 @@ export function parseCliArgs(argv, env = process.env) {
     planFile: null,
     replayStore: null,
     auditVerifyFile: null,
+    recipeName: null,
+    recipeCommand: [],
+    recipeOperands: [],
+    recipeMaxItems: null,
   };
   let hasCliCatalogLimit = false;
   let hasCliPlugins = false;
@@ -920,10 +925,23 @@ export function parseCliArgs(argv, env = process.env) {
       opts.mode = 'help';
     } else if (arg === '--help-all') {
       opts.mode = 'help-all';
+    } else if (arg === '--' && opts.mode === 'recipe') {
+      opts.recipeCommand = argv.slice(i + 1);
+      break;
+    } else if (arg === '--max-items') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--max-items requires a positive integer');
+      }
+      opts.recipeMaxItems = parsePositiveIntFlag('--max-items', argv[++i]);
+    } else if (arg.startsWith('--max-items=')) {
+      opts.recipeMaxItems = parsePositiveIntFlag('--max-items', arg.slice('--max-items='.length));
     } else if (arg.startsWith('--')) {
       const unknownErr = new Error(`unknown flag: ${arg}${suggestUnknownFlag(arg)}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
       throw unknownErr;
+    } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg)) {
+      opts.recipeName = arg;
+      opts.mode = 'recipe';
     } else {
       positional.push(arg);
     }
@@ -1202,6 +1220,20 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
+  if (opts.mode === 'recipe') {
+    opts.recipeOperands = positional;
+    if ((opts.recipeName === 'test' || opts.recipeName === 'build') && opts.recipeOperands.length > 0) {
+      throw new Error(`${opts.recipeName} takes its command after "--" (for example: mcp-code-mode ${opts.recipeName} -- npm test)`);
+    }
+    if (opts.compactExplicit) {
+      throw new Error(`--compact cannot be combined with the ${opts.recipeName} recipe (the recipe summary is already compact)`);
+    }
+    if (opts.recipeMaxItems !== null && !['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch'].includes(opts.recipeName)) {
+      throw new Error('--max-items requires a recipe');
+    }
+    return opts;
+  }
+
   if (positional.length > 0) {
     opts.mode = 'file';
     opts.programPath = positional[0];
@@ -1335,9 +1367,10 @@ function usageShortText() {
     '  mcp-code-mode --serve-mcp --http [--port 8787] [...]  Run as Streamable HTTP MCP gateway (127.0.0.1 default)',
     '  mcp-code-mode --verify-plan <file> | --execute-plan <file> [--replay-store <dir>]  Verify or execute a signed WritePlan',
     '  mcp-code-mode verify-audit <file>                     Verify --audit-log HMACs offline',
-    '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run] Wire codemode MCP into detected agents (+20 hosts)',
-    '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync agent SKILL.md (antigravity, commandcode, pig, muse, generic)',
-    '  mcp-code-mode --doctor [--mcp-config <file>] [--compact]  Verify environment, direct node command, and skill drift',
+    '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run] Wire codemode MCP into detected agents',
+    '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync agent SKILL.md (antigravity, commandcode, pig, muse)',
+    '  mcp-code-mode --doctor [--mcp-config <file>] [--compact]  Verify environment, node command, skill drift',
+    ...recipeUsageLines(),
     '  mcp-code-mode --version|-v | --help|-h | --help-all',
     '',
     'key options:',
@@ -1346,12 +1379,12 @@ function usageShortText() {
     '  --always-spill | --spill-dir <dir>                    Spill full output to 0600 disk file for spill.grep() / spill.read()',
     '  --compact / --full / --preset read                    Compact 1-line JSON, full envelope, or compact+readonly',
     '  --cache <dir> [--cache-ttl <s>] | --no-cache          Reuse readOnlyHint tool results across runs',
-    '  --policy <default|readonly> | --deny-tools|--deny-servers <csv>  Block destructive tools (default), enforce readonly, or deny patterns/servers',
+    '  --policy <default|readonly> | --deny-tools|--deny-servers <csv>  Block destructive tools (default) or enforce readonly',
     '  --sandbox <none|quickjs>                              Optional QuickJS-WASM sandbox (fail-closed if peers missing)',
     '  --audit-log <file> | --max-tool-calls <n>             HMAC NDJSON receipts (no payloads) and pre-dispatch quotas',
     '  --validate | --dry-run                                Check syntax/flags without executing',
     '',
-    'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]) and destructiveHint tools blocked by default.',
+    'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]).',
     'Run "mcp-code-mode --help-all" for all 50+ flags, guardrails, and runtime details.',
   ].join('\n');
 }
@@ -1496,7 +1529,39 @@ async function main() {
   }
 
   if (opts.mode === 'help') {
-    console.log(usageShortText());
+    console.log(opts.recipeName ? recipeHelpText(opts.recipeName) : usageShortText());
+    return;
+  }
+
+  if (opts.mode === 'recipe') {
+    let auditor = null;
+    try {
+      if (opts.auditLog) {
+        auditor = createAuditor({ logPath: opts.auditLog, actor: opts.auditActor, hmacKey: resolveAuditKey({ env: process.env }) });
+      }
+      const auditRun = auditor ? auditor.forRun({ noCache: true }) : null;
+      const audit = auditRun ? (label, input, fn) => auditRun.call(`recipe.${label}`, input, fn) : null;
+      const runtime = opts.recipeName === 'mcp-batch' ? buildRuntime(opts) : null;
+      const result = await executeRecipe({
+        name: opts.recipeName,
+        command: opts.recipeCommand,
+        operands: opts.recipeOperands,
+        maxItems: opts.recipeMaxItems ?? RECIPE_DEFAULT_MAX_ITEMS,
+        spillDir: opts.spillDir ?? null,
+        redact: opts.redact,
+        patterns: opts.redactPatterns,
+        audit,
+        runtime,
+      });
+      const finalPayload = opts.redact ? redactDeep(result.payload, { patterns: opts.redactPatterns }).value : result.payload;
+      console.log(safeJsonStringify(finalPayload));
+      process.exitCode = result.exitCode;
+    } catch (e) {
+      console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(EXIT_CODES.USAGE_ERROR);
+    } finally {
+      if (auditor) await auditor.close();
+    }
     return;
   }
 

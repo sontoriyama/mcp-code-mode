@@ -1,0 +1,322 @@
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { redactText } from './redact.mjs';
+import { writeSpillArtifact } from './spill.mjs';
+
+export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch']);
+export const RECIPE_DEFAULT_MAX_ITEMS = 12;
+
+export function isRecipeName(value) {
+  return typeof value === 'string' && RECIPE_NAMES.includes(value);
+}
+
+const HELP = Object.freeze({
+  test: [
+    'usage: mcp-code-mode test [options] -- <command> [args...]',
+    '',
+    'Runs a test command and prints only failures, counts, and the spill path.',
+    'The exit code of the command is preserved (0 pass, non-zero fail).',
+    '',
+    'example:',
+    '  mcp-code-mode test -- npm test',
+    '  mcp-code-mode test --max-items 5 -- go test ./...',
+  ].join('\n'),
+  build: [
+    'usage: mcp-code-mode build [options] -- <command> [args...]',
+    '',
+    'Runs a build command and prints only error and warning lines, plus the spill path.',
+    'The exit code of the command is preserved.',
+    '',
+    'example:',
+    '  mcp-code-mode build -- npm run build',
+  ].join('\n'),
+  'gh-prs': [
+    'usage: mcp-code-mode gh-prs [owner/repo] [--max-items <n>] [--limit <n>]',
+    '',
+    'Lists open pull requests: number, title, checks, review decision, last activity.',
+    'Uses the gh CLI; the repository defaults to the current directory.',
+    '',
+    'example:',
+    '  mcp-code-mode gh-prs meta/astryx',
+  ].join('\n'),
+  'gh-ci': [
+    'usage: mcp-code-mode gh-ci [owner/repo] [--max-items <n>]',
+    '',
+    'Lists recent workflow runs with their status and the failed jobs of each failed run.',
+    '',
+    'example:',
+    '  mcp-code-mode gh-ci meta/astryx',
+  ].join('\n'),
+  'mcp-batch': [
+    'usage: mcp-code-mode mcp-batch <server> <tool> <args.jsonl> [--mcp-config <file>] [options]',
+    '',
+    'Calls one MCP tool once per JSON line of args.jsonl and prints a compact summary',
+    'of ok/error results plus the spill path holding every response.',
+    '',
+    'example:',
+    '  mcp-code-mode mcp-batch engram search queries.jsonl --mcp-config .mcp.json',
+  ].join('\n'),
+});
+
+export function recipeHelpText(name) {
+  return HELP[name] ?? `unknown recipe: ${name}`;
+}
+
+export function recipeUsageLines() {
+  return [
+    '  mcp-code-mode test|build|gh-prs|gh-ci|mcp-batch      One-line recipes (run one for its own --help)',
+  ];
+}
+
+function normalizeText(text) {
+  return String(text ?? '').replace(/\r\n/g, '\n');
+}
+
+const scrub = (text, redact = true, patterns = []) => (redact
+  ? redactText(normalizeText(text), { patterns }).text
+  : normalizeText(text));
+
+export function spawnRecipeCommand(command, args, { cwd = process.cwd() } = {}) {
+  const candidates = process.platform === 'win32' && !/\.(exe|cmd|bat)$/i.test(command)
+    ? [command, `${command}.cmd`]
+    : [command];
+  const attempt = (index) => new Promise((resolvePromise) => {
+    let child;
+    try {
+      child = spawn(candidates[index], args, { cwd, shell: false, windowsHide: true });
+    } catch (e) {
+      if (index + 1 < candidates.length) return resolvePromise(attempt(index + 1));
+      return resolvePromise({ exitCode: 127, stdout: '', stderr: e instanceof Error ? e.message : String(e) });
+    }
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (chunk) => { stdout += chunk; });
+    child.stderr?.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (err) => {
+      if (err && err.code === 'ENOENT' && index + 1 < candidates.length) return resolvePromise(attempt(index + 1));
+      resolvePromise({ exitCode: 127, stdout, stderr: `${stderr}${err instanceof Error ? err.message : String(err)}` });
+    });
+    child.on('close', (code) => resolvePromise({ exitCode: typeof code === 'number' ? code : 1, stdout, stderr }));
+  });
+  return attempt(0);
+}
+
+const TEST_FAILURE_RE = /^(not ok\b|--- FAIL:|FAILED\b|FAIL\b|✗|✕|×)/;
+const BUILD_ISSUE_RE = /\b(error|errors|warning|warnings|warn)\b/i;
+
+function allLines(stdout, stderr) {
+  return [...normalizeText(stdout).split('\n'), ...normalizeText(stderr).split('\n')]
+    .map((line) => line.replace(/\s+$/, ''))
+    .filter((line) => line.trim() !== '');
+}
+
+function tapCount(lines, key) {
+  const re = new RegExp(`^#?\\s*${key}\\s+(\\d+)\\s*$`, 'i');
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const match = re.exec(lines[i].trim());
+    if (match) return Number(match[1]);
+  }
+  return null;
+}
+
+export function summarizeTestOutput(stdout, stderr) {
+  const lines = allLines(stdout, stderr);
+  const failures = lines.filter((line) => TEST_FAILURE_RE.test(line.trim()));
+  return {
+    counts: {
+      lines: lines.length,
+      failures: failures.length,
+      passed: tapCount(lines, 'pass'),
+      failed: tapCount(lines, 'fail'),
+      total: tapCount(lines, 'tests'),
+    },
+    failures,
+  };
+}
+
+export function summarizeBuildOutput(stdout, stderr) {
+  const lines = allLines(stdout, stderr);
+  const issues = lines.filter((line) => BUILD_ISSUE_RE.test(line));
+  const errors = issues.filter((line) => /\berror/i.test(line)).length;
+  return {
+    counts: { lines: lines.length, issues: issues.length, errors, warnings: issues.length - errors },
+    issues,
+  };
+}
+
+const normRepo = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+
+export function summarizeGhPrs(prs, { maxItems = RECIPE_DEFAULT_MAX_ITEMS } = {}) {
+  const open = Array.isArray(prs) ? prs : [];
+  const rows = open.slice(0, maxItems).map((pr) => {
+    const checks = Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : [];
+    const failed = checks.filter((c) => String(c.conclusion ?? c.state ?? '').match(/FAILURE|ERROR|TIMED_OUT/i)).length;
+    const pending = checks.filter((c) => ['PENDING', 'QUEUED', 'IN_PROGRESS'].includes(String(c.status ?? c.state ?? '').toUpperCase())).length;
+    return {
+      number: pr.number,
+      title: String(pr.title ?? '').slice(0, 72),
+      checks: failed > 0 ? `${failed} failing` : pending > 0 ? `${pending} pending` : checks.length > 0 ? 'passing' : 'none',
+      review: pr.reviewDecision || 'NONE',
+      updatedAt: typeof pr.updatedAt === 'string' ? pr.updatedAt.slice(0, 10) : null,
+    };
+  });
+  return {
+    total: open.length,
+    showing: rows.length,
+    rows,
+  };
+}
+
+export function summarizeGhCi(runs, { maxItems = RECIPE_DEFAULT_MAX_ITEMS } = {}) {
+  const list = Array.isArray(runs) ? runs : [];
+  const rows = list.slice(0, maxItems).map((run) => ({
+    workflow: String(run.name ?? run.workflowName ?? 'workflow'),
+    status: String(run.status ?? ''),
+    conclusion: run.conclusion ?? null,
+    branch: run.headBranch ?? null,
+    failedJobs: Array.isArray(run.failedJobs) ? run.failedJobs.slice(0, 10) : [],
+  }));
+  return { total: list.length, showing: rows.length, rows };
+}
+
+function spillFullOutput({ text, label, spillDir, redact, patterns }) {
+  const safeText = scrub(text, redact, patterns);
+  try {
+    const written = writeSpillArtifact(spillDir ?? undefined, { label, text: safeText });
+    return { path: written.path, bytes: written.bytes };
+  } catch (e) {
+    return { path: null, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+function bounded(list, maxItems) {
+  return {
+    items: list.slice(0, maxItems),
+    omitted: Math.max(0, list.length - maxItems),
+  };
+}
+
+/**
+ * Runs one recipe and returns the compact payload plus the process exit code.
+ * Every recipe redacts its output and writes the full text to the spill dir,
+ * so a caller can inspect everything with spill.read()/spill.grep().
+ */
+export async function executeRecipe({
+  name,
+  command = [],
+  operands = [],
+  maxItems = RECIPE_DEFAULT_MAX_ITEMS,
+  spillDir = null,
+  redact = true,
+  patterns = [],
+  audit = null,
+  cwd = process.cwd(),
+  runtime = null,
+  spawnFn = spawnRecipeCommand,
+} = {}) {
+  if (!isRecipeName(name)) throw new Error(`unknown recipe: ${name}`);
+  if (name === 'test' || name === 'build') {
+    if (command.length === 0) throw new Error(`${name} requires a command after "--"`);
+    const label = command.join(' ').slice(0, 120);
+    const invoke = () => spawnFn(command[0], command.slice(1), { cwd });
+    const outcome = audit ? await audit(name, { command }, invoke) : await invoke();
+    const summary = name === 'test'
+      ? summarizeTestOutput(outcome.stdout, outcome.stderr)
+      : summarizeBuildOutput(outcome.stdout, outcome.stderr);
+    const raw = `${normalizeText(outcome.stdout)}${outcome.stderr ? `\n${normalizeText(outcome.stderr)}` : ''}`;
+    const spill = spillFullOutput({ text: raw, label: name, spillDir, redact, patterns });
+    const boundedList = bounded(summary[name === 'test' ? 'failures' : 'issues'].map((l) => scrub(l, redact, patterns)), maxItems);
+    const payload = {
+      ok: outcome.exitCode === 0,
+      recipe: name,
+      command: label,
+      exitCode: outcome.exitCode,
+      counts: summary.counts,
+      [name === 'test' ? 'failures' : 'issues']: boundedList.items,
+      omitted: boundedList.omitted,
+      spill,
+    };
+    return { payload, exitCode: outcome.exitCode };
+  }
+  if (name === 'gh-prs' || name === 'gh-ci') {
+    const repo = normRepo(operands[0]);
+    const label = name === 'gh-prs' ? 'gh pr list' : 'gh run list';
+    const args = name === 'gh-prs'
+      ? ['pr', 'list', ...(repo ? ['--repo', repo] : []), '--limit', '60', '--json', 'number,title,reviewDecision,statusCheckRollup,updatedAt']
+      : ['run', 'list', ...(repo ? ['--repo', repo] : []), '--limit', '20', '--json', 'name,status,conclusion,headBranch,updatedAt'];
+    const invoke = () => spawnFn('gh', args, { cwd });
+    const outcome = audit ? await audit(label, { repo, args }, invoke) : await invoke();
+    if (outcome.exitCode !== 0) {
+      const message = scrub(outcome.stderr, redact, patterns).trim() || 'gh failed';
+      return { payload: { ok: false, recipe: name, repo, exitCode: outcome.exitCode, error: message }, exitCode: outcome.exitCode };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(outcome.stdout);
+    } catch (e) {
+      return { payload: { ok: false, recipe: name, repo, error: 'gh returned invalid JSON' }, exitCode: 1 };
+    }
+    if (name === 'gh-ci') {
+      for (const run of parsed.slice(0, maxItems)) {
+        if (run.conclusion !== 'failure') continue;
+        const databaseId = run.databaseId;
+        if (!databaseId) continue;
+        const view = await spawnFn('gh', ['run', 'view', String(databaseId), ...(repo ? ['--repo', repo] : []), '--json', 'jobs'], { cwd });
+        if (view.exitCode !== 0) continue;
+        try {
+          const jobs = JSON.parse(view.stdout).jobs ?? [];
+          run.failedJobs = jobs.filter((job) => job.conclusion === 'failure').map((job) => job.name);
+        } catch { /* leave failedJobs empty */ }
+      }
+    }
+    const summary = name === 'gh-prs'
+      ? summarizeGhPrs(parsed, { maxItems })
+      : summarizeGhCi(parsed, { maxItems });
+    const spill = spillFullOutput({ text: normalizeText(outcome.stdout), label: name, spillDir, redact, patterns });
+    return { payload: { ok: true, recipe: name, repo, ...summary, spill }, exitCode: 0 };
+  }
+  if (name === 'mcp-batch') {
+    const [server, tool, argsFile] = operands;
+    if (!server || !tool || !argsFile) throw new Error('mcp-batch requires <server> <tool> <args.jsonl>');
+    const filePath = resolve(argsFile);
+    const lines = normalizeText(readFileSync(filePath, 'utf8')).split('\n').map((l) => l.trim()).filter(Boolean);
+    const qName = `mcp.${server}.${tool}`;
+    const call = async (input) => (runtime?.registry
+      ? runtime.registry.call(qName, input, {})
+      : Promise.reject(new Error('mcp-batch requires a configured runtime')));
+    const results = [];
+    const concurrency = 4;
+    for (let i = 0; i < lines.length; i += concurrency) {
+      const batch = lines.slice(i, i + concurrency);
+      const settled = await Promise.allSettled(batch.map((line) => call(JSON.parse(line))));
+      settled.forEach((entry) => results.push(entry));
+    }
+    const okCount = results.filter((r) => r.status === 'fulfilled').length;
+    const errors = results
+      .map((r, i) => (r.status === 'rejected' ? { line: i + 1, error: r.reason instanceof Error ? r.reason.message : String(r.reason) } : null))
+      .filter(Boolean);
+    const preview = results
+      .map((r, i) => (r.status === 'fulfilled' ? { line: i + 1, result: r.value } : null))
+      .filter(Boolean)
+      .slice(0, maxItems);
+    const full = JSON.stringify(results.map((r, i) => (r.status === 'fulfilled'
+      ? { line: i + 1, ok: true, result: r.value }
+      : { line: i + 1, ok: false, error: r.reason instanceof Error ? r.reason.message : String(r.reason) })), null, 2);
+    const spill = spillFullOutput({ text: full, label: 'mcp-batch', spillDir, redact, patterns });
+    return {
+      payload: {
+        ok: okCount === lines.length,
+        recipe: 'mcp-batch',
+        tool: qName,
+        counts: { calls: lines.length, ok: okCount, errors: results.length - okCount },
+        results: preview.map((p) => ({ line: p.line, result: scrub(JSON.stringify(p.result), redact, patterns) })),
+        omitted: Math.max(0, okCount - preview.length),
+        errors: errors.map((e) => ({ line: e.line, error: scrub(e.error, redact, patterns) })),
+        spill,
+      },
+      exitCode: okCount === lines.length ? 0 : 1,
+    };
+  }
+  throw new Error(`unknown recipe: ${name}`);
+}
