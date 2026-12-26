@@ -1563,7 +1563,8 @@ async function main() {
       process.exitCode = result.exitCode;
     } catch (e) {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
-      process.exit(EXIT_CODES.USAGE_ERROR);
+      // Keep the finally block reachable so MCP transports and the audit fd are closed.
+      process.exitCode = EXIT_CODES.USAGE_ERROR;
     } finally {
       if (runtime?.mcpBridge?.closeAll) {
         try { await runtime.mcpBridge.closeAll(); } catch { /* best-effort shutdown */ }

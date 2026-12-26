@@ -139,6 +139,8 @@ export function spawnRecipeCommand(command, args, { cwd = process.cwd(), maxOutp
     activeChildren.add(child);
     child.on('exit', () => { activeChildren.delete(child); releaseHostSignals(); });
     child.on('error', (failure) => {
+      activeChildren.delete(child);
+      releaseHostSignals();
       if (failure && failure.code === 'ENOENT' && index + 1 < candidates.length) return resolvePromise(attempt(index + 1));
       resolvePromise({ exitCode: 127, signal: null, stdout: out.text(), stderr: `${err.text()}${failure instanceof Error ? failure.message : String(failure)}` });
     });
@@ -303,7 +305,7 @@ export async function executeRecipe({
     const label = name === 'gh-prs' ? 'gh pr list' : 'gh run list';
     const args = name === 'gh-prs'
       ? ['pr', 'list', ...(repo ? ['--repo', repo] : []), '--limit', '60', '--json', 'number,title,reviewDecision,statusCheckRollup,updatedAt']
-      : ['run', 'list', ...(repo ? ['--repo', repo] : []), '--limit', '20', '--json', 'name,status,conclusion,headBranch,updatedAt'];
+      : ['run', 'list', ...(repo ? ['--repo', repo] : []), '--limit', '20', '--json', 'databaseId,name,status,conclusion,headBranch,updatedAt'];
     const invoke = () => spawnFn('gh', args, { cwd });
     const outcome = audit ? await audit(label, { repo, args }, invoke) : await invoke();
     if (outcome.exitCode !== 0) {
@@ -356,11 +358,12 @@ export async function executeRecipe({
     const filePath = resolve(argsFile);
     const stat = statSync(filePath);
     if (!stat.isFile()) throw new Error('mcp-batch args must be a regular file (symlinks to FIFOs or devices are refused)');
-    const size = stat.size;
-    if (size > RECIPE_MAX_BATCH_BYTES) {
-      throw new Error(`mcp-batch args file is ${size} bytes, over the ${RECIPE_MAX_BATCH_BYTES}-byte limit`);
+    const rawText = readFileSync(filePath, 'utf8');
+    const readBytes = Buffer.byteLength(rawText, 'utf8');
+    if (readBytes > RECIPE_MAX_BATCH_BYTES) {
+      throw new Error(`mcp-batch args file is ${readBytes} bytes, over the ${RECIPE_MAX_BATCH_BYTES}-byte limit`);
     }
-    const lines = normalizeText(readFileSync(filePath, 'utf8')).split('\n').map((l) => l.trim()).filter(Boolean);
+    const lines = normalizeText(rawText).split('\n').map((l) => l.trim()).filter(Boolean);
     if (lines.length > RECIPE_MAX_BATCH_LINES) {
       throw new Error(`mcp-batch accepts at most ${RECIPE_MAX_BATCH_LINES} JSON lines (got ${lines.length})`);
     }
@@ -403,10 +406,18 @@ export async function executeRecipe({
     const fullParts = results.map((r, i) => stringify(r.status === 'fulfilled'
       ? { line: i + 1, ok: true, result: r.value }
       : { line: i + 1, ok: false, error: r.reason instanceof Error ? r.reason.message : String(r.reason) }));
-    let full = `[${fullParts.join(',')}]`;
-    if (full.length > RECIPE_MAX_SPILL_CHARS) {
-      full = `${full.slice(0, RECIPE_MAX_SPILL_CHARS)}\n[codemode] spill truncated at ${RECIPE_MAX_SPILL_CHARS} chars]`;
+    // Keep the spill a valid JSON document: drop trailing entries past the budget and mark it.
+    const kept = [];
+    let used = 0;
+    for (const part of fullParts) {
+      if (used + part.length > RECIPE_MAX_SPILL_CHARS) break;
+      kept.push(part);
+      used += part.length + 1;
     }
+    const omittedEntries = fullParts.length - kept.length;
+    const full = omittedEntries > 0
+      ? `[${kept.join(',')}${kept.length ? ',' : ''}{"truncated":true,"omittedEntries":${omittedEntries}}]`
+      : `[${kept.join(',')}]`;
     const spill = spillFullOutput({ text: full, label: 'mcp-batch', spillDir, redact, patterns });
     return {
       payload: {

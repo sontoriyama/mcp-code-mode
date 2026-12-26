@@ -295,3 +295,32 @@ test('recipes: a spill write failure is reported as degraded, not silent', () =>
   assert.ok(payload.spill.error);
   assert.match(res.stderr, /spill/);
 });
+
+test('recipes: gh-ci asks gh for databaseId so failed-job lookups work in production', async () => {
+  const asked = [];
+  const outcome = await executeRecipe({
+    name: 'gh-ci',
+    operands: ['meta/astryx'],
+    spawnFn: async (_cmd, args) => {
+      asked.push(args.join(' '));
+      if (args[1] === 'view') {
+        return { exitCode: 0, stdout: JSON.stringify({ jobs: [{ name: 'windows-latest', conclusion: 'failure' }] }), stderr: '' };
+      }
+      return { exitCode: 0, stdout: JSON.stringify([
+        { databaseId: 99, name: 'Publish', status: 'completed', conclusion: 'failure', headBranch: 'main' },
+      ]), stderr: '' };
+    },
+  });
+  const listCall = asked.find((a) => a.includes('run list'));
+  assert.match(listCall, /databaseId/, 'gh run list must request databaseId');
+  assert.deepEqual(outcome.payload.rows[0].failedJobs, ['windows-latest']);
+});
+
+test('recipes: a rejected mcp-batch input exits 2 without running the tool', () => {
+  const dir = tempSpillDir();
+  const argsFile = join(dir, 'huge.jsonl');
+  writeFileSync(argsFile, `${'{"a":1}\n'.repeat(400000)}`);
+  const res = cliResult(['mcp-batch', 'engram', 'search', argsFile]);
+  assert.equal(res.code, 2);
+  assert.match(res.stderr, /over the .*byte limit/);
+});
