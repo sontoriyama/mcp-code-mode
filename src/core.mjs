@@ -1,7 +1,7 @@
 // Core runtime primitives for local code-mode programs.
 import { spawn } from 'node:child_process';
 import { accessSync, constants as fsConstants, realpathSync, statSync } from 'node:fs';
-import { extname, posix, win32 } from 'node:path';
+import { extname, isAbsolute, join, resolve } from 'node:path';
 import { stripInheritedAuditKey } from './audit.mjs';
 
 export const RESOLVED_EXEC_SYM = Symbol('codemode.resolvedExec');
@@ -46,7 +46,6 @@ export function resolveExecutable(command, { env = process.env, cwd = process.cw
   if (typeof command !== 'string' || !command.trim()) return null;
   const cmd = command.trim();
   const pathSep = platform === 'win32' ? ';' : ':';
-  const pathMod = platform === 'win32' ? win32 : posix;
   const effectiveCwd = (typeof cwd === 'string' && cwd.trim()) ? cwd : process.cwd();
 
   if (platform === 'win32') {
@@ -67,7 +66,7 @@ export function resolveExecutable(command, { env = process.env, cwd = process.cw
 
     let resolvedPath = null;
     if (hasPathSep) {
-      const base = pathMod.resolve(effectiveCwd, cmd);
+      const base = resolve(effectiveCwd, cmd);
       if (hasExt && isRegularFile(base)) {
         resolvedPath = base;
       } else if (!hasExt || !pathextSet.has(cmdExt)) {
@@ -84,12 +83,12 @@ export function resolveExecutable(command, { env = process.env, cwd = process.cw
       // `cwd\tool.exe` before PATH, so a PATH `tool.cmd` must not win over it.
       const dirs = [effectiveCwd];
       for (const dir of pathDirs) {
-        const resolvedDir = win32.isAbsolute(dir) ? dir : win32.resolve(effectiveCwd, dir);
+        const resolvedDir = isAbsolute(dir) ? dir : resolve(effectiveCwd, dir);
         dirs.push(resolvedDir);
       }
       outer: for (const dir of dirs) {
         if (hasExt) {
-          const direct = win32.join(dir, cmd);
+          const direct = join(dir, cmd);
           if (isRegularFile(direct)) {
             resolvedPath = direct;
             break outer;
@@ -97,7 +96,7 @@ export function resolveExecutable(command, { env = process.env, cwd = process.cw
         }
         if (!hasExt || !pathextSet.has(cmdExt)) {
           for (const candidateExt of pathext) {
-            const full = win32.join(dir, `${cmd}${candidateExt}`);
+            const full = join(dir, `${cmd}${candidateExt}`);
             if (isRegularFile(full)) {
               resolvedPath = full;
               break outer;
@@ -118,15 +117,15 @@ export function resolveExecutable(command, { env = process.env, cwd = process.cw
   // POSIX resolution
   let resolvedPath = null;
   if (cmd.includes('/')) {
-    const full = pathMod.resolve(effectiveCwd, cmd);
+    const full = resolve(effectiveCwd, cmd);
     if (!isRegularFile(full)) return null;
     resolvedPath = full;
   } else {
     const pathEnv = getEnvVar(env, 'PATH') || '';
     for (const dir of pathEnv.split(pathSep)) {
       if (!dir) continue;
-      const resolvedDir = posix.isAbsolute(dir) ? dir : posix.resolve(effectiveCwd, dir);
-      const full = posix.join(resolvedDir, cmd);
+      const resolvedDir = isAbsolute(dir) ? dir : resolve(effectiveCwd, dir);
+      const full = join(resolvedDir, cmd);
       if (isExecutableOnPosix(full)) {
         resolvedPath = full;
         break;
