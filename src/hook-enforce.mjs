@@ -349,7 +349,7 @@ function canonicalPathEquals(a, b) {
 
 function isNodeBinaryToken(token) {
   const base = basename(String(token ?? '')).toLowerCase();
-  return base === 'node' || base === 'node.exe';
+  return base === 'node' || base === 'node.exe' || base === 'bun' || base === 'bun.exe';
 }
 
 function isMcpCodeModeToken(token) {
