@@ -1044,7 +1044,12 @@ test('pruneSpillDir only removes stale atomic-write temps and explicit spill.rea
   const outDir = mkdtempSync(join(tmpdir(), 'codemode-v0106-spill-'));
   try {
     // 1. Stale atomic-write temp is removed; unrelated .tmp.* file is preserved
-    const ownStaleTmp = join(outDir, '.tmp.12345.0123456789ab');
+    // Use a pid that is really gone so the orphan check never depends on the runner's pid space.
+    const deadPid = await new Promise((resolveExit) => {
+      const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+      child.on('exit', () => resolveExit(child.pid));
+    });
+    const ownStaleTmp = join(outDir, `.tmp.${deadPid}.0123456789ab`);
     const foreignTmp = join(outDir, '.tmp.other-tool.lock');
     writeFileSync(ownStaleTmp, 'partial', 'utf8');
     writeFileSync(foreignTmp, 'keep', 'utf8');

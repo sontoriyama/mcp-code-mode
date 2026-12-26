@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { executeRecipe, spawnRecipeCommand } from '../src/recipes.mjs';
+import { pruneSpillDir, createSpillStreamWriter } from '../src/spill.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const RUN = join(ROOT, 'src', 'run.mjs');
@@ -111,6 +112,120 @@ test('round10 backpressure: executeRecipe propagates outputTruncated and non-zer
     assert.equal(outcome.payload.outputTruncated, true, `${name} must report outputTruncated: true`);
     assert.notEqual(outcome.exitCode, 0, `${name} must exit non-zero when truncated`);
   }
+});
+
+test('round10 orphan cleanup: pruneSpillDir keeps live-writer temps, bounds the pid grace, and prunes dead ones', async () => {
+  const dir = tempDir();
+  const oldTime = new Date(Date.now() - 120_000);
+  const freshTmp = join(dir, `.tmp.${process.pid}.ffeeddccbbaa`);
+  writeFileSync(freshTmp, '{"fresh":true', 'utf8');
+  const liveTmp = join(dir, `.tmp.${process.pid}.aabbccddeeff`);
+  writeFileSync(liveTmp, '{"streaming":true', 'utf8');
+  utimesSync(liveTmp, oldTime, oldTime);
+  const beyondGrace = new Date(Date.now() - 2 * 60 * 60_000);
+  const staleLiveTmp = join(dir, `.tmp.${process.pid}.112233445566`);
+  writeFileSync(staleLiveTmp, '{"stale":true', 'utf8');
+  utimesSync(staleLiveTmp, beyondGrace, beyondGrace);
+
+  const deadPid = await new Promise((resolveExit) => {
+    const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    child.on('exit', () => resolveExit(child.pid));
+  });
+  const deadTmp = join(dir, `.tmp.${deadPid}.0123456789ab`);
+  writeFileSync(deadTmp, '{"orphan":true', 'utf8');
+  utimesSync(deadTmp, oldTime, oldTime);
+
+  pruneSpillDir(dir, { ttlMs: 1, minAgeMs: 0, now: Date.now() });
+
+  assert.equal(existsSync(freshTmp), true, 'a temp file inside the orphan window must never be pruned');
+  assert.equal(existsSync(liveTmp), true, 'a temp file owned by a live pid must survive the pid grace');
+  assert.equal(existsSync(staleLiveTmp), false, 'past the hard grace bound even a live-pid temp must be pruned');
+  assert.equal(existsSync(deadTmp), false, 'an orphaned temp file whose writer is gone must be pruned');
+});
+
+test('round10 orphan cleanup: a live streaming writer keeps its temp mtime fresh and is never pruned as an orphan', async () => {
+  const dir = tempDir();
+  const writer = createSpillStreamWriter(dir, { label: 'hb', heartbeatMs: 25 });
+  writer.write('{"a":1');
+  const temps = readdirSync(dir).filter((f) => f.startsWith('.tmp.'));
+  assert.equal(temps.length, 1, 'the streaming writer must own one temp file');
+  const tmpPath = join(dir, temps[0]);
+  const oldTime = new Date(Date.now() - 120_000);
+  utimesSync(tmpPath, oldTime, oldTime);
+  const before = statSync(tmpPath).mtimeMs;
+  let refreshed = false;
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+    if (statSync(tmpPath).mtimeMs > before) { refreshed = true; break; }
+  }
+  assert.equal(refreshed, true, 'the heartbeat must refresh the temp mtime while the writer is alive');
+  pruneSpillDir(dir, { ttlMs: 1, minAgeMs: 0, now: Date.now() });
+  assert.equal(existsSync(tmpPath), true, 'a live writer must survive the orphan sweep');
+  writer.abort();
+  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith('.tmp.')), []);
+});
+
+test('round10 backpressure: truncation still SIGKILLs a descendant that ignores SIGTERM after the parent exits', { skip: process.platform === 'win32' }, async () => {
+  const dir = tempDir();
+  const pidFile = join(dir, 'descendant.pid');
+  const descendant = `process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+  const parent = `
+    const { spawn } = require('node:child_process');
+    const fs = require('node:fs');
+    spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'ignore' });
+    const wait = () => {
+      if (fs.existsSync(${JSON.stringify(pidFile)})) { while (true) process.stdout.write('z'.repeat(4096)); }
+      setTimeout(wait, 10);
+    };
+    wait();
+  `;
+  const out = await spawnRecipeCommand(process.execPath, ['-e', parent], { maxOutputBytes: 1024 });
+  assert.equal(out.outputTruncated, true);
+
+  const deadline = Date.now() + 3000;
+  while (!existsSync(pidFile) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+  const descendantPid = Number(readFileSync(pidFile, 'utf8').trim());
+  assert.ok(Number.isInteger(descendantPid) && descendantPid > 0, 'descendant must have started');
+  assert.equal(await waitForExit(descendantPid, 5000), true, `descendant ${descendantPid} must not survive the parent's exit`);
+});
+
+test('round10 backpressure: a clean exit never arms the force-kill timer', async () => {
+  const start = Date.now();
+  const out = await spawnRecipeCommand(process.execPath, ['-e', 'process.exit(0)'], { maxOutputBytes: 1024 });
+  const elapsed = Date.now() - start;
+  assert.equal(out.exitCode, 0);
+  assert.equal(out.outputTruncated, false);
+  assert.ok(elapsed < 1500, `a clean exit must not wait for ABORT_KILL_GRACE_MS, took ${elapsed}ms`);
+});
+
+test('round10 backpressure: truncation does not hold the process to the grace deadline and the exit hook still kills the group', { skip: process.platform === 'win32' }, async () => {
+  const dir = tempDir();
+  const pidFile = join(dir, 'descendant.pid');
+  const descendant = `process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+  const parent = `
+    const { spawn } = require('node:child_process');
+    const fs = require('node:fs');
+    spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'ignore' });
+    const wait = () => {
+      if (fs.existsSync(${JSON.stringify(pidFile)})) { while (true) process.stdout.write('z'.repeat(4096)); }
+      setTimeout(wait, 10);
+    };
+    wait();
+  `;
+  const runner = join(dir, 'runner.mjs');
+  writeFileSync(runner, `import { spawnRecipeCommand } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'recipes.mjs')).href)};\nconst out = await spawnRecipeCommand(process.execPath, ['-e', ${JSON.stringify(parent)}], { maxOutputBytes: 1024 });\nconsole.log(JSON.stringify({ exitCode: out.exitCode, outputTruncated: out.outputTruncated }));\n`, 'utf8');
+
+  const start = Date.now();
+  const res = spawnSync(process.execPath, [runner], { encoding: 'utf8', timeout: 20000 });
+  const elapsed = Date.now() - start;
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(String(res.stdout).trim().split('\n').pop());
+  assert.equal(parsed.outputTruncated, true);
+  assert.ok(elapsed < 1800, `truncation must not hold the process to ABORT_KILL_GRACE_MS, took ${elapsed}ms`);
+  const descendantPid = Number(readFileSync(pidFile, 'utf8').trim());
+  assert.ok(Number.isInteger(descendantPid) && descendantPid > 0, 'descendant must have started');
+  assert.equal(await waitForExit(descendantPid, 3000), true, `the exit hook must SIGKILL descendant ${descendantPid}`);
 });
 
 test('round10 streaming: mcp-batch flushes redacted chunk results to disk before batch finishes', async () => {

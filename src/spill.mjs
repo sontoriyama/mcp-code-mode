@@ -7,6 +7,7 @@ import {
   constants,
   existsSync,
   fstatSync,
+  futimesSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -15,6 +16,7 @@ import {
   realpathSync,
   renameSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -50,6 +52,22 @@ export const DEFAULT_SPILL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_SPILL_MIN_AGE_MS = 15 * 60 * 1000;
 const SPILL_FILENAME_RE = /-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d+-[0-9a-f]{8}\.json$/;
 const TMP_ORPHAN_RE = /^\.tmp\.\d+\.[0-9a-f]{12}$/;
+// Refresh the streaming temp file's mtime well inside the 60 s orphan window.
+const STREAM_HEARTBEAT_MS = 20_000;
+
+// A .tmp.<pid>.<12hex> file can belong to a live streaming writer. The heartbeat keeps its mtime
+// fresh; this probe is the belt-and-braces check for when the heartbeat could not run. Only
+// ESRCH proves the owner is gone; any other answer (including EPERM) is treated as alive, and
+// TMP_ORPHAN_MAX_AGE_MS caps how long that exemption can last.
+function isWriterPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== 'ESRCH';
+  }
+}
 
 export function parseSpillMaxFiles(raw = process.env.CODEMODE_SPILL_MAX_FILES) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
@@ -497,7 +515,7 @@ export function writeSpillArtifact(outDirOrConfig, { label, text, maxBytes = par
 // Streaming variant of writeSpillArtifact for bounded-memory writers such as mcp-batch.
 // Opens a private 0600 temp file exclusively, flushes chunks synchronously, and renames
 // atomically on finish() (or unlinks on abort()).
-export function createSpillStreamWriter(outDirOrConfig, { label, maxBytes = parseSpillSaveMaxBytes(), now = new Date() } = {}) {
+export function createSpillStreamWriter(outDirOrConfig, { label, maxBytes = parseSpillSaveMaxBytes(), now = new Date(), heartbeatMs = STREAM_HEARTBEAT_MS } = {}) {
   const config = normalizeOutConfig(outDirOrConfig);
   const realOutDir = ensureOutDir(config);
   const stamp = now.toISOString().replace(/[:.]/g, '-');
@@ -507,10 +525,30 @@ export function createSpillStreamWriter(outDirOrConfig, { label, maxBytes = pars
   const fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   let bytes = 0;
   let closed = false;
+  // A streaming writer can wait minutes between chunks (mcp-batch across upstream tool calls).
+  // Refresh the temp file's mtime on a heartbeat so the orphan sweep (pruneSpillDir, 60 s idle)
+  // never unlinks a file a live writer still owns; the pid probe in pruneSpillDir is the
+  // fallback when a refresh fails, and failures stay observable instead of vanishing silently.
+  let heartbeat = null;
+  let heartbeatErrors = 0;
+  const stopHeartbeat = () => {
+    if (!heartbeat) return;
+    clearInterval(heartbeat);
+    heartbeat = null;
+  };
+  if (heartbeatMs > 0) {
+    heartbeat = setInterval(() => {
+      const at = new Date();
+      try { futimesSync(fd, at, at); return; } catch { /* fall through to the path-based touch */ }
+      try { utimesSync(tmpPath, at, at); } catch { heartbeatErrors += 1; }
+    }, heartbeatMs);
+    heartbeat.unref?.();
+  }
 
   const closeQuietly = () => {
     if (closed) return;
     closed = true;
+    stopHeartbeat();
     try { closeSync(fd); } catch {}
   };
 
@@ -552,6 +590,7 @@ export function createSpillStreamWriter(outDirOrConfig, { label, maxBytes = pars
     },
     abort,
     bytes: () => bytes,
+    heartbeatErrors: () => heartbeatErrors,
     maxBytes,
   };
 }
@@ -597,6 +636,9 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardM
   }
 
   const TMP_ORPHAN_AGE_MS = 60_000;
+  // Hard bound: a live-looking owner pid (or a heartbeat that could not run) must not exempt a
+  // leftover temp from retention forever.
+  const TMP_ORPHAN_MAX_AGE_MS = 60 * 60_000;
   const files = [];
   for (const entry of entries) {
     if (TMP_ORPHAN_RE.test(entry)) {
@@ -604,9 +646,14 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardM
       if (!isInsideDir(baseReal, tmpCandidate)) continue;
       try {
         const st = lstatSync(tmpCandidate);
-        if (!st.isSymbolicLink() && st.isFile() && (now - st.mtimeMs) > TMP_ORPHAN_AGE_MS) {
-          unlinkSync(tmpCandidate);
-        }
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const ageMs = now - st.mtimeMs;
+        if (ageMs <= TMP_ORPHAN_AGE_MS) continue;
+        // A live streaming writer keeps its mtime fresh on a heartbeat and, as a fallback, owns
+        // a live pid: both postpone pruning, but only up to the hard bound above.
+        const ownerPid = Number(entry.split('.')[2]);
+        if (ageMs <= TMP_ORPHAN_MAX_AGE_MS && isWriterPidAlive(ownerPid)) continue;
+        unlinkSync(tmpCandidate);
       } catch {
         // Best-effort cleanup of stale orphaned atomic-write temps.
       }

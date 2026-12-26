@@ -149,6 +149,64 @@ function killProcessTree(child, sig) {
   }
 }
 
+// The direct child can exit while a descendant that trapped SIGTERM stays in the same process
+// group, so the promised SIGKILL escalation must outlive child settlement until no member is
+// left. ESRCH (empty) and EPERM (a pgid recycled to another user) both mean there is nothing of
+// ours left to signal.
+function isProcessGroupAlive(pgid) {
+  if (process.platform === 'win32' || !Number.isSafeInteger(pgid) || pgid <= 0) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== 'ESRCH' && err?.code !== 'EPERM';
+  }
+}
+
+// Process groups whose SIGKILL escalation is still pending, ref-counted because a pgid can be
+// armed by more than one invocation before it is recycled. A process exit hook force-kills them
+// synchronously when the host leaves before the grace deadline, so the escalation survives
+// process exit without the timer holding the event loop open.
+const pendingEscalationGroups = new Map(); // pgid -> { count, killed }
+let escalationExitHook = null;
+
+function armEscalation(pgid) {
+  if (process.platform === 'win32' || !Number.isSafeInteger(pgid) || pgid <= 0) return;
+  const entry = pendingEscalationGroups.get(pgid);
+  if (entry) {
+    entry.count += 1;
+    entry.killed = false; // a fresh arm for a recycled pgid must not inherit the old flag
+  } else {
+    pendingEscalationGroups.set(pgid, { count: 1, killed: false });
+  }
+  if (!escalationExitHook) {
+    escalationExitHook = () => {
+      for (const [group, state] of pendingEscalationGroups) {
+        if (state.killed || !isProcessGroupAlive(group)) continue;
+        try { process.kill(-group, 'SIGKILL'); } catch { /* best effort */ }
+      }
+    };
+    process.on('exit', escalationExitHook);
+  }
+}
+
+function markEscalated(pgid) {
+  const entry = pendingEscalationGroups.get(pgid);
+  if (entry) entry.killed = true;
+}
+
+function disarmEscalation(pgid) {
+  const entry = pendingEscalationGroups.get(pgid);
+  if (!entry) return;
+  entry.count -= 1;
+  if (entry.count > 0) return;
+  pendingEscalationGroups.delete(pgid);
+  if (pendingEscalationGroups.size === 0 && escalationExitHook) {
+    process.removeListener('exit', escalationExitHook);
+    escalationExitHook = null;
+  }
+}
+
 function bridgeHostSignals() {
   if (signalHandler) return;
   signalHandler = (sig) => {
@@ -247,7 +305,9 @@ export function spawnRecipeCommand(command, args, {
         cwd,
         shell: false,
         windowsHide: true,
-        // Own process group on POSIX so an interrupt can tear down the whole tree.
+        // Own process group on POSIX so an interrupt can tear down the whole tree. detached:true
+        // makes the child the group leader, so its pgid === child.pid (killProcessTree and
+        // isProcessGroupAlive both rely on that identity).
         detached: process.platform !== 'win32',
         windowsVerbatimArguments: spec.windowsVerbatimArguments,
         ...(spec.argv0 ? { argv0: spec.argv0 } : {}),
@@ -261,10 +321,20 @@ export function spawnRecipeCommand(command, args, {
     let settled = false;
     const scheduleForceKill = () => {
       // A child that traps SIGTERM must not outlive the deadline: escalate to SIGKILL after a
-      // bounded grace period. taskkill /F already forces termination on Windows.
+      // bounded grace period. taskkill /F already forces termination on Windows. The timer is
+      // unref'ed so it never holds the host open; armEscalation's exit hook performs the same
+      // kill synchronously when the process leaves before the deadline.
       if (process.platform !== 'win32' && !forceTimer) {
+        armEscalation(child.pid);
         forceTimer = setTimeout(() => {
-          if (!settled) killProcessTree(child, 'SIGKILL');
+          forceTimer = null;
+          // Re-check before the late kill: an already empty group must not be signalled through
+          // a pgid that was recycled in the meantime.
+          if (isProcessGroupAlive(child.pid)) {
+            killProcessTree(child, 'SIGKILL');
+            markEscalated(child.pid);
+          }
+          disarmEscalation(child.pid);
         }, ABORT_KILL_GRACE_MS);
         forceTimer.unref?.();
       }
@@ -292,7 +362,14 @@ export function spawnRecipeCommand(command, args, {
     const settle = (payload) => {
       if (settled) return;
       settled = true;
-      if (forceTimer) clearTimeout(forceTimer);
+      // A direct child that died on SIGTERM says nothing about its descendants: while the
+      // process group still has members, the unref'ed timer plus the exit hook keep the
+      // escalation alive; once the group is empty, drop both so nothing stays pending.
+      if (forceTimer && !isProcessGroupAlive(child.pid)) {
+        clearTimeout(forceTimer);
+        forceTimer = null;
+        disarmEscalation(child.pid);
+      }
       signal?.removeEventListener?.('abort', onAbort);
       resolvePromise(payload);
     };
