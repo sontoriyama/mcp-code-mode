@@ -42,7 +42,29 @@ const NOISY_RULES = Object.freeze([
   Object.freeze({ recipe: 'wrap', re: /^docker\s+logs(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', re: /^kubectl\s+logs(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', re: /^journalctl(?:\s|$)/ }),
+
+  // GitHub Actions run logs -> mcp-code-mode gh-ci [owner/repo] (deny-only; gh-ci does not accept -- <cmd>)
+  Object.freeze({ recipe: 'gh-ci', re: /^gh\s+run\s+view\s+(?:.*\s)?--log(?:-failed)?(?:\s|$)/, canRewrite: false }),
 ]);
+
+function extractGhRepo(segment) {
+  const tokens = tokenizeCommand(segment);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    let candidate = null;
+    if ((tok === '-R' || tok === '--repo') && i + 1 < tokens.length) {
+      candidate = tokens[i + 1];
+    } else if (tok.startsWith('--repo=')) {
+      candidate = tok.slice('--repo='.length);
+    } else if (tok.startsWith('-R=')) {
+      candidate = tok.slice('-R='.length);
+    }
+    if (candidate && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
 
 const VERSION_OR_HELP_ONLY_RE = /\s(?:--version|--help|-h)(?:\s|$)/;
 
@@ -109,10 +131,18 @@ export function classifyNoisyCommand(rawCommand) {
 
   for (const rule of NOISY_RULES) {
     if (rule.re.test(firstSegment)) {
+      if (rule.recipe === 'gh-ci') {
+        const repo = extractGhRepo(firstSegment);
+        return {
+          recipe: 'gh-ci',
+          suggestedCommand: repo ? `mcp-code-mode gh-ci ${repo}` : 'mcp-code-mode gh-ci',
+          canRewrite: false,
+        };
+      }
       return {
         recipe: rule.recipe,
         suggestedCommand: `mcp-code-mode ${rule.recipe} -- ${trimmed}`,
-        canRewrite,
+        canRewrite: rule.canRewrite === false ? false : canRewrite,
       };
     }
   }

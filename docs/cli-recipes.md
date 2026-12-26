@@ -10,6 +10,11 @@ and `--redact` / `--redact-pattern` exactly like a normal program run. Every rec
 > Looking for `--serve-mcp` host setup configurations (Cursor, Claude Desktop, Claude Code,
 > Windsurf, Codex CLI, Antigravity)? See [`docs/recipes.md`](./recipes.md).
 
+> **PowerShell caveat:** npm's `mcp-code-mode.ps1` shim consumes a bare `--` separator before
+> forwarding arguments (so `mcp-code-mode wrap --diff -- node x.mjs` fails with "takes its command
+> after '--'"). Quote the separator (`'--'`), invoke via `cmd /c mcp-code-mode ...`, or run
+> `node src/run.mjs ...` directly. `cmd.exe` (`.cmd` shim) is unaffected.
+
 ## `test -- <cmd>`
 
 Runs a test command and prints only the failures, the counts, and the spill path. The exit code of
@@ -170,7 +175,9 @@ byte-for-byte identical for `claude` and `gemini`.
   `--rerun-failed`, and a redacted searchable spill.
 - **Limits:** narrow, conservative list of noisy commands (test, build, and verbose log commands
   such as `npm test`, `node --test`, `go test`, `pytest`, `cargo test`, `tsc`, `docker logs`,
-  `kubectl logs`, `journalctl`). It never intercepts all Bash, skips already-wrapped
+  `kubectl logs`, `journalctl`, and `gh run view --log` / `--log-failed` routed to `gh-ci`, always
+  denied rather than rewritten because `gh-ci` does not accept `-- <cmd>`). It never intercepts
+  all Bash (ordinary `cat` of log files is intentionally left alone), skips already-wrapped
   `mcp-code-mode` commands, and is deterministic only while the hook is active and healthy — not an
   absolute guarantee. Escape hatch: `CODEMODE_ENFORCE=0` (also accepts `off`, `false`, `no`).
 - **Modes:** `--enforce-mode deny` (default) blocks with a copy-paste recipe suggestion;
