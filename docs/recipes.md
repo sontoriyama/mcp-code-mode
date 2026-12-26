@@ -213,3 +213,77 @@ No `initialize` is needed on the stateless path: `tools/list` answers with `_met
 - **Keep small spills on disk:** add `"--always-spill"` if you want `spill.path` in the JSON envelope and MCP `read_spill({ name?, path?, offset?, maxChars? })` or CLI `spill.read(nameOrPath?: string)` available even for non-truncated runs.
 
 > **Security note:** `--allow-tools` limits which registered MCP/CLI tools `run_code` can invoke, **not** the underlying OS or Node.js runtime (default `--sandbox none` is not a sandbox — local `fs` access and child processes still execute with your user privileges; for untrusted code use the opt-in `--sandbox quickjs`, see [`sandbox.md`](./sandbox.md)). Keep read/filter workflows in `run_code` and keep destructive writes in explicit tool calls.
+
+---
+
+## One-line CLI recipes
+
+Five positional subcommands cover the daily jobs without writing a program: `test`, `build`,
+`gh-prs`, `gh-ci` and `mcp-batch`. Each one prints a small JSON summary on stdout, writes the
+complete (redacted) output to the spill directory, and honours `--audit-log`, `--spill-dir`,
+`--redact` / `--redact-pattern` exactly like a normal program run. Every recipe has its own
+`--help` and accepts `--max-items <n>` to bound the printed list.
+
+### `test -- <cmd>`
+
+Runs a test command and prints only the failures, the counts and the spill path. The exit code of
+the command is preserved.
+
+```bash
+mcp-code-mode test -- npm test
+mcp-code-mode test --max-items 5 -- go test ./...
+```
+
+```json
+{"ok":false,"recipe":"test","command":"npm test","exitCode":1,
+ "counts":{"lines":6,"failures":1,"passed":2,"failed":1,"total":3},
+ "failures":["not ok 2 - adds"],"omitted":0,
+ "spill":{"path":".../save-test-2026-12-26T03-05-27-509Z-9840-5156a721.json","bytes":61}}
+```
+
+The rest of the output stays in the spill file: `spill.grep({ pattern: 'Error', path })` finds any
+line later without re-running the suite.
+
+### `build -- <cmd>`
+
+Runs a build and keeps only the error and warning lines, plus the counts and the spill path.
+
+```bash
+mcp-code-mode build -- npm run build
+```
+
+### `gh-prs [repo]`
+
+Lists open pull requests with number, title, checks, review decision and last activity. The
+repository defaults to the current directory.
+
+```bash
+mcp-code-mode gh-prs meta/astryx
+```
+
+Measured on a 60-PR fixture shaped like `meta/astryx` (5 rows shown, the rest in the spill):
+14,551 bytes of raw `gh pr list --json` down to 838 bytes of summary.
+
+### `gh-ci [repo]`
+
+Lists the most recent workflow runs with their status, plus the failed job names of every failing
+run.
+
+```bash
+mcp-code-mode gh-ci meta/astryx
+```
+
+### `mcp-batch <server> <tool> <args.jsonl>`
+
+Calls one MCP tool once per JSON line of `args.jsonl` (four calls in flight at a time) and prints
+ok/error counts, a bounded preview and the spill path holding every response.
+
+```bash
+cat > queries.jsonl <<'JSON'
+{"query":"mcp code mode"}
+{"query":"spill grep"}
+JSON
+mcp-code-mode mcp-batch engram search queries.jsonl --mcp-config .mcp.json
+```
+
+Exit code is `0` only when every call succeeded.

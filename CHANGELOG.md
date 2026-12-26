@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.16.0] - 2026-12-26
+
+### Added
+
+- **One-line CLI recipes (`src/recipes.mjs`, `src/run.mjs`):** five positional subcommands that avoid writing a program for the daily jobs. `mcp-code-mode test -- <cmd>` runs a test command and prints only failures, counts and the spill path while preserving the exit code of the command; `mcp-code-mode build -- <cmd>` prints only error and warning lines; `mcp-code-mode gh-prs [repo]` lists open pull requests with number, title, checks, review decision and last activity; `mcp-code-mode gh-ci [repo]` lists recent workflow runs with the failed jobs of failing runs; `mcp-code-mode mcp-batch <server> <tool> <args.jsonl>` calls one MCP tool per JSONL line and reports ok/error counts. Every recipe has `--help`, accepts `--max-items <n>`, redacts its summary and its spill, writes the full output to the spill directory, and appends an audit receipt (`recipe.<name>`) when `--audit-log` is set.
+
+### Documentation
+
+- `README.md` gains a `One-Line Recipes` table and `docs/recipes.md` documents each recipe with examples and the measured 60-PR size reduction.
+
 ## [2.15.1] - 2026-12-26
 
 ### Fixed
