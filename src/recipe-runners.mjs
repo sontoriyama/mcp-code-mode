@@ -102,15 +102,22 @@ function parseNodeTest(stdout, stderr, scrubFn) {
             let k = j + 1;
             while (k < lines.length) {
               const nextTrimmed = lines[k].trim();
-              if (nextTrimmed === '...') break;
-              if (nextTrimmed !== '') {
-                const lineIndent = lines[k].length - lines[k].trimStart().length;
-                if (lineIndent <= errIndent) break;
-                bodyLines.push(nextTrimmed);
+              if (nextTrimmed === '') {
+                k += 1;
+                continue;
               }
+              // The block ends at the first line at or left of the `error:` indent, which also
+              // covers the YAML `...` document terminator. Indented `...` stays in the body.
+              const lineIndent = lines[k].length - lines[k].trimStart().length;
+              if (lineIndent <= errIndent) break;
+              bodyLines.push(nextTrimmed);
               k += 1;
             }
-            message = bodyLines.join(' ');
+            // Scrub while the original line breaks are intact so newline-sensitive rules still
+            // match, then collapse the block into one summary line.
+            message = bodyLines.length
+              ? scrubFn(bodyLines.join('\n')).replace(/\s*\n\s*/g, ' ').trim()
+              : '';
             j = k - 1;
           } else {
             message = errM[1].replace(/^['"]|['"]$/g, '');

@@ -176,7 +176,10 @@ byte-for-byte identical for `claude` and `gemini`.
 - **Limits:** narrow, conservative list of noisy commands (test, build, and verbose log commands
   such as `npm test`, `node --test`, `go test`, `pytest`, `cargo test`, `tsc`, `docker logs`,
   `kubectl logs`, `journalctl`, and `gh run view --log` / `--log-failed` routed to `gh-ci`, always
-  denied rather than rewritten because `gh-ci` does not accept `-- <cmd>`). It never intercepts
+  denied rather than rewritten because `gh-ci` does not accept `-- <cmd>`; `gh-ci` matching reads
+  parsed tokens, accepts `-R`/`--repo`/`--hostname` before or after `run view`, and keeps a
+  `[HOST/]OWNER/REPO` value in the suggestion, while `--template`/`--jq` values are not treated as
+  log flags). It never intercepts
   all Bash (ordinary `cat` of log files is intentionally left alone), skips already-wrapped
   `mcp-code-mode` commands, and is deterministic only while the hook is active and healthy — not an
   absolute guarantee. Escape hatch: `CODEMODE_ENFORCE=0` (also accepts `off`, `false`, `no`).

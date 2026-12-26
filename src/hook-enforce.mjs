@@ -43,9 +43,41 @@ const NOISY_RULES = Object.freeze([
   Object.freeze({ recipe: 'wrap', re: /^kubectl\s+logs(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', re: /^journalctl(?:\s|$)/ }),
 
-  // GitHub Actions run logs -> mcp-code-mode gh-ci [owner/repo] (deny-only; gh-ci does not accept -- <cmd>)
-  Object.freeze({ recipe: 'gh-ci', re: /^gh\s+run\s+view\s+(?:.*\s)?--log(?:-failed)?(?:\s|$)/, canRewrite: false }),
 ]);
+
+// GitHub Actions run logs -> mcp-code-mode gh-ci [owner/repo] (deny-only; gh-ci does not accept -- <cmd>).
+// Matched on parsed tokens so `--template`/`--jq` values that merely contain log text stay alone,
+// and GitHub CLI's inherited `-R`/`--repo`/`--hostname` flags may precede the `run view` subcommand.
+const GH_PRE_SUBCOMMAND_VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
+const GH_VIEW_VALUE_FLAGS = new Set([
+  '-R', '--repo', '--hostname', '--template', '-t', '--jq', '-q', '--job', '-j', '--json', '--attempt',
+]);
+
+function matchGhRunLogSegment(segment) {
+  const tokens = tokenizeCommand(segment);
+  if (tokens[0] !== 'gh') return false;
+  let i = 1;
+  while (i < tokens.length && tokens[i] !== 'run') {
+    const tok = tokens[i];
+    if (tok.startsWith('--repo=') || tok.startsWith('-R=')) {
+      i += 1;
+      continue;
+    }
+    if (GH_PRE_SUBCOMMAND_VALUE_FLAGS.has(tok)) {
+      i += 2;
+      continue;
+    }
+    return false;
+  }
+  if (tokens[i] !== 'run' || tokens[i + 1] !== 'view') return false;
+  for (let j = i + 2; j < tokens.length; j += 1) {
+    const tok = tokens[j];
+    if (tok === '--log' || tok === '--log-failed') return true;
+    if (tok.startsWith('--repo=') || tok.startsWith('-R=')) continue;
+    if (GH_VIEW_VALUE_FLAGS.has(tok)) j += 1;
+  }
+  return false;
+}
 
 function extractGhRepo(segment) {
   const tokens = tokenizeCommand(segment);
@@ -59,7 +91,8 @@ function extractGhRepo(segment) {
     } else if (tok.startsWith('-R=')) {
       candidate = tok.slice('-R='.length);
     }
-    if (candidate && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(candidate)) {
+    // GitHub CLI accepts [HOST/]OWNER/REPO and forwards the whole value to `gh --repo`.
+    if (candidate && /^(?:[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(candidate)) {
       return candidate;
     }
   }
@@ -129,16 +162,17 @@ export function classifyNoisyCommand(rawCommand) {
   if (!firstSegment) return null;
   if (VERSION_OR_HELP_ONLY_RE.test(firstSegment)) return null;
 
+  if (matchGhRunLogSegment(firstSegment)) {
+    const repo = extractGhRepo(firstSegment);
+    return {
+      recipe: 'gh-ci',
+      suggestedCommand: repo ? `mcp-code-mode gh-ci ${repo}` : 'mcp-code-mode gh-ci',
+      canRewrite: false,
+    };
+  }
+
   for (const rule of NOISY_RULES) {
     if (rule.re.test(firstSegment)) {
-      if (rule.recipe === 'gh-ci') {
-        const repo = extractGhRepo(firstSegment);
-        return {
-          recipe: 'gh-ci',
-          suggestedCommand: repo ? `mcp-code-mode gh-ci ${repo}` : 'mcp-code-mode gh-ci',
-          canRewrite: false,
-        };
-      }
       return {
         recipe: rule.recipe,
         suggestedCommand: `mcp-code-mode ${rule.recipe} -- ${trimmed}`,

@@ -9,12 +9,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **`node --test` YAML block scalar error messages (`src/recipe-runners.mjs`):** `parseNodeTest` now reads indented lines following YAML block scalar headers (`error: |-`, `|+`, `>`, etc.) instead of returning the literal header token (`"|-"`) as `message`. Empty blocks yield `null`, secrets in the body pass through `scrubFn`, and nested `location:`/`error:` text inside the indented block does not overwrite test metadata.
+- **`node --test` YAML block scalar error messages (`src/recipe-runners.mjs`):** `parseNodeTest` now reads indented lines following YAML block scalar headers (`error: |-`, `|+`, `>`, etc.) instead of returning the literal header token (`"|-"`) as `message`. Empty blocks yield `null`, indented `...` lines stay in the body (the block ends on indentation, not on a `...` prefix), secrets in the body pass through `scrubFn` while the original line breaks are intact so newline-sensitive patterns still match before the block is collapsed into one summary line, and nested `location:`/`error:` text inside the indented block does not overwrite test metadata.
 - **Escaped Windows backslashes in TAP `location:` (`src/recipe-runners.mjs`):** `parseLocation` now unescapes doubled backslashes (`\\` → `\`) before normalizing `\` → `/`, avoiding malformed paths such as `C://proves//...`.
 
 ### Changed
 
-- **Enforce classifier covers `gh run view --log` / `--log-failed` (`src/hook-enforce.mjs`):** routes GitHub Actions run log dumps to recipe `gh-ci` (`mcp-code-mode gh-ci`, or `mcp-code-mode gh-ci <owner/repo>` when `-R`/`--repo` is present) with `canRewrite: false` so `rewrite` mode always falls back to `deny` (since `gh-ci` does not accept `-- <cmd>`). Ordinary `cat` of log files stays intentionally unmatched.
+- **Enforce classifier covers `gh run view --log` / `--log-failed` (`src/hook-enforce.mjs`):** routes GitHub Actions run log dumps to recipe `gh-ci` (`mcp-code-mode gh-ci`, or `mcp-code-mode gh-ci <owner/repo>` when `-R`/`--repo` is present) with `canRewrite: false` so `rewrite` mode always falls back to `deny` (since `gh-ci` does not accept `-- <cmd>`). Matching is token-based, so `--template`/`--jq` values that merely contain log text stay unmatched; inherited `-R`/`--repo`/`--hostname` flags are recognized before `run view` as well as after it, and `[HOST/]OWNER/REPO` values are preserved in the suggestion. Ordinary `cat` of log files stays intentionally unmatched.
 
 ### Documentation
 

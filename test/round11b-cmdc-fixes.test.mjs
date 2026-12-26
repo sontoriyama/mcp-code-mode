@@ -178,3 +178,73 @@ test('R11b hook-enforce: gh run view --log-failed always denies in deny and rewr
   assert.equal(bypassed.exitCode, 0);
   assert.equal(bypassed.output, null);
 });
+
+test('R11b parseNodeTest: keeps indented "..." lines inside the error body', () => {
+  const tap = [
+    'TAP version 13',
+    'not ok 1 - dotted error body',
+    '  ---',
+    '  error: |-',
+    '    before',
+    '    ...',
+    '    after',
+    '  ...',
+    '# tests 1',
+    '# pass 0',
+    '# fail 1',
+  ].join('\n');
+
+  const res = parseRunnerOutput('node-test', ['node', '--test'], tap, '');
+  assert.equal(res.failingTests[0].message, 'before ... after');
+});
+
+test('R11b parseNodeTest: scrubs a newline-sensitive pattern before collapsing the error body', () => {
+  const tap = [
+    'TAP version 13',
+    'not ok 1 - multiline secret',
+    '  ---',
+    '  error: |-',
+    '    failed with block:',
+    '    -----BEGIN PRIVATE KEY-----',
+    '    FAKEBODYLINE',
+    '    -----END PRIVATE KEY-----',
+    '  ...',
+    '# tests 1',
+    '# pass 0',
+    '# fail 1',
+  ].join('\n');
+
+  const scrubFn = (t) => String(t).replace(
+    /-----BEGIN PRIVATE KEY-----\n[\s\S]*?\n-----END PRIVATE KEY-----/g,
+    '[redacted]',
+  );
+  const res = parseRunnerOutput('node-test', ['node', '--test'], tap, '', { scrubFn });
+  assert.equal(res.failingTests[0].message, 'failed with block: [redacted]');
+  assert.ok(!res.failingTests[0].message.includes('FAKEBODYLINE'));
+});
+
+test('R11b hook-enforce: inherited repo flags, hostname repos, and template text', () => {
+  const noisy = [
+    ['gh -R owner/repo run view 12345 --log-failed', 'mcp-code-mode gh-ci owner/repo'],
+    ['gh --repo owner/repo run view 12345 --log', 'mcp-code-mode gh-ci owner/repo'],
+    ['gh run view --repo github.example.com/team/service 123 --log', 'mcp-code-mode gh-ci github.example.com/team/service'],
+    ['gh run view 12345 --log --repo=github.example.com/team/service', 'mcp-code-mode gh-ci github.example.com/team/service'],
+  ];
+  for (const [cmd, expectedSuggestion] of noisy) {
+    const res = classifyNoisyCommand(cmd);
+    assert.ok(res, `expected "${cmd}" to be classified`);
+    assert.equal(res.recipe, 'gh-ci', `wrong recipe for "${cmd}"`);
+    assert.equal(res.suggestedCommand, expectedSuggestion, `wrong suggestedCommand for "${cmd}"`);
+    assert.equal(res.canRewrite, false, `gh-ci must NOT be rewritten for "${cmd}"`);
+  }
+
+  const ordinary = [
+    "gh run view 12345 --template 'a --log b'",
+    "gh run view 12345 --jq '.log'",
+    'gh run view --repo owner/repo 12345 --json status',
+    'gh run list --log',
+  ];
+  for (const cmd of ordinary) {
+    assert.equal(classifyNoisyCommand(cmd), null, `expected "${cmd}" NOT to be intercepted`);
+  }
+});
