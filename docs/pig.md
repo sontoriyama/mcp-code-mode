@@ -60,6 +60,13 @@ script and external side effects in explicit tool calls, exactly as `SKILL.md` s
 Limits worth knowing: 256 MB per VM, at most two live VMs per `pig` process
 (`PI_CODEMODE_MAX_WORKERS`), no nested `codemode` calls.
 
+## One-line recipes
+
+The runner's `test -- <cmd>`, `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]` and `mcp-batch`
+recipes (`docs/recipes.md`) are subcommands of this Node runner, not of PiG's native `codemode`.
+With `codemode` on, do the same triage in the script via `tools.bash` + a `// @options` output
+budget; with `codemode` off, run the recipe through the fallback CLI.
+
 ## Verify it in one turn
 
 ```bash

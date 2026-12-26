@@ -210,7 +210,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.15.1",
+  "version": "2.16.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -388,7 +388,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.15.1",
+  "version": "2.16.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -462,7 +462,19 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 
 > **Threat model:** under the default `--sandbox none`, this is not a sandbox — `--serve-mcp` *is* the opt-in, code runs with your OS user privileges, untrusted content read by a program (a file, an issue body, a web page) is a prompt-injection path into `run_code`, and stdout/console/`process.exit` interception covers JavaScript writes only (not `fs.writeSync(1)` nor child processes with inherited stdio). For capability-isolated orchestration with host-enforced `--allow-tools`, opt in to `--sandbox quickjs` ([`docs/sandbox.md`](./docs/sandbox.md), [`SECURITY.md`](./SECURITY.md)).
 
-### CLI Modes, Flags & Environment Variables
+### One-Line Recipes
+
+Five positional subcommands cover the daily jobs without writing a program. Each one redacts its output, writes the full text to the spill directory and appends an audit receipt when `--audit-log` is set, exactly like a normal program run.
+
+| Command | What it prints |
+|---|---|
+| `mcp-code-mode test -- <cmd>` | Only failures, counts (`lines`/`failures`/`passed`/`failed`/`total`) and the spill path; keeps the command's exit code |
+| `mcp-code-mode build -- <cmd>` | Only error and warning lines, plus counts and spill path |
+| `mcp-code-mode gh-prs [repo]` | Open PRs: number, title, checks, review decision, last activity |
+| `mcp-code-mode gh-ci [repo]` | Recent CI runs with status and the failed jobs of failing runs |
+| `mcp-code-mode mcp-batch <server> <tool> <args.jsonl>` | Batch MCP calls: ok/error counts, bounded preview and spill of every response |
+
+Each recipe takes `--help` and `--max-items <n>`, honours `--no-spill` and an explicit `--timeout-ms` (with `--validate`/`--dry-run` rejected), and enforces the same allow/deny policy and quotas as a program; full examples live in [`docs/recipes.md`](./docs/recipes.md#one-line-cli-recipes).
 
 - `<program.mjs> [jsonArgs]`: execute a local ESM module exporting `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`; helpers are passed in the argument object, not as globals; supports relative `./` imports).
 - `--body-file <file> [jsonArgs]`: read an async JS body from a local file with the same injected helpers and top-level `return` semantics as `-e` / `stdin` (avoids shell quoting/newline issues on Windows without requiring an ESM `export default async function run` wrapper).

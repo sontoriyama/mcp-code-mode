@@ -59,6 +59,8 @@ Program modes & scope:
 
 Save each block to a file and run it with `--body-file` (a `.mjs` file is an ES module, where top-level `return` is a `SyntaxError`). On failure, search `logPath` with `spill.grep({ path, pattern })` instead of re-running.
 
+Built-in one-line recipe subcommands: `mcp-code-mode test -- <cmd>`, `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]`, `mcp-batch <server> <tool> <args.jsonl>` (each supports `--help`; see `docs/recipes.md`).
+
 **1. Noisy test triage** (Node test runner; `pass`/`fail` are `null` when the output has no totals; pass `--timeout-ms 300000` for slow full suites):
 
 ```js

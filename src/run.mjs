@@ -24,6 +24,7 @@ import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } 
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, parseExecPolicyList, parsePolicyMode, parseReadOnlyToolSpecs, validatePolicyConfig } from './policy.mjs';
 import { sortToolsForFilter } from './tool-search.mjs';
+import { RECIPE_DEFAULT_MAX_ITEMS, executeRecipe, isRecipeName, recipeHelpText, recipeUsageLines } from './recipes.mjs';
 import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
 import {
   computeRunSavings,
@@ -102,7 +103,7 @@ const SUPPORTED_CLI_FLAGS = [
   '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
   '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--help',
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--limit', '--list-tools', '--manifest',
-  '--max-inflight', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
+  '--max-inflight', '--max-items', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
   '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset',
   '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
@@ -348,6 +349,7 @@ export function parseCliArgs(argv, env = process.env) {
     maxInflight: undefined,
     subcallTimeoutMs: undefined,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
+    timeoutMsExplicit: false,
     catalogLimit: DEFAULT_CATALOG_LIMIT_CHARS,
     hasCliMcpConfig: false,
     hasCliCatalogLimit: false,
@@ -357,6 +359,10 @@ export function parseCliArgs(argv, env = process.env) {
     planFile: null,
     replayStore: null,
     auditVerifyFile: null,
+    recipeName: null,
+    recipeCommand: [],
+    recipeOperands: [],
+    recipeMaxItems: null,
   };
   let hasCliCatalogLimit = false;
   let hasCliPlugins = false;
@@ -744,8 +750,10 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--timeout-ms') {
       if (i + 1 >= argv.length) throw new Error('--timeout-ms requires a positive integer');
       opts.timeoutMs = parsePositiveIntFlag('--timeout-ms', argv[++i]);
+      opts.timeoutMsExplicit = true;
     } else if (arg.startsWith('--timeout-ms=')) {
       opts.timeoutMs = parsePositiveIntFlag('--timeout-ms', arg.slice('--timeout-ms='.length));
+      opts.timeoutMsExplicit = true;
     } else if (arg === '--catalog-limit') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
         throw new Error('--catalog-limit requires a non-negative integer');
@@ -920,10 +928,23 @@ export function parseCliArgs(argv, env = process.env) {
       opts.mode = 'help';
     } else if (arg === '--help-all') {
       opts.mode = 'help-all';
+    } else if (arg === '--' && opts.mode === 'recipe') {
+      opts.recipeCommand = argv.slice(i + 1);
+      break;
+    } else if (arg === '--max-items') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--max-items requires a positive integer');
+      }
+      opts.recipeMaxItems = parsePositiveIntFlag('--max-items', argv[++i]);
+    } else if (arg.startsWith('--max-items=')) {
+      opts.recipeMaxItems = parsePositiveIntFlag('--max-items', arg.slice('--max-items='.length));
     } else if (arg.startsWith('--')) {
       const unknownErr = new Error(`unknown flag: ${arg}${suggestUnknownFlag(arg)}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
       throw unknownErr;
+    } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg)) {
+      opts.recipeName = arg;
+      opts.mode = 'recipe';
     } else {
       positional.push(arg);
     }
@@ -1168,7 +1189,7 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
-  if (opts.validate && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode) && positional.length === 0) {
+  if (opts.validate && opts.mode !== 'recipe' && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode) && positional.length === 0) {
     throw new Error('--validate / --dry-run requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
   }
 
@@ -1199,6 +1220,25 @@ export function parseCliArgs(argv, env = process.env) {
       throw new Error('--args-file cannot be combined with positional jsonArgs');
     }
     if (opts.policy === 'readonly' && !opts.fullExplicit) opts.compact = true;
+    return opts;
+  }
+
+  if (opts.mode !== 'recipe' && opts.recipeMaxItems !== null) {
+    throw new Error('--max-items requires a recipe (test, build, gh-prs, gh-ci, mcp-batch)');
+  }
+
+  if (opts.mode === 'recipe') {
+    opts.recipeOperands = positional;
+    if ((opts.recipeName === 'test' || opts.recipeName === 'build') && opts.recipeOperands.length > 0) {
+      throw new Error(`${opts.recipeName} takes its command after "--" (for example: mcp-code-mode ${opts.recipeName} -- npm test)`);
+    }
+    if (opts.compactExplicit) {
+      throw new Error(`--compact cannot be combined with the ${opts.recipeName} recipe (the recipe summary is already compact)`);
+    }
+    // Validation-only flags never execute work: reject them for recipes instead of dispatching.
+    if (opts.validate) {
+      throw new Error(`--validate / --dry-run cannot be combined with the ${opts.recipeName} recipe`);
+    }
     return opts;
   }
 
@@ -1335,9 +1375,10 @@ function usageShortText() {
     '  mcp-code-mode --serve-mcp --http [--port 8787] [...]  Run as Streamable HTTP MCP gateway (127.0.0.1 default)',
     '  mcp-code-mode --verify-plan <file> | --execute-plan <file> [--replay-store <dir>]  Verify or execute a signed WritePlan',
     '  mcp-code-mode verify-audit <file>                     Verify --audit-log HMACs offline',
-    '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run] Wire codemode MCP into detected agents (+20 hosts)',
-    '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync agent SKILL.md (antigravity, commandcode, pig, muse, generic)',
-    '  mcp-code-mode --doctor [--mcp-config <file>] [--compact]  Verify environment, direct node command, and skill drift',
+    '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run] Wire codemode MCP into detected agents',
+    '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync agent SKILL.md (antigravity, commandcode, pig, muse)',
+    '  mcp-code-mode --doctor [--mcp-config <file>] [--compact]  Verify environment, node command, skill drift',
+    ...recipeUsageLines(),
     '  mcp-code-mode --version|-v | --help|-h | --help-all',
     '',
     'key options:',
@@ -1346,12 +1387,12 @@ function usageShortText() {
     '  --always-spill | --spill-dir <dir>                    Spill full output to 0600 disk file for spill.grep() / spill.read()',
     '  --compact / --full / --preset read                    Compact 1-line JSON, full envelope, or compact+readonly',
     '  --cache <dir> [--cache-ttl <s>] | --no-cache          Reuse readOnlyHint tool results across runs',
-    '  --policy <default|readonly> | --deny-tools|--deny-servers <csv>  Block destructive tools (default), enforce readonly, or deny patterns/servers',
+    '  --policy <default|readonly> | --deny-tools|--deny-servers <csv>  Block destructive tools (default) or enforce readonly',
     '  --sandbox <none|quickjs>                              Optional QuickJS-WASM sandbox (fail-closed if peers missing)',
     '  --audit-log <file> | --max-tool-calls <n>             HMAC NDJSON receipts (no payloads) and pre-dispatch quotas',
     '  --validate | --dry-run                                Check syntax/flags without executing',
     '',
-    'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]) and destructiveHint tools blocked by default.',
+    'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]).',
     'Run "mcp-code-mode --help-all" for all 50+ flags, guardrails, and runtime details.',
   ].join('\n');
 }
@@ -1413,6 +1454,49 @@ function usageText() {
 
 function printUsage() {
   console.error(usageShortText());
+}
+
+// mcp-batch bypasses the program dispatcher (there is no program), so the CLI policy
+// (allow/deny lists, readonly mode, destructive-tool guard) is enforced here, before any
+// JSONL row reaches the upstream.
+function createRecipeBatchAuthorizer(opts, runtime) {
+  const isAllowed = makeAllowMatcher(opts.allowTools);
+  const isDenied = makeDenyMatcher(opts.denyTools);
+  const readOnlyTools = [
+    ...(runtime?.mcpBridge && typeof runtime.mcpBridge.getReadOnlyToolSpecs === 'function' ? runtime.mcpBridge.getReadOnlyToolSpecs() : []),
+    ...(Array.isArray(opts.readOnlyTools) ? opts.readOnlyTools : []),
+  ];
+  const policy = createPolicyState({
+    allowDestructive: opts.allowDestructive,
+    policy: opts.policy,
+    readOnlyTools: readOnlyTools.length > 0 ? readOnlyTools : null,
+    allowExec: opts.allowExec.length > 0 ? opts.allowExec : null,
+    denyExec: opts.denyExec.length > 0 ? opts.denyExec : null,
+  });
+  const staticAnnotations = new Map();
+  for (const entry of runtime?.registry?.describe?.() ?? []) {
+    staticAnnotations.set(entry.name, entry?.annotations ?? null);
+  }
+  const annotationsFor = (name) => (staticAnnotations.has(name)
+    ? staticAnnotations.get(name)
+    : (runtime?.mcpBridge && typeof runtime.mcpBridge.annotationsFor === 'function' ? runtime.mcpBridge.annotationsFor(name) : undefined));
+  const knownAliases = new Set(runtime?.mcpBridge?.aliases ?? []);
+  const listedByAlias = new Map();
+  const ensureAnnotations = (alias) => {
+    if (!runtime?.mcpBridge || typeof alias !== 'string' || alias.length === 0) return Promise.resolve(new Set());
+    if (!knownAliases.has(alias)) return Promise.resolve(new Set([alias]));
+    if (!listedByAlias.has(alias)) {
+      listedByAlias.set(alias, runtime.mcpBridge.listTools(alias, { timeout: parseCatalogTimeoutMs() })
+        .then(() => new Set())
+        .catch(() => new Set([alias])));
+    }
+    return listedByAlias.get(alias);
+  };
+  return async (toolName) => {
+    if (isDenied(toolName)) throw new ToolDeniedError(toolName);
+    if (!isAllowed(toolName)) throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
+    await gateUpstreamTool({ policy, name: toolName, annotationsFor, ensureAnnotations });
+  };
 }
 
 export function buildRuntime(opts, { callCache } = {}) {
@@ -1496,7 +1580,61 @@ async function main() {
   }
 
   if (opts.mode === 'help') {
-    console.log(usageShortText());
+    console.log(opts.recipeName ? recipeHelpText(opts.recipeName) : usageShortText());
+    return;
+  }
+
+  if (opts.mode === 'recipe') {
+    let auditor = null;
+    let runtime = null;
+    try {
+      if (opts.auditLog) {
+        auditor = createAuditor({ logPath: opts.auditLog, actor: opts.auditActor, hmacKey: resolveAuditKey({ env: process.env }) });
+      }
+      // Audit signing keys stay in this process: recipe children must never inherit them.
+      stripInheritedAuditKey(process.env);
+      const auditRun = auditor ? auditor.forRun({ noCache: true }) : null;
+      const audit = auditRun ? (label, input, fn) => auditRun.call(`recipe.${label}`, input, fn) : null;
+      const quotaLimits = normalizeQuotaLimits({
+        maxToolCalls: opts.maxToolCalls,
+        maxUpstreamBytes: opts.maxUpstreamBytes,
+        maxInflight: opts.maxInflight,
+        subcallTimeoutMs: opts.subcallTimeoutMs,
+      });
+      const dispatch = createRunDispatch({ quotas: quotaLimits });
+      runtime = opts.recipeName === 'mcp-batch' ? buildRuntime(opts) : null;
+      const authorize = opts.recipeName === 'mcp-batch' ? createRecipeBatchAuthorizer(opts, runtime) : null;
+      const result = await executeRecipe({
+        name: opts.recipeName,
+        command: opts.recipeCommand,
+        operands: opts.recipeOperands,
+        maxItems: opts.recipeMaxItems ?? RECIPE_DEFAULT_MAX_ITEMS,
+        spillDir: opts.spillDir ?? null,
+        redact: opts.redact,
+        patterns: opts.redactPatterns,
+        audit,
+        runtime,
+        noSpill: opts.noSpill,
+        timeoutMs: opts.timeoutMsExplicit ? opts.timeoutMs : null,
+        authorize,
+        dispatch,
+      });
+      // executeRecipe already scrubs every text field, so no second redaction pass here.
+      console.log(safeJsonStringify(result.payload));
+      if (result.payload?.spillDegraded) {
+        console.error(`[codemode] spill write failed: ${result.payload.spill?.error ?? 'unknown error'}`);
+      }
+      process.exitCode = result.exitCode;
+    } catch (e) {
+      console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+      // Keep the finally block reachable so MCP transports and the audit fd are closed.
+      process.exitCode = EXIT_CODES.USAGE_ERROR;
+    } finally {
+      if (runtime?.mcpBridge?.closeAll) {
+        try { await runtime.mcpBridge.closeAll(); } catch { /* best-effort shutdown */ }
+      }
+      if (auditor) await auditor.close();
+    }
     return;
   }
 
