@@ -74,7 +74,13 @@ mcp-code-mode gh-ci meta/astryx
 ## `mcp-batch <server> <tool> <args.jsonl>`
 
 Calls one MCP tool once per JSON line of `args.jsonl` (four calls in flight at a time) and prints
-ok/error counts, a bounded preview, and the spill path holding every response.
+ok/error counts, a bounded preview, and the spill path holding every response. Input files are
+opened with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` on POSIX and validated with `fstatSync(fd).isFile()`
+to reject symlinks, FIFOs, and devices without blocking (on Windows, where `openSync` lacks atomic
+`O_NOFOLLOW`, `lstatSync` + post-open `fstatSync(fd).isFile()` narrows the window). Each completed
+chunk is serialized, redacted, truncated (`RECIPE_MAX_RESULT_CHARS`), and streamed straight to the
+private `0600` spill file without retaining all raw responses in memory, while enforcing
+`RECIPE_MAX_SPILL_CHARS` and keeping the spill valid JSON.
 
 ```bash
 cat > queries.jsonl <<'JSON'
@@ -145,8 +151,8 @@ mcp-code-mode -e "return spill.grep({ path: args.path, pattern: 'NEEDLE_MIDDLE_4
 
 - **No shell:** the command is spawned with `shell: false` and the argument vector is passed verbatim, so nothing is interpolated by a shell.
 - **Signals never look like a pass:** when the command is terminated by a signal (`code === null`), the recipe reports `exitCode: 1` (and `signal` when the platform names it), never `ok: true`.
-- **Bounded capture:** each stream is capped at 8 MiB (`RECIPE_MAX_OUTPUT_BYTES`); past that the captured text stops with an explicit marker and the payload carries `outputTruncated: true`.
-- **Bounded batch:** `mcp-batch` accepts at most 500 JSON lines (`RECIPE_MAX_BATCH_LINES`) and 2 MiB of JSONL (`RECIPE_MAX_BATCH_BYTES`, checked before the file is read); an invalid JSON line is reported as that line's error instead of aborting the batch, and circular/BigInt tool results go through the shared serializer.
+- **Bounded capture:** each stream is capped at 8 MiB (`RECIPE_MAX_OUTPUT_BYTES`); past that the streams are destroyed, the child process tree is killed (`SIGTERM` with POSIX `SIGKILL` escalation after `ABORT_KILL_GRACE_MS`, or `taskkill /T /F` on Windows), and the payload resolves with `outputTruncated: true` (the canonical truncation field in recipe JSON) and a non-zero exit code.
+- **Bounded batch:** `mcp-batch` accepts at most 500 JSON lines (`RECIPE_MAX_BATCH_LINES`) and 2 MiB of JSONL (`RECIPE_MAX_BATCH_BYTES`, checked before the file is read); responses are streamed incrementally to disk with per-entry (`RECIPE_MAX_RESULT_CHARS`) and total (`RECIPE_MAX_SPILL_CHARS`) caps while keeping the spill valid JSON. An invalid JSON line is reported as that line's error instead of aborting the batch, and circular/BigInt tool results go through the shared serializer.
 - **Host interruption is forwarded:** `SIGINT`/`SIGTERM` received by the CLI are forwarded to the child, so no orphan process keeps descriptors open. After an abort, a child that traps `SIGTERM` is escalated to `SIGKILL` after a 2 s grace period on POSIX (`taskkill /F` already forces it on Windows).
 - **Spill failures are visible:** when the spill file cannot be written the payload carries `spillDegraded: true` and stderr explains why; the summary is still printed and the command exit code still wins.
 - **Redaction before disk:** the summary excerpts and the spill text are both scrubbed by `redactText` over the complete combined output before anything is written or split into lines, so a secret in a failing test or a tool response (including multiline quoted values and PEM blocks) never reaches the spill file or the summary.

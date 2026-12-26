@@ -374,12 +374,13 @@ test('recipes: multi-byte UTF-8 output survives chunk boundaries', async () => {
   assert.equal(out.stdout.length, 200000);
 });
 
-test('recipes: a command writing past the output cap still exits 0 (stream keeps draining)', async () => {
+test('recipes: a command writing past the output cap is terminated and marked truncated', async () => {
   const out = await spawnRecipeCommand(process.execPath, ['-e',
     "const line='x'.repeat(1024); for (let i=0;i<2000;i++) process.stdout.write(line); console.log('ok 1 - done')"
   ], { maxOutputBytes: 1024 });
-  assert.equal(out.exitCode, 0, 'a drained pipe never shows EPIPE to the child');
+  assert.notEqual(out.exitCode, 0, 'a truncated command must not exit 0');
   assert.equal(out.truncated, true);
+  assert.equal(out.outputTruncated, true);
   assert.ok(out.stdout.length < 4096, 'retained text stays bounded');
 });
 
