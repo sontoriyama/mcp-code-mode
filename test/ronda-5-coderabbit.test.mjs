@@ -497,7 +497,9 @@ test('CR arch: a literal asterisk in a symlinked glob prefix stays literal', (t)
     t.skip('literal * is not a valid Windows filename character');
     return;
   }
-  const dir = mkdtempSync(join(tmpdir(), 'cm-r5cr-globstar-'));
+  // Resolve the temp root: on macOS /var/folders is a symlink to /private/var/folders,
+  // and the matcher compares against the realpath-resolved prefix.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cm-r5cr-globstar-')));
   try {
     const real = join(dir, 're*al');
     const decoy = join(dir, 'reZZal');
