@@ -287,3 +287,12 @@ mcp-code-mode mcp-batch engram search queries.jsonl --mcp-config .mcp.json
 ```
 
 Exit code is `0` only when every call succeeded.
+
+### Guardrails shared by every recipe
+
+- **No shell:** the command is spawned with `shell: false` and the argument vector is passed verbatim, so nothing is interpolated by a shell.
+- **Signals never look like a pass:** when the command is terminated by a signal (`code === null`), the recipe reports `exitCode: 1` (and `signal` when the platform names it), never `ok: true`.
+- **Bounded capture:** each stream is capped at 8 MiB (`RECIPE_MAX_OUTPUT_BYTES`); past that the captured text stops with an explicit marker and the payload carries `outputTruncated: true`.
+- **Bounded batch:** `mcp-batch` accepts at most 500 JSON lines (`RECIPE_MAX_BATCH_LINES`) and reports an invalid JSON line as that line's error instead of aborting the batch.
+- **Redaction before disk:** the summary and the spill text are both scrubbed by `redactText` before anything is written, so a secret in a failing test or a tool response never reaches the spill file.
+- **Reproducible size figure:** the 60-PR reduction quoted above is produced by the fixed fixture in `test/round6-recetas.test.mjs` (`gh-prs keeps one compact row per PR and spills the raw listing`), which asserts the summary stays over 95% smaller than the raw `gh` JSON.

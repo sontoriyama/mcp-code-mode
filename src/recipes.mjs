@@ -6,6 +6,9 @@ import { writeSpillArtifact } from './spill.mjs';
 
 export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch']);
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
+// Bounds so a verbose command cannot exhaust the host heap or the spill budget.
+export const RECIPE_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+export const RECIPE_MAX_BATCH_LINES = 500;
 
 export function isRecipeName(value) {
   return typeof value === 'string' && RECIPE_NAMES.includes(value);
@@ -77,7 +80,23 @@ const scrub = (text, redact = true, patterns = []) => (redact
   ? redactText(normalizeText(text), { patterns }).text
   : normalizeText(text));
 
-export function spawnRecipeCommand(command, args, { cwd = process.cwd() } = {}) {
+export function spawnRecipeCommand(command, args, { cwd = process.cwd(), maxOutputBytes = RECIPE_MAX_OUTPUT_BYTES } = {}) {
+  const collect = (stream) => {
+    let text = '';
+    let bytes = 0;
+    let over = false;
+    stream?.on('data', (chunk) => {
+      if (over) return;
+      bytes += chunk.length;
+      if (bytes > maxOutputBytes) {
+        over = true;
+        text += `\n[codemode] output truncated at ${maxOutputBytes} bytes\n`;
+        return;
+      }
+      text += chunk;
+    });
+    return { text: () => text, over: () => over };
+  };
   const candidates = process.platform === 'win32' && !/\.(exe|cmd|bat)$/i.test(command)
     ? [command, `${command}.cmd`]
     : [command];
@@ -87,17 +106,22 @@ export function spawnRecipeCommand(command, args, { cwd = process.cwd() } = {}) 
       child = spawn(candidates[index], args, { cwd, shell: false, windowsHide: true });
     } catch (e) {
       if (index + 1 < candidates.length) return resolvePromise(attempt(index + 1));
-      return resolvePromise({ exitCode: 127, stdout: '', stderr: e instanceof Error ? e.message : String(e) });
+      return resolvePromise({ exitCode: 127, signal: null, stdout: '', stderr: e instanceof Error ? e.message : String(e) });
     }
-    let stdout = '';
-    let stderr = '';
-    child.stdout?.on('data', (chunk) => { stdout += chunk; });
-    child.stderr?.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', (err) => {
-      if (err && err.code === 'ENOENT' && index + 1 < candidates.length) return resolvePromise(attempt(index + 1));
-      resolvePromise({ exitCode: 127, stdout, stderr: `${stderr}${err instanceof Error ? err.message : String(err)}` });
+    const out = collect(child.stdout);
+    const err = collect(child.stderr);
+    child.on('error', (failure) => {
+      if (failure && failure.code === 'ENOENT' && index + 1 < candidates.length) return resolvePromise(attempt(index + 1));
+      resolvePromise({ exitCode: 127, signal: null, stdout: out.text(), stderr: `${err.text()}${failure instanceof Error ? failure.message : String(failure)}` });
     });
-    child.on('close', (code) => resolvePromise({ exitCode: typeof code === 'number' ? code : 1, stdout, stderr }));
+    // A signal termination reports code === null: never turn it into a silent "pass".
+    child.on('close', (code, signal) => resolvePromise({
+      exitCode: typeof code === 'number' ? code : 1,
+      signal: signal ?? null,
+      stdout: out.text(),
+      stderr: err.text(),
+      truncated: out.over() || err.over(),
+    }));
   });
   return attempt(0);
 }
@@ -232,6 +256,8 @@ export async function executeRecipe({
       recipe: name,
       command: label,
       exitCode: outcome.exitCode,
+      ...(outcome.signal ? { signal: outcome.signal } : {}),
+      ...(outcome.truncated ? { outputTruncated: true } : {}),
       counts: summary.counts,
       [name === 'test' ? 'failures' : 'issues']: boundedList.items,
       omitted: boundedList.omitted,
@@ -281,6 +307,9 @@ export async function executeRecipe({
     if (!server || !tool || !argsFile) throw new Error('mcp-batch requires <server> <tool> <args.jsonl>');
     const filePath = resolve(argsFile);
     const lines = normalizeText(readFileSync(filePath, 'utf8')).split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length > RECIPE_MAX_BATCH_LINES) {
+      throw new Error(`mcp-batch accepts at most ${RECIPE_MAX_BATCH_LINES} JSON lines (got ${lines.length})`);
+    }
     const qName = `mcp.${server}.${tool}`;
     const call = async (input) => (runtime?.registry
       ? runtime.registry.call(qName, input, {})
@@ -289,7 +318,15 @@ export async function executeRecipe({
     const concurrency = 4;
     for (let i = 0; i < lines.length; i += concurrency) {
       const batch = lines.slice(i, i + concurrency);
-      const settled = await Promise.allSettled(batch.map((line) => call(JSON.parse(line))));
+      const settled = await Promise.allSettled(batch.map((line) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          return Promise.reject(new Error('invalid JSON on this line'));
+        }
+        return call(parsed);
+      }));
       settled.forEach((entry) => results.push(entry));
     }
     const okCount = results.filter((r) => r.status === 'fulfilled').length;

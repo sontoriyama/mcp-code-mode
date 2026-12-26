@@ -220,3 +220,46 @@ test('recipes: every recipe help mentions its usage line', () => {
     assert.match(recipeHelpText(name), new RegExp(`^usage: mcp-code-mode ${name}`));
   }
 });
+
+test('recipes: a JSONL line that is not valid JSON is reported, not thrown', async () => {
+  const dir = tempSpillDir();
+  const argsFile = join(dir, 'bad.jsonl');
+  writeFileSync(argsFile, ['{"query":"ok"}', '{not json'].join('\n'));
+  const outcome = await executeRecipe({
+    name: 'mcp-batch',
+    operands: ['engram', 'search', argsFile],
+    spillDir: dir,
+    runtime: { registry: { call: async () => ({ hits: 1 }) } },
+  });
+  assert.equal(outcome.exitCode, 1);
+  assert.deepEqual(outcome.payload.counts, { calls: 2, ok: 1, errors: 1 });
+  assert.deepEqual(outcome.payload.errors, [{ line: 2, error: 'invalid JSON on this line' }]);
+});
+
+test('recipes: mcp-batch refuses more lines than the bounded maximum', async () => {
+  const dir = tempSpillDir();
+  const argsFile = join(dir, 'many.jsonl');
+  writeFileSync(argsFile, Array.from({ length: 501 }, (_, i) => `{"i":${i}}`).join('\n'));
+  await assert.rejects(
+    () => executeRecipe({
+      name: 'mcp-batch',
+      operands: ['engram', 'search', argsFile],
+      spillDir: dir,
+      runtime: { registry: { call: async () => ({}) } },
+    }),
+    /at most 500 JSON lines/,
+  );
+});
+
+test('recipes: a command killed by a signal reports exitCode 1 and the signal, never a pass', async () => {
+  const spillDir = tempSpillDir();
+  const res = cliResult(['test', '--spill-dir', spillDir, '--', process.execPath, '-e',
+    "process.kill(process.pid, 'SIGTERM')"]);
+  assert.equal(res.code, 1, 'signal termination must not exit 0');
+  const payload = JSON.parse(res.stdout);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.exitCode, 1);
+  // Windows reports a numeric code instead of a signal name; never a pass either way.
+  assert.ok(payload.signal === undefined || typeof payload.signal === 'string');
+  assert.equal(payload.recipe, 'test');
+});
