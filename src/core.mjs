@@ -393,11 +393,17 @@ export async function execTool(toolName, cmd, args, opts) {
       const collectOut = () => Buffer.concat(stdoutChunks).toString('utf8');
       const collectErr = () => Buffer.concat(stderrChunks).toString('utf8');
 
-      const onAbort = () => {
+      const stopChild = () => {
         try { child?.kill('SIGTERM'); } catch {}
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
         if (spec.batch && process.platform === 'win32') {
           terminateProcessTree(childPid);
         }
+      };
+
+      const onAbort = () => {
+        stopChild();
       };
 
       const cleanup = () => {
@@ -451,10 +457,7 @@ export async function execTool(toolName, cmd, args, opts) {
       if (Number.isFinite(timeout) && timeout > 0) {
         timeoutTimer = setTimeout(() => {
           timedOut = true;
-          try { child.kill('SIGTERM'); } catch {}
-          if (spec.batch && process.platform === 'win32') {
-            terminateProcessTree(childPid);
-          }
+          stopChild();
         }, timeout);
         timeoutTimer.unref?.();
       }
@@ -467,10 +470,7 @@ export async function execTool(toolName, cmd, args, opts) {
             maxBufferErr = new RangeError('stdout maxBuffer length exceeded');
             maxBufferErr.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
             maxBufferErr.killed = true;
-            try { child.kill('SIGTERM'); } catch {}
-            if (spec.batch && process.platform === 'win32') {
-              terminateProcessTree(childPid);
-            }
+            stopChild();
           }
           return;
         }
@@ -485,10 +485,7 @@ export async function execTool(toolName, cmd, args, opts) {
             maxBufferErr = new RangeError('stderr maxBuffer length exceeded');
             maxBufferErr.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
             maxBufferErr.killed = true;
-            try { child.kill('SIGTERM'); } catch {}
-            if (spec.batch && process.platform === 'win32') {
-              terminateProcessTree(childPid);
-            }
+            stopChild();
           }
           return;
         }

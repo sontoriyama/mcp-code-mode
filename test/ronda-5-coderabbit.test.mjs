@@ -391,18 +391,20 @@ test('CR #6 (Minor): QuickJS bootstrap forwards per-call mapBounded AbortSignal 
 test('CR #6 (Minor, real QuickJS): per-call mapBounded AbortSignal cancels in-flight execTool/execJson subprocess while run continues', { skip: !HAS_QUICKJS }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cm-r5cr-qjs-cancel-'));
   const lateMarker = join(dir, 'late-marker.txt');
-  const slowScript = `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(lateMarker)}, 'late'), 2500);`;
+  const slowScript = `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(lateMarker)}, 'late'), 450);`;
+  const waitAndCheckScript = `setTimeout(() => process.stdout.write(require('node:fs').existsSync(${JSON.stringify(lateMarker)}) ? 'marker-leaked' : 'alive'), 750);`;
   try {
     const runMode = async (label, runnerFn) => {
       const logs = [];
-      let abortedCount = 0;
+      let slowAborted = false;
+      let slowAbortedBeforeAfter = false;
       const result = await runnerFn({
         source: `
           let caught = false;
           try {
             await mapBounded([1, 2], 2, async (id, _i, signal) => {
               if (id === 1) {
-                return await execTool('slow.proc', args.node, ['-e', args.script], { signal });
+                return await execTool('slow.proc', args.node, ['-e', args.slowScript], { signal });
               }
               await Promise.resolve();
               throw new Error('sibling-fail');
@@ -410,13 +412,17 @@ test('CR #6 (Minor, real QuickJS): per-call mapBounded AbortSignal cancels in-fl
           } catch (e) {
             caught = true;
           }
-          const alive = await execTool('quick.after', args.node, ['-e', 'process.stdout.write("alive")']);
+          const alive = await execTool('quick.after', args.node, ['-e', args.waitAndCheckScript]);
           return { caught, alive };
         `,
-        args: { node: process.execPath, script: slowScript },
+        args: { node: process.execPath, slowScript, waitAndCheckScript },
         allowExec: true,
         execTool: async (name, cmd, cmdArgs, opts) => {
-          opts?.signal?.addEventListener('abort', () => { abortedCount += 1; }, { once: true });
+          if (name === 'slow.proc') {
+            opts?.signal?.addEventListener('abort', () => { slowAborted = true; }, { once: true });
+          } else if (name === 'quick.after') {
+            slowAbortedBeforeAfter = slowAborted;
+          }
           return await execTool(name, cmd, cmdArgs, opts);
         },
         execJson: execJson,
@@ -424,8 +430,8 @@ test('CR #6 (Minor, real QuickJS): per-call mapBounded AbortSignal cancels in-fl
         timeoutMs: 10000,
         label,
       });
+      assert.equal(slowAbortedBeforeAfter, true, `${label}: slow.proc signal must abort before quick.after runs (while guest is still active)`);
       assert.deepEqual(result, { caught: true, alive: 'alive' });
-      assert.ok(abortedCount >= 1, `${label}: expected per-call abort to fire`);
       assert.equal(existsSync(lateMarker), false, `${label}: cancelled subprocess must not write late marker`);
     };
 
@@ -434,6 +440,18 @@ test('CR #6 (Minor, real QuickJS): per-call mapBounded AbortSignal cancels in-fl
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('PR #14 CR: execTool timeout destroys stdio streams so inherited grandchildren cannot hang close', async () => {
+  const grandchildScript = 'setTimeout(() => {}, 3000);';
+  const parentScript = `const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', ${JSON.stringify(grandchildScript)}], { stdio: 'inherit', detached: true }).unref(); setTimeout(() => process.exit(0), 20);`;
+  const startedAt = Date.now();
+  await assert.rejects(
+    () => execTool('pipe.hang', process.execPath, ['-e', parentScript], { timeout: 250 }),
+    (err) => err?.name === 'ToolCallError' && err?.cause?.code === 'ETIMEDOUT',
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 1500, `expected timeout to settle promptly without waiting on grandchild pipe, took ${elapsedMs}ms`);
 });
 
 test('CR #10 (Arch Minor): reused exec matcher resolves symlink rotation dynamically without recompiling', async (t) => {
