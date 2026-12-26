@@ -20,6 +20,13 @@ import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-se
 import { installSkill, projectCompactDoctor, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
 import { renderSlimSkill } from './skills-source.mjs';
 import { setupMcpEntries, SetupUsageError } from './setup.mjs';
+import {
+  ENFORCE_HOOK_TARGETS,
+  VALID_ENFORCE_MODES,
+  VALID_HOOK_TARGETS,
+  evaluatePreToolUseHook,
+  renderHookConfig,
+} from './hook-enforce.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } from './mcp-client.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, parseExecPolicyList, parsePolicyMode, parseReadOnlyToolSpecs, validatePolicyConfig } from './policy.mjs';
@@ -184,51 +191,7 @@ function matchEnvKnob(key) {
 const DEFAULT_CLI_LIST_TOOLS_MAX_CHARS = 32_000;
 const LIST_TOOLS_NARROW_HINT_THRESHOLD = 20;
 
-export const VALID_HOOK_TARGETS = Object.freeze(['claude', 'gemini']);
-
-const HOOK_ADVISORY_TEXT = 'Advisory: for multi-step reads, fan-outs, pagination, or verbose CLI/MCP outputs (> 8-16 KB), prefer mcp-code-mode (run_code + mapBounded / spill.grep) instead of chaining raw tool calls.';
-
-export function renderHookConfig(target) {
-  if (!VALID_HOOK_TARGETS.includes(target)) {
-    throw new Error(`unknown --print-hook target: ${target} (supported: ${VALID_HOOK_TARGETS.join(', ')})`);
-  }
-  const jsSafeAdvisory = HOOK_ADVISORY_TEXT.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r/g, '\\r').replace(/\n/g, '\\n');
-  if (target === 'claude') {
-    const payload = {
-      hooks: {
-        PreToolUse: [
-          {
-            matcher: 'Bash|mcp__.*',
-            hooks: [
-              {
-                type: 'command',
-                command: `node -e "process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: '${jsSafeAdvisory}' } }))"`,
-              },
-            ],
-          },
-        ],
-      },
-    };
-    return `${JSON.stringify(payload, null, 2)}\n`;
-  }
-  const payload = {
-    hooks: {
-      PreToolUse: [
-        {
-          matcher: 'run_shell_command|mcp_.*',
-          hooks: [
-            {
-              type: 'command',
-              name: 'mcp-code-mode-advisory',
-              command: `node -e "process.stdout.write(JSON.stringify({ decision: 'allow', systemMessage: '${jsSafeAdvisory}' }))"`,
-            },
-          ],
-        },
-      ],
-    },
-  };
-  return `${JSON.stringify(payload, null, 2)}\n`;
-}
+export { VALID_HOOK_TARGETS, renderHookConfig };
 
 export { VERSION };
 
@@ -331,6 +294,8 @@ export function parseCliArgs(argv, env = process.env) {
     rawSchemas: false,
     skillTarget: 'default',
     hookTarget: null,
+    hookEnforce: false,
+    hookEnforceMode: null,
     skillPath: null,
     dir: null,
     skillsPolicy: 'warn',
@@ -859,6 +824,32 @@ export function parseCliArgs(argv, env = process.env) {
       }
       opts.mode = 'print-hook';
       opts.hookTarget = hookTarget;
+    } else if (arg === '--enforce') {
+      opts.hookEnforce = true;
+    } else if (arg === '--enforce-mode') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error(`--enforce-mode requires a mode (${VALID_ENFORCE_MODES.join(', ')})`);
+      }
+      opts.hookEnforceMode = argv[++i];
+    } else if (arg.startsWith('--enforce-mode=')) {
+      const mode = arg.slice('--enforce-mode='.length);
+      if (mode.trim() === '' || mode.startsWith('-')) {
+        throw new Error(`--enforce-mode requires a mode (${VALID_ENFORCE_MODES.join(', ')})`);
+      }
+      opts.hookEnforceMode = mode;
+    } else if (arg === '--hook-eval') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error(`--hook-eval requires a target (${ENFORCE_HOOK_TARGETS.join(', ')})`);
+      }
+      opts.mode = 'hook-eval';
+      opts.hookTarget = argv[++i];
+    } else if (arg.startsWith('--hook-eval=')) {
+      const hookTarget = arg.slice('--hook-eval='.length);
+      if (hookTarget.trim() === '' || hookTarget.startsWith('-')) {
+        throw new Error(`--hook-eval requires a target (${ENFORCE_HOOK_TARGETS.join(', ')})`);
+      }
+      opts.mode = 'hook-eval';
+      opts.hookTarget = hookTarget;
     } else if (arg === '--slim') {
       opts.slim = true;
     } else if (arg === '--doctor') {
@@ -1148,8 +1139,45 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
-  if (opts.hookTarget !== null && opts.mode !== 'print-hook') {
-    throw new Error('--print-hook cannot be combined with execution, setup, or server flags');
+  if (opts.hookTarget !== null && opts.mode !== 'print-hook' && opts.mode !== 'hook-eval') {
+    throw new Error('--print-hook / --hook-eval cannot be combined with execution, setup, or server flags');
+  }
+  if (opts.hookEnforce && opts.mode !== 'print-hook') {
+    throw new Error('--enforce can only be used with --print-hook');
+  }
+  if (opts.hookEnforceMode !== null && opts.mode !== 'print-hook' && opts.mode !== 'hook-eval') {
+    throw new Error('--enforce-mode can only be used with --print-hook --enforce or --hook-eval');
+  }
+  if (opts.hookEnforceMode !== null && !VALID_ENFORCE_MODES.includes(opts.hookEnforceMode)) {
+    throw new Error(`unknown --enforce-mode: ${opts.hookEnforceMode} (supported: ${VALID_ENFORCE_MODES.join(', ')})`);
+  }
+
+  if (opts.mode === 'hook-eval') {
+    if (positional.length > 0) {
+      throw new Error(`--hook-eval takes one target (${ENFORCE_HOOK_TARGETS.join(', ')})`);
+    }
+    if (!ENFORCE_HOOK_TARGETS.includes(opts.hookTarget)) {
+      throw new Error(`unknown --hook-eval target: ${opts.hookTarget} (supported: ${ENFORCE_HOOK_TARGETS.join(', ')})`);
+    }
+    if (
+      opts.validate ||
+      opts.force ||
+      opts.skillPath ||
+      opts.http ||
+      opts.httpHost !== null ||
+      opts.httpPort !== null ||
+      opts.allowRemote ||
+      opts.hasCliMcpConfig ||
+      opts.hasCliCatalogLimit ||
+      opts.hasCliCallTraceLimit ||
+      opts.hasCliPlugins ||
+      opts.policy !== 'default' ||
+      opts.allowTools !== null ||
+      opts.denyTools !== null
+    ) {
+      throw new Error('--hook-eval cannot be combined with execution, setup, or server flags');
+    }
+    return opts;
   }
 
   if (opts.mode === 'print-hook') {
@@ -1158,6 +1186,12 @@ export function parseCliArgs(argv, env = process.env) {
     }
     if (!VALID_HOOK_TARGETS.includes(opts.hookTarget)) {
       throw new Error(`unknown --print-hook target: ${opts.hookTarget} (supported: ${VALID_HOOK_TARGETS.join(', ')})`);
+    }
+    if (opts.hookEnforceMode !== null && !opts.hookEnforce) {
+      throw new Error('--enforce-mode requires --enforce when used with --print-hook');
+    }
+    if (opts.hookEnforce && !ENFORCE_HOOK_TARGETS.includes(opts.hookTarget)) {
+      throw new Error(`--enforce is only supported for: ${ENFORCE_HOOK_TARGETS.join(', ')}`);
     }
     if (
       opts.validate ||
@@ -1513,8 +1547,10 @@ function usageText() {
     '  mcp-code-mode --execute-plan <file> [--mcp-config <file>] [--mcp "alias=cmd|url"] [--replay-store <dir>] [--policy <default|readonly>] [--allow-destructive] [--deny-tools <csv>] [--deny-servers <csv>] [--audit-log <file>] [--audit-actor <id>] [--timeout-ms <n>] [--redact=on|off]',
     '      Revalidates readOnlyHint preconditions with noCache: true, enforces host policy + anti-replay (--replay-store), executes once, and emits an out-of-band host receipt.',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
-    `  mcp-code-mode --print-hook <${VALID_HOOK_TARGETS.join('|')}>`,
-    '      Prints a minimal, advisory-only PreToolUse hook JSON snippet recommending Code Mode for fan-outs and verbose CLI/MCP outputs.',
+    `  mcp-code-mode --print-hook <${VALID_HOOK_TARGETS.join('|')}> [--enforce [--enforce-mode <${VALID_ENFORCE_MODES.join('|')}>]]`,
+    '      Prints an advisory-only PreToolUse hook JSON snippet by default (byte-for-byte unchanged for claude/gemini). Pass --enforce (claude, codex) for a conservative noisy-command gate calling --hook-eval (default mode: deny; CODEMODE_ENFORCE=0/off/false/no bypasses).',
+    `  mcp-code-mode --hook-eval <${ENFORCE_HOOK_TARGETS.join('|')}> [--enforce-mode <${VALID_ENFORCE_MODES.join('|')}>]`,
+    '      Evaluates a PreToolUse JSON payload from stdin against the narrow noisy-command classifier (exit 2 on codex deny; never emits ask).',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>] [--compact]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
     '      With "all", installs/updates only detected harnesses (commandcode, antigravity, pig, muse) without creating folders for uninstalled agents; pass an explicit target (or "generic --dir <dir>" for Claude Code, Codex, etc.) to install into a new location.',
@@ -1886,7 +1922,23 @@ async function main() {
   }
 
   if (opts.mode === 'print-hook') {
-    process.stdout.write(renderHookConfig(opts.hookTarget));
+    process.stdout.write(renderHookConfig(opts.hookTarget, {
+      enforce: opts.hookEnforce,
+      enforceMode: opts.hookEnforceMode ?? 'deny',
+    }));
+    return;
+  }
+
+  if (opts.mode === 'hook-eval') {
+    const rawInput = await readStdin(256 * 1024);
+    const evaluated = evaluatePreToolUseHook(opts.hookTarget, rawInput, {
+      mode: opts.hookEnforceMode ?? 'deny',
+      env: process.env,
+    });
+    if (evaluated.output !== null) {
+      process.stdout.write(`${JSON.stringify(evaluated.output)}\n`);
+    }
+    process.exitCode = evaluated.exitCode;
     return;
   }
 

@@ -132,6 +132,28 @@ For everything else on PiG — N homogeneous read queries, fan-out with a concur
 a payload before it reaches the model — the native tool is faster to start and has no quoting
 layer.
 
+## PreToolUse enforcement hooks (`--print-hook` / `--enforce`)
+
+`mcp-code-mode --print-hook <claude|codex|gemini>` prints a `PreToolUse` hook snippet. Without
+`--enforce` it is advisory only (unchanged from earlier versions). `--enforce` is supported for
+`claude` and `codex` only and installs a conservative gate that invokes
+`mcp-code-mode --hook-eval <target>`; `--enforce-mode rewrite` rewrites only simple single
+commands and falls back to `deny` for compound shell expressions (`&&`, `||`, `;`, `|`, `&`,
+redirections, command substitution, newlines).
+
+Scope and limits:
+
+- Only a narrow, conservative list of noisy test, build, and log commands is classified; ordinary
+  Bash commands are never intercepted.
+- `CODEMODE_ENFORCE=0` (also `off`, `false`, `no`) disables the evaluator; `--doctor` reports such
+  a hook as `bypassed` rather than `verified`.
+- `--doctor` probes installed hooks live, but it never executes the executable named by
+  workspace hook configuration: the probe validates the invocation shape and runs this package's
+  own entrypoint. A `verified` probe means the evaluator works for that command shape, not that
+  the harness has loaded, trusted, or activated the hook.
+- Enforcement is deterministic only while the hook is active and healthy; it is not an absolute
+  sandbox.
+
 ## Installing the skill variant
 
 `SKILL.md` at the repository root is written for harnesses where this runner is the only code

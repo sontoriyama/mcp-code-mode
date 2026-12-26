@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { KNOWN_MCP_TARGETS, describeMcpEntry, setupMcpEntries } from '../src/setup.mjs';
+import { CANONICAL_SKILL_VERSION } from '../src/skills-source.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const RUN_MJS = join(REPO_ROOT, 'src', 'run.mjs');
@@ -291,9 +292,9 @@ test('D6 example: examples/ai-sdk-adapter.mjs runs offline and exports createCod
   assert.equal(out.result, 42);
 });
 
-test('D6 skills: canonical skill v17 documents D1-D5 features and ~1.9k overhead', () => {
+test('D6 skills: canonical skill matches CANONICAL_SKILL_VERSION and documents D1-D5 features and ~1.9k overhead', () => {
   const skill = readFileSync(join(REPO_ROOT, 'SKILL.md'), 'utf8');
-  assert.match(skill, /skill_version:\s*"17"/);
+  assert.match(skill, new RegExp(`skill_version:\\s*"${CANONICAL_SKILL_VERSION}"`));
   assert.match(skill, /~1\.9k/);
   assert.match(skill, /settle/);
   assert.match(skill, /\bstate\b/);

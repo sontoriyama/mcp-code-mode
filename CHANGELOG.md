@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.21.0] - 2026-12-26
+
+### Added
+
+- **Optional `PreToolUse` enforcement (`src/hook-enforce.mjs`, `src/run.mjs`):** added `--enforce` and `--enforce-mode <deny|rewrite>` to `--print-hook <claude|codex>` plus the `--hook-eval <claude|codex>` stdin→stdout evaluator. Default advisory output without `--enforce` remains byte-for-byte identical for `claude` and `gemini`. Uses a narrow, conservative noisy-command classifier (test, build, and verbose log commands only; never intercepts all Bash; skips already-wrapped `mcp-code-mode` commands; falls back to `deny` on compound shell operators in `rewrite` mode; `CODEMODE_ENFORCE=0` bypasses). Codex deny exits with code `2` and never emits `ask`.
+- **Live hook probe in `--doctor` (`src/doctor.mjs`, `src/hook-enforce.mjs`):** probes installed Claude and Codex `PreToolUse` hooks with a live noisy sample payload (`npm test`) and reports `verified`, `advisory-only`, `failed`, or `not-installed` (plus `hooks` summary in `--doctor --compact` and `HOOK_LIVE_PROBE_FAILED` warning on failure).
+
+### Documentation
+
+- Documented enforcement value proposition vs native harness caps (Claude Code >25k tok/50k chars file cap; Codex ~10k tok truncation), limits (conservative list, deterministic only while active and healthy, no absolute guarantee), Claude Code fail-open default and `onFailure: "block"` (v2.1.295+), and Codex constraints (`ask` unsupported, hash-based trust review, manual install without public plugin lifecycle hooks) in `README.md`, `docs/cli-recipes.md`, and `SKILL.md` / `skills/*/SKILL.md` (`skill_version` `18`).
+
 ## [2.20.0] - 2026-12-26
 
 ### Security & Hardening
