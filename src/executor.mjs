@@ -2782,6 +2782,12 @@ export async function executeProgram({
         resolvedExec = resolveExecutable(cmd, { env, cwd: effectiveCwd });
       }
     }
+    if (opts !== undefined && opts !== null && (typeof opts !== 'object' || Array.isArray(opts))) {
+      throw new ToolCallError(
+        name,
+        'expected signature: execTool(toolName, cmd, args: string[], opts?) — e.g. execJson("gh.repo", "gh", ["api", "repos/owner/name"], { signal })',
+      );
+    }
     const baseOpts = withRunSignal(opts);
     // Direct CLI helpers are dispatched through the same host boundary as registry tools,
     // so an audited run cannot execute a subprocess without a receipt.

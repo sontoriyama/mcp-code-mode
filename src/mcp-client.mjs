@@ -420,6 +420,7 @@ export class McpStdioClient {
       shell: false,
       detached: process.platform !== 'win32',
       windowsHide: true,
+      ...(spec.argv0 && spec.argv0 !== spec.cmd ? { argv0: spec.argv0 } : {}),
       windowsVerbatimArguments: spec.windowsVerbatimArguments,
     });
     this.child = child;

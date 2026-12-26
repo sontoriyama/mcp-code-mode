@@ -5,6 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
+import { mergeSignals } from '../core.mjs';
 import { ExecutionTimeoutError, safeJsonStringify } from '../executor.mjs';
 import {
   applySessionStateRpc,
@@ -312,6 +313,7 @@ export async function executeInQuickJSInProcess({
 
   const handlesToDispose = [];
   const activeDeferreds = new Set();
+  const execControllers = new Map();
   const hostController = new AbortController();
 
   const trackHandle = (h) => {
@@ -553,15 +555,27 @@ export async function executeInQuickJSInProcess({
     vm.setProp(vm.global, '__host_state', stateFnHandle);
 
     if (enableExec) {
+      const cancelExecHandle = trackHandle(vm.newFunction('__host_cancelExec', (callIdHandle) => {
+        const callId = callIdHandle ? vm.getString(callIdHandle) : '';
+        const callCtrl = callId ? execControllers.get(callId) : undefined;
+        if (callCtrl && !callCtrl.signal.aborted) {
+          callCtrl.abort(new Error('exec call aborted'));
+        }
+      }));
+      vm.setProp(vm.global, '__host_cancelExec', cancelExecHandle);
+
       const registerExecBridge = (hostName, fn, asJson) => {
-        const handle = trackHandle(vm.newFunction(hostName, (toolNameHandle, cmdHandle, cmdArgsJsonHandle, optsJsonHandle) => {
+        const handle = trackHandle(vm.newFunction(hostName, (toolNameHandle, cmdHandle, cmdArgsJsonHandle, optsJsonHandle, callIdHandle) => {
           const toolName = vm.getString(toolNameHandle);
           const cmd = vm.getString(cmdHandle);
           const cmdArgsJson = cmdArgsJsonHandle ? vm.getString(cmdArgsJsonHandle) : '[]';
           const optsJson = optsJsonHandle ? vm.getString(optsJsonHandle) : '{}';
+          const callId = callIdHandle ? vm.getString(callIdHandle) : '';
 
           const deferred = vm.newPromise();
           activeDeferreds.add(deferred);
+          const callController = new AbortController();
+          if (callId) execControllers.set(callId, callController);
 
           Promise.resolve()
             .then(async () => {
@@ -572,7 +586,10 @@ export async function executeInQuickJSInProcess({
               }
               const cmdArgs = cmdArgsJson ? JSON.parse(cmdArgsJson) : [];
               const parsedOpts = optsJson ? JSON.parse(optsJson) : {};
-              const safeOpts = { ...sanitizeExecOpts(parsedOpts), signal: hostController.signal };
+              const safeOpts = {
+                ...sanitizeExecOpts(parsedOpts),
+                signal: mergeSignals(hostController.signal, callController.signal),
+              };
               const res = await fn(toolName, cmd, cmdArgs, safeOpts);
               const serialized = asJson ? safeJsonStringify(res ?? null) : String(res ?? '');
               assertBridgeBytes(serialized, `${asJson ? 'execJson' : 'execTool'}.result`);
@@ -582,7 +599,13 @@ export async function executeInQuickJSInProcess({
               (serialized) => settleDeferred(deferred, true, serialized),
               (err) => settleDeferred(deferred, false, serializeHostError(err)),
             )
-            .catch((err) => onFatalGuestError?.(err));
+            .catch((err) => onFatalGuestError?.(err))
+            .finally(() => {
+              if (callId) execControllers.delete(callId);
+              if (!callController.signal.aborted) {
+                callController.abort(new Error('exec call finished'));
+              }
+            });
 
           return deferred.handle;
         }));
@@ -685,6 +708,10 @@ export async function executeInQuickJSInProcess({
     if (!hostController.signal.aborted) {
       hostController.abort(new Error('sandbox disposed'));
     }
+    for (const ctrl of execControllers.values()) {
+      if (!ctrl.signal.aborted) ctrl.abort(new Error('sandbox disposed'));
+    }
+    execControllers.clear();
     for (const deferred of activeDeferreds) {
       try { deferred.dispose(); } catch {}
     }

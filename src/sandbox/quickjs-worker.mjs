@@ -25,6 +25,7 @@ function sendRpc(runId, pendingRpcs, type, payload, signal) {
   return new Promise((resolve, reject) => {
     const onAbort = () => {
       pendingRpcs.delete(reqId);
+      try { parentPort.postMessage({ type: 'rpcCancel', runId, reqId }); } catch {}
       reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'aborted')));
     };
     if (signal) {
