@@ -1658,8 +1658,11 @@ async function main() {
         thresholdBytes: opts.recipeThresholdBytes ?? WRAP_DEFAULT_THRESHOLD_BYTES,
       });
       if (result.passthrough) {
-        if (result.stdout) process.stdout.write(result.stdout);
-        if (result.stderr) process.stderr.write(result.stderr);
+        // Unredacted passthrough writes the original captured bytes so binary output survives.
+        if (Buffer.isBuffer(result.stdoutBytes)) { if (result.stdoutBytes.length > 0) process.stdout.write(result.stdoutBytes); }
+        else if (result.stdout) process.stdout.write(result.stdout);
+        if (Buffer.isBuffer(result.stderrBytes)) { if (result.stderrBytes.length > 0) process.stderr.write(result.stderrBytes); }
+        else if (result.stderr) process.stderr.write(result.stderr);
       } else {
         // executeRecipe already scrubs every text field, so no second redaction pass here.
         console.log(safeJsonStringify(result.payload));

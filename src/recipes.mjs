@@ -21,6 +21,8 @@ export const RECIPE_MAX_BATCH_LINES = 500;
 export const RECIPE_MAX_BATCH_BYTES = 2 * 1024 * 1024; // 2 MiB of JSONL per batch
 export const RECIPE_MAX_RESULT_CHARS = 64 * 1024; // per tool response kept in the spill
 export const RECIPE_MAX_SPILL_CHARS = 4 * 1024 * 1024; // whole mcp-batch spill text
+// Grace period between SIGTERM and forced SIGKILL when a recipe child ignores the graceful signal.
+export const ABORT_KILL_GRACE_MS = 2000;
 
 export function isRecipeName(value) {
   return typeof value === 'string' && RECIPE_NAMES.includes(value);
@@ -158,6 +160,7 @@ export function spawnRecipeCommand(command, args, {
     let text = '';
     let bytes = 0;
     let over = false;
+    const chunks = [];
     stream?.on('data', (chunk) => {
       bytes += chunk.length;
       if (over) return; // keep draining so the child never sees EPIPE on its next write
@@ -166,11 +169,12 @@ export function spawnRecipeCommand(command, args, {
         text += `\n[codemode] output truncated at ${maxOutputBytes} bytes\n`;
         return;
       }
+      chunks.push(chunk);
       text += decoder.write(chunk);
     });
     stream?.on('end', () => { if (!over) text += decoder.end(); });
     stream?.on('error', () => { /* the close event carries the final state */ });
-    return { text: () => text, over: () => over };
+    return { text: () => text, over: () => over, buffer: () => Buffer.concat(chunks) };
   };
   return new Promise((resolvePromise) => {
     let spec;
@@ -198,7 +202,18 @@ export function spawnRecipeCommand(command, args, {
     const out = collect(child.stdout);
     const err = collect(child.stderr);
     activeChildren.add(child);
-    const onAbort = () => { killProcessTree(child, 'SIGTERM'); };
+    let forceTimer = null;
+    const onAbort = () => {
+      killProcessTree(child, 'SIGTERM');
+      // A child that traps SIGTERM must not outlive the deadline: escalate to SIGKILL after a
+      // bounded grace period. taskkill /F already forces termination on Windows.
+      if (process.platform !== 'win32' && !forceTimer) {
+        forceTimer = setTimeout(() => {
+          if (!settled) killProcessTree(child, 'SIGKILL');
+        }, ABORT_KILL_GRACE_MS);
+        forceTimer.unref?.();
+      }
+    };
     if (signal) {
       if (signal.aborted) onAbort();
       else signal.addEventListener('abort', onAbort, { once: true });
@@ -207,6 +222,7 @@ export function spawnRecipeCommand(command, args, {
     const settle = (payload) => {
       if (settled) return;
       settled = true;
+      if (forceTimer) clearTimeout(forceTimer);
       signal?.removeEventListener?.('abort', onAbort);
       resolvePromise(payload);
     };
@@ -227,6 +243,8 @@ export function spawnRecipeCommand(command, args, {
         signal: rawSignal ?? null,
         stdout: out.text(),
         stderr: err.text(),
+        stdoutBytes: out.buffer(),
+        stderrBytes: err.buffer(),
         truncated: out.over() || err.over(),
       });
     });
@@ -294,6 +312,69 @@ export function summarizeBuildOutput(stdout, stderr) {
 const normRepo = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 const identity = (text) => String(text ?? '');
 
+// Structural nested-quantifier check: reject a quantifier applied to a group whose body already
+// contains one, including across nested groups like `((a+))+` that a flat regex cannot see.
+const QUANT_LEN_RE = { open: /^\{\d+(?:,\d*)?\}/ };
+function quantifierLength(pattern, idx) {
+  const ch = pattern[idx];
+  if (ch === '+' || ch === '*' || ch === '{') {
+    if (ch === '{') {
+      const m = QUANT_LEN_RE.open.exec(pattern.slice(idx));
+      return m ? m[0].length : 0;
+    }
+    return 1;
+  }
+  return 0;
+}
+function hasNestedQuantifier(pattern) {
+  const groups = [];
+  let inClass = false;
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === '\\') { i += 2; continue; }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '[') { inClass = true; i += 1; continue; }
+    if (ch === '(') {
+      i += 1;
+      if (pattern[i] === '?') {
+        i += 1;
+        if (pattern[i] === '<' && pattern[i + 1] !== '=' && pattern[i + 1] !== '!') {
+          const close = pattern.indexOf('>', i);
+          i = close === -1 ? pattern.length : close + 1;
+        } else if (pattern[i] === ':' || pattern[i] === '=' || pattern[i] === '!') {
+          i += 1;
+        } else if (pattern[i] === '<' && (pattern[i + 1] === '=' || pattern[i + 1] === '!')) {
+          i += 2;
+        }
+      }
+      groups.push(false);
+      continue;
+    }
+    if (ch === ')') {
+      const bodyQuant = groups.pop();
+      const quant = quantifierLength(pattern, i + 1);
+      if (quant > 0 && bodyQuant) return true;
+      if (bodyQuant && groups.length > 0) groups[groups.length - 1] = true;
+      if (quant > 0 && groups.length > 0) groups[groups.length - 1] = true;
+      i += 1 + quant;
+      continue;
+    }
+    const quant = quantifierLength(pattern, i);
+    if (quant > 0) {
+      if (groups.length > 0) groups[groups.length - 1] = true;
+      i += quant;
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
 export function compileWrapGrep(pattern = WRAP_DEFAULT_GREP) {
   if (typeof pattern !== 'string' || pattern.length === 0) {
     throw new Error('--grep requires a non-empty regular expression');
@@ -301,7 +382,7 @@ export function compileWrapGrep(pattern = WRAP_DEFAULT_GREP) {
   if (pattern.length > WRAP_MAX_GREP_PATTERN_CHARS) {
     throw new Error(`--grep pattern is too long (max ${WRAP_MAX_GREP_PATTERN_CHARS} chars)`);
   }
-  if (/\\[1-9]/.test(pattern) || /\([^)]*(?:[+*]|\{[^}]*\})[^)]*\)\s*(?:[+*]|\{)/.test(pattern)) {
+  if (/\\[1-9]/.test(pattern) || hasNestedQuantifier(pattern)) {
     throw new Error('--grep pattern rejected: nested quantifiers or backreferences are not allowed');
   }
   try {
@@ -744,8 +825,12 @@ async function executeRecipeInner({
     const outcome = await runAudited('wrap', { command }, invoke, (o) => (o && o.exitCode !== 0 ? (typeof o.exitCode === 'number' ? o.exitCode : 1) : null));
     const rawOut = String(outcome.stdout ?? '');
     const rawErr = String(outcome.stderr ?? '');
+    // Keep the original bytes so unredacted passthrough is byte-for-byte and the threshold counts
+    // real byte length (UTF-8 decoding cannot recover non-UTF-8 or invalid sequences).
+    const rawOutBytes = Buffer.isBuffer(outcome.stdoutBytes) ? outcome.stdoutBytes : Buffer.from(rawOut, 'utf8');
+    const rawErrBytes = Buffer.isBuffer(outcome.stderrBytes) ? outcome.stderrBytes : Buffer.from(rawErr, 'utf8');
     // totalBytes measures raw output bytes against thresholdBytes; spill.bytes records the redacted bytes on disk.
-    const totalBytes = Buffer.byteLength(rawOut, 'utf8') + Buffer.byteLength(rawErr, 'utf8');
+    const totalBytes = rawOutBytes.length + rawErrBytes.length;
     const exitCode = typeof outcome.exitCode === 'number' ? outcome.exitCode : 1;
     if (totalBytes <= thresholdBytes && !outcome.truncated) {
       // Do not normalize line endings in passthrough mode so output stays identical to direct execution.
@@ -755,12 +840,16 @@ async function executeRecipeInner({
         passthrough: true,
         stdout: safeStdout,
         stderr: safeStderr,
+        ...(redact ? {} : { stdoutBytes: rawOutBytes, stderrBytes: rawErrBytes }),
         exitCode,
       };
     }
     const combined = combineOutput(rawOut, rawErr);
     const spill = spillFullOutput({ text: combined, label: 'wrap', spillDir, redact, patterns, noSpill });
-    const summary = summarizeWrapOutput(rawOut, rawErr, { grep, maxMatches: maxItems, scrubFn });
+    // Redact the whole combined output before splitting it into excerpts: multiline contexts
+    // (quoted values, PEM blocks) are only recognized on the complete text, not per line.
+    const summaryText = redact ? scrub(combined, true, patterns) : normalizeText(combined);
+    const summary = summarizeWrapOutput(summaryText, '', { grep, maxMatches: maxItems, scrubFn: identity });
     return {
       passthrough: false,
       payload: {

@@ -295,3 +295,58 @@ test('wrap: concurrent runs against the same spillDir create distinct spill arti
   assert.match(readFileSync(r1.payload.spill.path, 'utf8'), /RUN_ONE/);
   assert.match(readFileSync(r2.payload.spill.path, 'utf8'), /RUN_TWO/);
 });
+
+// --- CodeRabbit round 7 hardening (PR #16) ---
+
+test('compileWrapGrep rejects nested quantifiers across nested groups', () => {
+  assert.throws(() => compileWrapGrep('((a+))+'), /nested quantifiers/);
+  assert.throws(() => compileWrapGrep('((?:a*){2,})*'), /nested quantifiers/);
+  assert.doesNotThrow(() => compileWrapGrep('(ab)+'));
+  assert.doesNotThrow(() => compileWrapGrep('(?:error|fail)+'));
+  assert.doesNotThrow(() => compileWrapGrep('timeout|retry'));
+});
+
+test('wrap summary redacts the whole combined output before splitting excerpts', async () => {
+  const secretBody = 'A'.repeat(9000);
+  // Quoted secret assignment whose closing quote lies past the head/tail window: only the
+  // complete output carries enough context to redact it.
+  const output = `password="\n${secretBody}\n"\n${'log line\n'.repeat(20)}`;
+  const res = await executeRecipe({
+    name: 'wrap',
+    command: ['echo', 'x'],
+    spillDir: tempSpillDir(),
+    thresholdBytes: 100,
+    spawnFn: async () => ({ exitCode: 0, stdout: output, stderr: '' }),
+  });
+  const summaryText = JSON.stringify({ head: res.payload.head, tail: res.payload.tail, matches: res.payload.matches });
+  assert.ok(!summaryText.includes('AAAAAA'), 'secret body must not leak into summary excerpts');
+});
+
+test('wrap deadline force-kills a child that ignores SIGTERM', async () => {
+  const started = Date.now();
+  const res = await executeRecipe({
+    name: 'wrap',
+    command: [
+      process.execPath,
+      '-e',
+      "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); process.stdout.write('ready');",
+    ],
+    spillDir: tempSpillDir(),
+    thresholdBytes: 0,
+    timeoutMs: 400,
+  });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 8000, `wrap should return shortly after the deadline, took ${elapsed} ms`);
+  assert.equal(res.payload.timedOut, true);
+  assert.notEqual(res.exitCode, 0);
+});
+
+test('wrap --redact=off passthrough preserves raw non-UTF-8 bytes', () => {
+  const res = spawnSync(
+    process.execPath,
+    [RUN, 'wrap', '--redact=off', '--', process.execPath, '-e', 'process.stdout.write(Buffer.from([0xff, 0x41]))'],
+    { cwd: ROOT },
+  );
+  assert.equal(res.status, 0);
+  assert.deepEqual([...res.stdout], [0xff, 0x41]);
+});
