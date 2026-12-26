@@ -218,8 +218,9 @@ No `initialize` is needed on the stateless path: `tools/list` answers with `_met
 
 ## One-line CLI recipes
 
-Five positional subcommands cover the daily jobs without writing a program: `test`, `build`,
-`gh-prs`, `gh-ci` and `mcp-batch`. Each one prints a small JSON summary on stdout, writes the
+Six positional subcommands cover the daily jobs without writing a program: `test`, `build`,
+`gh-prs`, `gh-ci`, `mcp-batch` and `wrap`. Each one prints a small JSON summary on stdout
+(for `wrap`, only when the output exceeds `--threshold`), writes the
 complete (redacted) output to the spill directory, and honours `--audit-log`, `--spill-dir`,
 `--redact` / `--redact-pattern` exactly like a normal program run. Every recipe has its own
 `--help` and accepts `--max-items <n>` to bound the printed list.
@@ -288,6 +289,39 @@ mcp-code-mode mcp-batch engram search queries.jsonl --mcp-config .mcp.json
 ```
 
 Exit code is `0` only when every call succeeded.
+
+### `wrap -- <cmd>`
+
+Runs any command and passes stdout/stderr through directly when combined output is at or below
+`--threshold` (default `8192` bytes), redacting secrets unless `--redact=off` is passed (pass
+`--redact=off` when byte-for-byte identity is required). Above the threshold, writes the full redacted output to the
+spill file and prints a compact JSON summary with `head`, `tail`, line count, matching lines for
+`--grep` (case-insensitive, default `error|fail|warn`), and the spill path. The command's exit code
+is preserved in both cases.
+
+```bash
+# Small output -> direct passthrough (no JSON wrapper, no spill file; secrets redacted unless --redact=off)
+mcp-code-mode wrap -- git status -sb
+
+# Large output -> JSON summary + spill path
+mcp-code-mode wrap -- npm test
+mcp-code-mode wrap --threshold 4096 --grep "timeout|retry" -- node script.mjs
+```
+
+```json
+{"ok":true,"recipe":"wrap","command":"node script.mjs","exitCode":0,
+ "thresholdBytes":8192,"bytes":12480,"counts":{"lines":200,"matches":2},
+ "head":["..."],"tail":["..."],
+ "matches":["ERROR: something broke at step 80","WARN: deprecated flag at step 120"],
+ "omittedMatches":0,
+ "spill":{"path":".../save-wrap-2026-12-26T05-20-00-000Z-1234-abcd1234.json","bytes":12480}}
+```
+
+Follow up on any line in the saved file without re-running the command:
+
+```bash
+mcp-code-mode -e "return spill.grep({ path: args.path, pattern: 'NEEDLE_MIDDLE_42' });" '{"path":"<spill.path>"}'
+```
 
 ### Guardrails shared by every recipe
 

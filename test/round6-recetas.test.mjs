@@ -31,7 +31,7 @@ test('recipes: --help works for every recipe and exits 0', () => {
     assert.equal(res.code, 0, `${name} --help must exit 0`);
     assert.match(res.stdout, new RegExp(`^usage: mcp-code-mode ${name}`), `${name} help must start with its usage line`);
   }
-  assert.equal(RECIPE_NAMES.length, 5);
+  assert.equal(RECIPE_NAMES.length, 6);
 });
 
 test('recipes: test -- <cmd> reports only failures, counts and spill path, keeping the exit code', () => {

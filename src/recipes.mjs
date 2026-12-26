@@ -7,8 +7,14 @@ import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import { writeSpillArtifact } from './spill.mjs';
 
-export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch']);
+export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch', 'wrap']);
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
+export const WRAP_DEFAULT_THRESHOLD_BYTES = 8 * 1024;
+export const WRAP_DEFAULT_GREP = 'error|fail|warn';
+export const WRAP_HEAD_LINES = 10;
+export const WRAP_TAIL_LINES = 10;
+export const WRAP_MAX_LINE_CHARS = 300;
+export const WRAP_MAX_GREP_PATTERN_CHARS = 200;
 // Bounds so a verbose command cannot exhaust the host heap or the spill budget.
 export const RECIPE_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 export const RECIPE_MAX_BATCH_LINES = 500;
@@ -66,6 +72,25 @@ const HELP = Object.freeze({
     'example:',
     '  mcp-code-mode mcp-batch engram search queries.jsonl --mcp-config .mcp.json',
   ].join('\n'),
+  wrap: [
+    'usage: mcp-code-mode wrap [options] -- <command> [args...]',
+    '',
+    'Runs a command and passes stdout/stderr through directly when the combined output',
+    'fits under --threshold (default: 8192 bytes), redacting secrets unless --redact=off.',
+    'Above the threshold, saves the full redacted output to the spill directory and prints',
+    'a JSON summary with head, tail, line count, matching lines (--grep, default:',
+    'error|fail|warn), and the spill path.',
+    'The exit code of the command is preserved in both cases.',
+    '',
+    'options:',
+    '  --threshold <bytes>   Passthrough byte limit (default: 8192)',
+    '  --grep <regex>        Case-insensitive line filter (default: error|fail|warn)',
+    '  --max-items <n>       Maximum matching lines in the summary (default: 12)',
+    '',
+    'example:',
+    '  mcp-code-mode wrap -- npm test',
+    '  mcp-code-mode wrap --threshold 4096 --grep "timeout|retry" -- node script.mjs',
+  ].join('\n'),
 });
 
 export function recipeHelpText(name) {
@@ -74,7 +99,7 @@ export function recipeHelpText(name) {
 
 export function recipeUsageLines() {
   return [
-    '  mcp-code-mode test|build|gh-prs|gh-ci|mcp-batch      One-line recipes (run one for its own --help)',
+    '  mcp-code-mode test|build|gh-prs|gh-ci|mcp-batch|wrap One-line recipes (run one for its own --help)',
   ];
 }
 
@@ -269,6 +294,61 @@ export function summarizeBuildOutput(stdout, stderr) {
 const normRepo = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 const identity = (text) => String(text ?? '');
 
+export function compileWrapGrep(pattern = WRAP_DEFAULT_GREP) {
+  if (typeof pattern !== 'string' || pattern.length === 0) {
+    throw new Error('--grep requires a non-empty regular expression');
+  }
+  if (pattern.length > WRAP_MAX_GREP_PATTERN_CHARS) {
+    throw new Error(`--grep pattern is too long (max ${WRAP_MAX_GREP_PATTERN_CHARS} chars)`);
+  }
+  if (/\\[1-9]/.test(pattern) || /\([^)]*(?:[+*]|\{[^}]*\})[^)]*\)\s*(?:[+*]|\{)/.test(pattern)) {
+    throw new Error('--grep pattern rejected: nested quantifiers or backreferences are not allowed');
+  }
+  try {
+    return new RegExp(pattern, 'i');
+  } catch (e) {
+    throw new Error(`--grep is not a valid regular expression: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+function combineOutput(stdout, stderr) {
+  const out = String(stdout ?? '');
+  const err = String(stderr ?? '');
+  if (!err) return out;
+  if (!out) return err;
+  return out.endsWith('\n') ? `${out}${err}` : `${out}\n${err}`;
+}
+
+export function summarizeWrapOutput(stdout, stderr, {
+  grep = WRAP_DEFAULT_GREP,
+  headLines = WRAP_HEAD_LINES,
+  tailLines = WRAP_TAIL_LINES,
+  maxMatches = RECIPE_DEFAULT_MAX_ITEMS,
+  scrubFn = identity,
+} = {}) {
+  const re = compileWrapGrep(grep);
+  const combined = normalizeText(combineOutput(stdout, stderr));
+  const split = combined === '' ? [] : combined.split('\n');
+  if (split.length > 0 && split[split.length - 1] === '') split.pop();
+  const clipLine = (line) => {
+    // Redact before clipping so no secret fragment survives the cut.
+    const safe = scrubFn(line);
+    return safe.length > WRAP_MAX_LINE_CHARS ? `${safe.slice(0, WRAP_MAX_LINE_CHARS)}...` : safe;
+  };
+  const head = split.slice(0, headLines).map(clipLine);
+  const tailStart = Math.max(headLines, split.length - tailLines);
+  const tail = split.slice(tailStart).map(clipLine);
+  const allMatches = split.filter((line) => re.test(line));
+  const boundedMatches = bounded(allMatches.map(clipLine), maxMatches);
+  return {
+    counts: { lines: split.length, matches: allMatches.length },
+    head,
+    tail,
+    matches: boundedMatches.items,
+    omittedMatches: boundedMatches.omitted,
+  };
+}
+
 // `scrubFn` runs BEFORE any clipping so a secret that straddles the clip point is still redacted.
 export function summarizeGhPrs(prs, { maxItems = RECIPE_DEFAULT_MAX_ITEMS, scrubFn = identity } = {}) {
   const open = Array.isArray(prs) ? prs : [];
@@ -364,6 +444,8 @@ async function executeRecipeInner({
   noSpill = false,
   authorize = null,
   dispatch = null,
+  grep = WRAP_DEFAULT_GREP,
+  thresholdBytes = WRAP_DEFAULT_THRESHOLD_BYTES,
 } = {}, state) {
   if (!isRecipeName(name)) throw new Error(`unknown recipe: ${name}`);
   const scrubFn = (text) => scrub(text, redact, patterns);
@@ -652,6 +734,54 @@ async function executeRecipeInner({
         ...(spillFailed(spill) ? { spillDegraded: true } : {}),
       },
       exitCode: okCount === lines.length && !stopped ? 0 : 1,
+    };
+  }
+  if (name === 'wrap') {
+    if (command.length === 0) throw new Error('wrap requires a command after "--"');
+    compileWrapGrep(grep);
+    const label = scrubFn(command.join(' ')).slice(0, 120);
+    const invoke = () => spawnFn(command[0], command.slice(1), { cwd, ...(callSignal ? { signal: callSignal } : {}) });
+    const outcome = await runAudited('wrap', { command }, invoke, (o) => (o && o.exitCode !== 0 ? (typeof o.exitCode === 'number' ? o.exitCode : 1) : null));
+    const rawOut = String(outcome.stdout ?? '');
+    const rawErr = String(outcome.stderr ?? '');
+    // totalBytes measures raw output bytes against thresholdBytes; spill.bytes records the redacted bytes on disk.
+    const totalBytes = Buffer.byteLength(rawOut, 'utf8') + Buffer.byteLength(rawErr, 'utf8');
+    const exitCode = typeof outcome.exitCode === 'number' ? outcome.exitCode : 1;
+    if (totalBytes <= thresholdBytes && !outcome.truncated) {
+      // Do not normalize line endings in passthrough mode so output stays identical to direct execution.
+      const safeStdout = redact ? redactText(rawOut, { patterns }).text : rawOut;
+      const safeStderr = redact ? redactText(rawErr, { patterns }).text : rawErr;
+      return {
+        passthrough: true,
+        stdout: safeStdout,
+        stderr: safeStderr,
+        exitCode,
+      };
+    }
+    const combined = combineOutput(rawOut, rawErr);
+    const spill = spillFullOutput({ text: combined, label: 'wrap', spillDir, redact, patterns, noSpill });
+    const summary = summarizeWrapOutput(rawOut, rawErr, { grep, maxMatches: maxItems, scrubFn });
+    return {
+      passthrough: false,
+      payload: {
+        ok: exitCode === 0,
+        recipe: 'wrap',
+        command: label,
+        exitCode,
+        ...(outcome.signal ? { signal: outcome.signal } : {}),
+        ...(outcome.truncated ? { outputTruncated: true } : {}),
+        ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+        thresholdBytes,
+        bytes: totalBytes,
+        counts: summary.counts,
+        head: summary.head,
+        tail: summary.tail,
+        matches: summary.matches,
+        omittedMatches: summary.omittedMatches,
+        spill,
+        ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+      },
+      exitCode,
     };
   }
   throw new Error(`unknown recipe: ${name}`);
