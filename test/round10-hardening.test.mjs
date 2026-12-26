@@ -248,3 +248,35 @@ test('round10 streaming: mcp-batch handles cancellation, degraded spillDir, and 
   assert.deepEqual(readdirSync(noSpillDir), []);
   assert.equal(noSpillOutcome.payload.counts.ok, 8);
 });
+
+test('round10 streaming: mcp-batch truncates cleanly when UTF-8 bytes hit CODEMODE_SPILL_SAVE_MAX_BYTES before maxSpillChars', async () => {
+  const dir = tempDir();
+  const argsFile = join(dir, 'multibyte.jsonl');
+  writeFileSync(argsFile, Array.from({ length: 6 }, (_, i) => JSON.stringify({ i })).join('\n'));
+  const prevMax = process.env.CODEMODE_SPILL_SAVE_MAX_BYTES;
+  process.env.CODEMODE_SPILL_SAVE_MAX_BYTES = '600';
+  try {
+    const outcome = await executeRecipe({
+      name: 'mcp-batch',
+      operands: ['engram', 'search', argsFile],
+      spillDir: dir,
+      maxResultChars: 500,
+      maxSpillChars: 10000,
+      runtime: {
+        registry: {
+          call: async (_t, inp) => ({ text: `${'€'.repeat(50)}-${inp.i}` }),
+        },
+      },
+    });
+    assert.equal(outcome.exitCode, 0);
+    assert.equal(outcome.payload.spillDegraded, undefined, 'must truncate cleanly instead of degrading the spill');
+    assert.ok(outcome.payload.spill.path && existsSync(outcome.payload.spill.path));
+    const parsed = JSON.parse(readFileSync(outcome.payload.spill.path, 'utf8'));
+    const footer = parsed[parsed.length - 1];
+    assert.equal(footer.truncated, true);
+    assert.ok(footer.omittedEntries > 0, 'expected omittedEntries when UTF-8 byte cap is reached');
+  } finally {
+    if (prevMax === undefined) delete process.env.CODEMODE_SPILL_SAVE_MAX_BYTES;
+    else process.env.CODEMODE_SPILL_SAVE_MAX_BYTES = prevMax;
+  }
+});

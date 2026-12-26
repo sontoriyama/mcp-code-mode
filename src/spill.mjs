@@ -552,6 +552,7 @@ export function createSpillStreamWriter(outDirOrConfig, { label, maxBytes = pars
     },
     abort,
     bytes: () => bytes,
+    maxBytes,
   };
 }
 

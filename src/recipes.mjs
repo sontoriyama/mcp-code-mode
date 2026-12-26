@@ -955,14 +955,20 @@ async function executeRecipeInner({
         writer = null;
       }
     }
+    const SPILL_FOOTER_RESERVE_BYTES = 256;
     const writeEntryToSpill = (part) => {
       if (!writer) return;
-      if (usedSpillChars + part.length > maxSpillChars) {
+      const chunk = `${writtenEntries > 0 ? ',' : ''}${part}`;
+      const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+      if (
+        usedSpillChars + part.length > maxSpillChars
+        || writer.bytes() + chunkBytes + SPILL_FOOTER_RESERVE_BYTES > writer.maxBytes
+      ) {
         omittedEntries += 1;
         return;
       }
       try {
-        writer.write(`${writtenEntries > 0 ? ',' : ''}${part}`);
+        writer.write(chunk);
         writtenEntries += 1;
         usedSpillChars += part.length + 1;
       } catch (e) {
