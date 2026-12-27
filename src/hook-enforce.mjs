@@ -6,182 +6,23 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  VALID_ENFORCE_MODES,
+  classifyNoisyCommand,
+  isEnforceBypassed,
+  tokenizeCommand,
+} from './recipe-rules.mjs';
 
 const OWN_RUN_MJS = resolve(fileURLToPath(new URL('./run.mjs', import.meta.url)));
 
 export const VALID_HOOK_TARGETS = Object.freeze(['claude', 'codex', 'gemini']);
 export const ENFORCE_HOOK_TARGETS = Object.freeze(['claude', 'codex']);
-export const VALID_ENFORCE_MODES = Object.freeze(['deny', 'rewrite']);
+
+// Detection/rewrite rules live in recipe-rules.mjs (single source of truth); re-exported
+// here so existing importers keep working byte-compatibly.
+export { VALID_ENFORCE_MODES, classifyNoisyCommand, isEnforceBypassed };
 
 const HOOK_ADVISORY_TEXT = 'Advisory: for multi-step reads, fan-outs, pagination, or verbose CLI/MCP outputs (> 8-16 KB), prefer mcp-code-mode (run_code + mapBounded / spill.grep) instead of chaining raw tool calls.';
-
-const COMPOUND_SHELL_RE = /&&|\|\||[;|<>`&]|\$\(|[\r\n]/;
-
-const ALREADY_WRAPPED_RE = /(?:^|[\s/\\])mcp-code-mode(?:\.(?:cmd|ps1|bat|exe))?(?:\s|$)|(?:^|\s)node(?:\.exe)?\s+\S*run\.mjs\s+(?:test|build|wrap|gh-prs|gh-ci|mcp-batch)\b/i;
-
-// Narrow, conservative list of noisy commands known to dump large outputs.
-// Ordinary Bash commands (ls, git status, cat, rg, etc.) are intentionally NOT matched.
-const NOISY_RULES = Object.freeze([
-  // Test runners -> mcp-code-mode test -- <cmd>
-  Object.freeze({ recipe: 'test', re: /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)/ }),
-  Object.freeze({ recipe: 'test', re: /^node(?:\.exe)?\s+(?:--\S+\s+)*--test(?:\s|=|$)/ }),
-  Object.freeze({ recipe: 'test', re: /^go\s+test(?:\s|$)/ }),
-  Object.freeze({ recipe: 'test', re: /^pytest(?:\s|$)/ }),
-  Object.freeze({ recipe: 'test', re: /^python[0-9.]*\s+-m\s+pytest(?:\s|$)/ }),
-  Object.freeze({ recipe: 'test', re: /^cargo\s+test(?:\s|$)/ }),
-  Object.freeze({ recipe: 'test', re: /^(?:npx|pnpm\s+exec|bunx)\s+(?:vitest|jest|mocha|ava|playwright\s+test)(?:\s|$)/ }),
-  Object.freeze({ recipe: 'test', re: /^(?:vitest|jest|mocha|ava)(?:\s|$)/ }),
-
-  // Build tools -> mcp-code-mode build -- <cmd>
-  Object.freeze({ recipe: 'build', re: /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?:\s|$)/ }),
-  Object.freeze({ recipe: 'build', re: /^cargo\s+build(?:\s|$)/ }),
-  Object.freeze({ recipe: 'build', re: /^go\s+build(?:\s|$)/ }),
-  Object.freeze({ recipe: 'build', re: /^(?:npx\s+)?tsc(?!\s+(?:--version|-v|--help|-h)\b)(?:\s|$)/ }),
-
-  // Verbose log streamers/dumps -> mcp-code-mode wrap -- <cmd>
-  Object.freeze({ recipe: 'wrap', re: /^docker\s+logs(?:\s|$)/ }),
-  Object.freeze({ recipe: 'wrap', re: /^kubectl\s+logs(?:\s|$)/ }),
-  Object.freeze({ recipe: 'wrap', re: /^journalctl(?:\s|$)/ }),
-
-]);
-
-// GitHub Actions run logs -> mcp-code-mode gh-ci [owner/repo] (deny-only; gh-ci does not accept -- <cmd>).
-// Matched on parsed tokens so `--template`/`--jq` values that merely contain log text stay alone,
-// and GitHub CLI's inherited `-R`/`--repo`/`--hostname` flags may precede the `run view` subcommand.
-const GH_PRE_SUBCOMMAND_VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
-const GH_VIEW_VALUE_FLAGS = new Set([
-  '-R', '--repo', '--hostname', '--template', '-t', '--jq', '-q', '--job', '-j', '--json', '--attempt',
-]);
-
-function matchGhRunLogSegment(segment) {
-  const tokens = tokenizeCommand(segment);
-  if (tokens[0] !== 'gh') return false;
-  let i = 1;
-  while (i < tokens.length && tokens[i] !== 'run') {
-    const tok = tokens[i];
-    if (tok.startsWith('--repo=') || tok.startsWith('-R=')) {
-      i += 1;
-      continue;
-    }
-    if (GH_PRE_SUBCOMMAND_VALUE_FLAGS.has(tok)) {
-      i += 2;
-      continue;
-    }
-    return false;
-  }
-  if (tokens[i] !== 'run' || tokens[i + 1] !== 'view') return false;
-  for (let j = i + 2; j < tokens.length; j += 1) {
-    const tok = tokens[j];
-    if (tok === '--log' || tok === '--log-failed') return true;
-    if (tok.startsWith('--repo=') || tok.startsWith('-R=')) continue;
-    if (GH_VIEW_VALUE_FLAGS.has(tok)) j += 1;
-  }
-  return false;
-}
-
-function extractGhRepo(segment) {
-  const tokens = tokenizeCommand(segment);
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    let candidate = null;
-    if ((tok === '-R' || tok === '--repo') && i + 1 < tokens.length) {
-      candidate = tokens[i + 1];
-    } else if (tok.startsWith('--repo=')) {
-      candidate = tok.slice('--repo='.length);
-    } else if (tok.startsWith('-R=')) {
-      candidate = tok.slice('-R='.length);
-    }
-    // GitHub CLI accepts [HOST/]OWNER/REPO and forwards the whole value to `gh --repo`.
-    if (candidate && /^(?:[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
-const VERSION_OR_HELP_ONLY_RE = /\s(?:--version|--help|-h)(?:\s|$)/;
-
-const BYPASS_VALUES = new Set(['0', 'off', 'false', 'no']);
-
-export function isEnforceBypassed(env = process.env) {
-  const raw = env?.CODEMODE_ENFORCE;
-  if (raw === undefined || raw === null) return false;
-  return BYPASS_VALUES.has(String(raw).trim().toLowerCase());
-}
-
-function findFirstUnquotedCompoundIndex(str) {
-  let quote = null;
-  for (let i = 0; i < str.length; i += 1) {
-    const ch = str[i];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '\\' && i + 1 < str.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === '"') {
-        quote = null;
-        continue;
-      }
-      // Double-quoted command substitution and backticks are still evaluated by POSIX shells.
-      if (ch === '`' || (ch === '$' && str[i + 1] === '(')) return i;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (ch === '\\' && i + 1 < str.length) {
-      i += 1;
-      continue;
-    }
-    if (
-      ch === ';' || ch === '<' || ch === '>' || ch === '`' || ch === '\r' || ch === '\n'
-      || ch === '|'
-      || ch === '&'
-      || (ch === '$' && str[i + 1] === '(')
-    ) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-export function classifyNoisyCommand(rawCommand) {
-  if (typeof rawCommand !== 'string') return null;
-  const trimmed = rawCommand.trim();
-  if (!trimmed) return null;
-  if (ALREADY_WRAPPED_RE.test(trimmed)) return null;
-
-  const compoundIdx = findFirstUnquotedCompoundIndex(trimmed);
-  const canRewrite = compoundIdx === -1;
-  const firstSegment = (compoundIdx === -1 ? trimmed : trimmed.slice(0, compoundIdx)).trim();
-  if (!firstSegment) return null;
-  if (VERSION_OR_HELP_ONLY_RE.test(firstSegment)) return null;
-
-  if (matchGhRunLogSegment(firstSegment)) {
-    const repo = extractGhRepo(firstSegment);
-    return {
-      recipe: 'gh-ci',
-      suggestedCommand: repo ? `mcp-code-mode gh-ci ${repo}` : 'mcp-code-mode gh-ci',
-      canRewrite: false,
-    };
-  }
-
-  for (const rule of NOISY_RULES) {
-    if (rule.re.test(firstSegment)) {
-      return {
-        recipe: rule.recipe,
-        suggestedCommand: `mcp-code-mode ${rule.recipe} -- ${trimmed}`,
-        canRewrite: rule.canRewrite === false ? false : canRewrite,
-      };
-    }
-  }
-  return null;
-}
 
 export function renderHookConfig(target, { enforce = false, enforceMode = 'deny' } = {}) {
   if (!VALID_HOOK_TARGETS.includes(target)) {
@@ -339,45 +180,6 @@ export function evaluatePreToolUseHook(target, rawInput, { mode = 'deny', env = 
     ...(target === 'codex' ? { systemMessage: reason } : {}),
   };
   return { exitCode: target === 'codex' ? 2 : 0, output };
-}
-
-function tokenizeCommand(command) {
-  const tokens = [];
-  let current = '';
-  let quote = null;
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i];
-    if (quote) {
-      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
-        const next = command[i + 1];
-        if (next === '"' || next === '\\') {
-          current += next;
-          i += 1;
-          continue;
-        }
-      }
-      if (ch === quote) {
-        quote = null;
-      } else {
-        current += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (current.length > 0) {
-        tokens.push(current);
-        current = '';
-      }
-      continue;
-    }
-    current += ch;
-  }
-  if (current.length > 0) tokens.push(current);
-  return tokens;
 }
 
 function matcherAppliesToBash(matcher) {
