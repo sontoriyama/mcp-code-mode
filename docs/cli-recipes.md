@@ -117,13 +117,18 @@ is `null` and the payload carries `spillDegraded: true` (the command still exits
 With `--timeout-ms`, a child that ignores `SIGTERM` is force-killed after a 2 s grace period
 (`ABORT_KILL_GRACE_MS`) so the deadline bounds the whole shutdown.
 
-Pass `--diff` to compare the redacted matching lines against the previous `--diff` run for the same
+Pass `--diff` to compare the redacted matching lines against the previous wrap run for the same
 `cwd` and command (saved under `<spillDir>/history/` with private permissions, skipped when
-`--no-spill` is set; ordinary `wrap` runs do not update this comparison history). The diff payload
+`--no-spill` is set; a plain wrap above the threshold seeds a baseline only when no history
+exists yet, never overwriting the streaks/flaky history that `--diff` runs always update, so one
+plain wrap is enough to seed the next comparison). The diff payload
 classifies entries as `new`, `fixed`, `stillFailing` (with consecutive run count), `notRun`, and
 `flaky` (oscillating across recent runs), and bounds every list to `--max-items` (reporting the
 omitted counts under `diff.omitted`). With `--diff` the payload is always JSON, even when output is
-at or below the threshold. When nothing changed and the exit code matches, `identical: true` and a
+at or below the threshold. When there is no previous run to compare against, the payload carries
+`baseline: true` with `hasPrevious: false`, the snapshot in `baselineFailing`, and empty `new`/
+`fixed`/`stillFailing`/`notRun`/`flaky` lists instead of calling every failure `new`. When nothing
+changed and the exit code matches, `identical: true` and a
 single-line summary (`identical to previous run: same N failures`, or `identical to previous run: no failures`
 for clean runs) are returned.
 

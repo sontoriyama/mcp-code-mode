@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { ensureOutDir, safeRealpath } from './spill.mjs';
+import { withAdvisoryLock } from './telemetry.mjs';
 
 export const RECIPE_HISTORY_MAX_BYTES = 512 * 1024;
 const OUTCOME_WINDOW = 5;
@@ -71,6 +72,30 @@ function ensureHistoryDir(spillDir) {
     if ((st.mode & 0o077) !== 0) chmodSync(historyDir, 0o700);
   }
   return historyDir;
+}
+
+// True when a history record already exists for this key. A missing file and a transient read
+// error are told apart by hasRecipeHistory vs loadRecipeHistory(...) === null.
+export function hasRecipeHistory(spillDir, key) {
+  try {
+    const historyDir = ensureHistoryDir(spillDir);
+    const st = lstatSync(join(historyDir, `${key}.json`));
+    return st.isFile() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// Serializes a read-compute-write cycle for one history key so two concurrent runs of the same
+// recipe/cwd/command cannot interleave and lose streaks.
+export function withRecipeHistoryLock(spillDir, key, fn) {
+  let historyDir;
+  try {
+    historyDir = ensureHistoryDir(spillDir);
+  } catch {
+    return fn();
+  }
+  return withAdvisoryLock(join(historyDir, `${key}.json`), fn);
 }
 
 export function loadRecipeHistory(spillDir, key) {
