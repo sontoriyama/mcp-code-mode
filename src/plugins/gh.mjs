@@ -7,6 +7,7 @@ import {
   SAFE_TOKEN_RE,
   ToolCallError,
 } from '../core.mjs';
+import { issueTriage as issueTriageCore } from '../gh-issue-triage.mjs';
 
 const ALLOWED_PR_STATES = new Set(['open', 'closed', 'merged', 'all']);
 
@@ -120,6 +121,31 @@ export function createGhPlugin({
       else if (state !== 'all') args.push('--state', state);
       return execJsonFn('gh.searchPRs', 'gh', args, { signal });
     },
+
+    // Read-only triage of one issue in a bounded number of gh calls; the shared
+    // core lives in src/gh-issue-triage.mjs so the gh-issue recipe reuses it.
+    async issueTriage({ repo, number, me } = {}, opts) {
+      const signal = opts?.signal;
+      const validRepo = assertRepo('gh.issueTriage', repo);
+      const validNumber = assertPositiveInt('gh.issueTriage', 'number', number);
+      if (me !== undefined && me !== null && (typeof me !== 'string' || !SAFE_TOKEN_RE.test(me) || me.startsWith('-'))) {
+        throw new ToolCallError('gh.issueTriage', 'me must be a valid non-flag GitHub login');
+      }
+      const runGhJson = async (args, flags) => {
+        try {
+          const data = await execJsonFn('gh.issueTriage', 'gh', args, { signal: flags?.signal ?? signal });
+          return { ok: true, data };
+        } catch (e) {
+          return { ok: false, error: e instanceof Error ? e.message : String(e) };
+        }
+      };
+      const result = await issueTriageCore(
+        { repo: validRepo, number: validNumber, me: me ?? null },
+        { runGhJson, sleep: sleepFn, maxUnknownRetries, retryDelayMs, ...(signal ? { signal } : {}) },
+      );
+      if (!result.ok) throw new ToolCallError('gh.issueTriage', result.error);
+      return result;
+    },
   };
 }
 
@@ -147,6 +173,14 @@ export const ghCatalog = [
     source: 'plugin:gh',
     description: 'Search GitHub PRs by author and state via gh CLI',
     params: { author: '@me or username (required)', state: 'open|closed|merged|all', limit: 'positive int' },
+    parse: 'json',
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'gh.issueTriage',
+    source: 'plugin:gh',
+    description: 'Verify the claims of one GitHub issue in a single read-only call: crossed PRs with files, comment claims, path checks on the default branch, maintainer activity, and explicit unknowns for failed sub-queries',
+    params: { repo: 'owner/name (required)', number: 'positive int (required)', me: 'GitHub login of the caller (optional; marks own claims)' },
     parse: 'json',
     annotations: { readOnlyHint: true },
   },
