@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.22.0] - 2026-12-27
+
+### Added
+
+- **Unified `mcp-code-mode init` command (`src/init.mjs`):** one command writes the MCP entry, the slim skill (`claude` and `codex`) and the `PreToolUse` hook per host (`gemini` stays advisory-only and gets no skill because `~/.gemini/skills` belongs to Antigravity), then runs the `--doctor` live hook probe and prints one summary line per host. `--json` prints the report, `--enforce-mode deny|rewrite` selects the hook mode, `--dry-run` writes nothing, `--force` replaces conflicting entries with backups, and repeated runs are idempotent. `init` refuses to rewrite symlinked host settings files, rejects program flags (`-e`, `--code`, `--body-file`, `-`, `--stdin`) with a usage error, and drops the redundant `hosts` alias from its report.
+- **Fast `--hook-eval <claude|codex>` entry (`src/hook-eval-cli.mjs`, `src/cli.mjs`, `src/run.mjs`):** the `mcp-code-mode` bin now routes through `src/cli.mjs` so `--hook-eval` only loads `hook-enforce.mjs` instead of the heavy CLI module graph; mixed flags fall back to `src/run.mjs` so parse errors stay byte-identical to the full CLI. The hook-eval CLI writes its decision synchronously, tolerates `EPIPE`, destroys `stdin` when the 256 KiB cap is exceeded, and sets `exitCode` instead of calling `process.exit` from the exported runner.
+
+### Changed
+
+- **README 15-second pitch and honest comparison:** added a short pitch and a comparison against `rtk` and `context-mode` that states what `mcp-code-mode` does and does not do.
+- **Hook messaging and bin entries:** the `rewrite` hook message names the `CODEMODE_ENFORCE=0` bypass in one line, enforce hooks keep the literal `Bash` matcher, no sub-50 ms cold-start claim is made, and the new bin entries are executable (`100755`).
+
+### Documentation
+
+- Updated `README.md` (pitch, comparison, `init` / `--hook-eval` references, `--doctor` and envelope version samples), `SKILL.md` / `skills/antigravity/SKILL.md` / `skills/commandcode/SKILL.md` regenerated from `src/skills-source.mjs`, and added `test/round11d-init.test.mjs` (registered in `npm test`).
+
 ## [2.21.1] - 2026-12-26
 
 ### Fixed
