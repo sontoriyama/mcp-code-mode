@@ -68,8 +68,54 @@ function isMaintainerAssociation(association) {
   return typeof association === 'string' && MAINTAINER_ASSOCIATIONS.has(association.toUpperCase());
 }
 
-function defaultSleep(ms) {
-  return new Promise((resolve) => { setTimeout(resolve, ms); });
+// Defense in depth: every path is already produced by extractClaimPaths, but nothing
+// else may reach a GraphQL variable or a REST URL.
+const SAFE_REPO_PATH_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/;
+const TRIAGE_CONCURRENCY = 4;
+
+function abortError(signal) {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  return new Error(typeof reason === 'string' && reason !== '' ? reason : 'aborted');
+}
+
+function timeRank(value) {
+  const parsed = Date.parse(value ?? '');
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+// Timestamps are compared as instants, not lexicographically, so offsets still order correctly.
+function compareByAt(a, b) {
+  const ra = timeRank(a.at);
+  const rb = timeRank(b.at);
+  if (ra !== rb) return ra < rb ? -1 : 1;
+  return a.at < b.at ? -1 : a.at > b.at ? 1 : 0;
+}
+
+// Bounded fan-out that keeps result order identical to input order.
+async function runBounded(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = next;
+      if (index >= items.length) return;
+      next += 1;
+      results[index] = await worker(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function defaultSleep(ms, signal) {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(abortError(signal)); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function normalizeTimelinePages(data) {
@@ -134,6 +180,7 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
     throw new Error('number must be a positive integer');
   }
   if (typeof runGhJson !== 'function') throw new Error('runGhJson is required');
+  if (signal?.aborted) throw abortError(signal);
   const flags = signal ? { signal } : {};
   const unknowns = [];
   const [owner, name] = repo.split('/');
@@ -184,20 +231,21 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
       mine: Boolean(meLogin && author.toLowerCase() === meLogin.toLowerCase()),
     });
   }
-  claims.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+  claims.sort(compareByAt);
 
-  const orderedHumans = [...humanComments].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+  const orderedHumans = [...humanComments].sort(compareByAt);
   const lastHuman = orderedHumans.length > 0 ? orderedHumans[orderedHumans.length - 1] : null;
   const maintainerSpokeLast = Boolean(lastHuman && lastHuman.confirmed);
   const maintainerComments = humanComments.filter((c) => c.confirmed);
   const lastMaintainerCommentAt = maintainerComments.length > 0
-    ? maintainerComments.reduce((max, c) => (c.at > max ? c.at : max), maintainerComments[0].at)
+    ? maintainerComments.reduce((max, c) => (timeRank(c.at) > timeRank(max) ? c.at : max), maintainerComments[0].at)
     : null;
 
   // 2. Path checks first: the most recent claim paths, deduped and bounded.
   const checkPaths = [];
   for (const claim of [...claims].reverse()) {
     for (const path of claim.paths) {
+      if (!SAFE_REPO_PATH_RE.test(path)) continue;
       if (!checkPaths.includes(path)) checkPaths.push(path);
       if (checkPaths.length >= TRIAGE_MAX_PATHS) break;
     }
@@ -234,29 +282,30 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
   }
 
   // 4. Cross-referenced PRs with their files (UNKNOWN mergeability is retried like gh.prStatus).
-  const crossReferencedPRs = [];
-  for (const prNumber of prNumbers) {
+  // Sub-queries run a few at a time and are assembled in input order.
+  const prResults = await runBounded(prNumbers, TRIAGE_CONCURRENCY, async (prNumber) => {
+    if (signal?.aborted) throw abortError(signal);
     const args = ['pr', 'view', String(prNumber), '-R', repo, '--json', PR_TRIAGE_FIELDS.join(',')];
-    let lastReason = 'gh pr view failed';
-    let mapped = null;
+    const lastReason = 'gh pr view failed';
     for (let attempt = 0; attempt <= maxUnknownRetries; attempt += 1) {
+      if (signal?.aborted) throw abortError(signal);
       const res = await runGhJson(args, flags);
-      if (!res?.ok) {
-        lastReason = res?.error ?? lastReason;
-        break;
-      }
+      if (!res?.ok) return { ok: false, reason: res?.error ?? lastReason };
       const data = res.data ?? {};
       const unknownMergeability = isOpenPrState(data.state)
         && (data.mergeable === 'UNKNOWN' || data.mergeStateStatus === 'UNKNOWN');
       if (!unknownMergeability || attempt === maxUnknownRetries) {
-        mapped = mapCrossReferencedPr(data, prNumber);
-        break;
+        return { ok: true, pr: mapCrossReferencedPr(data, prNumber) };
       }
       await sleep(retryDelayMs * (attempt + 1), signal);
     }
-    if (mapped) crossReferencedPRs.push(mapped);
-    else unknowns.push({ query: `pr:${prNumber}`, reason: lastReason });
-  }
+    return { ok: false, reason: lastReason };
+  });
+  const crossReferencedPRs = [];
+  prResults.forEach((entry, i) => {
+    if (entry.ok) crossReferencedPRs.push(entry.pr);
+    else unknowns.push({ query: `pr:${prNumbers[i]}`, reason: entry.reason });
+  });
 
   // 5. Path existence on the default branch: one GraphQL query, REST contents as fallback.
   let defaultBranch = null;
@@ -272,7 +321,8 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
       defaultBranchSha = ref.target && typeof ref.target.oid === 'string' ? ref.target.oid : null;
       graphqlOk = true;
       checkPaths.forEach((path, i) => {
-        const entry = repository[`p${i}`];
+        const alias = `p${i}`;
+        const entry = Object.prototype.hasOwnProperty.call(repository, alias) ? repository[alias] : null;
         pathResults.set(path, { exists: Boolean(entry && typeof entry.oid === 'string'), checked: true });
       });
     }
@@ -302,20 +352,18 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
           reason: branchRes?.ok ? 'gh returned an unexpected branch payload' : (branchRes?.error ?? 'branch lookup failed'),
         });
       }
-      for (const path of checkPaths) {
+      const contentResults = await runBounded(checkPaths, TRIAGE_CONCURRENCY, async (path) => {
+        if (signal?.aborted) throw abortError(signal);
         const encoded = path.split('/').map(encodeURIComponent).join('/');
         const res = await runGhJson(['api', `repos/${repo}/contents/${encoded}?ref=${encodeURIComponent(defaultBranch)}`], flags);
-        if (res?.ok) {
-          pathResults.set(path, { exists: true, checked: true });
-          continue;
-        }
+        if (res?.ok) return { path, entry: { exists: true, checked: true }, unknown: null };
         const reason = res?.error ?? 'contents lookup failed';
-        if (/404|not found/i.test(reason)) {
-          pathResults.set(path, { exists: false, checked: true });
-          continue;
-        }
-        pathResults.set(path, { exists: null, checked: false });
-        unknowns.push({ query: `contents:${path}`, reason });
+        if (/404|not found/i.test(reason)) return { path, entry: { exists: false, checked: true }, unknown: null };
+        return { path, entry: { exists: null, checked: false }, unknown: { query: `contents:${path}`, reason } };
+      });
+      for (const result of contentResults) {
+        pathResults.set(result.path, result.entry);
+        if (result.unknown) unknowns.push(result.unknown);
       }
     } else {
       for (const path of checkPaths) {

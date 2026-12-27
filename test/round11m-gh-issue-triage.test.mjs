@@ -90,6 +90,7 @@ function makeRunner({
   fail = {},
   calls = [],
 } = {}) {
+  const queues = new Map(Object.entries(prs).map(([key, value]) => [String(key), [...value]]));
   const runner = async (args) => {
     calls.push(args);
     if (args[0] === 'issue' && args[1] === 'view') {
@@ -107,9 +108,9 @@ function makeRunner({
     }
     if (args[0] === 'pr' && args[1] === 'view') {
       const n = Number(args[2]);
-      const seq = prs[n];
+      const seq = queues.get(String(n));
       if (!seq || seq.length === 0) return { ok: false, error: `no fixture for PR ${n}` };
-      if (seq.length > 1) prs[n] = seq.slice(1);
+      if (seq.length > 1) queues.set(String(n), seq.slice(1));
       return { ok: true, data: seq[0] };
     }
     if (apiPath.includes('/branches/')) {
@@ -361,6 +362,32 @@ test('claim path extraction keeps repo paths and ignores URLs, versions and ordi
   assert.deepEqual(extractClaimPaths('no paths here, just text (v2.30.0)'), []);
   assert.deepEqual(extractClaimPaths(''), []);
   assert.deepEqual(extractClaimPaths('duplicate src/a.ts and src/a.ts again'), ['src/a.ts']);
+});
+
+test('issue triage orders comments by instant even when timestamps carry different UTC offsets', async () => {
+  const issue = {
+    ...ISSUE,
+    assignees: [],
+    comments: [
+      { author: { login: 'maintainer-one' }, authorAssociation: 'OWNER', createdAt: '2026-12-27T10:00:00+02:00', body: 'see src/components/DropdownMenu.tsx' },
+      { author: { login: 'rival-user' }, authorAssociation: 'NONE', createdAt: '2026-12-27T09:00:00Z', body: 'working on src/components/DropdownMenu.tsx' },
+    ],
+  };
+  const { result } = await run({}, { issue });
+  assert.deepEqual(result.claims.map((c) => c.author), ['maintainer-one', 'rival-user'], '08:00Z sorts before 09:00Z');
+  assert.equal(result.maintainerSpokeLast, false, 'the rival spoke last at 09:00Z');
+  assert.equal(result.lastMaintainerCommentAt, '2026-12-27T10:00:00+02:00');
+});
+
+test('issue triage stops immediately when the signal is already aborted', async () => {
+  const calls = [];
+  const controller = new AbortController();
+  controller.abort(new Error('cancelled-by-test'));
+  await assert.rejects(
+    () => issueTriage({ repo: REPO, number: NUMBER }, { runGhJson: makeRunner({ calls }), signal: controller.signal }),
+    /cancelled-by-test/,
+  );
+  assert.deepEqual(calls, []);
 });
 
 test('bot login detection collapses vercel, *-bot and [bot] logins', () => {
