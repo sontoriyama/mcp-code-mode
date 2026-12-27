@@ -2,7 +2,7 @@
 
 Copy-paste setups for connecting `@sontoriyama/mcp-code-mode` to popular MCP hosts so multiple upstream stdio MCP servers collapse into **`run_code`** + **`read_spill`** (and `list_tools`, `search_tools`, `describe_tool` only when the catalog overflows the ~6 KB embedded budget or with `--catalog-limit 0`).
 
-> Looking for the six one-line CLI recipes (`test`, `build`, `gh-prs`, `gh-ci`, `mcp-batch`, `wrap`)? See [`docs/cli-recipes.md`](./cli-recipes.md).
+> Looking for the seven one-line CLI recipes (`test`, `build`, `gh-prs`, `gh-ci`, `gh-issue`, `mcp-batch`, `wrap`)? See [`docs/cli-recipes.md`](./cli-recipes.md).
 
 > **Install once globally (recommended):**
 > ```bash

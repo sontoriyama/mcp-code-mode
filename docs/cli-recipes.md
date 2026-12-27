@@ -1,7 +1,7 @@
 # One-Line CLI Recipes
 
-Six positional subcommands cover daily CLI jobs without writing a program: `test`, `build`,
-`gh-prs`, `gh-ci`, `mcp-batch`, and `wrap`. Each one prints a small JSON summary on stdout
+Seven positional subcommands cover daily CLI jobs without writing a program: `test`, `build`,
+`gh-prs`, `gh-ci`, `gh-issue`, `mcp-batch`, and `wrap`. Each one prints a small JSON summary on stdout
 (for `wrap`, only when the output exceeds `--threshold`), writes the
 complete (redacted) output to the spill directory, and honours `--audit-log`, `--spill-dir`,
 and `--redact` / `--redact-pattern` exactly like a normal program run. Every recipe has its own
@@ -75,6 +75,40 @@ run.
 ```bash
 mcp-code-mode gh-ci meta/astryx
 ```
+
+## `gh-issue <owner/repo> <number>`
+
+Verifies the claims of one GitHub issue in a single read-only call: comments that cite repository
+paths (claims), crossed pull requests with their `files[]`, path existence on the default branch,
+maintainer activity, bot noise collapsed to a counter, and an explicit `unknowns` list for every
+sub-query that failed (a partial rate limit never reads as "no rival PRs").
+
+The timeline is read paginated (`?per_page=100 --paginate --slurp`) and only `cross-referenced`
+events that carry a pull request count. Path checks use one GraphQL query across the default
+branch, falling back to the REST `contents` API per path when GraphQL is unavailable, and every
+unchecked path is reported as `checked: false` plus an `unknowns` entry instead of `null`.
+
+```bash
+mcp-code-mode gh-issue meta/astryx 15578
+```
+
+```json
+{"ok":true,"recipe":"gh-issue","repo":"meta/astryx","number":15578,
+ "issue":{"number":15578,"title":"…","state":"OPEN","assignees":[],"labels":["bug"],
+          "updatedAt":"2026-12-27T09:00:00Z","defaultBranch":"main","defaultBranchSha":"…"},
+ "crossReferencedPRs":[{"number":15605,"author":"rival-user","state":"OPEN","isDraft":false,
+   "reviewDecision":"REVIEW_REQUIRED","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED",
+   "files":["src/components/DropdownMenu.tsx"]}],
+ "claims":[{"author":"rival-user","authorAssociation":"CONTRIBUTOR","at":"2026-12-27T09:00:00Z",
+   "paths":["src/components/DropdownMenu.tsx"],"kind":"candidate","confirmed":false,"mine":false}],
+ "pathChecks":[{"path":"scrollKeyboardDelegation.ts","existsOnDefaultBranch":true,
+   "inIssueBody":false,"checked":true}],
+ "maintainerSpokeLast":false,"lastMaintainerCommentAt":null,
+ "botComments":{"count":1,"authors":["vercel[bot]"]},"unknowns":[]}
+```
+
+The raw `gh` responses (bot comments included) stay in the spill file, so comment bodies never
+reach stdout. The same core is exposed to programs as `gh.issueTriage({ repo, number, me? })`.
 
 ## `mcp-batch <server> <tool> <args.jsonl>`
 

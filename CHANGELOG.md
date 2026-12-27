@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Issue triage in one read-only call (round 11m):** `gh.issueTriage({ repo, number, me? })` and the `mcp-code-mode gh-issue <owner/repo> <number>` recipe share one core (`src/gh-issue-triage.mjs`): comments that cite repository paths become candidate claims (confirmed only by a maintainer comment or an assignee; bot comments collapse to a counter and stay only in the spill), crossed pull requests are read from the paginated timeline (`?per_page=100 --paginate --slurp`, only `cross-referenced` events carrying a pull request) with their `files[]` (UNKNOWN mergeability retried), and path existence on the default branch is checked in one GraphQL query with a REST `contents` fallback. Every failed sub-query lands in `unknowns[]` with a reason — a partial rate limit never reads as "no rival PRs" and unchecked paths report `checked: false` instead of `null`. `gh.issueStatus` is unchanged.
+- **Loose `gh` commands routed to the recipes (round 11m):** the shared classifier (hooks and the Pi/Gentle Shell guard) now routes `gh issue view <n>`, `gh pr view <n>` and `gh api repos/<owner>/<name>/issues/<n>/timeline` to `gh-issue` / `gh-prs` (deny-only) instead of letting them dump raw output.
+
 ## [2.30.0] - 2026-12-27
 
 ### Added

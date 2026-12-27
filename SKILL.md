@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode
-skill_version: "22"
+skill_version: "23"
 description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits and targeted single-file reads on native tools."
 ---
 
@@ -70,7 +70,7 @@ Program modes & scope:
 
 Save each block to a file and run it with `--body-file` (a `.mjs` file is an ES module, where top-level `return` is a `SyntaxError`). On failure, search `logPath` with `spill.grep({ path, pattern })` instead of re-running.
 
-Built-in one-line recipe subcommands: `mcp-code-mode test [--rerun-failed] -- <cmd>`, `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]`, `mcp-batch <server> <tool> <args.jsonl>`, `wrap [--diff] [--threshold <bytes>] [--grep <regex>] [--head <n>] [--tail <n>] [--max-line-chars <n>] -- <cmd>` (each supports `--help`; see `docs/cli-recipes.md`). `wrap` passes the command's raw stdout/stderr through unchanged when the combined output fits under `--threshold` (no JSON wrapper there; do not `JSON.parse` it), and only switches to the JSON summary plus spill file above it (or when `--diff` is set). `test` detects `node --test`, `go test -json`, `pytest` (`--junitxml`), and `cargo test` for native counts and `failingTests` with `file:line`. Optional `PreToolUse` enforcement for noisy test/build/log commands is available via `--print-hook <claude|codex> --enforce [--enforce-mode deny|rewrite]` (`CODEMODE_ENFORCE=0` bypasses; verify live with `--doctor`).
+Built-in one-line recipe subcommands: `mcp-code-mode test [--rerun-failed] -- <cmd>`, `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]`, `gh-issue <owner/repo> <number>`, `mcp-batch <server> <tool> <args.jsonl>`, `wrap [--diff] [--threshold <bytes>] [--grep <regex>] [--head <n>] [--tail <n>] [--max-line-chars <n>] -- <cmd>` (each supports `--help`; see `docs/cli-recipes.md`). `wrap` passes the command's raw stdout/stderr through unchanged when the combined output fits under `--threshold` (no JSON wrapper there; do not `JSON.parse` it), and only switches to the JSON summary plus spill file above it (or when `--diff` is set). `test` detects `node --test`, `go test -json`, `pytest` (`--junitxml`), and `cargo test` for native counts and `failingTests` with `file:line`. Optional `PreToolUse` enforcement for noisy test/build/log commands is available via `--print-hook <claude|codex> --enforce [--enforce-mode deny|rewrite]` (`CODEMODE_ENFORCE=0` bypasses; verify live with `--doctor`). Before answering about an issue, an issue mail or a comment thread that claims files or PRs, verify it in one read-only call with `mcp-code-mode gh-issue <owner/repo> <number>` (or `tools.gh.issueTriage({ repo, number, me? })`): it returns the comment claims that cite paths, the crossed PRs with their `files[]`, path existence on the default branch, who spoke last, a bot counter, and an explicit `unknowns` list — treat any unknown as unverified, never as a clean answer.
 
 **1. Noisy test triage** (Node test runner; `pass`/`fail` are `null` when the output has no totals; pass `--timeout-ms 300000` for slow full suites):
 

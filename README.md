@@ -546,7 +546,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 
 ### One-Line Recipes
 
-Six positional subcommands cover the daily jobs without writing a program. Each one redacts its output, writes the full text to the spill directory (when `wrap` exceeds `--threshold`) and appends an audit receipt when `--audit-log` is set, exactly like a normal program run.
+Seven positional subcommands cover the daily jobs without writing a program. Each one redacts its output, writes the full text to the spill directory (when `wrap` exceeds `--threshold`) and appends an audit receipt when `--audit-log` is set, exactly like a normal program run.
 
 | Command | What it prints |
 |---|---|
@@ -554,6 +554,7 @@ Six positional subcommands cover the daily jobs without writing a program. Each 
 | `mcp-code-mode build -- <cmd>` | Only error and warning lines, plus counts and spill path |
 | `mcp-code-mode gh-prs [repo]` | Open PRs: number, title, checks, review decision, last activity |
 | `mcp-code-mode gh-ci [repo]` | Recent CI runs with status and the failed jobs of failing runs |
+| `mcp-code-mode gh-issue <owner/repo> <number>` | Verify an issue's claims in one read-only call: crossed PRs with `files[]`, claim paths, path checks on the default branch, maintainer activity, bot counter, and explicit `unknowns[]` (mirrored as `gh.issueTriage`) |
 | `mcp-code-mode mcp-batch <server> <tool> <args.jsonl>` | Batch MCP calls: ok/error counts, bounded preview and spill of every response |
 | `mcp-code-mode wrap [--diff] [--threshold <bytes>] [--grep <regex>] -- <cmd>` | Passthrough when output <= threshold (default 8 KB); otherwise summary (head, tail, counts, `--grep` matches) + spill path; `--diff` always returns a JSON summary (even below the threshold) and compares against the last `--diff` run, or the initial qualifying plain-wrap baseline (`new`/`fixed`/`stillFailing`/`notRun`/`flaky`/`identical`; a first run with no history reports `baseline: true` instead of calling every failure `new`); keeps exit code |
 
