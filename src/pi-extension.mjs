@@ -228,7 +228,8 @@ const GH_PRE_VALUE_FLAGS = ${JSON.stringify(GH_PRE_VALUE_FLAGS)};
 const GH_VIEW_VALUE_FLAGS = ${JSON.stringify(GH_VIEW_VALUE_FLAGS)};
 const REPO_RE = ${'/^(?:[A-Za-z0-9_.-]+\\/)?[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/'};
 ${ENGINE_SOURCE}`;
-  const hash = createHash('sha256').update(body).digest('hex');
+  // The hash covers the configuration marker AND the body, so neither can be edited unnoticed.
+  const hash = createHash('sha256').update(head + body).digest('hex');
   return `${head}// codemode-guard-hash ${hash}\n${body}`;
 }
 
@@ -343,9 +344,9 @@ export function probeGuardExtension({ targetId, homeDir = homedir() } = {}) {
   if (hashIndex === -1) {
     return { status: 'modified', path: filePath, message: 'guard extension has no integrity hash; reinstall with --setup --force' };
   }
-  const body = lines.slice(hashIndex + 1).join('\n');
-  const actualHash = createHash('sha256').update(body).digest('hex');
-  if (actualHash !== lines[hashIndex].slice(HASH_MARKER_PREFIX.length)) {
+  const withoutHash = lines.filter((_line, index) => index !== hashIndex).join('\n');
+  const actualHash = createHash('sha256').update(withoutHash).digest('hex');
+  if (actualHash !== lines[hashIndex].slice(HASH_MARKER_PREFIX.length).trim()) {
     return { status: 'modified', path: filePath, message: 'guard extension body does not match its integrity hash; reinstall with --setup --force' };
   }
   const expected = renderGuardExtensionSource({ enforce, enforceMode });
