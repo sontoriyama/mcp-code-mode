@@ -720,7 +720,7 @@ function decodeUtf8Bounded(bytes) {
 // the caller supplies a name/path or the latest spill is resolved by resolveSpillTarget (unchanged:
 // it rejects anything outside the spill directory and symlink escapes, exactly as spill.read/grep),
 // and the file itself is never modified.
-export function searchSpill(outDirOrConfig, { query, name, path, limit, offset = 0, onImplicitRead } = {}) {
+export function searchSpill(outDirOrConfig, { query, name, path, limit, offset = 0, maxLimit, onImplicitRead } = {}) {
   if (typeof query !== 'string' || query.trim().length === 0) {
     throw new TypeError('spill.search expects a non-empty string query');
   }
@@ -735,7 +735,7 @@ export function searchSpill(outDirOrConfig, { query, name, path, limit, offset =
   }
   const targetArg = name ?? path;
   const target = resolveSpillTarget(outDirOrConfig, targetArg);
-  const result = searchSpillFile(target, query, { limit, offset: offset ?? 0 });
+  const result = searchSpillFile(target, query, { limit, offset: offset ?? 0, maxLimit });
   // Record the implicit read only after the spill was actually opened, bracketed and ranked.
   // null/undefined/'' all resolve to the latest spill, so all of them count as implicit here.
   const isImplicit = targetArg === undefined || targetArg === null || targetArg === '';
@@ -747,7 +747,7 @@ export function searchSpill(outDirOrConfig, { query, name, path, limit, offset =
 
 // Bounded single-open read: one fd for fstat + read (no TOCTOU growth window), regular files only
 // (a FIFO or device would make readSync block the event loop), and never more than the cap.
-function searchSpillFile(target, query, { limit, offset = 0 } = {}) {
+function searchSpillFile(target, query, { limit, offset = 0, maxLimit } = {}) {
   const safeOffset = offset ?? 0;
   const fd = openSync(target, 'r');
   let text;
@@ -777,8 +777,9 @@ function searchSpillFile(target, query, { limit, offset = 0 } = {}) {
   } finally {
     closeSync(fd);
   }
+  const cappedMax = Number.isInteger(maxLimit) && maxLimit > 0 ? maxLimit : MAX_SEARCH_LIMIT;
   const effectiveLimit = limit === undefined || limit === null
     ? DEFAULT_SEARCH_LIMIT
-    : Math.min(limit, MAX_SEARCH_LIMIT);
-  return searchSpillText(text, query, { limit: effectiveLimit, offset: safeOffset });
+    : Math.min(limit, cappedMax);
+  return searchSpillText(text, query, { limit: effectiveLimit, offset: safeOffset, maxLimit: cappedMax });
 }

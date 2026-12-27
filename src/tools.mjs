@@ -243,14 +243,14 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
         const didYouMean = closest ? `; did you mean ${prefix}.${closest}?` : '';
         throw new ToolCallError(
           rawName,
-          `unknown tool: ${rawName} (available namespaces: ${activeNamespaces.join(', ')}; available in ${prefix}: ${shown}${more}${didYouMean}; run search_tools(...) to find tool names)`,
+          `unknown tool: ${rawName} (available namespaces: ${activeNamespaces.join(', ')}; available in ${prefix}: ${shown}${more}${didYouMean}; await listTools(...) to find tool names)`,
         );
       }
     }
     if (activeNamespaces.length > 0) {
       throw new ToolCallError(
         rawName,
-        `unknown tool: ${rawName} (available namespaces: ${activeNamespaces.join(', ')}; run search_tools(...) to find tool names)`,
+        `unknown tool: ${rawName} (available namespaces: ${activeNamespaces.join(', ')}; await listTools(...) to find tool names)`,
       );
     }
     throw new ToolCallError(

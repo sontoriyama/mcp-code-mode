@@ -72,6 +72,15 @@ test('formatExecErrorDetail keeps single-stream behavior unchanged', () => {
   assert.equal(core.formatExecErrorDetail(messageOnly, 'nope', 'linux'), 'spawn nope ENOENT (code:ENOENT)');
 });
 
+test('formatExecErrorDetail keeps single-stream summaries bounded for huge logs', () => {
+  const manyLines = Array.from({ length: 10000 }, (_, i) => `stderr line ${i} ${'x'.repeat(40)}`).join('\n');
+  const err = Object.assign(new Error('command failed'), { stderr: manyLines, code: 1 });
+  const detail = core.formatExecErrorDetail(err, 'node', 'linux');
+  assert.ok(detail.length < 600, `single-stream summary must stay bounded, got ${detail.length}`);
+  assert.match(detail, /^stderr line 0 /);
+  assert.match(detail, /stderr line 9999 /);
+});
+
 test('execTool surfaces both the stdout cause and the stderr detail on failure', async () => {
   const script = `
     process.stdout.write('LINE1 stdout cause\\n');
@@ -93,14 +102,16 @@ test('execTool surfaces both the stdout cause and the stderr detail on failure',
   );
 });
 
-test('MCP subcall timeout message carries the --subcall-timeout-ms hint and sets timedOut', async () => {
+test('MCP subcall timeout message names the transport timer setting and sets timedOut', async () => {
   const bridge = createMcpBridge({ mock: { command: process.execPath, args: [MOCK_SERVER] } });
   try {
     await assert.rejects(
       () => bridge.namespace.mock.slow_op({ ms: 5000 }, { timeout: 400 }),
       (err) => {
         assert.match(err.message, /MCP request "tools\/call" timed out after \d+ms/);
-        assert.match(err.message, /--subcall-timeout-ms/);
+        assert.match(err.message, /timeoutMs/);
+        assert.match(err.message, /opts\.timeout/);
+        assert.doesNotMatch(err.message, /--subcall-timeout-ms/);
         assert.match(err.message, /notifications\/cancelled/);
         assert.equal(err.timedOut, true);
         return true;
@@ -115,17 +126,19 @@ test('formatMcpTimeoutMessage keeps the transport label and appends the shared h
   for (const [label, prefix] of [['', 'MCP request'], ['HTTP', 'MCP HTTP request'], ['SSE', 'MCP SSE request']]) {
     const message = core.formatMcpTimeoutMessage('tools/call', 60000, label);
     assert.ok(message.startsWith(`${prefix} "tools/call" timed out after 60000ms`), message);
-    assert.match(message, /--subcall-timeout-ms/);
+    assert.match(message, /timeoutMs/);
+    assert.match(message, /opts\.timeout/);
     assert.match(message, /notifications\/cancelled/);
   }
 });
 
-test('unknown tool hint points at search_tools', async () => {
+test('unknown tool hint points at await listTools(...)', async () => {
   const run = await runCli(['--plugins', 'gh', '-e', 'return await tools.gh.bogus()']);
   assert.equal(run.code, 1);
   const envelope = JSON.parse(run.stdout);
   assert.match(envelope.error.message, /does not exist/);
-  assert.match(envelope.error.message, /search_tools\(\.\.\.\)/);
+  assert.match(envelope.error.message, /await listTools\(\.\.\.\)/);
+  assert.doesNotMatch(envelope.error.message, /search_tools/);
 });
 
 test('recipe without command and invalid jsonArgs both point at the PowerShell -- quirk', async () => {

@@ -704,6 +704,46 @@ test('R11d S2/S3 regression: init --agents gemini never creates ~/.gemini/skills
   }
 });
 
+test('R11k review: init --dry-run keeps refused conflicts as differs and plans updates in the future tense', () => {
+  const ws = makeWorkspace('cm-r11k-dry-conflict-');
+  try {
+    mkdirSync(join(ws.home, '.claude'), { recursive: true });
+    const conflictingHook = JSON.stringify({
+      keep: true,
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval claude --old' }] },
+        ],
+      },
+    });
+    writeFileSync(join(ws.home, '.claude', 'settings.json'), conflictingHook);
+    const skillDir = join(ws.home, '.claude', 'skills', 'mcp-code-mode');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, 'SKILL.md'), 'custom old skill\n');
+    const env = isolatedEnv(ws.home, { binDir: ws.bin });
+
+    const blocked = runNode(RUN_MJS, ['init', '--agents', 'claude', '--dry-run', '--json', '--no-direct-node'], { cwd: ws.cwd, env });
+    const blockedReport = JSON.parse(blocked.stdout);
+    assert.equal(blockedReport.ok, false);
+    assert.equal(blockedReport.results[0].skill.status, 'differs');
+    assert.equal(blockedReport.results[0].hook.status, 'differs');
+    assert.match(blockedReport.summary[0], /skill=differs/);
+    assert.match(blockedReport.summary[0], /hook=differs/);
+    assert.equal(blockedReport.summary.at(-1), 'init: failed');
+
+    const forced = runNode(RUN_MJS, ['init', '--agents', 'claude', '--dry-run', '--force', '--json', '--no-direct-node'], { cwd: ws.cwd, env });
+    assert.equal(forced.status, 0, forced.stderr + forced.stdout);
+    const forcedReport = JSON.parse(forced.stdout);
+    assert.equal(forcedReport.ok, true);
+    assert.match(forcedReport.summary[0], /skill=would-write/);
+    assert.match(forcedReport.summary[0], /hook=would-update/);
+    assert.equal(readFileSync(join(ws.home, '.claude', 'settings.json'), 'utf8'), conflictingHook);
+    assert.equal(readFileSync(join(skillDir, 'SKILL.md'), 'utf8'), 'custom old skill\n');
+  } finally {
+    cleanup(ws);
+  }
+});
+
 test('R11d S7: README and SKILL document init, the hook fast path, and no sub-50 ms promise', () => {
   for (const file of ['README.md', 'SKILL.md']) {
     const text = readFileSync(join(REPO_ROOT, file), 'utf8');

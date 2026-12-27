@@ -542,3 +542,48 @@ test('R11k T7 review: ISO timestamps with nanoseconds parse to milliseconds dete
   assert.equal(parseSinceEpochMs('2026-12-27T01:00:00Z'), Date.parse('2026-12-27T01:00:00Z'));
   assert.throws(() => parseSinceEpochMs('99999999999999999999'), /out of range/);
 });
+
+test('R11k T7 review: parseSinceEpochMs rejects impossible dates and epochs outside the Date range', () => {
+  for (const bad of [8640000000000001, -1, null, true, {}, []]) {
+    assert.throws(() => parseSinceEpochMs(bad), /expected epoch milliseconds|out of range/, `must reject ${JSON.stringify(bad)}`);
+  }
+  for (const bad of ['8640000000000001', '2026-02-30T00:00:00Z', '2025-02-29', '2026-13-01T00:00:00Z', '2026-00-10', '2026-01-00']) {
+    assert.throws(() => parseSinceEpochMs(bad), /expected epoch milliseconds|out of range/, `must reject ${bad}`);
+  }
+  assert.equal(parseSinceEpochMs(8640000000000000), 8640000000000000);
+  assert.equal(parseSinceEpochMs('8640000000000000'), 8640000000000000);
+  assert.ok(Number.isFinite(parseSinceEpochMs('2024-02-29T00:00:00Z')));
+  assert.ok(Number.isFinite(parseSinceEpochMs('2026-02-28T00:00:00Z')));
+});
+
+test('R11k T7 review: ledger entries with non-numeric/non-string timestamps are dropped without discarding aggregates', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cm-r11k-ledger-types-'));
+  try {
+    const file = join(root, 'store.json');
+    writeFileSync(file, JSON.stringify({
+      schemaVersion: 2,
+      runs: 20,
+      toolCalls: 7,
+      runsLogged: 20,
+      runsLog: [
+        { at: null },
+        { at: true },
+        { at: [1] },
+        { at: { valueOf: null, toString: null } },
+        { at: 'not-a-date' },
+        { at: 1798246800000, toolCalls: 2 },
+        { at: '2026-12-27T01:00:00.000Z', toolCalls: 1 },
+      ],
+    }));
+    const res = recordLocalSavings(computeRunSavings({ toolCalls: 1 }), {
+      filePath: file,
+      env: {},
+      now: () => '2026-12-27T02:00:00.000Z',
+    });
+    assert.equal(res.recorded, true);
+    assert.equal(res.store.runs, 21, 'aggregate counters must survive malformed ledger entries');
+    assert.equal(res.store.runsLog.length, 3, 'only numeric/ISO entries plus the new run remain');
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});

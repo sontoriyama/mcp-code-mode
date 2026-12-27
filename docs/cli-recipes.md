@@ -117,11 +117,12 @@ is `null` and the payload carries `spillDegraded: true` (the command still exits
 With `--timeout-ms`, a child that ignores `SIGTERM` is force-killed after a 2 s grace period
 (`ABORT_KILL_GRACE_MS`) so the deadline bounds the whole shutdown.
 
-Pass `--diff` to compare the redacted matching lines against the previous wrap run for the same
-`cwd` and command (saved under `<spillDir>/history/` with private permissions, skipped when
-`--no-spill` is set; a plain wrap above the threshold seeds a baseline only when no history
-exists yet, never overwriting the streaks/flaky history that `--diff` runs always update, so one
-plain wrap is enough to seed the next comparison). The diff payload
+Pass `--diff` to compare the redacted matching lines against the last `--diff` run for the same
+`cwd` and command, or the initial qualifying plain-wrap baseline when no `--diff` run exists yet
+(saved under `<spillDir>/history/` with private permissions, skipped when `--no-spill` is set; a
+plain wrap above the threshold seeds a baseline only when no history exists yet, never overwriting
+the streaks/flaky history that `--diff` runs always update, so one plain wrap is enough to seed
+the next comparison). The diff payload
 classifies entries as `new`, `fixed`, `stillFailing` (with consecutive run count), `notRun`, and
 `flaky` (oscillating across recent runs), and bounds every list to `--max-items` (reporting the
 omitted counts under `diff.omitted`). With `--diff` the payload is always JSON, even when output is

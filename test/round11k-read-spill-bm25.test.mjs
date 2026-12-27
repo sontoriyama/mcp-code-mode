@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -201,6 +201,7 @@ test('read_spill schema advertises mode bm25', async () => {
     assert.ok(readSpill, 'read_spill must be listed');
     const props = readSpill.inputSchema.properties;
     assert.deepEqual(props.mode.enum, ['grep', 'bm25']);
+    assert.equal(props.rank.type, 'boolean');
   });
 });
 
@@ -226,14 +227,79 @@ test('read_spill bm25 validates maxMatches and caps oversized payloads', async (
     const capPath = spillPath.replace(/.log$/, '-cap.log');
     const longLine = `BM25 ${'x'.repeat(600)} tail`;
     writeFileSync(capPath, Array.from({ length: 60 }, (_, i) => `${longLine} ${i}`).join('\n'));
-    const capped = await callReadSpill(srv, { path: capPath, query: 'BM25', mode: 'bm25', maxMatches: 60 });
+    const capped = await callReadSpill(srv, { path: capPath, query: 'BM25', mode: 'bm25' });
     assert.equal(capped.isError, false, capped.text);
     const payload = JSON.parse(capped.text);
-    // Chunks are capped at 200 chars and searchSpill limits to 50 matches, so the payload stays bounded.
-    assert.ok(capped.text.length <= 21000, `payload must stay bounded, got ${capped.text.length}`);
+    // The complete serialized payload must stay within the 20,000-char cap (default 50 < total 60).
+    assert.ok(capped.text.length <= 20000, `payload must stay bounded, got ${capped.text.length}`);
     assert.equal(payload.truncated, true);
     assert.ok(payload.matches.length >= 1 && payload.matches.length <= 50);
     assert.equal(payload.returned, payload.matches.length);
     assert.ok(payload.matches.every((m) => m.text.length <= 400));
   });
+});
+
+test('read_spill bm25 advertises default 50 and max 500 matches and enforces them', async () => {
+  await withServer(async ({ srv, outDir }) => {
+    const many = join(outDir, 'many.log');
+    writeFileSync(many, Array.from({ length: 120 }, (_, i) => `needle match ${i}`).join('\n'));
+    const byDefault = await callReadSpill(srv, { path: many, query: 'needle', mode: 'bm25' });
+    assert.equal(byDefault.isError, false, byDefault.text);
+    const defaultPayload = JSON.parse(byDefault.text);
+    assert.equal(defaultPayload.matches.length, 50, `default must be 50, got ${defaultPayload.matches.length}`);
+
+    const sixty = await callReadSpill(srv, { path: many, query: 'needle', mode: 'bm25', maxMatches: 60 });
+    assert.equal(sixty.isError, false, sixty.text);
+    const sixtyPayload = JSON.parse(sixty.text);
+    assert.equal(sixtyPayload.matches.length, 60);
+
+    const huge = await callReadSpill(srv, { path: many, query: 'needle', mode: 'bm25', maxMatches: 9999 });
+    assert.equal(huge.isError, false, huge.text);
+    assert.ok(huge.text.length <= 20000, `capped payload must stay within 20000 chars, got ${huge.text.length}`);
+  });
+});
+
+test('read_spill bm25 bounds query work and the complete payload including query and hint', async () => {
+  await withServer(async ({ srv, spillPath, outDir }) => {
+    const tooLong = await callReadSpill(srv, { path: spillPath, query: '!'.repeat(21000), mode: 'bm25' });
+    assert.equal(tooLong.isError, true);
+    assert.match(tooLong.text, /query is too long/);
+
+    const tooManyTerms = Array.from({ length: 33 }, (_, i) => `term${i}`).join(' ');
+    const manyTerms = await callReadSpill(srv, { path: spillPath, query: tooManyTerms, mode: 'bm25' });
+    assert.equal(manyTerms.isError, true);
+    assert.match(manyTerms.text, /too many terms/);
+
+    // Empty results and single-match results respect the cap with query and hint included.
+    const longQuery = `zzz ${'q'.repeat(2000)}`;
+    const empty = await callReadSpill(srv, { path: spillPath, query: longQuery, mode: 'bm25' });
+    assert.equal(empty.isError, false, empty.text);
+    assert.ok(empty.text.length <= 20000, `empty payload must stay bounded, got ${empty.text.length}`);
+
+    const singlePath = join(outDir, 'single.log');
+    writeFileSync(singlePath, `BM25 ${'y'.repeat(1900)} tail`);
+    const single = await callReadSpill(srv, { path: singlePath, query: `BM25 ${'z'.repeat(1500)}`, mode: 'bm25' });
+    assert.equal(single.isError, false, single.text);
+    assert.ok(single.text.length <= 20000, `single-match payload must stay bounded, got ${single.text.length}`);
+  });
+});
+
+const schema = JSON.parse(readFileSync(resolve('schemas/spill-result.schema.json'), 'utf8'));
+
+test('spill-result schema distinguishes base spill.search results from MCP bm25 results', () => {
+  const base = schema.oneOf.find((branch) => branch.title === 'SpillSearchResult');
+  const mcp = schema.oneOf.find((branch) => branch.title === 'SpillSearchMcpResult');
+  assert.ok(base, 'base SpillSearchResult branch must exist');
+  assert.ok(mcp, 'SpillSearchMcpResult branch must exist');
+  assert.deepEqual(base.required, ['matches', 'total', 'query']);
+  assert.equal('returned' in base.properties, false);
+  assert.equal(base.additionalProperties, false);
+  assert.deepEqual(mcp.required, ['matches', 'total', 'query', 'returned', 'truncated']);
+  assert.equal(mcp.additionalProperties, false);
+  assert.equal(mcp.properties.hint.type, 'string');
+
+  // A base result (matches/total/query only) matches the base branch and not the MCP branch.
+  const baseResult = { matches: [], total: 0, query: 'x' };
+  assert.deepEqual(Object.keys(baseResult).sort(), [...base.required].sort());
+  assert.ok(mcp.required.some((key) => !(key in baseResult)));
 });

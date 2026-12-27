@@ -114,6 +114,18 @@ function nonNegInt(n) {
 
 const EPOCH_MS_RE = /^\d+$/;
 const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+const MAX_DATE_MS = 8640000000000000;
+
+function isRepresentableDateMs(ms) {
+  return Number.isSafeInteger(ms) && ms >= 0 && ms <= MAX_DATE_MS;
+}
+
+function isValidCalendarDate(year, month, day) {
+  if (month < 1 || month > 12 || day < 1) return false;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day <= days;
+}
 
 // Parses a `--since` value: epoch milliseconds (number or digit string) or an ISO-8601 timestamp.
 // Anything else is a usage error instead of silently defaulting to "now" or to the whole store.
@@ -122,7 +134,7 @@ export function parseSinceEpochMs(raw) {
     `expected epoch milliseconds or an ISO-8601 timestamp (e.g. 1798246800000 or 2026-12-27T01:00:00Z), got: ${raw}`,
   );
   if (typeof raw === 'number') {
-    if (!Number.isSafeInteger(raw) || raw < 0) throw fail();
+    if (!isRepresentableDateMs(raw)) throw fail();
     return raw;
   }
   if (typeof raw !== 'string') throw fail();
@@ -130,16 +142,19 @@ export function parseSinceEpochMs(raw) {
   if (s === '') throw fail();
   if (EPOCH_MS_RE.test(s)) {
     const n = Number(s);
-    if (!Number.isSafeInteger(n)) {
-      throw new Error(`epoch milliseconds out of range (must be a safe integer): ${raw}`);
+    if (!isRepresentableDateMs(n)) {
+      throw new Error(`epoch milliseconds out of range (valid: 0..${MAX_DATE_MS}): ${raw}`);
     }
     return n;
   }
   if (!ISO_8601_RE.test(s)) throw fail();
+  // Reject impossible calendar dates (Date.parse would silently normalize 2026-02-30 to March).
+  const datePart = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  if (!isValidCalendarDate(Number(datePart[1]), Number(datePart[2]), Number(datePart[3]))) throw fail();
   // Date.parse only guarantees millisecond precision: keep up to 3 fractional digits so an ISO
   // timestamp with nanoseconds (accepted by the regex) still parses deterministically.
   const ms = Date.parse(s.replace(/(\.\d{3})\d+/, '$1'));
-  if (!Number.isFinite(ms) || ms < 0 || !Number.isSafeInteger(ms)) throw fail();
+  if (!isRepresentableDateMs(ms)) throw fail();
   return ms;
 }
 
@@ -164,11 +179,16 @@ function emptyStore() {
 
 function sanitizeRunEntry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const parsedAt = typeof raw.at === 'string' ? Date.parse(raw.at) : Number(raw.at);
+  // Accept only numbers or timestamp strings; null, booleans, arrays and objects are dropped
+  // before any coercion (Number({ valueOf: null }) throws and would discard the whole store).
+  let parsedAt;
+  if (typeof raw.at === 'number') parsedAt = raw.at;
+  else if (typeof raw.at === 'string') parsedAt = Date.parse(raw.at);
+  else return null;
   // An entry without a usable timestamp can never be attributed to a window, so drop it.
   if (!Number.isFinite(parsedAt) || parsedAt < 0) return null;
   const at = Math.floor(parsedAt);
-  if (!Number.isSafeInteger(at)) return null;
+  if (!isRepresentableDateMs(at)) return null;
   return {
     at,
     // Explicit flag when present; older entries fall back to "moved some bytes" inference.
@@ -341,12 +361,13 @@ const LOCK_STALE_MS = 5000;
 const LOCK_MAX_ATTEMPTS = 24;
 const MAX_SPILL_SCAN = 500;
 
-export function withAdvisoryLock(targetPath, fn) {
+export function withAdvisoryLock(targetPath, fn, { onLockFailed } = {}) {
+  const fallbackOnFailure = () => (typeof onLockFailed === 'function' ? onLockFailed() : fn());
   const dir = dirname(targetPath);
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   } catch {
-    return fn();
+    return fallbackOnFailure();
   }
   const lockPath = `${targetPath}.lock`;
   let lockFd = null;
@@ -375,13 +396,12 @@ export function withAdvisoryLock(targetPath, fn) {
       while (Date.now() < waitUntil) { /* spin */ }
     }
   }
+  if (lockFd === null) return fallbackOnFailure();
   try {
     return fn();
   } finally {
-    if (lockFd !== null) {
-      try { closeSync(lockFd); } catch { /* ignore */ }
-      try { unlinkSync(lockPath); } catch { /* ignore */ }
-    }
+    try { closeSync(lockFd); } catch { /* ignore */ }
+    try { unlinkSync(lockPath); } catch { /* ignore */ }
   }
 }
 

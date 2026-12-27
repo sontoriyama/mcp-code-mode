@@ -471,12 +471,13 @@ export function runInit({
     }
     const ok = Boolean(entry.mcp.ok && entry.skill.ok && entry.hook.ok && probeOk);
     results.push({ ...entry, ok, probe, ...(probeSkipped ? { probeSkipped: true } : {}) });
-    // --dry-run writes nothing, so the summary must not speak in the past tense.
+    // --dry-run writes nothing, so planned changes speak in the future tense. A `differs`
+    // status is a refusal (conflict without --force), so it stays as-is.
     const word = (status) => {
       if (!dryRun) return status;
       if (status === 'written') return 'would-write';
       if (status === 'added') return 'would-add';
-      if (status === 'differs') return 'would-update';
+      if (status === 'updated') return 'would-update';
       if (status === 'merged') return 'would-merge';
       return status;
     };

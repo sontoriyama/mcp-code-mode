@@ -74,28 +74,46 @@ function ensureHistoryDir(spillDir) {
   return historyDir;
 }
 
-// True when a history record already exists for this key. A missing file and a transient read
-// error are told apart by hasRecipeHistory vs loadRecipeHistory(...) === null.
+// True when a history record already exists for this key. Only ENOENT means "no history": any
+// other error (EIO, EPERM, ...) propagates so callers skip seeding instead of overwriting a
+// record whose existence could not be established.
 export function hasRecipeHistory(spillDir, key) {
+  let historyDir;
   try {
-    const historyDir = ensureHistoryDir(spillDir);
+    historyDir = ensureHistoryDir(spillDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+  try {
     const st = lstatSync(join(historyDir, `${key}.json`));
     return st.isFile() && !st.isSymbolicLink();
-  } catch {
-    return false;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
   }
 }
 
 // Serializes a read-compute-write cycle for one history key so two concurrent runs of the same
-// recipe/cwd/command cannot interleave and lose streaks.
-export function withRecipeHistoryLock(spillDir, key, fn) {
+// recipe/cwd/command cannot interleave and lose streaks. Exclusive contract: the callback runs
+// only when the lock was acquired, and returns { acquired, value } so callers can report the
+// failure without hiding the wrapped command's result.
+export function withRecipeHistoryLock(spillDir, key, fn, { onLockFailed } = {}) {
+  const fail = () => {
+    onLockFailed?.();
+    return { acquired: false, value: undefined };
+  };
   let historyDir;
   try {
     historyDir = ensureHistoryDir(spillDir);
   } catch {
-    return fn();
+    return fail();
   }
-  return withAdvisoryLock(join(historyDir, `${key}.json`), fn);
+  return withAdvisoryLock(
+    join(historyDir, `${key}.json`),
+    () => ({ acquired: true, value: fn() }),
+    { onLockFailed: fail },
+  );
 }
 
 export function loadRecipeHistory(spillDir, key) {

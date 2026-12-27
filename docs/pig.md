@@ -36,7 +36,7 @@ Same job, different runtime. The differences that bite when you port a script:
 | `--list-tools [filter]` | `searchTools(q)`, `describeTool(name)`, `describeNamespace(ns)`, `ALL_TOOLS` |
 | `--manifest tools.json` | no equivalent — see *Where the runner still wins* |
 | `CODEMODE_MAX_OUTPUT_CHARS` (`8000` CLI / `32000` `--serve-mcp`) | `// @options: {"max_output_tokens": N}` (default 10000) |
-| `spill.read(nameOrPath?: string)` / `spill.grep({ pattern, ... })` on `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` (or `CODEMODE_OUT_DIR`) — returns parsed JSON envelope or regex excerpts with offsets without re-running tools (vs. MCP `read_spill({ name?, path?, offset?, maxChars?, query? })`) | the tool result names a temp file; `tools.read({ path })` it |
+| `spill.read(nameOrPath?: string)` / `spill.grep({ pattern, ... })` / `spill.search(query, { limit?, offset?, path?|name? })` on `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` (or `CODEMODE_OUT_DIR`) — returns parsed JSON envelope, regex excerpts or BM25-ranked matches with offsets without re-running tools (vs. MCP `read_spill({ name?, path?, offset?, maxChars?, query?, mode?, rank?, maxMatches? })`: `mode: "grep"` default or `mode: "bm25"` / `rank: true` ranked, with `offset`/`maxChars` rejected in bm25 and `maxMatches` default 50, max 500) | the tool result names a temp file; `tools.read({ path })` it |
 | `jsonArgs` argument | `args` is not a thing; inline the data in the script or `load(key)` it |
 | (none) | `store(key, value)` / `load(key)` between calls |
 | (none) | `models.classify()` / `models.generateImages()` |

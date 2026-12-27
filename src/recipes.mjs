@@ -1195,7 +1195,7 @@ async function executeRecipeInner({
     });
     const key = historyKey(cwd, 'wrap', command);
     let historySaveFailed = false;
-    const computeHistory = (prev, historyExisted) => {
+    const computeHistory = (prev, historyExisted, { persist = true } = {}) => {
       const re = compileWrapGrep(grep);
       const splitLines = summaryText === '' ? [] : summaryText.split('\n').filter((l) => l.trim() !== '');
       const failingItems = [...new Set(splitLines.filter((line) => re.test(line)))];
@@ -1204,7 +1204,7 @@ async function executeRecipeInner({
       // --diff runs always persist; a plain wrap only seeds a baseline that does not exist yet, so
       // it never overwrites the streaks/flaky history --diff owns (and a transient read failure
       // that returns null cannot be mistaken for "no history" thanks to hasRecipeHistory).
-      if (!noSpill && (diff || (!prev && !historyExisted))) {
+      if (persist && !noSpill && (diff || (!prev && !historyExisted))) {
         try {
           saveRecipeHistory(spillDir, key, result.nextRecord);
         } catch {
@@ -1215,13 +1215,41 @@ async function executeRecipeInner({
     };
     let computed = null;
     if (diff) {
-      computed = noSpill
-        ? computeHistory(null, false)
-        : withRecipeHistoryLock(spillDir, key, () => computeHistory(loadRecipeHistory(spillDir, key), hasRecipeHistory(spillDir, key)));
+      if (noSpill) {
+        computed = computeHistory(null, false);
+      } else {
+        const locked = withRecipeHistoryLock(spillDir, key, () => {
+          let existed;
+          try {
+            existed = hasRecipeHistory(spillDir, key);
+          } catch {
+            // Existence could not be established (non-ENOENT): never overwrite existing history.
+            existed = true;
+          }
+          return computeHistory(loadRecipeHistory(spillDir, key), existed);
+        }, {
+          onLockFailed: () => { historySaveFailed = true; },
+        });
+        if (locked.acquired) computed = locked.value;
+        else {
+          // Lock not acquired: report the failure but never hide the wrapped command's result.
+          historySaveFailed = true;
+          computed = computeHistory(loadRecipeHistory(spillDir, key), true, { persist: false });
+        }
+      }
     } else if (!noSpill) {
       withRecipeHistoryLock(spillDir, key, () => {
-        if (hasRecipeHistory(spillDir, key)) return null;
+        let exists;
+        try {
+          exists = hasRecipeHistory(spillDir, key);
+        } catch {
+          historySaveFailed = true;
+          return null;
+        }
+        if (exists) return null;
         return computeHistory(null, false);
+      }, {
+        onLockFailed: () => { historySaveFailed = true; },
       });
     }
     if (diff) {
@@ -1297,6 +1325,7 @@ async function executeRecipeInner({
         omittedMatches: summary.omittedMatches,
         spill,
         ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+        ...(historySaveFailed ? { historySaveFailed: true } : {}),
       },
       exitCode,
     };

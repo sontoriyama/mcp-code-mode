@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { executeRecipe } from '../src/recipes.mjs';
+import { historyKey } from '../src/recipe-history.mjs';
 
 function tempDir(prefix = 'cmc-r11k-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -89,6 +90,56 @@ test('a plain wrap run after --diff does not overwrite the diff history', async 
     });
     assert.deepEqual(next.payload.diff.fixed, ['ERROR: fail-B']);
     assert.deepEqual(next.payload.diff.stillFailing, [{ item: 'ERROR: fail-A', runs: 2 }]);
+  } finally {
+    rmSync(spillDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('a held history lock skips history updates without hiding the wrapped command result', async () => {
+  const spillDir = tempDir('cmc-r11k-lock-');
+  const cwd = tempDir('cmc-r11k-lock-cwd-');
+  const command = ['node', 'lock-check.mjs'];
+  const historyDir = join(spillDir, 'history');
+  const key = historyKey(cwd, 'wrap', command);
+  const noisy = Array.from({ length: 400 }, (_, i) => `filler line ${i} padding padding padding`).join('\n');
+  try {
+    mkdirSync(historyDir, { recursive: true });
+    const lockPath = join(historyDir, `${key}.json.lock`);
+    writeFileSync(lockPath, 'held');
+    const run = await executeRecipe({
+      name: 'wrap',
+      command,
+      cwd,
+      spillDir,
+      diff: true,
+      spawnFn: fakeSpawn([{ exitCode: 1, stdout: `${noisy}\nERROR: locked-fail\n` }]).spawnFn,
+    });
+    assert.equal(run.exitCode, 1);
+    assert.equal(run.payload.exitCode, 1);
+    assert.equal(run.payload.historySaveFailed, true);
+    assert.equal(existsSync(join(historyDir, `${key}.json`)), false, 'no history record may be written without the lock');
+  } finally {
+    rmSync(spillDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('a plain wrap reports historySaveFailed when the baseline record is too large to save', async () => {
+  const spillDir = tempDir('cmc-r11k-savefail-');
+  const cwd = tempDir('cmc-r11k-savefail-cwd-');
+  const lines = Array.from({ length: 300 }, (_, i) => `ERROR: ${'x'.repeat(2000)}-${i}`);
+  try {
+    const run = await executeRecipe({
+      name: 'wrap',
+      command: ['node', 'big-check.mjs'],
+      cwd,
+      spillDir,
+      spawnFn: fakeSpawn([{ exitCode: 1, stdout: `${lines.join('\n')}\n${'filler '.repeat(20000)}` }]).spawnFn,
+    });
+    assert.equal(run.passthrough, false);
+    assert.equal(run.payload.exitCode, 1);
+    assert.equal(run.payload.historySaveFailed, true);
   } finally {
     rmSync(spillDir, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });

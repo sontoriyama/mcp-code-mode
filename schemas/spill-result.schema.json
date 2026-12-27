@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/sontoriyama/mcp-code-mode/schemas/spill-result.schema.json",
   "title": "SpillResult",
-  "description": "Canonical paginated or regex-searched payload returned by spill.read({ offset, maxChars }), spill.grep(), and MCP read_spill.",
+  "description": "Canonical paginated, regex-searched or BM25-ranked payload returned by spill.read(...), spill.grep(), spill.search(), and MCP read_spill.",
   "oneOf": [
     {
       "title": "SpillReadResult",
@@ -57,7 +57,32 @@
     },
     {
       "title": "SpillSearchResult",
-      "description": "BM25-ranked payload returned by spill.search(), the spill.search CLI, and read_spill({ query, mode: \"bm25\" }).",
+      "description": "BM25-ranked payload returned by spill.search() and the spill.search CLI.",
+      "type": "object",
+      "required": ["matches", "total", "query"],
+      "properties": {
+        "matches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["index", "score", "text", "offset"],
+            "properties": {
+              "index": { "type": "integer", "minimum": 0 },
+              "score": { "type": "number" },
+              "text": { "type": "string" },
+              "offset": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "total": { "type": "integer", "minimum": 0 },
+        "query": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    {
+      "title": "SpillSearchMcpResult",
+      "description": "BM25-ranked payload returned by MCP read_spill({ query, mode: \"bm25\" }), which adds returned/truncated and an optional hint.",
       "type": "object",
       "required": ["matches", "total", "query", "returned", "truncated"],
       "properties": {

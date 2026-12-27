@@ -15,6 +15,7 @@ import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgr
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools, sortToolsForFilter } from './tool-search.mjs';
+import { DEFAULT_READ_SPILL_BM25_MATCHES, MAX_BM25_QUERY_CHARS, MAX_BM25_QUERY_TERMS, MAX_READ_SPILL_BM25_MATCHES } from './spill-search.mjs';
 import { createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, makeExecMatcher, makeReadOnlyToolMatcher, mcpAliasOf, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
@@ -100,7 +101,6 @@ function schemaRunCode() {
   };
 }
 
-const MAX_READ_SPILL_MATCHES = 500;
 const MAX_READ_SPILL_PAYLOAD_CHARS = 20000;
 
 function schemaReadSpill() {
@@ -111,11 +111,12 @@ function schemaReadSpill() {
       path: { type: 'string', description: 'Absolute path from spill.path.' },
       offset: { type: 'integer', minimum: 0, description: 'Start char offset.' },
       maxChars: { type: 'integer', minimum: 1, description: 'Max chars to return (default 20000).' },
-      query: { type: 'string', description: 'Regex (grep) or terms (bm25); returns matches with offsets instead of paging.' },
-      mode: { type: 'string', enum: ['grep', 'bm25'], description: 'Query mode: grep (regex, default) or bm25 (ranked).' },
-      all: { type: 'boolean', description: 'Search across all project spills (grep mode).' },
+      query: { type: 'string', description: 'Regex (grep) or terms (bm25); returns matches, not pages.' },
+      mode: { type: 'string', enum: ['grep', 'bm25'], description: 'grep (default) or bm25 (ranked).' },
+      rank: { type: 'boolean', description: 'Alias for mode "bm25".' },
+      all: { type: 'boolean', description: 'Search all project spills (grep only).' },
       flags: { type: 'string', description: 'Regex flags, subset of "imsu".' },
-      maxMatches: { type: 'integer', minimum: 1, description: 'Max matches with query (default 50, max 500).' },
+      maxMatches: { type: 'integer', minimum: 1, description: 'Max matches (default 50, max 500).' },
       contextChars: { type: 'integer', minimum: 0, description: 'Context chars around match (default 120, max 2000).' },
       offsetsOnly: { type: 'boolean', description: 'Return only match offsets, omitting text.' },
     },
@@ -1148,10 +1149,24 @@ export function createDispatcher({
         if (args?.maxMatches !== undefined && (!Number.isInteger(args.maxMatches) || args.maxMatches < 1)) {
           throw new Error('read_spill: maxMatches must be a positive integer');
         }
+        // Bound the ranking work before running it on the shared dispatcher thread: every term
+        // scans all documents, so an unbounded query could stall other requests.
+        if (args.query.length > MAX_BM25_QUERY_CHARS) {
+          throw new Error(`read_spill: bm25 query is too long (max ${MAX_BM25_QUERY_CHARS} chars)`);
+        }
+        const termCount = args.query.trim().split(/\s+/).filter(Boolean).length;
+        if (termCount > MAX_BM25_QUERY_TERMS) {
+          throw new Error(`read_spill: bm25 query has too many terms (max ${MAX_BM25_QUERY_TERMS})`);
+        }
         const limit = args?.maxMatches === undefined
-          ? undefined
-          : Math.min(args.maxMatches, MAX_READ_SPILL_MATCHES);
-        const ranked = searchSpill(outDir, { ...target, query: args.query, limit });
+          ? DEFAULT_READ_SPILL_BM25_MATCHES
+          : Math.min(args.maxMatches, MAX_READ_SPILL_BM25_MATCHES);
+        const ranked = searchSpill(outDir, {
+          ...target,
+          query: args.query,
+          limit,
+          maxLimit: MAX_READ_SPILL_BM25_MATCHES,
+        });
         const payload = {
           // Copy every match object before any cap trimming so a shared/cached result is never mutated.
           matches: ranked.matches.map((m) => ({ ...m })),
@@ -1160,12 +1175,18 @@ export function createDispatcher({
           returned: ranked.matches.length,
           truncated: ranked.total > ranked.matches.length,
         };
-        // Collect hints instead of overwriting them, and keep the serialized payload bounded like
-        // grep mode: drop the lowest-ranked matches, then trim the last remaining match's text.
+        // Collect hints instead of overwriting them, and keep the complete serialized payload bounded
+        // like grep mode on every path (empty, single-match, dropped matches): drop the lowest-ranked
+        // matches, then trim the last remaining match's text until hint and query also fit.
         const hints = [];
         if (payload.matches.length === 0) {
           hints.push('no matches: bm25 ranks documents by terms; try fewer or shorter words');
         }
+        const cappedMessage = (detail) => `payload capped at ${MAX_READ_SPILL_PAYLOAD_CHARS} chars: ${detail}`;
+        const applyHints = () => {
+          if (hints.length > 0) payload.hint = hints.join('; ');
+        };
+        applyHints();
         let droppedForCap = 0;
         while (payload.matches.length > 1 && measurePayloadChars(payload) > MAX_READ_SPILL_PAYLOAD_CHARS) {
           payload.matches.pop();
@@ -1174,20 +1195,59 @@ export function createDispatcher({
         if (droppedForCap > 0) {
           payload.returned = payload.matches.length;
           payload.truncated = true;
-          hints.push(`payload capped at ${MAX_READ_SPILL_PAYLOAD_CHARS} chars: lower maxMatches or shorten the query (dropped ${droppedForCap})`);
+          hints.push(cappedMessage(`lower maxMatches or shorten the query (dropped ${droppedForCap})`));
+          applyHints();
         }
-        if (payload.matches.length === 1 && measurePayloadChars(payload) > MAX_READ_SPILL_PAYLOAD_CHARS) {
+        let trimHinted = false;
+        const addTrimHint = () => {
+          if (!trimHinted) {
+            hints.push(cappedMessage('match text trimmed'));
+            trimHinted = true;
+            applyHints();
+          }
+        };
+        while (payload.matches.length > 0 && measurePayloadChars(payload) > MAX_READ_SPILL_PAYLOAD_CHARS) {
+          const match = payload.matches[payload.matches.length - 1];
+          // Reduced to a single ellipsis: text cannot shrink further, so stop instead of spinning.
+          if (match.text.length <= 1) break;
           const over = measurePayloadChars(payload) - MAX_READ_SPILL_PAYLOAD_CHARS + 8;
-          const match = payload.matches[0];
-          let cut = Math.max(0, match.text.length - over);
+          let cut = Math.min(match.text.length, Math.max(0, match.text.length - over));
+          if (cut >= match.text.length) cut = match.text.length - 1;
           // Never split a UTF-16 surrogate pair while trimming.
           const code = cut > 0 ? match.text.charCodeAt(cut - 1) : 0;
           if (code >= 0xD800 && code <= 0xDBFF) cut = Math.max(0, cut - 1);
           match.text = `${match.text.slice(0, cut)}…`;
           payload.truncated = true;
-          hints.push(`payload capped at ${MAX_READ_SPILL_PAYLOAD_CHARS} chars: match text trimmed`);
+          addTrimHint();
         }
-        if (hints.length > 0) payload.hint = hints.join('; ');
+        // Final bound for fixed fields (empty matches, or query/hint alone over budget): drop the
+        // remaining matches, then shrink the query, so every result path respects the 20,000 cap.
+        if (measurePayloadChars(payload) > MAX_READ_SPILL_PAYLOAD_CHARS) {
+          payload.truncated = true;
+          addTrimHint();
+          while (payload.matches.length > 0 && measurePayloadChars(payload) > MAX_READ_SPILL_PAYLOAD_CHARS) {
+            payload.matches.pop();
+            payload.returned = payload.matches.length;
+          }
+          let guard = 0;
+          while (
+            measurePayloadChars(payload) > MAX_READ_SPILL_PAYLOAD_CHARS
+            && typeof payload.query === 'string'
+            && payload.query.length > 0
+            && guard < 256
+          ) {
+            const overflow = measurePayloadChars(payload) - MAX_READ_SPILL_PAYLOAD_CHARS;
+            let cut = Math.max(0, payload.query.length - overflow - 1);
+            while (cut > 0) {
+              const code = payload.query.charCodeAt(cut - 1);
+              if (!(code >= 0xD800 && code <= 0xDBFF)) break;
+              cut -= 1;
+            }
+            payload.query = cut === 0 ? '' : `${payload.query.slice(0, cut)}…`;
+            guard += 1;
+          }
+        }
+        applyHints();
         return toolStructured(id, payload);
       }
       if (args?.query !== undefined) {
