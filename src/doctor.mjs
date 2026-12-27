@@ -646,6 +646,12 @@ export function projectCompactDoctor(report) {
     ...(fix ? { fix } : {}),
   }));
   const { savings } = report;
+  // differs/unsupported are per-target config nits that never affect ok: compact folds them into
+  // one agentsDrift count so an untouched machine does not look broken but drift is never silent.
+  const agentCounts = countBy(report.mcpEntries);
+  const agentsDrift = (agentCounts.differs ?? 0) + (agentCounts.unsupported ?? 0);
+  delete agentCounts.differs;
+  delete agentCounts.unsupported;
   const compact = {
     ok: report.ok,
     version: report.version,
@@ -660,7 +666,8 @@ export function projectCompactDoctor(report) {
         compactBytesSaved: Math.max(0, (savings.compact?.bytesBefore ?? 0) - (savings.compact?.bytesAfter ?? 0)),
       }
       : { enabled: false },
-    agents: countBy(report.mcpEntries),
+    agents: agentCounts,
+    ...(agentsDrift > 0 ? { agentsDrift } : {}),
     ...(report.hooks ? {
       hooks: {
         claude: report.hooks.claude?.status ?? 'not-installed',

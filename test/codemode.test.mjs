@@ -115,6 +115,34 @@ test('execTool extracts stdout when stderr is empty and preserves exit code', as
   );
 });
 
+test('execTool keeps the real cause in the message and exposes stdout/stderr', async () => {
+  await assert.rejects(
+    () => execTool('test.cause', process.execPath, ['-e', 'console.error("LINE1 causa\\nLINE2 detalle"); process.exit(3)']),
+    (err) => {
+      assert.ok(err instanceof ToolCallError);
+      assert.ok(err.message.includes('LINE1 causa'), `message lost the cause: ${err.message}`);
+      assert.ok(err.message.includes('LINE2 detalle'), `message lost the detail: ${err.message}`);
+      assert.ok(err.message.includes('code:3'));
+      assert.equal(typeof err.stdout, 'string');
+      assert.equal(typeof err.stderr, 'string');
+      assert.ok(err.stderr.includes('LINE1 causa'));
+      return true;
+    },
+  );
+});
+
+test('execTool exposes the whole stdout/stderr on ToolCallError without truncating it', async () => {
+  await assert.rejects(
+    () => execTool('test.bound', process.execPath, ['-e', 'process.stdout.write("x".repeat(20000)); process.exit(1)']),
+    (err) => {
+      assert.ok(err instanceof ToolCallError);
+      assert.equal(err.stdout.length, 20000);
+      assert.equal(err.stdout, 'x'.repeat(20000));
+      return true;
+    },
+  );
+});
+
 test('runner executes program, captures BigInt/circular logs, and spills full output', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-'));
   const outDir = join(dir, 'out');

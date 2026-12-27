@@ -291,15 +291,28 @@ export function assertHttpUrl(toolName, url) {
   return url;
 }
 
-export function formatExecErrorDetail(err, cmd, platform = process.platform) {
+const MAX_ERROR_LINE_CHARS = 200;
+
+function execErrorLines(err) {
   const candidates = [err?.stderr, err?.stdout, err?.message];
-  let detail = '';
   for (const c of candidates) {
     if (typeof c === 'string' && c.trim().length > 0) {
-      detail = c.trim().split(/\r?\n/).pop() || '';
-      if (detail) break;
+      return c.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     }
   }
+  return [];
+}
+
+function clipErrorLine(line) {
+  return line.length > MAX_ERROR_LINE_CHARS ? `${line.slice(0, MAX_ERROR_LINE_CHARS - 1)}…` : line;
+}
+
+export function formatExecErrorDetail(err, cmd, platform = process.platform) {
+  const lines = execErrorLines(err);
+  const cause = clipErrorLine(lines[0] ?? '');
+  const last = clipErrorLine(lines.length > 0 ? lines[lines.length - 1] : '');
+  // The real cause is usually the first line; the last one carries the detail. Keep both.
+  const detail = cause && last && cause !== last ? `${cause} — ${last}` : (last || cause);
   const meta = [];
   if (err?.killed && err?.signal) meta.push(`killed:${err.signal}`);
   if (err?.code !== undefined && err?.code !== null) meta.push(`code:${err.code}`);
@@ -551,6 +564,10 @@ export async function execTool(toolName, cmd, args, opts) {
       terminateProcessTree(childPid);
     }
     const err = new ToolCallError(toolName, formatExecErrorDetail(e, cmd), { cause: e });
+    // The streams are captured before being discarded: expose them whole, so a structured payload
+    // (JSON, traces) is never truncated. They are already reachable through err.cause.
+    if (typeof e?.stdout === 'string') err.stdout = e.stdout;
+    if (typeof e?.stderr === 'string') err.stderr = e.stderr;
     // A signal-terminated child has no integer exit code, so err.exitCode stays undefined:
     // consumers that need to tell signals apart branch on err.cause?.signal.
     const exitCode = Number.isInteger(e?.exitCode)
