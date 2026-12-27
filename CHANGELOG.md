@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.29.0] - 2026-12-27
+
+### Added
+
+- **`stats --since <epochMs|ISO>` — savings for a time window:** the local telemetry store keeps its flat aggregate and adds an additive, bounded per-run ledger (500 entries, oldest dropped, schema v2 with tolerant sanitize so v1 stores still load). `readLocalSavingsSummary({ sinceMs })` sums only ledger entries at or after the cutoff and returns `sinceMs`/`since`/`samples`/`note`, `buildStatsReport` exposes those window fields only when `--since` was passed (unwindowed output stays byte-for-byte unchanged), and the CLI accepts `--since <value>`/`--since=<value>` for `stats|gain` only, rejecting invalid values or other modes with exit 2. Runs recorded before this release carry no per-run timestamps, so a window reports them via `note` instead of NaN (and a window older than the last 500 runs says so). Documented in `stats --help`, `--help-all` and README.
+- **`read_spill({ query, mode: "bm25" })` — BM25-ranked spill search in one call:** `read_spill` accepts `mode: "grep"` (default) or `mode: "bm25"` (alias `rank: true`) and, for the bm25 mode, returns `{ matches: [{ index, score, text, offset }], total, query, returned, truncated }` using the same ranking as `spill.search`, capped by `maxMatches` (default 50, max 500) and keeping the spill-directory containment. `mode: "bm25"` without a query fails with a clear validation error and `all: true` stays grep-only. The schema gains `mode` (enum `grep|bm25`), `schemas/spill-result.schema.json` documents `SpillSearchResult`, and the multi-word zero-match hint now points at `read_spill({ query, mode: "bm25" })` instead of a second `run_code` roundtrip.
+
+### Changed
+
+- **`execTool`/`execJson` message keeps the stdout cause when stderr also has output:** with both streams non-empty, the message composes the first stdout line (the program's own cause) with the last stderr line (the diagnostic detail) instead of dropping stdout whenever stderr was non-empty; single-stream behavior, the `(code:N)`/`(killed:SIG)` suffix, the win32 ENOENT hint, and `ToolCallError.stdout`/`stderr`/`exitCode` are unchanged.
+- **Actionable hints on MCP subcall timeouts and unknown tools:** stdio, HTTP and SSE subcall timeouts now carry a hint naming `--subcall-timeout-ms` and noting that an upstream may ignore `notifications/cancelled` and stay busy, and the stdio error sets `timedOut: true`; unknown-tool errors in `run_code`, `describe_tool` and the `--serve-mcp` dispatch point at `search_tools(...)`; recipes that need `-- <cmd>` and `invalid jsonArgs` now mention that the Windows PowerShell `.ps1` shim swallows a bare `--` (quote it or use `mcp-code-mode.cmd`).
+- **`wrap` always stores a comparison baseline; first `--diff` reports `baseline: true`:** every `wrap` run above the threshold saves history (not only `--diff` runs), so the next `--diff` has a previous run; when there is no history at all, the diff payload carries `baseline: true` with `hasPrevious: false` and the snapshot under `baselineFailing` instead of calling every failure `new`.
+- **`init --dry-run` speaks in the future and a missing host probe is a skip:** dry-run summaries print `would-add`/`would-write`/`would-update` instead of past-tense statuses, and `probe=not-installed` is reported as `skipped(not-installed)` with `probeSkipped: true` without turning `init` into a failure.
+
 ## [2.28.0] - 2026-12-27
 
 ### Changed
