@@ -197,6 +197,21 @@ test('setup does not install the guard for harnesses without Pi extensions', () 
   }
 });
 
+test('probeGuardExtension flags a tampered extension as modified, not as an older version', () => {
+  const home = tempDir();
+  try {
+    setupMcpEntries({ agents: ['pi'], homeDir: home, force: true });
+    const file = guardExtensionPath('pi', home);
+    const tampered = readFileSync(file, 'utf8').replace('mcp-code-mode guard:', 'mcp-code-mode GUARD:');
+    writeFileSync(file, tampered, 'utf8');
+    const probe = probeGuardExtension({ targetId: 'pi', homeDir: home });
+    assert.equal(probe.status, 'modified');
+    assert.match(probe.message, /integrity hash/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('probeGuardExtension reports not-installed, verified and advisory-only', () => {
   const home = tempDir();
   try {
