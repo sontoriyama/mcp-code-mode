@@ -377,7 +377,7 @@ test('M5: gh and engram plugins are cacheable with cwd isolation', async () => {
   try {
     const ghCli = await runCli(['--plugins', 'gh', '-e', 'return { ok: true };', '--cache', s.cacheDir]);
     assert.equal(ghCli.code, 0, ghCli.stderr);
-    assert.equal(ghCli.envelope.stats.cache.cacheableTools, 3);
+    assert.equal(ghCli.envelope.stats.cache.cacheableTools, 4);
     assert.equal(ghCli.envelope.stats.cache.note, undefined);
 
     const engramCli = await runCli(['--plugins', 'engram', '-e', 'return { ok: true };', '--cache', s.cacheDir]);

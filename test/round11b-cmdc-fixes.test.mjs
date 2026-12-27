@@ -146,7 +146,6 @@ test('R11b hook-enforce: classifies gh run view --log / --log-failed as gh-ci wi
     'gh run view 12345 --json status,conclusion',
     'gh run view --log --help',
     'gh run list',
-    'gh pr view 20',
     'cat build.log',
     'cat /var/log/app.log',
     'mcp-code-mode gh-ci owner/repo',
@@ -154,6 +153,9 @@ test('R11b hook-enforce: classifies gh run view --log / --log-failed as gh-ci wi
   for (const cmd of ordinary) {
     assert.equal(classifyNoisyCommand(cmd), null, `expected "${cmd}" NOT to be intercepted`);
   }
+  // Round 11m: loose `gh pr view <n>` is routed to gh-prs (deny-only) instead of dumping raw output.
+  const prView = classifyNoisyCommand('gh pr view 20');
+  assert.deepEqual(prView, { recipe: 'gh-prs', suggestedCommand: 'mcp-code-mode gh-prs', canRewrite: false });
 });
 
 test('R11b hook-enforce: gh run view --log-failed always denies in deny and rewrite modes', () => {

@@ -131,7 +131,7 @@ export function recipeHelpText(name) {
 
 export function recipeUsageLines() {
   return [
-    '  mcp-code-mode test|build|gh-prs|gh-issue|gh-ci|mcp-batch|wrap One-line recipes (run one for its own --help)',
+    '  mcp-code-mode test|build|gh-prs|gh-issue|gh-ci|mcp-batch|wrap One-line recipes (each: --help)',
   ];
 }
 
