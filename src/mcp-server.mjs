@@ -11,7 +11,7 @@ import { createRunDispatch, extractMetaCorrelationId } from './audit.mjs';
 import { parseRedactPatterns, redactText } from './redact.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { runWithCacheStatsScope } from './cache.mjs';
-import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
+import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify, searchSpill } from './executor.mjs';
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools, sortToolsForFilter } from './tool-search.mjs';
@@ -100,6 +100,9 @@ function schemaRunCode() {
   };
 }
 
+const MAX_READ_SPILL_MATCHES = 500;
+const MAX_READ_SPILL_PAYLOAD_CHARS = 20000;
+
 function schemaReadSpill() {
   return {
     type: 'object',
@@ -108,8 +111,9 @@ function schemaReadSpill() {
       path: { type: 'string', description: 'Absolute path from spill.path.' },
       offset: { type: 'integer', minimum: 0, description: 'Start char offset.' },
       maxChars: { type: 'integer', minimum: 1, description: 'Max chars to return (default 20000).' },
-      query: { type: 'string', description: 'Regex source; returns matching excerpts with offsets instead of paging.' },
-      all: { type: 'boolean', description: 'Search across all project spills (requires query).' },
+      query: { type: 'string', description: 'Regex (grep) or terms (bm25); returns matches with offsets instead of paging.' },
+      mode: { type: 'string', enum: ['grep', 'bm25'], description: 'Query mode: grep (regex, default) or bm25 (ranked).' },
+      all: { type: 'boolean', description: 'Search across all project spills (grep mode).' },
       flags: { type: 'string', description: 'Regex flags, subset of "imsu".' },
       maxMatches: { type: 'integer', minimum: 1, description: 'Max matches with query (default 50, max 500).' },
       contextChars: { type: 'integer', minimum: 0, description: 'Context chars around match (default 120, max 2000).' },
@@ -1118,6 +1122,74 @@ export function createDispatcher({
         name: typeof args?.name === 'string' ? args.name : undefined,
         path: typeof args?.path === 'string' ? args.path : undefined,
       };
+      if (args?.mode !== undefined && args.mode !== 'grep' && args.mode !== 'bm25') {
+        throw new Error('read_spill: mode must be "grep" or "bm25"');
+      }
+      if (args?.rank !== undefined && typeof args.rank !== 'boolean') {
+        throw new Error('read_spill: rank must be a boolean');
+      }
+      if (args?.rank === true && args?.mode === 'grep') {
+        throw new Error('read_spill: rank: true conflicts with mode: "grep"');
+      }
+      if (args?.rank === false && args?.mode === 'bm25') {
+        throw new Error('read_spill: rank: false conflicts with mode: "bm25"');
+      }
+      const mode = args?.rank === true ? 'bm25' : (args?.mode ?? 'grep');
+      if (mode === 'bm25') {
+        if (typeof args?.query !== 'string' || args.query.trim().length === 0) {
+          throw new Error('read_spill: mode "bm25" requires a non-empty query string');
+        }
+        if (all) {
+          throw new Error('read_spill: all: true is only supported in grep mode');
+        }
+        if (args?.offset !== undefined || args?.maxChars !== undefined) {
+          throw new Error('read_spill: offset/maxChars are not supported with mode "bm25" (use maxMatches)');
+        }
+        if (args?.maxMatches !== undefined && (!Number.isInteger(args.maxMatches) || args.maxMatches < 1)) {
+          throw new Error('read_spill: maxMatches must be a positive integer');
+        }
+        const limit = args?.maxMatches === undefined
+          ? undefined
+          : Math.min(args.maxMatches, MAX_READ_SPILL_MATCHES);
+        const ranked = searchSpill(outDir, { ...target, query: args.query, limit });
+        const payload = {
+          // Copy every match object before any cap trimming so a shared/cached result is never mutated.
+          matches: ranked.matches.map((m) => ({ ...m })),
+          total: ranked.total,
+          query: ranked.query,
+          returned: ranked.matches.length,
+          truncated: ranked.total > ranked.matches.length,
+        };
+        // Collect hints instead of overwriting them, and keep the serialized payload bounded like
+        // grep mode: drop the lowest-ranked matches, then trim the last remaining match's text.
+        const hints = [];
+        if (payload.matches.length === 0) {
+          hints.push('no matches: bm25 ranks documents by terms; try fewer or shorter words');
+        }
+        let droppedForCap = 0;
+        while (payload.matches.length > 1 && measurePayloadChars(payload) > MAX_READ_SPILL_PAYLOAD_CHARS) {
+          payload.matches.pop();
+          droppedForCap += 1;
+        }
+        if (droppedForCap > 0) {
+          payload.returned = payload.matches.length;
+          payload.truncated = true;
+          hints.push(`payload capped at ${MAX_READ_SPILL_PAYLOAD_CHARS} chars: lower maxMatches or shorten the query (dropped ${droppedForCap})`);
+        }
+        if (payload.matches.length === 1 && measurePayloadChars(payload) > MAX_READ_SPILL_PAYLOAD_CHARS) {
+          const over = measurePayloadChars(payload) - MAX_READ_SPILL_PAYLOAD_CHARS + 8;
+          const match = payload.matches[0];
+          let cut = Math.max(0, match.text.length - over);
+          // Never split a UTF-16 surrogate pair while trimming.
+          const code = cut > 0 ? match.text.charCodeAt(cut - 1) : 0;
+          if (code >= 0xD800 && code <= 0xDBFF) cut = Math.max(0, cut - 1);
+          match.text = `${match.text.slice(0, cut)}…`;
+          payload.truncated = true;
+          hints.push(`payload capped at ${MAX_READ_SPILL_PAYLOAD_CHARS} chars: match text trimmed`);
+        }
+        if (hints.length > 0) payload.hint = hints.join('; ');
+        return toolStructured(id, payload);
+      }
       if (args?.query !== undefined) {
         if (typeof args.query !== 'string' || args.query.length === 0) {
           throw new Error('read_spill: query must be a non-empty string regex (use offset/maxChars to page the spill instead)');
@@ -1134,7 +1206,7 @@ export function createDispatcher({
         const queryWords = args.query.trim().split(/\s+/).filter(Boolean);
         if ((found.returned ?? 0) === 0 && queryWords.length > 1) {
           // Multi-word regex queries miss when the words are not adjacent; BM25 search ranks them.
-          const searchHint = `no matches: read_spill({ query }) is a regular expression; for multi-word queries try spill.search(${JSON.stringify(args.query.trim())}) inside run_code (BM25 relevance ranking)`;
+          const searchHint = `no matches: read_spill({ query }) is a regular expression; for multi-word queries try read_spill({ query: ${JSON.stringify(args.query.trim())}, mode: "bm25" }) in one call (BM25 relevance ranking)`;
           found.hint = found.hint ? `${found.hint}; ${searchHint}` : searchHint;
         }
         return toolStructured(id, all ? found : capGrepPayload(found));

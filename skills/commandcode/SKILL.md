@@ -126,7 +126,7 @@ Maintenance: run `mcp-code-mode --doctor` (defaults to `--skills warn`; also pri
 
 ## Hosts that speak MCP
 
-An alternative to the CLI is registering the runner as one stdio MCP server, which exposes `run_code`, `read_spill` (paging **or** `query`-based search) and (only when the catalog overflows or `--catalog-limit 0`) `list_tools`, `search_tools` (lexical ranking over name, description and parameters) and `describe_tool` (one compact TypeScript declaration):
+An alternative to the CLI is registering the runner as one stdio MCP server, which exposes `run_code`, `read_spill` (paging, regex `query`, or `mode: "bm25"` / `rank: true` ranked search in one call) and (only when the catalog overflows or `--catalog-limit 0`) `list_tools`, `search_tools` (lexical ranking over name, description and parameters) and `describe_tool` (one compact TypeScript declaration):
 
 ```json
 {

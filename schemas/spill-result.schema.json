@@ -54,6 +54,34 @@
         "hint": { "type": "string" }
       },
       "additionalProperties": false
+    },
+    {
+      "title": "SpillSearchResult",
+      "description": "BM25-ranked payload returned by spill.search(), the spill.search CLI, and read_spill({ query, mode: \"bm25\" }).",
+      "type": "object",
+      "required": ["matches", "total", "query", "returned", "truncated"],
+      "properties": {
+        "matches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["index", "score", "text", "offset"],
+            "properties": {
+              "index": { "type": "integer", "minimum": 0 },
+              "score": { "type": "number" },
+              "text": { "type": "string" },
+              "offset": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "total": { "type": "integer", "minimum": 0, "description": "Ranked hits found before any payload cap; returned may be smaller." },
+        "query": { "type": "string" },
+        "returned": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" },
+        "hint": { "type": "string" }
+      },
+      "additionalProperties": false
     }
   ]
 }

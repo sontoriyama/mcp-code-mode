@@ -1139,7 +1139,7 @@ test('read_spill multi-word query with zero matches hints spill.search BM25, sin
     }).promise;
     const missedPayload = JSON.parse(missed.result.content[0].text);
     assert.equal(missedPayload.returned, 0);
-    assert.match(missedPayload.hint, /spill\.search/);
+    assert.match(missedPayload.hint, /read_spill\(\{ query: "quick fox", mode: "bm25" \}\)/);
     assert.match(missedPayload.hint, /BM25/);
     assert.match(missedPayload.hint, /"quick fox"/);
 
@@ -1161,7 +1161,7 @@ test('read_spill multi-word query with zero matches hints spill.search BM25, sin
     }).promise;
     const matchedPayload = JSON.parse(matched.result.content[0].text);
     assert.ok(matchedPayload.returned > 0);
-    assert.doesNotMatch(matchedPayload.hint ?? '', /spill\.search/);
+    assert.doesNotMatch(matchedPayload.hint ?? '', /mode: "bm25"/);
 
     // all: true behaves the same across spills.
     const allMissed = await srv.call('tools/call', {
@@ -1171,7 +1171,7 @@ test('read_spill multi-word query with zero matches hints spill.search BM25, sin
     }).promise;
     const allPayload = JSON.parse(allMissed.result.content[0].text);
     assert.equal(allPayload.returned, 0);
-    assert.match(allPayload.hint, /spill\.search/);
+    assert.match(allPayload.hint, /mode: "bm25"/);
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
