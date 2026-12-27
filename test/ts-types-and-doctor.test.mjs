@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { formatEntryParams, formatEntrySignature } from '../src/ts-types.mjs';
 import { compactInputSchema } from '../src/mcp-client.mjs';
 import { runDoctor, installAllSkills, installSkill, detectPathShadowing, readPackageVersionForBin, projectCompactDoctor, COMPACT_DOCTOR_MAX_CHARS } from '../src/doctor.mjs';
-import { setupMcpEntries } from '../src/setup.mjs';
+import { setupMcpEntries, describeMcpEntry } from '../src/setup.mjs';
 import { isAliasFullyDenied } from '../src/tools.mjs';
 import { runProgram } from '../src/lib.mjs';
 
@@ -576,4 +576,61 @@ test('doctor compact projection hides per-target differs/unsupported noise from 
   const compact = projectCompactDoctor(report);
   assert.deepEqual(compact.agents, { ok: 1 });
   assert.equal(compact.agentsDrift, 3);
+});
+
+test('doctor reports mcp-code-mode --serve-mcp entries missing upstream flags (JSON and TOML)', () => {
+  const home = mkdtempSync(join(tmpdir(), 'codemode-doctor-upstreams-'));
+  try {
+    // cursor: JSON target, entry that starts the server with no tool source.
+    mkdirSync(join(home, '.cursor'), { recursive: true });
+    const cursorCfg = join(home, '.cursor', 'mcp.json');
+    writeFileSync(cursorCfg, JSON.stringify({ mcpServers: { codemode: { command: 'mcp-code-mode', args: ['--serve-mcp'] } } }));
+    // codex: TOML target, same gap.
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    writeFileSync(join(home, '.codex', 'config.toml'), '[mcp_servers.codemode]\ncommand = "mcp-code-mode"\nargs = ["--serve-mcp"]\n');
+    // claude: healthy entry that carries --mcp-config.
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ mcpServers: { codemode: { command: 'mcp-code-mode', args: ['--serve-mcp', '--mcp-config', '/abs/up.json'] } } }));
+
+    const report = runDoctor({ version: 'test', homeDir: home, skillsPolicy: 'off' });
+    const noUpstream = (report.warnings ?? []).filter((w) => w.code === 'AGENT_NO_UPSTREAMS');
+    assert.equal(noUpstream.length, 1, 'one aggregated warning for entries serving without upstreams');
+    assert.match(noUpstream[0].message, /cursor/);
+    assert.match(noUpstream[0].message, /codex/);
+    assert.doesNotMatch(noUpstream[0].message, /claude/);
+    assert.match(noUpstream[0].message, /tools\.\*/);
+    assert.match(noUpstream[0].message, /--mcp-config/);
+    assert.match(noUpstream[0].fix, /--mcp-config/);
+
+    assert.equal(report.mcpEntries.find((e) => e.id === 'cursor').noUpstreams, true);
+    assert.equal(report.mcpEntries.find((e) => e.id === 'codex').noUpstreams, true);
+    assert.equal(report.mcpEntries.find((e) => e.id === 'claude').noUpstreams, undefined);
+    assert.equal(report.mcpEntries.find((e) => e.id === 'claude').status, 'ok');
+    assert.equal(report.ok, true, 'the finding stays advisory and never fails --doctor');
+
+    // Adding --mcp-config clears the finding for that agent.
+    writeFileSync(cursorCfg, JSON.stringify({ mcpServers: { codemode: { command: 'mcp-code-mode', args: ['--serve-mcp', '--mcp-config', '/abs/up.json'] } } }));
+    const fixed = runDoctor({ version: 'test', homeDir: home, skillsPolicy: 'off' });
+    const after = (fixed.warnings ?? []).filter((w) => w.code === 'AGENT_NO_UPSTREAMS');
+    assert.equal(after.length, 1);
+    assert.doesNotMatch(after[0].message, /cursor/);
+    assert.match(after[0].message, /codex/);
+    assert.equal(fixed.mcpEntries.find((e) => e.id === 'cursor').noUpstreams, undefined);
+
+    // Compact projection keeps the cause and its actionable fix within budget.
+    const compact = projectCompactDoctor(fixed);
+    const compactWarning = compact.warnings.find((w) => w.code === 'AGENT_NO_UPSTREAMS');
+    assert.ok(compactWarning, 'compact keeps the AGENT_NO_UPSTREAMS warning');
+    assert.match(compactWarning.fix, /codex/);
+    assert.equal(compact.ok, true);
+    assert.ok(JSON.stringify(compact).length <= COMPACT_DOCTOR_MAX_CHARS);
+
+    // Any other server command that happens to use --serve-mcp is never flagged.
+    writeFileSync(cursorCfg, JSON.stringify({ mcpServers: { codemode: { command: 'my-wrapper', args: ['--serve-mcp'] } } }));
+    assert.equal(describeMcpEntry({ targetId: 'cursor', homeDir: home }).noUpstreams, undefined, 'non mcp-code-mode command is never flagged');
+    // --serve-mcp swallowed as another flag's value is not a serve invocation.
+    writeFileSync(cursorCfg, JSON.stringify({ mcpServers: { codemode: { command: 'mcp-code-mode', args: ['--catalog-limit', '--serve-mcp'] } } }));
+    assert.equal(describeMcpEntry({ targetId: 'cursor', homeDir: home }).noUpstreams, undefined);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
