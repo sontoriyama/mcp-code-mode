@@ -293,12 +293,26 @@ export function assertHttpUrl(toolName, url) {
 
 const MAX_ERROR_LINE_CHARS = 200;
 
+function streamErrorLines(value) {
+  if (typeof value !== 'string' || value.trim().length === 0) return [];
+  return value.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+}
+
 function execErrorLines(err) {
-  const candidates = [err?.stderr, err?.stdout, err?.message];
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.trim().length > 0) {
-      return c.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    }
+  const stderrLines = streamErrorLines(err?.stderr);
+  const stdoutLines = streamErrorLines(err?.stdout);
+  // A failing command usually writes its own cause to stdout and the diagnostic detail to stderr;
+  // dropping stdout whenever stderr is non-empty would hide the cause.
+  if (stderrLines.length > 0 && stdoutLines.length > 0) {
+    // Keep the stdout cause, the first stderr line (usually the error code/kind) and the last.
+    const combined = [stdoutLines[0]];
+    if (stderrLines[0] !== combined[0]) combined.push(stderrLines[0]);
+    const lastStderr = stderrLines[stderrLines.length - 1];
+    if (!combined.includes(lastStderr)) combined.push(lastStderr);
+    return combined;
+  }
+  for (const lines of [stderrLines, stdoutLines, streamErrorLines(err?.message)]) {
+    if (lines.length > 0) return lines;
   }
   return [];
 }
@@ -307,12 +321,21 @@ function clipErrorLine(line) {
   return line.length > MAX_ERROR_LINE_CHARS ? `${line.slice(0, MAX_ERROR_LINE_CHARS - 1)}…` : line;
 }
 
+export const MCP_TIMEOUT_HINT = 'raise --subcall-timeout-ms; the upstream may ignore notifications/cancelled and stay busy';
+
+export function formatMcpTimeoutMessage(method, ms, label = '') {
+  const kind = label ? `MCP ${label} request` : 'MCP request';
+  return `${kind} "${method}" timed out after ${ms}ms (hint: ${MCP_TIMEOUT_HINT})`;
+}
+
 export function formatExecErrorDetail(err, cmd, platform = process.platform) {
   const lines = execErrorLines(err);
   const cause = clipErrorLine(lines[0] ?? '');
   const last = clipErrorLine(lines.length > 0 ? lines[lines.length - 1] : '');
-  // The real cause is usually the first line; the last one carries the detail. Keep both.
-  const detail = cause && last && cause !== last ? `${cause} — ${last}` : (last || cause);
+  // The real cause is usually the first line; the last one carries the detail. Keep both, plus
+  // the first stderr line when both streams spoke (it often names the error kind).
+  const unique = [...new Set(lines)];
+  const detail = unique.length > 0 ? unique.map(clipErrorLine).join(' — ') : last || cause;
   const meta = [];
   if (err?.killed && err?.signal) meta.push(`killed:${err.signal}`);
   if (err?.code !== undefined && err?.code !== null) meta.push(`code:${err.code}`);

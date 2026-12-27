@@ -1560,7 +1560,7 @@ export function parseCliArgs(argv, env = process.env) {
   if (opts.mode === 'recipe') {
     opts.recipeOperands = positional;
     if ((opts.recipeName === 'test' || opts.recipeName === 'build' || opts.recipeName === 'wrap') && opts.recipeOperands.length > 0) {
-      throw new Error(`${opts.recipeName} takes its command after "--" (for example: mcp-code-mode ${opts.recipeName} -- npm test)`);
+      throw new Error(`${opts.recipeName} takes its command after "--" (for example: mcp-code-mode ${opts.recipeName} -- npm test; in Windows PowerShell the npm .ps1 shim swallows a bare "--": quote it (mcp-code-mode ${opts.recipeName} '--' npm test) or use mcp-code-mode.cmd)`);
     }
     if (opts.recipeName === 'wrap' && opts.recipeGrep !== null) {
       compileWrapGrep(opts.recipeGrep);
@@ -1682,7 +1682,7 @@ function loadCliArgs(opts) {
       const parsed = JSON.parse(opts.argsJson);
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
     } catch {
-      throw new Error('invalid jsonArgs');
+      throw new Error('invalid jsonArgs (pass valid JSON; in Windows PowerShell quote the recipe separator: mcp-code-mode wrap \'--\' node x.mjs)');
     }
   }
   return {};

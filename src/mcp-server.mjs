@@ -1379,7 +1379,7 @@ export function createDispatcher({
         } : {}),
       });
     }
-    return fail(id, -32602, `Unknown tool: ${name}`);
+    return fail(id, -32602, `Unknown tool: ${name} (run search_tools or list_tools to discover available tools)`);
   }
 
   function cancelRequest(requestId) {
