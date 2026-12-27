@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { ensureOutDir, safeRealpath } from './spill.mjs';
+import { withAdvisoryLock } from './telemetry.mjs';
 
 export const RECIPE_HISTORY_MAX_BYTES = 512 * 1024;
 const OUTCOME_WINDOW = 5;
@@ -71,6 +72,48 @@ function ensureHistoryDir(spillDir) {
     if ((st.mode & 0o077) !== 0) chmodSync(historyDir, 0o700);
   }
   return historyDir;
+}
+
+// True when a history record already exists for this key. Only ENOENT means "no history": any
+// other error (EIO, EPERM, ...) propagates so callers skip seeding instead of overwriting a
+// record whose existence could not be established.
+export function hasRecipeHistory(spillDir, key) {
+  let historyDir;
+  try {
+    historyDir = ensureHistoryDir(spillDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+  try {
+    const st = lstatSync(join(historyDir, `${key}.json`));
+    return st.isFile() && !st.isSymbolicLink();
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+// Serializes a read-compute-write cycle for one history key so two concurrent runs of the same
+// recipe/cwd/command cannot interleave and lose streaks. Exclusive contract: the callback runs
+// only when the lock was acquired, and returns { acquired, value } so callers can report the
+// failure without hiding the wrapped command's result.
+export function withRecipeHistoryLock(spillDir, key, fn, { onLockFailed } = {}) {
+  const fail = () => {
+    onLockFailed?.();
+    return { acquired: false, value: undefined };
+  };
+  let historyDir;
+  try {
+    historyDir = ensureHistoryDir(spillDir);
+  } catch {
+    return fail();
+  }
+  return withAdvisoryLock(
+    join(historyDir, `${key}.json`),
+    () => ({ acquired: true, value: fn() }),
+    { onLockFailed: fail },
+  );
 }
 
 export function loadRecipeHistory(spillDir, key) {

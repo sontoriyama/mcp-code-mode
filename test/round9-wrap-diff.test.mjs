@@ -116,8 +116,10 @@ test('wrap --diff classifies new, fixed, stillFailing (with run count), notRun, 
   assert.equal(r1.exitCode, 1);
   assert.equal(r1.passthrough, false);
   assert.equal(r1.payload.diff.hasPrevious, false);
+  assert.equal(r1.payload.diff.baseline, true);
   assert.equal(r1.payload.diff.identical, false);
-  assert.deepEqual(r1.payload.diff.new, ['ERROR: fail-A', 'ERROR: fail-B']);
+  assert.deepEqual(r1.payload.diff.baselineFailing, ['ERROR: fail-A', 'ERROR: fail-B']);
+  assert.deepEqual(r1.payload.diff.new, []);
   assert.deepEqual(r1.payload.diff.fixed, []);
   assert.deepEqual(r1.payload.diff.stillFailing, []);
 

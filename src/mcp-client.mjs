@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { PKG_NAME, VERSION } from './version.mjs';
 import { resolve } from 'node:path';
-import { buildSpawnSpec, quoteCmdArg, ToolCallError } from './core.mjs';
+import { buildSpawnSpec, formatMcpTimeoutMessage, quoteCmdArg, ToolCallError } from './core.mjs';
 import { stripInheritedAuditKey } from './audit.mjs';
 import { McpHttpClient, validateHttpUrl } from './mcp-http-client.mjs';
 import { createInferredTypeCache, recordInferredType } from './ts-types.mjs';
@@ -615,7 +615,9 @@ export class McpStdioClient {
           );
           this._killTree(doomed, 'SIGKILL', { forceGroup: true });
         }
-        rejectPromise(new ToolCallError(toolName, `MCP request "${method}" timed out after ${ms}ms`));
+        const timeoutErr = new ToolCallError(toolName, formatMcpTimeoutMessage(method, ms));
+        timeoutErr.timedOut = true;
+        rejectPromise(timeoutErr);
       }, ms);
       timer.unref?.();
 

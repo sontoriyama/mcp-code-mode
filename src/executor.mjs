@@ -1257,7 +1257,7 @@ function extractMissingToolHint(message, registry) {
     const more = keys.length > 12 ? ` (+${keys.length - 12} more; see --list-tools)` : '';
     const closest = findClosestMatch(prop, keys);
     const didYouMean = closest ? `; did you mean ${toolPath('mcp', alias, closest)}?` : '';
-    return `${toolPath('mcp', alias, prop)} does not exist; available: ${shown}${more}${didYouMean}`;
+    return `${toolPath('mcp', alias, prop)} does not exist; available: ${shown}${more}${didYouMean}; await listTools(...) lists every tool`;
   }
   const hit = /^tools\s*\.\s*([A-Za-z_$][\w$]*)\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*['"]([^'"]+)['"]\s*\])$/.exec(expr);
   if (!hit) return null;
@@ -1272,7 +1272,7 @@ function extractMissingToolHint(message, registry) {
   const more = keys.length > 12 ? ` (+${keys.length - 12} more; see --list-tools)` : '';
   const closest = findClosestMatch(prop, keys);
   const didYouMean = closest ? `; did you mean ${toolPath(ns, closest)}?` : '';
-  return `${toolPath(ns, prop)} does not exist; available: ${shown}${more}${didYouMean}`;
+  return `${toolPath(ns, prop)} does not exist; available: ${shown}${more}${didYouMean}; await listTools(...) lists every tool`;
 }
 
 function matchesDirectNamespaceRead(source, ns, escapedProp) {

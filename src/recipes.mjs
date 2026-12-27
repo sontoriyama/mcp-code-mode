@@ -6,7 +6,7 @@ import { buildSpawnSpec } from './core.mjs';
 import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import { createSpillStreamWriter, writeSpillArtifact } from './spill.mjs';
-import { computeWrapDiff, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory } from './recipe-history.mjs';
+import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory, withRecipeHistoryLock } from './recipe-history.mjs';
 import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput } from './recipe-runners.mjs';
 
 export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch', 'wrap']);
@@ -103,7 +103,7 @@ const HELP = Object.freeze({
     '  --tail <n>            Trailing lines in the summary (default: 10, max: 200)',
     '  --max-line-chars <n>  Maximum characters per line in the summary (default: 300, max: 4000)',
     '  --max-items <n>       Maximum matching lines in the summary (default: 12)',
-    '  --diff                Compare against previous run (new, fixed, stillFailing, notRun, flaky, identical)',
+    '  --diff                Compare against previous run (new, fixed, stillFailing, notRun, flaky, identical; first run reports baseline)',
     '',
     'example:',
     '  mcp-code-mode wrap -- npm test',
@@ -1193,38 +1193,89 @@ async function executeRecipeInner({
       maxMatches: maxItems,
       scrubFn: identity,
     });
-    if (diff) {
+    const key = historyKey(cwd, 'wrap', command);
+    let historySaveFailed = false;
+    const computeHistory = (prev, historyExisted, { persist = true } = {}) => {
       const re = compileWrapGrep(grep);
       const splitLines = summaryText === '' ? [] : summaryText.split('\n').filter((l) => l.trim() !== '');
       const failingItems = [...new Set(splitLines.filter((line) => re.test(line)))];
       const seenItems = [...new Set(splitLines.filter((line) => /^\s*(?:ok|pass)\b/i.test(line)))];
-      const key = historyKey(cwd, 'wrap', command);
-      const prev = noSpill ? null : loadRecipeHistory(spillDir, key);
-      const computed = computeWrapDiff(prev, { exitCode, failingItems, seenItems });
-      if (!noSpill) {
+      const result = computeWrapDiff(prev, { exitCode, failingItems, seenItems });
+      // --diff runs always persist; a plain wrap only seeds a baseline that does not exist yet, so
+      // it never overwrites the streaks/flaky history --diff owns (and a transient read failure
+      // that returns null cannot be mistaken for "no history" thanks to hasRecipeHistory).
+      if (persist && !noSpill && (diff || (!prev && !historyExisted))) {
         try {
-          saveRecipeHistory(spillDir, key, computed.nextRecord);
-        } catch { /* non-fatal history persistence error */ }
+          saveRecipeHistory(spillDir, key, result.nextRecord);
+        } catch {
+          historySaveFailed = true;
+        }
       }
+      return result;
+    };
+    let computed = null;
+    if (diff) {
+      if (noSpill) {
+        computed = computeHistory(null, false);
+      } else {
+        const locked = withRecipeHistoryLock(spillDir, key, () => {
+          let existed;
+          try {
+            existed = hasRecipeHistory(spillDir, key);
+          } catch {
+            // Existence could not be established (non-ENOENT): never overwrite existing history.
+            existed = true;
+          }
+          return computeHistory(loadRecipeHistory(spillDir, key), existed);
+        }, {
+          onLockFailed: () => { historySaveFailed = true; },
+        });
+        if (locked.acquired) computed = locked.value;
+        else {
+          // Lock not acquired: report the failure but never hide the wrapped command's result.
+          historySaveFailed = true;
+          computed = computeHistory(loadRecipeHistory(spillDir, key), true, { persist: false });
+        }
+      }
+    } else if (!noSpill) {
+      withRecipeHistoryLock(spillDir, key, () => {
+        let exists;
+        try {
+          exists = hasRecipeHistory(spillDir, key);
+        } catch {
+          historySaveFailed = true;
+          return null;
+        }
+        if (exists) return null;
+        return computeHistory(null, false);
+      }, {
+        onLockFailed: () => { historySaveFailed = true; },
+      });
+    }
+    if (diff) {
       const clipDiffLine = (line) => (line.length > maxLineChars ? `${line.slice(0, maxLineChars)}...` : line);
       const boundList = (list, mapFn) => ({
         items: list.slice(0, maxItems).map(mapFn),
         omitted: Math.max(0, list.length - maxItems),
       });
-      const diffNew = boundList(computed.diff.new, clipDiffLine);
-      const diffFixed = boundList(computed.diff.fixed, clipDiffLine);
-      const diffStill = boundList(computed.diff.stillFailing, (entry) => ({ item: clipDiffLine(entry.item), runs: entry.runs }));
-      const diffNotRun = boundList(computed.diff.notRun, clipDiffLine);
-      const diffFlaky = boundList(computed.diff.flaky, clipDiffLine);
+      const isBaseline = !computed.diff.hasPrevious;
+      const diffNew = boundList(isBaseline ? [] : computed.diff.new, clipDiffLine);
+      const diffBaseline = boundList(isBaseline ? computed.diff.new : [], clipDiffLine);
+      const diffFixed = boundList(isBaseline ? [] : computed.diff.fixed, clipDiffLine);
+      const diffStill = boundList(isBaseline ? [] : computed.diff.stillFailing, (entry) => ({ item: clipDiffLine(entry.item), runs: entry.runs }));
+      const diffNotRun = boundList(isBaseline ? [] : computed.diff.notRun, clipDiffLine);
+      const diffFlaky = boundList(isBaseline ? [] : computed.diff.flaky, clipDiffLine);
       const diffOmitted = {
         new: diffNew.omitted,
         fixed: diffFixed.omitted,
         stillFailing: diffStill.omitted,
         notRun: diffNotRun.omitted,
         flaky: diffFlaky.omitted,
+        ...(diffBaseline.omitted > 0 ? { baselineFailing: diffBaseline.omitted } : {}),
       };
       const diffPayload = {
         hasPrevious: computed.diff.hasPrevious,
+        ...(isBaseline ? { baseline: true, baselineFailing: diffBaseline.items } : {}),
         identical: computed.diff.identical,
         new: diffNew.items,
         fixed: diffFixed.items,
@@ -1244,6 +1295,7 @@ async function executeRecipeInner({
           ...(outcome.truncated ? { outputTruncated: true } : {}),
           ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
           ...(noSpill ? { historyUnavailable: true } : {}),
+          ...(historySaveFailed ? { historySaveFailed: true } : {}),
           identical: computed.identical,
           ...(computed.summary ? { summary: computed.summary } : {}),
           diff: diffPayload,
@@ -1273,6 +1325,7 @@ async function executeRecipeInner({
         omittedMatches: summary.omittedMatches,
         spill,
         ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+        ...(historySaveFailed ? { historySaveFailed: true } : {}),
       },
       exitCode,
     };

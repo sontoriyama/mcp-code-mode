@@ -3,7 +3,7 @@
 // Mcp-Session-Id tracking, SSE response parsing, AbortSignal cancellation,
 // paginated tools/list, and clean DELETE/abort shutdown.
 import { PKG_NAME, VERSION } from './version.mjs';
-import { mergeSignals, ToolCallError } from './core.mjs';
+import { formatMcpTimeoutMessage, mergeSignals, ToolCallError } from './core.mjs';
 import { QUOTA_BUDGET, QUOTA_CODES, QuotaError } from './quota.mjs';
 import { recordInferredType } from './ts-types.mjs';
 
@@ -742,7 +742,7 @@ export class McpHttpClient {
         if (!isNotification && payload.id !== undefined) {
           void this._notify(toolName, 'notifications/cancelled', { requestId: payload.id, reason: 'timeout' });
         }
-        const tErr = new ToolCallError(toolName, `MCP HTTP request "${payload.method}" timed out after ${ms}ms`);
+        const tErr = new ToolCallError(toolName, formatMcpTimeoutMessage(payload.method, ms, 'HTTP'));
         tErr.timedOut = true;
         throw tErr;
       }
@@ -894,7 +894,7 @@ export class McpHttpClient {
           this.pending.delete(id);
           cleanup();
           void this._notify(toolName, 'notifications/cancelled', { requestId: id, reason: 'timeout' });
-          const tErr = new ToolCallError(toolName, `MCP SSE request "${method}" timed out after ${ms}ms`);
+          const tErr = new ToolCallError(toolName, formatMcpTimeoutMessage(method, ms, 'SSE'));
           tErr.timedOut = true;
           rejectPromise(tErr);
         }, ms);

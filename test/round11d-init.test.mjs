@@ -477,6 +477,7 @@ test('R11d S2/S3: init conflict handling (--force), skill conflicts, backups, an
       assert.equal(dryHost.skill.written, false);
       assert.equal(dryHost.hook.status, 'added');
       assert.equal(dryHost.hook.written, false);
+      assert.equal(dryHost.probeSkipped, true);
       assert.equal(existsSync(join(dry.home, '.claude.json')), false);
       assert.equal(existsSync(join(dry.home, '.claude', 'settings.json')), false);
       assert.equal(existsSync(join(dry.home, '.claude', 'skills', 'mcp-code-mode', 'SKILL.md')), false);
@@ -486,7 +487,7 @@ test('R11d S2/S3: init conflict handling (--force), skill conflicts, backups, an
       const textRes = runNode(RUN_MJS, ['init', '--agents', 'claude', '--dry-run', '--no-direct-node'], { cwd: dry.cwd, env: dryEnv });
       assert.equal(textRes.status, 0, textRes.stderr + textRes.stdout);
       assert.deepEqual(textRes.stdout.trim().split(/\r?\n/), [
-        'claude: mcp=added skill=written hook=added probe=not-installed',
+        'claude: mcp=would-add skill=would-write hook=would-add probe=skipped(not-installed)',
         'init: ok',
       ]);
     } finally {
@@ -698,6 +699,46 @@ test('R11d S2/S3 regression: init --agents gemini never creates ~/.gemini/skills
     const doctorReport = JSON.parse(doctor.stdout);
     assert.equal(doctorReport.ok, true);
     assert.equal(existsSync(join(ws.home, '.gemini', 'skills')), false, '--doctor must not create ~/.gemini/skills');
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test('R11k review: init --dry-run keeps refused conflicts as differs and plans updates in the future tense', () => {
+  const ws = makeWorkspace('cm-r11k-dry-conflict-');
+  try {
+    mkdirSync(join(ws.home, '.claude'), { recursive: true });
+    const conflictingHook = JSON.stringify({
+      keep: true,
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval claude --old' }] },
+        ],
+      },
+    });
+    writeFileSync(join(ws.home, '.claude', 'settings.json'), conflictingHook);
+    const skillDir = join(ws.home, '.claude', 'skills', 'mcp-code-mode');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, 'SKILL.md'), 'custom old skill\n');
+    const env = isolatedEnv(ws.home, { binDir: ws.bin });
+
+    const blocked = runNode(RUN_MJS, ['init', '--agents', 'claude', '--dry-run', '--json', '--no-direct-node'], { cwd: ws.cwd, env });
+    const blockedReport = JSON.parse(blocked.stdout);
+    assert.equal(blockedReport.ok, false);
+    assert.equal(blockedReport.results[0].skill.status, 'differs');
+    assert.equal(blockedReport.results[0].hook.status, 'differs');
+    assert.match(blockedReport.summary[0], /skill=differs/);
+    assert.match(blockedReport.summary[0], /hook=differs/);
+    assert.equal(blockedReport.summary.at(-1), 'init: failed');
+
+    const forced = runNode(RUN_MJS, ['init', '--agents', 'claude', '--dry-run', '--force', '--json', '--no-direct-node'], { cwd: ws.cwd, env });
+    assert.equal(forced.status, 0, forced.stderr + forced.stdout);
+    const forcedReport = JSON.parse(forced.stdout);
+    assert.equal(forcedReport.ok, true);
+    assert.match(forcedReport.summary[0], /skill=would-write/);
+    assert.match(forcedReport.summary[0], /hook=would-update/);
+    assert.equal(readFileSync(join(ws.home, '.claude', 'settings.json'), 'utf8'), conflictingHook);
+    assert.equal(readFileSync(join(skillDir, 'SKILL.md'), 'utf8'), 'custom old skill\n');
   } finally {
     cleanup(ws);
   }

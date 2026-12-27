@@ -5,6 +5,12 @@
 
 export const DEFAULT_SEARCH_LIMIT = 5;
 export const MAX_SEARCH_LIMIT = 50;
+// MCP read_spill({ mode: 'bm25' }) advertises its own contract and runs on the shared dispatcher
+// thread, so its query work and match counts are bounded explicitly.
+export const DEFAULT_READ_SPILL_BM25_MATCHES = 50;
+export const MAX_READ_SPILL_BM25_MATCHES = 500;
+export const MAX_BM25_QUERY_CHARS = 2048;
+export const MAX_BM25_QUERY_TERMS = 32;
 export const SEARCH_CHUNK_CHARS = 400;
 export const SEARCH_SNIPPET_CHARS = 200;
 const BM25_K1 = 1.2;
@@ -108,7 +114,7 @@ function buildSnippet(chunk, queryRegExp) {
   return { text: text.slice(start, end), offset: chunk.offset + start };
 }
 
-export function searchSpillText(text, query, { limit = DEFAULT_SEARCH_LIMIT, offset = 0 } = {}) {
+export function searchSpillText(text, query, { limit = DEFAULT_SEARCH_LIMIT, offset = 0, maxLimit = MAX_SEARCH_LIMIT } = {}) {
   if (typeof query !== 'string' || query.trim().length === 0) {
     throw new TypeError('spill.search expects a non-empty string query');
   }
@@ -118,7 +124,7 @@ export function searchSpillText(text, query, { limit = DEFAULT_SEARCH_LIMIT, off
   if (!Number.isInteger(offset) || offset < 0) {
     throw new TypeError('spill.search expects a non-negative integer offset');
   }
-  const cappedLimit = Math.min(limit, MAX_SEARCH_LIMIT);
+  const cappedLimit = Math.min(limit, Number.isInteger(maxLimit) && maxLimit > 0 ? maxLimit : MAX_SEARCH_LIMIT);
   const queryTerms = [...new Set(tokenizeSearchText(query))];
   if (queryTerms.length === 0) {
     return { matches: [], total: 0, query };

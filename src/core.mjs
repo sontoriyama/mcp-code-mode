@@ -293,26 +293,48 @@ export function assertHttpUrl(toolName, url) {
 
 const MAX_ERROR_LINE_CHARS = 200;
 
-function execErrorLines(err) {
-  const candidates = [err?.stderr, err?.stdout, err?.message];
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.trim().length > 0) {
-      return c.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    }
-  }
-  return [];
+function streamErrorLines(value) {
+  if (typeof value !== 'string' || value.trim().length === 0) return [];
+  return value.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 }
 
 function clipErrorLine(line) {
   return line.length > MAX_ERROR_LINE_CHARS ? `${line.slice(0, MAX_ERROR_LINE_CHARS - 1)}…` : line;
 }
 
+// Transport/subcall timers are controlled by the upstream timeoutMs config or request opts.timeout;
+// --subcall-timeout-ms is a separate quota deadline and does not raise them.
+export const MCP_TIMEOUT_HINT = 'set timeoutMs on the upstream config or request opts.timeout; the upstream may ignore notifications/cancelled and stay busy';
+
+export function formatMcpTimeoutMessage(method, ms, label = '') {
+  const kind = label ? `MCP ${label} request` : 'MCP request';
+  return `${kind} "${method}" timed out after ${ms}ms (hint: ${MCP_TIMEOUT_HINT})`;
+}
+
 export function formatExecErrorDetail(err, cmd, platform = process.platform) {
-  const lines = execErrorLines(err);
-  const cause = clipErrorLine(lines[0] ?? '');
-  const last = clipErrorLine(lines.length > 0 ? lines[lines.length - 1] : '');
-  // The real cause is usually the first line; the last one carries the detail. Keep both.
-  const detail = cause && last && cause !== last ? `${cause} — ${last}` : (last || cause);
+  const stderrLines = streamErrorLines(err?.stderr);
+  const stdoutLines = streamErrorLines(err?.stdout);
+  // A failing command usually writes its own cause to stdout and the diagnostic detail to stderr;
+  // dropping stdout whenever stderr is non-empty would hide the cause. Keep the stdout cause, the
+  // first stderr line (usually the error kind) and the last stderr line, so mixed-stream summaries
+  // stay bounded at three lines.
+  let lines;
+  if (stderrLines.length > 0 && stdoutLines.length > 0) {
+    const combined = [stdoutLines[0], stderrLines[0], stderrLines[stderrLines.length - 1]];
+    lines = [...new Set(combined)];
+  } else {
+    // Single-stream failures keep first-and-last selection so a huge log never inflates the message.
+    const single = stderrLines.length > 0
+      ? stderrLines
+      : (stdoutLines.length > 0 ? stdoutLines : streamErrorLines(err?.message));
+    if (single.length === 0) lines = [];
+    else {
+      const first = single[0];
+      const last = single[single.length - 1];
+      lines = first === last ? [first] : [first, last];
+    }
+  }
+  const detail = lines.map(clipErrorLine).join(' — ');
   const meta = [];
   if (err?.killed && err?.signal) meta.push(`killed:${err.signal}`);
   if (err?.code !== undefined && err?.code !== null) meta.push(`code:${err.code}`);

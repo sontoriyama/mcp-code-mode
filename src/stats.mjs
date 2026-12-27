@@ -1,7 +1,7 @@
 // Read-only savings summary for `mcp-code-mode stats` (alias `gain`).
 // Reads the local telemetry store written by src/telemetry.mjs; never mutates anything
 // and never touches the network.
-import { readLocalSavingsSummary } from './telemetry.mjs';
+import { parseSinceEpochMs, readLocalSavingsSummary } from './telemetry.mjs';
 import { resolveOutDirConfig } from './spill.mjs';
 
 export const BYTES_PER_TOKEN = 4;
@@ -54,15 +54,30 @@ export function buildStatsReport({
   env = process.env,
   disabled = false,
   outDir = null,
+  sinceMs = null,
 } = {}) {
+  const sinceEpochMs = sinceMs === null || sinceMs === undefined ? null : parseSinceEpochMs(sinceMs);
   const summary = readLocalSavingsSummary({
     cwd,
     env,
     disabled,
     outDir: outDir ?? resolveOutDirConfig(env, cwd),
+    ...(sinceEpochMs === null ? {} : { sinceMs: sinceEpochMs }),
   });
   if (!summary.enabled) {
-    return { enabled: false, scope: 'local', workspace: cwd };
+    return {
+      enabled: false,
+      scope: 'local',
+      workspace: cwd,
+      // A requested window stays visible even when telemetry is off, so the caller can tell
+      // "no data because disabled" apart from "the flag was dropped".
+      ...(sinceEpochMs === null ? {} : {
+        sinceMs: sinceEpochMs,
+        since: new Date(sinceEpochMs).toISOString(),
+        samples: 0,
+        note: 'telemetry is disabled (--no-telemetry / CODEMODE_NO_TELEMETRY=1); no runs are recorded',
+      }),
+    };
   }
   const compact = {
     runs: summary.compact?.runs ?? 0,
@@ -89,6 +104,14 @@ export function buildStatsReport({
     scope: summary.scope,
     workspace: cwd,
     ...(summary.file ? { file: summary.file } : {}),
+    // Window metadata only exists when a --since cutoff was requested, so the default
+    // (unwindowed) report keeps its exact pre-change key set and human/JSON bytes.
+    ...(sinceEpochMs === null ? {} : {
+      sinceMs: summary.sinceMs,
+      since: summary.since,
+      samples: summary.samples,
+      note: summary.note,
+    }),
     updatedAt: summary.updatedAt,
     runs: summary.runs ?? 0,
     toolCalls: summary.toolCalls ?? 0,
@@ -118,8 +141,14 @@ export function formatStatsHuman(report) {
   const cache = report.cache ?? {};
   const savings = report.savings ?? estimateSavings({});
   lines.push('');
+  const hasWindow = report.sinceMs !== undefined && report.sinceMs !== null;
   lines.push(`Workspace  ${report.workspace ?? ''}`);
   lines.push(`Scope      ${report.scope ?? 'local'}`);
+  if (hasWindow) {
+    const sinceIso = report.since ?? new Date(report.sinceMs).toISOString();
+    lines.push(`Since      ${sinceIso}`);
+    lines.push(`Samples    ${formatCount(report.samples ?? 0)} runs recorded since then`);
+  }
   lines.push(`Updated    ${report.updatedAt ?? 'never'}`);
   lines.push('');
   lines.push(`Runs           ${formatCount(report.runs)}`);
@@ -135,6 +164,10 @@ export function formatStatsHuman(report) {
     ? ` (~${formatCount(savings.estimatedTokens)} tokens, ~$${savings.estimatedUsd.toFixed(2)} est. at $${savings.usdPerMillionTokens.toFixed(2)}/1M input tokens; compact + spill)`
     : '';
   lines.push(`Tracked savings (upper bound)  ${formatBytes(savings.bytesUpperBound)}${usd}`);
+  if (hasWindow && report.note) {
+    lines.push('');
+    lines.push(`Note  ${report.note}`);
+  }
   return lines.join('\n');
 }
 
