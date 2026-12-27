@@ -128,7 +128,8 @@ export function createGhPlugin({
       const signal = opts?.signal;
       const validRepo = assertRepo('gh.issueTriage', repo);
       const validNumber = assertPositiveInt('gh.issueTriage', 'number', number);
-      if (me !== undefined && me !== null && (typeof me !== 'string' || !SAFE_TOKEN_RE.test(me) || me.startsWith('-'))) {
+      const meLogin = me === undefined || me === null ? null : (typeof me === 'string' ? me.trim() : '');
+      if (meLogin !== null && (meLogin === '' || !SAFE_TOKEN_RE.test(meLogin) || meLogin.startsWith('-'))) {
         throw new ToolCallError('gh.issueTriage', 'me must be a valid non-flag GitHub login');
       }
       const runGhJson = async (args, flags) => {
@@ -140,10 +141,13 @@ export function createGhPlugin({
         }
       };
       const result = await issueTriageCore(
-        { repo: validRepo, number: validNumber, me: me ?? null },
+        { repo: validRepo, number: validNumber, me: meLogin },
         { runGhJson, sleep: sleepFn, maxUnknownRetries, retryDelayMs, ...(signal ? { signal } : {}) },
       );
-      if (!result.ok) throw new ToolCallError('gh.issueTriage', result.error);
+      if (!result || result.ok !== true) {
+        const message = result && typeof result.error === 'string' && result.error !== '' ? result.error : 'gh.issueTriage failed';
+        throw new ToolCallError('gh.issueTriage', message);
+      }
       return result;
     },
   };

@@ -123,7 +123,21 @@ test('gh.issueTriage validates repo, number and me before touching gh', async ()
   await assert.rejects(() => plugin.issueTriage({ repo: 'nope', number: 1 }), /repo must be a valid owner\/name/);
   await assert.rejects(() => plugin.issueTriage({ repo: REPO, number: 0 }), /number must be a positive integer/);
   await assert.rejects(() => plugin.issueTriage({ repo: REPO, number: 1, me: '--flag' }), /me must be/);
+  await assert.rejects(() => plugin.issueTriage({ repo: REPO, number: 1, me: '   ' }), /me must be/);
   assert.equal(called, false);
+});
+
+test('gh.issueTriage trims the caller login and marks its own claims', async () => {
+  const issue = {
+    ...ISSUE,
+    comments: [
+      { author: { login: 'sontoriyama' }, authorAssociation: 'NONE', createdAt: '2026-12-24T10:00:00Z', body: 'see src/components/DropdownMenu.tsx' },
+    ],
+  };
+  const plugin = createGhPlugin({ execJsonFn: execJsonFixture({ issue }), sleepFn: async () => {} });
+  const result = await plugin.issueTriage({ repo: REPO, number: 15578, me: '  sontoriyama  ' });
+  assert.equal(result.claims[0].mine, true);
+  assert.equal(result.claims[0].author, 'sontoriyama');
 });
 
 test('gh.issueTriage surfaces an unreadable issue as a ToolCallError', async () => {
