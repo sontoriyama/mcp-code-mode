@@ -37,6 +37,13 @@ const GH_PRE_VALUE_FLAGS = ['-R', '--repo', '--hostname'];
 const GH_VIEW_VALUE_FLAGS = [
   '-R', '--repo', '--hostname', '--template', '-t', '--jq', '-q', '--job', '-j', '--json', '--attempt',
 ];
+const GH_ISSUE_VIEW_VALUE_FLAGS = [
+  '-R', '--repo', '--hostname', '--template', '-t', '--jq', '-q', '--json',
+];
+const GH_API_VALUE_FLAGS = [
+  '-R', '--repo', '--hostname', '-X', '--method', '-f', '--raw-field', '-F', '--field',
+  '-H', '--header', '-q', '--jq', '-t', '--template', '--input', '--cache', '-p', '--preview',
+];
 
 export function guardExtensionDir(targetId, homeDir = homedir()) {
   const parts = PI_EXTENSION_TARGETS[targetId];
@@ -99,17 +106,55 @@ function guardFindCompound(str) {
   return -1;
 }
 
+function guardGhSubcommandPosition(tokens, subcommand) {
+  if (tokens[0] !== 'gh') return -1;
+  let i = 1;
+  while (i < tokens.length && tokens[i] !== subcommand) {
+    const tok = tokens[i];
+    if (tok.startsWith('--repo=') || tok.startsWith('-R=') || tok.startsWith('--hostname=')) { i += 1; continue; }
+    if (GH_PRE_VALUE_FLAGS.includes(tok)) { i += 2; continue; }
+    return -1;
+  }
+  return tokens[i] === subcommand ? i : -1;
+}
+
+function guardPositionals(tokens, start, valueFlags) {
+  const positionals = [];
+  for (let i = start; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.startsWith('-')) {
+      if (!tok.includes('=') && valueFlags.includes(tok)) i += 1;
+      continue;
+    }
+    positionals.push(tok);
+  }
+  return positionals;
+}
+
+function guardMatchGhViewNumber(segment, subcommand) {
+  const tokens = guardTokenize(segment);
+  const idx = guardGhSubcommandPosition(tokens, subcommand);
+  if (idx === -1 || tokens[idx + 1] !== 'view') return null;
+  const first = guardPositionals(tokens, idx + 2, GH_ISSUE_VIEW_VALUE_FLAGS)[0];
+  if (!first || !/^\d+$/.test(first)) return null;
+  return { number: first, repo: guardExtractRepo(segment) };
+}
+
+function guardMatchGhIssueTimeline(segment) {
+  const tokens = guardTokenize(segment);
+  const idx = guardGhSubcommandPosition(tokens, 'api');
+  if (idx === -1) return null;
+  const endpoint = guardPositionals(tokens, idx + 1, GH_API_VALUE_FLAGS)[0];
+  if (!endpoint) return null;
+  const match = TIMELINE_PATH_RE.exec(endpoint);
+  if (!match) return null;
+  return { number: match[3], repo: match[1] + '/' + match[2] };
+}
+
 function guardMatchGhRunLog(segment) {
   const tokens = guardTokenize(segment);
-  if (tokens[0] !== 'gh') return false;
-  let i = 1;
-  while (i < tokens.length && tokens[i] !== 'run') {
-    const tok = tokens[i];
-    if (tok.startsWith('--repo=') || tok.startsWith('-R=')) { i += 1; continue; }
-    if (GH_PRE_VALUE_FLAGS.includes(tok)) { i += 2; continue; }
-    return false;
-  }
-  if (tokens[i] !== 'run' || tokens[i + 1] !== 'view') return false;
+  const i = guardGhSubcommandPosition(tokens, 'run');
+  if (i === -1 || tokens[i + 1] !== 'view') return false;
   for (let j = i + 2; j < tokens.length; j += 1) {
     const tok = tokens[j];
     if (tok === '--log' || tok === '--log-failed') return true;
@@ -149,6 +194,33 @@ export function classifyGuardCommand(rawCommand) {
   if (guardMatchGhRunLog(firstSegment)) {
     const repo = guardExtractRepo(firstSegment);
     return { recipe: 'gh-ci', suggestedCommand: repo ? 'mcp-code-mode gh-ci ' + repo : 'mcp-code-mode gh-ci', canRewrite: false };
+  }
+
+  const issueView = guardMatchGhViewNumber(firstSegment, 'issue');
+  if (issueView) {
+    return {
+      recipe: 'gh-issue',
+      suggestedCommand: 'mcp-code-mode gh-issue ' + (issueView.repo ? issueView.repo + ' ' : '') + issueView.number,
+      canRewrite: false,
+    };
+  }
+
+  const timeline = guardMatchGhIssueTimeline(firstSegment);
+  if (timeline) {
+    return {
+      recipe: 'gh-issue',
+      suggestedCommand: 'mcp-code-mode gh-issue ' + timeline.repo + ' ' + timeline.number,
+      canRewrite: false,
+    };
+  }
+
+  const prView = guardMatchGhViewNumber(firstSegment, 'pr');
+  if (prView) {
+    return {
+      recipe: 'gh-prs',
+      suggestedCommand: prView.repo ? 'mcp-code-mode gh-prs ' + prView.repo : 'mcp-code-mode gh-prs',
+      canRewrite: false,
+    };
   }
 
   for (const rule of COMPILED_RULES) {
@@ -226,6 +298,9 @@ const VERSION_OR_HELP_RE = ${VERSION_OR_HELP_ONLY_RE.toString()};
 const NO_FLAG_RE = ${'/(?:^|\\s)--no-[A-Za-z0-9-]/'};
 const GH_PRE_VALUE_FLAGS = ${JSON.stringify(GH_PRE_VALUE_FLAGS)};
 const GH_VIEW_VALUE_FLAGS = ${JSON.stringify(GH_VIEW_VALUE_FLAGS)};
+const GH_ISSUE_VIEW_VALUE_FLAGS = ${JSON.stringify(GH_ISSUE_VIEW_VALUE_FLAGS)};
+const GH_API_VALUE_FLAGS = ${JSON.stringify(GH_API_VALUE_FLAGS)};
+const TIMELINE_PATH_RE = ${'/^repos\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)\\/issues\\/(\\d+)\\/timeline(?:$|[/?#])/'};
 const REPO_RE = ${'/^(?:[A-Za-z0-9_.-]+\\/)?[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/'};
 ${ENGINE_SOURCE}`;
   // The hash covers the configuration marker AND the body, so neither can be edited unnoticed.

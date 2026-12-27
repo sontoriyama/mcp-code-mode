@@ -7,7 +7,7 @@ export const VALID_ENFORCE_MODES = Object.freeze(['deny', 'rewrite']);
 
 export const COMPOUND_SHELL_RE = /&&|\|\||[;|<>`&]|\$\(|[\r\n]/;
 
-export const ALREADY_WRAPPED_RE = /(?:^|[\s/\\])mcp-code-mode(?:\.(?:cmd|ps1|bat|exe))?(?:\s|$)|(?:^|\s)node(?:\.exe)?\s+\S*run\.mjs\s+(?:test|build|wrap|gh-prs|gh-ci|mcp-batch)\b/i;
+export const ALREADY_WRAPPED_RE = /(?:^|[\s/\\])mcp-code-mode(?:\.(?:cmd|ps1|bat|exe))?(?:\s|$)|(?:^|\s)node(?:\.exe)?\s+\S*run\.mjs\s+(?:test|build|wrap|gh-prs|gh-ci|gh-issue|mcp-batch)\b/i;
 
 // Narrow, conservative list of noisy commands known to dump large outputs.
 // Ordinary Bash commands (ls, git status, cat, rg, etc.) are intentionally NOT matched.
@@ -42,6 +42,16 @@ const GH_PRE_SUBCOMMAND_VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
 const GH_VIEW_VALUE_FLAGS = new Set([
   '-R', '--repo', '--hostname', '--template', '-t', '--jq', '-q', '--job', '-j', '--json', '--attempt',
 ]);
+// Value-bearing flags accepted by \`gh issue view\` / \`gh pr view\` (same inherited \`-R\`/\`--repo\`).
+const GH_ISSUE_VIEW_VALUE_FLAGS = new Set([
+  '-R', '--repo', '--hostname', '--template', '-t', '--jq', '-q', '--json',
+]);
+// Value-bearing flags that may precede the endpoint of \`gh api\`.
+const GH_API_VALUE_FLAGS = new Set([
+  '-R', '--repo', '--hostname', '-X', '--method', '-f', '--raw-field', '-F', '--field',
+  '-H', '--header', '-q', '--jq', '-t', '--template', '--input', '--cache', '-p', '--preview',
+]);
+const GH_TIMELINE_PATH_RE = /^repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/(\d+)\/timeline(?:$|[/?#])/;
 
 export const VERSION_OR_HELP_ONLY_RE = /\s(?:--version|--help|-h)(?:\s|$)/;
 
@@ -92,13 +102,13 @@ export function tokenizeCommand(command) {
   return tokens;
 }
 
-export function matchGhRunLogSegment(segment) {
-  const tokens = tokenizeCommand(segment);
-  if (tokens[0] !== 'gh') return false;
+// Index of the subcommand token, skipping the inherited value flags `-R`/`--repo`/`--hostname`.
+function ghSubcommandPosition(tokens, subcommand) {
+  if (tokens[0] !== 'gh') return -1;
   let i = 1;
-  while (i < tokens.length && tokens[i] !== 'run') {
+  while (i < tokens.length && tokens[i] !== subcommand) {
     const tok = tokens[i];
-    if (tok.startsWith('--repo=') || tok.startsWith('-R=')) {
+    if (tok.startsWith('--repo=') || tok.startsWith('-R=') || tok.startsWith('--hostname=')) {
       i += 1;
       continue;
     }
@@ -106,9 +116,58 @@ export function matchGhRunLogSegment(segment) {
       i += 2;
       continue;
     }
-    return false;
+    return -1;
   }
-  if (tokens[i] !== 'run' || tokens[i + 1] !== 'view') return false;
+  return tokens[i] === subcommand ? i : -1;
+}
+
+// First positional token after `start`, skipping flags (and the value of value flags).
+function ghPositionalTokens(tokens, start, valueFlags) {
+  const positionals = [];
+  for (let i = start; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.startsWith('-')) {
+      if (!tok.includes('=') && valueFlags.has(tok)) i += 1;
+      continue;
+    }
+    positionals.push(tok);
+  }
+  return positionals;
+}
+
+function matchGhViewNumber(segment, subcommand) {
+  const tokens = tokenizeCommand(segment);
+  const idx = ghSubcommandPosition(tokens, subcommand);
+  if (idx === -1 || tokens[idx + 1] !== 'view') return null;
+  const [first] = ghPositionalTokens(tokens, idx + 2, GH_ISSUE_VIEW_VALUE_FLAGS);
+  if (!first || !/^\d+$/.test(first)) return null;
+  return { number: first, repo: extractGhRepo(segment) };
+}
+
+export function matchGhIssueViewSegment(segment) {
+  return matchGhViewNumber(segment, 'issue');
+}
+
+export function matchGhPrViewSegment(segment) {
+  return matchGhViewNumber(segment, 'pr');
+}
+
+// `gh api repos/<owner>/<name>/issues/<n>/timeline…` -> { repo, number }.
+export function matchGhIssueTimelineSegment(segment) {
+  const tokens = tokenizeCommand(segment);
+  const idx = ghSubcommandPosition(tokens, 'api');
+  if (idx === -1) return null;
+  const [endpoint] = ghPositionalTokens(tokens, idx + 1, GH_API_VALUE_FLAGS);
+  if (!endpoint) return null;
+  const match = GH_TIMELINE_PATH_RE.exec(endpoint);
+  if (!match) return null;
+  return { number: match[3], repo: `${match[1]}/${match[2]}` };
+}
+
+export function matchGhRunLogSegment(segment) {
+  const tokens = tokenizeCommand(segment);
+  const i = ghSubcommandPosition(tokens, 'run');
+  if (i === -1 || tokens[i + 1] !== 'view') return false;
   for (let j = i + 2; j < tokens.length; j += 1) {
     const tok = tokens[j];
     if (tok === '--log' || tok === '--log-failed') return true;
@@ -205,6 +264,36 @@ export function classifyNoisyCommand(rawCommand) {
     return {
       recipe: 'gh-ci',
       suggestedCommand: buildGhCiSuggestion(firstSegment),
+      canRewrite: false,
+    };
+  }
+
+  // Loose GitHub issue/PR reads -> deny-only triage recipes (they take operands, not `-- <cmd>`).
+  const issueView = matchGhIssueViewSegment(firstSegment);
+  if (issueView) {
+    return {
+      recipe: 'gh-issue',
+      suggestedCommand: issueView.repo
+        ? `mcp-code-mode gh-issue ${issueView.repo} ${issueView.number}`
+        : `mcp-code-mode gh-issue ${issueView.number}`,
+      canRewrite: false,
+    };
+  }
+
+  const timeline = matchGhIssueTimelineSegment(firstSegment);
+  if (timeline) {
+    return {
+      recipe: 'gh-issue',
+      suggestedCommand: `mcp-code-mode gh-issue ${timeline.repo} ${timeline.number}`,
+      canRewrite: false,
+    };
+  }
+
+  const prView = matchGhPrViewSegment(firstSegment);
+  if (prView) {
+    return {
+      recipe: 'gh-prs',
+      suggestedCommand: prView.repo ? `mcp-code-mode gh-prs ${prView.repo}` : 'mcp-code-mode gh-prs',
       canRewrite: false,
     };
   }
