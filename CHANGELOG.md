@@ -9,7 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- ** points at BM25 search when a multi-word regex returns nothing:** when a query has two or more whitespace-separated words and finds zero matches, the result carries a `hint` suggesting `spill.search(<query>)` inside `run_code` (BM25 relevance ranking). Single-word queries and queries that do match stay unchanged, and `all: true` behaves the same across spills. The payload still respects the grep payload cap.
+- **`read_spill({ query })` points at BM25 search when a multi-word regex returns nothing:** when a query has two or more whitespace-separated words and finds zero matches, the result carries a `hint` suggesting `spill.search(<query>)` inside `run_code` (BM25 relevance ranking). Single-word queries and queries that do match stay unchanged, and `all: true` behaves the same across spills. The payload still respects the grep payload cap.
 
 ## [2.27.0] - 2026-12-27
 
