@@ -132,6 +132,17 @@ For everything else on PiG — N homogeneous read queries, fan-out with a concur
 a payload before it reaches the model — the native tool is faster to start and has no quoting
 layer.
 
+## Pi / Gentle Shell recipe guard (`tool_call` extension)
+
+`mcp-code-mode --setup --agents pi` (or `gentle-shell`) writes a self-contained extension to
+`<home>/agent/extensions/mcp-code-mode-guard.js`. It subscribes to `tool_call`, rewrites noisy
+`bash` commands to `mcp-code-mode test|build|wrap -- <cmd>` (mode `rewrite`, the default) or
+blocks them with the exact command (mode `deny`, or any command the rules refuse to rewrite such
+as compound shells and `gh run view --log`). Commands already wrapped, `--no-*` flags and
+`CODEMODE_ENFORCE=0` are left alone. `--doctor` reports the installed guard per harness
+(`guards`) and warns when one of the other harnesses that support shell hooks (Cursor) has none
+configured; those configs are never written.
+
 ## PreToolUse enforcement hooks (`--print-hook` / `--enforce`)
 
 `mcp-code-mode --print-hook <claude|codex|gemini>` prints a `PreToolUse` hook snippet. Without

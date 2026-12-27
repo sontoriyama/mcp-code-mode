@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Automatic recipe guard in every harness (round 11L):** the noisy-command detection/rewrite rules moved to `src/recipe-rules.mjs` (single source of truth, re-exported by `hook-enforce.mjs`). `mcp-code-mode init` now installs the `PreToolUse` hook in `rewrite` mode by default for `claude` and `codex` (gemini stays advisory); `--no-enforce` restores the advisory-only hook and is rejected when combined with `--enforce-mode`. Pi and Gentle Shell get a self-contained `tool_call` extension (`<home>/agent/extensions/mcp-code-mode-guard.js`) written by `--setup` for the `pi` and `gentle-shell` targets: it rewrites noisy `bash` test/build/log commands to `mcp-code-mode test|build|wrap -- <cmd>`, blocks what it cannot safely rewrite, honours `CODEMODE_ENFORCE=0`, and never touches already-wrapped commands or `--no-*` flags. `--doctor` reports the guard per harness (`guards`, `shellHooks`) and warns when a detected harness has no guard, an advisory-only guard, or a supported shell hook that is not configured (Cursor is detected read-only, its config is never written).
+
 ## [2.29.0] - 2026-12-27
 
 ### Added
