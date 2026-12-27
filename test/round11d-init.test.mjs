@@ -477,6 +477,7 @@ test('R11d S2/S3: init conflict handling (--force), skill conflicts, backups, an
       assert.equal(dryHost.skill.written, false);
       assert.equal(dryHost.hook.status, 'added');
       assert.equal(dryHost.hook.written, false);
+      assert.equal(dryHost.probeSkipped, true);
       assert.equal(existsSync(join(dry.home, '.claude.json')), false);
       assert.equal(existsSync(join(dry.home, '.claude', 'settings.json')), false);
       assert.equal(existsSync(join(dry.home, '.claude', 'skills', 'mcp-code-mode', 'SKILL.md')), false);
@@ -486,7 +487,7 @@ test('R11d S2/S3: init conflict handling (--force), skill conflicts, backups, an
       const textRes = runNode(RUN_MJS, ['init', '--agents', 'claude', '--dry-run', '--no-direct-node'], { cwd: dry.cwd, env: dryEnv });
       assert.equal(textRes.status, 0, textRes.stderr + textRes.stdout);
       assert.deepEqual(textRes.stdout.trim().split(/\r?\n/), [
-        'claude: mcp=added skill=written hook=added probe=not-installed',
+        'claude: mcp=would-add skill=would-write hook=would-add probe=skipped(not-installed)',
         'init: ok',
       ]);
     } finally {

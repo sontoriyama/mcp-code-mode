@@ -459,8 +459,10 @@ export function runInit({
       probe = { status: 'not-installed', ...(entry.hook.path ? { path: entry.hook.path } : {}) };
     }
 
+    // A host that is not installed has nothing to probe: that is a skip, never an init failure.
+    const probeSkipped = probe.status === 'not-installed';
     let probeOk = true;
-    if (!dryRun) {
+    if (!dryRun && !probeSkipped) {
       if (target === 'claude' || target === 'codex') {
         probeOk = probe.status === 'verified' || probe.status === 'bypassed';
       } else if (target === 'gemini') {
@@ -468,9 +470,19 @@ export function runInit({
       }
     }
     const ok = Boolean(entry.mcp.ok && entry.skill.ok && entry.hook.ok && probeOk);
-    results.push({ ...entry, ok, probe });
+    results.push({ ...entry, ok, probe, ...(probeSkipped ? { probeSkipped: true } : {}) });
+    // --dry-run writes nothing, so the summary must not speak in the past tense.
+    const word = (status) => {
+      if (!dryRun) return status;
+      if (status === 'written') return 'would-write';
+      if (status === 'added') return 'would-add';
+      if (status === 'differs') return 'would-update';
+      if (status === 'merged') return 'would-merge';
+      return status;
+    };
+    const probeWord = probeSkipped ? 'skipped(not-installed)' : probe.status;
     summary.push(
-      `${target}: mcp=${entry.mcp.status} skill=${entry.skill.status} hook=${entry.hook.status} probe=${probe.status}`,
+      `${target}: mcp=${word(entry.mcp.status)} skill=${word(entry.skill.status)} hook=${word(entry.hook.status)} probe=${probeWord}`,
     );
   }
 
