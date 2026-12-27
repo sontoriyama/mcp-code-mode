@@ -494,10 +494,12 @@ export function runInit({
 
   const ok = results.every((r) => r.ok);
   summary.push(`init: ${ok ? 'ok' : 'failed'}`);
+  // Only claude/codex can enforce; a gemini-only run never reports an enforce mode.
+  const anyEnforcedHost = !noEnforce && results.some((r) => r.target === 'claude' || r.target === 'codex');
   return {
     ok,
     dryRun: Boolean(dryRun),
-    enforceMode: noEnforce ? null : enforceMode,
+    enforceMode: anyEnforcedHost ? enforceMode : null,
     detected,
     ...(results.length === 0 ? { message: 'no supported host configuration was detected; pass --agents claude,codex,gemini (or --target generic --dir <dir>)' } : {}),
     results,
