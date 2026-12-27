@@ -316,6 +316,7 @@ export function parseCliArgs(argv, env = process.env) {
     allowDestructive: false,
     callTraceLimit: DEFAULT_CALL_TRACE_LIMIT,
     sandbox: parseSandboxMode(env.CODEMODE_SANDBOX, 'CODEMODE_SANDBOX'),
+    sandboxExplicit: false,
     sandboxMemoryMb: parseSandboxMemoryMb(env.CODEMODE_SANDBOX_MEMORY_MB, 'CODEMODE_SANDBOX_MEMORY_MB'),
     sandboxStackKb: parseSandboxStackKb(env.CODEMODE_SANDBOX_STACK_KB, 'CODEMODE_SANDBOX_STACK_KB'),
     allowCliPlugins: false,
@@ -730,8 +731,10 @@ export function parseCliArgs(argv, env = process.env) {
         throw new Error('--sandbox requires a mode (none, quickjs)');
       }
       opts.sandbox = parseSandboxMode(argv[++i], '--sandbox');
+      opts.sandboxExplicit = true;
     } else if (arg.startsWith('--sandbox=')) {
       opts.sandbox = parseSandboxMode(arg.slice('--sandbox='.length), '--sandbox');
+      opts.sandboxExplicit = true;
     } else if (arg === '--sandbox-memory-mb') {
       if (i + 1 >= argv.length) throw new Error('--sandbox-memory-mb requires an integer (8..1024)');
       opts.sandboxMemoryMb = parseSandboxMemoryMb(argv[++i], '--sandbox-memory-mb');
@@ -1011,9 +1014,14 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg)) {
       opts.recipeName = arg;
       opts.mode = 'recipe';
-    } else if ((arg === 'stats' || arg === 'gain') && opts.mode === null && positional.length === 0 && opts.recipeName === null) {
-      opts.mode = 'stats';
-      opts.statsRequested = true;
+    } else if ((arg === 'stats' || arg === 'gain') && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
+      if (opts.mode === 'help') {
+        // `--help stats|gain`: keep help mode but route to the stats help text.
+        opts.statsRequested = true;
+      } else {
+        opts.mode = 'stats';
+        opts.statsRequested = true;
+      }
     } else {
       positional.push(arg);
     }
@@ -1025,10 +1033,10 @@ export function parseCliArgs(argv, env = process.env) {
   if (opts.recipeRerunFailed && opts.recipeName !== 'test') {
     throw new Error('--rerun-failed requires the test subcommand');
   }
-  if (opts.statsRequested && opts.mode !== 'stats') {
+  if (opts.statsRequested && opts.mode !== 'stats' && opts.mode !== 'help') {
     const flag = opts.mode === 'version'
       ? '--version'
-      : (opts.mode === 'help' || opts.mode === 'help-all') ? '--help' : `--${opts.mode}`;
+      : (opts.mode === 'help-all') ? '--help' : `--${opts.mode}`;
     throw new Error(`stats cannot be combined with ${flag}`);
   }
 
@@ -1328,7 +1336,9 @@ export function parseCliArgs(argv, env = process.env) {
     if (opts.policy !== 'default') {
       throw new Error('--policy cannot be combined with stats');
     }
-    if (opts.sandbox !== 'none') {
+    // Inherited CODEMODE_SANDBOX only affects program execution, not the read-only stats report;
+    // reject just an explicit --sandbox flag passed alongside stats.
+    if (opts.sandboxExplicit) {
       throw new Error('--sandbox cannot be combined with stats');
     }
     if (opts.hookEnforceMode !== null) {
@@ -1620,6 +1630,30 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
   }
 }
 
+function statsHelpText() {
+  return [
+    'usage: mcp-code-mode stats|gain [--json]',
+    '',
+    'Prints the local savings summary for this workspace from the local telemetry store',
+    '(zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and',
+    'a token/USD estimate (bytes/4 tokens at $3/1M input tokens).',
+    '',
+    'options:',
+    '  --json            Print the same report as canonical JSON (no decoration)',
+    '  --no-telemetry    Show the disabled notice instead of reading the store',
+    '  --help, -h        Show this help',
+    '',
+    'environment:',
+    '  CODEMODE_NO_TELEMETRY=1 | CODEMODE_TELEMETRY=off   disable local telemetry',
+    '  CODEMODE_TELEMETRY_DIR / CODEMODE_TELEMETRY_FILE   override the store location',
+    '  CODEMODE_OUT_DIR                                    spill directory counted as live files',
+    '',
+    'notes:',
+    '  When more than 500 spill files are present, live file/byte counts are tagged as a lower bound.',
+    'exit codes: 0 ok | 2 CLI/config error',
+  ].join('\n');
+}
+
 function usageShortText() {
   return [
     'usage:',
@@ -1844,7 +1878,7 @@ async function main() {
   }
 
   if (opts.mode === 'help') {
-    console.log(opts.recipeName ? recipeHelpText(opts.recipeName) : usageShortText());
+    console.log(opts.recipeName ? recipeHelpText(opts.recipeName) : opts.statsRequested ? statsHelpText() : usageShortText());
     return;
   }
 

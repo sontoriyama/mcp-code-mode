@@ -46,6 +46,7 @@ VS Code writes the transport inside every stdio entry it creates, so there the e
 | `antigravity` | Antigravity | `~/.gemini/antigravity/mcp_config.json` (`mcpServers`) | JSON |
 | `antigravity-cli` | Antigravity CLI | `~/.gemini/antigravity-cli/mcp_config.json` (`mcpServers`) | JSON |
 | `pi` | Pi | `~/.pi/agent/mcp.json` (`mcpServers`) | JSON |
+| `gentle-shell` | Gentle Shell | `~/.gentle-shell/agent/mcp.json` (`mcpServers`; Gentle Shell keeps its own isolated home and does not read `~/.pi/agent/mcp.json`) | JSON |
 | `vscode` | VS Code | `%APPDATA%\Code\User\mcp.json`, or `~/Library/Application Support/Code/User/mcp.json` (macOS) / `~/.config/Code/User/mcp.json` (Linux), key `servers` | JSON |
 | `copilot` | GitHub Copilot | `~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json` when the variable is set (`mcpServers`; entries carry `"type": "local"`) | JSON |
 | `windsurf` | Windsurf (Devin Desktop) | `~/.config/devin/mcp_config.json`, or `%APPDATA%\devin\mcp_config.json` on Windows (`mcpServers`); a machine that already has `~/.codeium/windsurf/mcp_config.json` keeps it | JSON |

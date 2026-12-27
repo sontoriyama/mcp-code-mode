@@ -189,7 +189,7 @@ export function normalizeOutConfig(outDirOrConfig) {
   };
 }
 
-export function assertOwnedPrivateDir(dirPath) {
+export function assertOwnedPrivateDir(dirPath, { repairPermissions = true } = {}) {
   const st = lstatSync(dirPath);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new SpillSecurityError(`Refusing to use non-directory or symlink spill path: ${dirPath}`);
@@ -199,7 +199,7 @@ export function assertOwnedPrivateDir(dirPath) {
     if (st.uid !== uid) {
       throw new SpillSecurityError(`Refusing to use spill directory owned by uid ${st.uid} (expected ${uid}): ${dirPath}`);
     }
-    if ((st.mode & 0o077) !== 0) {
+    if ((st.mode & 0o077) !== 0 && repairPermissions) {
       chmodSync(dirPath, 0o700);
     }
   }
@@ -389,8 +389,9 @@ export function listSpills(outDirOrConfig, { limit, sinceMs } = {}) {
   const config = normalizeOutConfig(outDirOrConfig);
   if (!existsSync(config.outDir)) return [];
   if (config.isManagedTemp) {
-    assertOwnedPrivateDir(config.rootDir);
-    assertOwnedPrivateDir(config.outDir);
+    // Listing spills is a read path: validate ownership without repairing permissions.
+    assertOwnedPrivateDir(config.rootDir, { repairPermissions: false });
+    assertOwnedPrivateDir(config.outDir, { repairPermissions: false });
   }
 
   let baseReal;
