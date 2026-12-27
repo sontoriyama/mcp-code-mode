@@ -17,8 +17,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { listSpills } from './spill.mjs';
 
-export const TELEMETRY_SCHEMA_VERSION = 1;
+export const TELEMETRY_SCHEMA_VERSION = 2;
 export const TELEMETRY_FILENAME = 'savings-summary.json';
+// Additive per-run ledger bound: the aggregate counters stay authoritative and unbounded,
+// while windowed views (`stats --since`) only see the most recent runs kept here.
+export const TELEMETRY_RUNS_LOG_MAX = 500;
 
 const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
 
@@ -109,6 +112,37 @@ function nonNegInt(n) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
+const EPOCH_MS_RE = /^\d+$/;
+const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+// Parses a `--since` value: epoch milliseconds (number or digit string) or an ISO-8601 timestamp.
+// Anything else is a usage error instead of silently defaulting to "now" or to the whole store.
+export function parseSinceEpochMs(raw) {
+  const fail = () => new Error(
+    `expected epoch milliseconds or an ISO-8601 timestamp (e.g. 1798246800000 or 2026-12-27T01:00:00Z), got: ${raw}`,
+  );
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0) throw fail();
+    return raw;
+  }
+  if (typeof raw !== 'string') throw fail();
+  const s = raw.trim();
+  if (s === '') throw fail();
+  if (EPOCH_MS_RE.test(s)) {
+    const n = Number(s);
+    if (!Number.isSafeInteger(n)) {
+      throw new Error(`epoch milliseconds out of range (must be a safe integer): ${raw}`);
+    }
+    return n;
+  }
+  if (!ISO_8601_RE.test(s)) throw fail();
+  // Date.parse only guarantees millisecond precision: keep up to 3 fractional digits so an ISO
+  // timestamp with nanoseconds (accepted by the regex) still parses deterministically.
+  const ms = Date.parse(s.replace(/(\.\d{3})\d+/, '$1'));
+  if (!Number.isFinite(ms) || ms < 0 || !Number.isSafeInteger(ms)) throw fail();
+  return ms;
+}
+
 function emptyStore() {
   return {
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
@@ -123,11 +157,50 @@ function emptyStore() {
     cacheMisses: 0,
     spillsWritten: 0,
     spillBytesWritten: 0,
+    runsLogged: 0,
+    runsLog: [],
   };
+}
+
+function sanitizeRunEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const parsedAt = typeof raw.at === 'string' ? Date.parse(raw.at) : Number(raw.at);
+  // An entry without a usable timestamp can never be attributed to a window, so drop it.
+  if (!Number.isFinite(parsedAt) || parsedAt < 0) return null;
+  const at = Math.floor(parsedAt);
+  if (!Number.isSafeInteger(at)) return null;
+  return {
+    at,
+    // Explicit flag when present; older entries fall back to "moved some bytes" inference.
+    compact: typeof raw.compact === 'boolean'
+      ? raw.compact
+      : (nonNegInt(raw.compactBytesBefore) > 0 || nonNegInt(raw.compactBytesAfter) > 0),
+    toolCalls: nonNegInt(raw.toolCalls),
+    collapsedCalls: nonNegInt(raw.collapsedCalls),
+    compactBytesBefore: nonNegInt(raw.compactBytesBefore),
+    compactBytesAfter: nonNegInt(raw.compactBytesAfter),
+    cacheHits: nonNegInt(raw.cacheHits),
+    cacheMisses: nonNegInt(raw.cacheMisses),
+    spillsWritten: nonNegInt(raw.spillsWritten),
+    spillBytes: nonNegInt(raw.spillBytes),
+  };
+}
+
+function sanitizeRunsLog(raw) {
+  if (!Array.isArray(raw)) return [];
+  const entries = [];
+  for (const item of raw) {
+    const entry = sanitizeRunEntry(item);
+    if (entry) entries.push(entry);
+  }
+  return entries.length > TELEMETRY_RUNS_LOG_MAX ? entries.slice(-TELEMETRY_RUNS_LOG_MAX) : entries;
 }
 
 function sanitizeStore(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyStore();
+  // v1 stores have no runsLog: they load cleanly with an empty ledger (pre-change runs
+  // keep counting in the aggregate but cannot be attributed to any time window).
+  const runsLog = sanitizeRunsLog(raw.runsLog);
   return {
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
@@ -141,6 +214,10 @@ function sanitizeStore(raw) {
     cacheMisses: nonNegInt(raw.cacheMisses),
     spillsWritten: nonNegInt(raw.spillsWritten),
     spillBytesWritten: nonNegInt(raw.spillBytesWritten),
+    // Cumulative count of runs ever appended to the ledger (survives the 500-entry cap), so a
+    // window note can tell pre-v2 runs apart from runs evicted by the cap.
+    runsLogged: Math.max(nonNegInt(raw.runsLogged), runsLog.length),
+    runsLog,
   };
 }
 
@@ -264,7 +341,7 @@ const LOCK_STALE_MS = 5000;
 const LOCK_MAX_ATTEMPTS = 24;
 const MAX_SPILL_SCAN = 500;
 
-function withAdvisoryLock(targetPath, fn) {
+export function withAdvisoryLock(targetPath, fn) {
   const dir = dirname(targetPath);
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -322,9 +399,28 @@ export function recordLocalSavings(runSavings, {
 
   return withAdvisoryLock(target, () => {
     const prev = readStoreFile(target) ?? emptyStore();
+    const updatedAt = now();
+    const parsedAt = Date.parse(updatedAt);
+    // Keep the ledger chronological even if the clock jumps backwards (NTP, injected now()).
+    // Take the maximum, not just the last entry, so an externally edited ledger stays ordered.
+    const lastLoggedAt = prev.runsLog.reduce((acc, entry) => Math.max(acc, entry.at), 0);
+    const entry = {
+      at: Math.max(Number.isFinite(parsedAt) ? parsedAt : Date.now(), lastLoggedAt),
+      compact: Boolean(runSavings.compact),
+      toolCalls: nonNegInt(runSavings.toolCalls),
+      collapsedCalls: nonNegInt(runSavings.collapsedCalls),
+      compactBytesBefore: runSavings.compact ? nonNegInt(runSavings.compactBytesBefore) : 0,
+      compactBytesAfter: runSavings.compact ? nonNegInt(runSavings.compactBytesAfter) : 0,
+      cacheHits: nonNegInt(runSavings.cacheHits),
+      cacheMisses: nonNegInt(runSavings.cacheMisses),
+      spillsWritten: nonNegInt(runSavings.spillBytes) > 0 ? 1 : 0,
+      spillBytes: nonNegInt(runSavings.spillBytes),
+    };
+    const runsLog = [...prev.runsLog, entry];
+    if (runsLog.length > TELEMETRY_RUNS_LOG_MAX) runsLog.splice(0, runsLog.length - TELEMETRY_RUNS_LOG_MAX);
     const next = {
       schemaVersion: TELEMETRY_SCHEMA_VERSION,
-      updatedAt: now(),
+      updatedAt,
       runs: prev.runs + 1,
       toolCalls: prev.toolCalls + nonNegInt(runSavings.toolCalls),
       collapsedCalls: prev.collapsedCalls + nonNegInt(runSavings.collapsedCalls),
@@ -335,6 +431,8 @@ export function recordLocalSavings(runSavings, {
       cacheMisses: prev.cacheMisses + nonNegInt(runSavings.cacheMisses),
       spillsWritten: prev.spillsWritten + (nonNegInt(runSavings.spillBytes) > 0 ? 1 : 0),
       spillBytesWritten: prev.spillBytesWritten + nonNegInt(runSavings.spillBytes),
+      runsLogged: prev.runsLogged + 1,
+      runsLog,
     };
 
     const ok = writeStoreFileAtomic(target, next);
@@ -349,6 +447,7 @@ export function readLocalSavingsSummary({
   filePath = null,
   dir = null,
   disabled = false,
+  sinceMs = null,
 } = {}) {
   if (isTelemetryDisabled(env, disabled)) {
     return {
@@ -356,6 +455,7 @@ export function readLocalSavingsSummary({
       scope: 'local',
     };
   }
+  const sinceEpochMs = sinceMs === null || sinceMs === undefined ? null : parseSinceEpochMs(sinceMs);
   const target = resolveTelemetryPath({ env, cwd, filePath, dir });
   const store = (target ? readStoreFile(target) : null) ?? emptyStore();
 
@@ -378,33 +478,105 @@ export function readLocalSavingsSummary({
     }
   }
 
-  const compactSaved = Math.max(0, store.compactBytesBefore - store.compactBytesAfter);
-  const cacheTotal = store.cacheHits + store.cacheMisses;
+  // Without `sinceMs` the store aggregate is reported verbatim (byte-for-byte unchanged shape).
+  // With it, only per-run ledger entries at or after that instant are summed.
+  let totals;
+  let windowMeta = null;
+  if (sinceEpochMs === null) {
+    totals = {
+      runs: store.runs,
+      toolCalls: store.toolCalls,
+      collapsedCalls: store.collapsedCalls,
+      compactRuns: store.compactRuns,
+      compactBytesBefore: store.compactBytesBefore,
+      compactBytesAfter: store.compactBytesAfter,
+      cacheHits: store.cacheHits,
+      cacheMisses: store.cacheMisses,
+      spillsWritten: store.spillsWritten,
+      spillBytesWritten: store.spillBytesWritten,
+    };
+  } else {
+    totals = {
+      runs: 0,
+      toolCalls: 0,
+      collapsedCalls: 0,
+      compactRuns: 0,
+      compactBytesBefore: 0,
+      compactBytesAfter: 0,
+      cacheHits: 0,
+      cacheMisses: 0,
+      spillsWritten: 0,
+      spillBytesWritten: 0,
+    };
+    let samples = 0;
+    for (const entry of store.runsLog) {
+      if (entry.at < sinceEpochMs) continue;
+      samples += 1;
+      totals.runs += 1;
+      totals.toolCalls += entry.toolCalls;
+      totals.collapsedCalls += entry.collapsedCalls;
+      totals.compactBytesBefore += entry.compactBytesBefore;
+      totals.compactBytesAfter += entry.compactBytesAfter;
+      if (entry.compact) totals.compactRuns += 1;
+      totals.cacheHits += entry.cacheHits;
+      totals.cacheMisses += entry.cacheMisses;
+      totals.spillsWritten += entry.spillsWritten;
+      totals.spillBytesWritten += entry.spillBytes;
+    }
+    const sinceIso = new Date(sinceEpochMs).toISOString();
+    // Runs recorded before the ledger existed and runs evicted past the 500-entry cap both stay
+    // in the aggregate without a timestamp, but they are different facts and are reported apart.
+    const preLedger = Math.max(0, store.runs - nonNegInt(store.runsLogged));
+    const evicted = Math.max(0, nonNegInt(store.runsLogged) - store.runsLog.length);
+    const unattributed = [];
+    if (preLedger > 0) unattributed.push(`${preLedger} earlier run(s) predate per-run timestamps`);
+    if (evicted > 0) unattributed.push(`${evicted} run(s) were evicted by the ${TELEMETRY_RUNS_LOG_MAX}-run ledger cap`);
+    const unattributedText = unattributed.length > 0
+      ? `${unattributed.join(' and ')} and cannot be attributed to a window`
+      : '';
+    let note = null;
+    if (samples === 0) {
+      if (unattributedText) {
+        note = `no runs recorded since ${sinceIso}; ${unattributedText}`;
+      } else if (store.runs > 0) {
+        note = `no runs recorded since ${sinceIso}; ${store.runs} earlier run(s) in the store are before this window`;
+      } else {
+        note = `no runs recorded since ${sinceIso}; the store has no recorded runs yet`;
+      }
+    } else if (unattributedText) {
+      note = `${samples} of ${store.runs} recorded run(s) fall in this window; ${unattributedText}`;
+    }
+    windowMeta = { sinceMs: sinceEpochMs, since: sinceIso, samples, note };
+  }
+
+  const compactSaved = Math.max(0, totals.compactBytesBefore - totals.compactBytesAfter);
+  const cacheTotal = totals.cacheHits + totals.cacheMisses;
 
   return {
     enabled: true,
     scope: 'local',
     ...(target ? { file: target } : {}),
+    ...(windowMeta ?? {}),
     updatedAt: store.updatedAt,
-    runs: store.runs,
-    toolCalls: store.toolCalls,
-    collapsedCalls: store.collapsedCalls,
+    runs: totals.runs,
+    toolCalls: totals.toolCalls,
+    collapsedCalls: totals.collapsedCalls,
     compact: {
-      runs: store.compactRuns,
-      bytesBefore: store.compactBytesBefore,
-      bytesAfter: store.compactBytesAfter,
+      runs: totals.compactRuns,
+      bytesBefore: totals.compactBytesBefore,
+      bytesAfter: totals.compactBytesAfter,
       bytesSaved: compactSaved,
-      savingsPct: roundPct(compactSaved, store.compactBytesBefore),
+      savingsPct: roundPct(compactSaved, totals.compactBytesBefore),
     },
     cache: {
-      hits: store.cacheHits,
-      misses: store.cacheMisses,
+      hits: totals.cacheHits,
+      misses: totals.cacheMisses,
       total: cacheTotal,
-      hitRatePct: roundPct(store.cacheHits, cacheTotal),
+      hitRatePct: roundPct(totals.cacheHits, cacheTotal),
     },
     spill: {
-      runsSpilled: store.spillsWritten,
-      totalBytesWritten: store.spillBytesWritten,
+      runsSpilled: totals.spillsWritten,
+      totalBytesWritten: totals.spillBytesWritten,
       currentFiles: currentSpillFiles,
       currentBytes: currentSpillBytes,
       ...(currentSpillsTruncated ? { truncated: true } : {}),

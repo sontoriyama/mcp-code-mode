@@ -52,6 +52,7 @@ import {
   formatRunSavingsLine,
   isSavingsSummaryRequested,
   isTelemetryDisabled,
+  parseSinceEpochMs,
   recordLocalSavings,
 } from './telemetry.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
@@ -128,7 +129,7 @@ const SUPPORTED_CLI_FLAGS = [
   '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--path',
   '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
-  '--setup', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
+  '--setup', '--since', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
   '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
   '-e', '-h', '-v',
 ];
@@ -355,6 +356,9 @@ export function parseCliArgs(argv, env = process.env) {
     recipeDiff: false,
     recipeRerunFailed: false,
     statsRequested: false,
+    statsSinceRaw: null,
+    statsSinceExplicit: false,
+    statsSinceMs: null,
   };
   let hasCliCatalogLimit = false;
   let hasCliPlugins = false;
@@ -1030,6 +1034,29 @@ export function parseCliArgs(argv, env = process.env) {
       opts.recipeDiff = true;
     } else if (arg === '--rerun-failed') {
       opts.recipeRerunFailed = true;
+    } else if (arg === '--since') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--since requires a timestamp (epoch milliseconds or ISO-8601, e.g. 1798246800000 or 2026-12-27T01:00:00Z)');
+      }
+      opts.statsSinceRaw = argv[++i];
+      opts.statsSinceExplicit = true;
+      try {
+        opts.statsSinceMs = parseSinceEpochMs(opts.statsSinceRaw);
+      } catch (e) {
+        throw new Error(`invalid --since value: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } else if (arg.startsWith('--since=')) {
+      const sinceValue = arg.slice('--since='.length);
+      if (sinceValue.trim() === '' || sinceValue.startsWith('-')) {
+        throw new Error('--since requires a timestamp (epoch milliseconds or ISO-8601, e.g. 1798246800000 or 2026-12-27T01:00:00Z)');
+      }
+      opts.statsSinceRaw = sinceValue;
+      opts.statsSinceExplicit = true;
+      try {
+        opts.statsSinceMs = parseSinceEpochMs(opts.statsSinceRaw);
+      } catch (e) {
+        throw new Error(`invalid --since value: ${e instanceof Error ? e.message : String(e)}`);
+      }
     } else if (arg.startsWith('--')) {
       const unknownErr = new Error(`unknown flag: ${arg}${suggestUnknownFlag(arg)}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
@@ -1065,6 +1092,15 @@ export function parseCliArgs(argv, env = process.env) {
       ? '--version'
       : (opts.mode === 'help-all') ? '--help' : `--${opts.mode}`;
     throw new Error(`stats cannot be combined with ${flag}`);
+  }
+  if (opts.statsSinceExplicit && opts.mode !== 'stats') {
+    // --since is a stats|gain option: reject it with any other mode, help included, so a typo
+    // never looks accepted. The value itself was already validated where the flag was read.
+    const target = opts.mode === 'version'
+      ? '--version'
+      : (opts.mode === 'help' ? '--help'
+        : (opts.mode === 'help-all' ? '--help-all' : (opts.mode ? `--${opts.mode}` : 'another command')));
+    throw new Error(`--since requires the stats|gain command (cannot be combined with ${target})`);
   }
 
   if (opts.mode === 'version' || opts.mode === 'help' || opts.mode === 'help-all') {
@@ -1713,7 +1749,7 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 
 function statsHelpText() {
   return [
-    'usage: mcp-code-mode stats|gain [--json]',
+    'usage: mcp-code-mode stats|gain [--json] [--since <epochMs|ISO>]',
     '',
     'Prints the local savings summary for this workspace from the local telemetry store',
     '(zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and',
@@ -1721,6 +1757,7 @@ function statsHelpText() {
     '',
     'options:',
     '  --json            Print the same report as canonical JSON (no decoration)',
+    '  --since <epochMs|ISO>  Report only runs recorded at or after this moment (epoch milliseconds or ISO-8601)',
     '  --no-telemetry    Show the disabled notice instead of reading the store',
     '  --help, -h        Show this help',
     '',
@@ -1731,6 +1768,8 @@ function statsHelpText() {
     '',
     'notes:',
     '  When more than 500 spill files are present, live file/byte counts are tagged as a lower bound.',
+    '  --since sums the bounded per-run ledger (last 500 runs): runs recorded before per-run timestamps',
+    '  existed are not attributable to a window and show up as samples 0 with a note, never as NaN.',
     'exit codes: 0 ok | 2 CLI/config error',
   ].join('\n');
 }
@@ -1794,8 +1833,8 @@ function usageText() {
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>] [--compact]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
     '      With "all", installs/updates only detected harnesses (commandcode, antigravity, pig, muse) without creating folders for uninstalled agents; pass an explicit target (or "generic --dir <dir>" for Claude Code, Codex, etc.) to install into a new location.',
-    '  mcp-code-mode stats|gain [--json]',
-    '      Prints the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 tokens at $3/1M input tokens). --json prints the same report without decoration; --no-telemetry or CODEMODE_NO_TELEMETRY=1 shows the disabled notice.',
+    '  mcp-code-mode stats|gain [--json] [--since <epochMs|ISO>]',
+    '      Prints the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 tokens at $3/1M input tokens). --json prints the same report without decoration; --since <epochMs|ISO> windows it to runs recorded at or after that instant (bounded per-run ledger, last 500 runs; older runs predate per-run timestamps and are not attributable, so an empty window reports samples 0 with a note); --no-telemetry or CODEMODE_NO_TELEMETRY=1 shows the disabled notice.',
     '  mcp-code-mode spill.search <query> [--limit <n>] [--offset <n>] [--name <file> | --path <file>] [--json]',
     '      Ranks spill lines by BM25 relevance (pure JS, deterministic, zero network; JSON schema { matches: [{ index, score, text, offset }], total, query }). Same containment as spill.read/spill.grep; also available in run_code as spill.search(query, { limit?, offset?, name?, path? }) and under --sandbox quickjs.',
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
@@ -2287,6 +2326,7 @@ async function main() {
         cwd: process.cwd(),
         env: process.env,
         disabled: opts.noTelemetry,
+        ...(opts.statsSinceMs === null ? {} : { sinceMs: opts.statsSinceMs }),
       });
       console.log(opts.json ? formatStatsJson(report) : formatStatsHuman(report));
     } catch (e) {
