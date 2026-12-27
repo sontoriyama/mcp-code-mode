@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode
-skill_version: "20"
+skill_version: "21"
 description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits and targeted single-file reads on native tools."
 ---
 
@@ -24,7 +24,7 @@ From a clone, replace `mcp-code-mode` with `node src/run.mjs`. On Windows, you c
   - Multi-step MCP workflows (`--mcp-config .mcp.json` or `--mcp "alias=cmd args"` / `--mcp "alias=https://..."`) where you need to chain calls, filter/paginate in RAM, or fan out concurrently with `mapBounded`.
   - Any list, pagination, fan-out, or verbose CLI read query (`--manifest`, `execTool`/`execJson`, or built-in `gh`/`engram` plugins).
   - **Noisy test/build triage & broad cross-file sweeps (> 8 KB):** run `npm test`, builds, or multi-file regex sweeps via `mcp-code-mode --compact --always-spill` returning compact structured summaries (`{ exitCode, pass, fail, failingTests }` or `{ file, line, snippet }`) saving the redacted raw log with `spill.save()` (the default `spill.path` holds the returned result) and using `spill.grep()` on failure, to prevent `O(N²)` context-bloat cost on expensive reasoning models.
-  - Filtering or regex-searching a previous large spill (or `--always-spill` run) via `spill.read()` / `spill.grep()` / `read_spill({ all: true, query })` without re-running tools.
+  - Filtering, regex-searching, or BM25-ranking a previous large spill (or `--always-spill` run) via `spill.read()` / `spill.grep()` / `spill.search(query)` / `read_spill({ all: true, query })` without re-running tools.
 - **Do NOT use it** for:
   - Single 1-step queries (direct tool call has lower overhead).
   - Local file **edits** or targeted single-file reads when your harness already provides fast native parallel file tools.
@@ -51,6 +51,10 @@ mcp-code-mode -e "return spill.read(args.path).result.slice(0, 10);" '{"path":"<
 # 5. Search a spilled output by regex instead of paging it by hand
 # Returns { matches: [{ offset, match, before, after }], returned, truncated, totalChars, windowed, hint }.
 mcp-code-mode -e "const hits = spill.grep({ path: args.path, pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return hits.matches[0] ? spill.read({ path: args.path, offset: hits.matches[0].offset, maxChars: 300 }).text : 'no match';" '{"path":"<spill.path>"}'
+
+# 6. Rank a spilled output by relevance (BM25, pure JS, deterministic) instead of exact regex
+# Returns { matches: [{ index, score, text, offset }], total, query } — CLI: mcp-code-mode spill.search <query> [--limit N] [--offset N] [--json]
+mcp-code-mode -e "return spill.search('connection retry timeout', { path: args.path, limit: 3 });" '{"path":"<spill.path>"}'
 ```
 
 One-command host setup: `mcp-code-mode init [--agents <csv|all>|--target generic --dir <dir>] [--enforce-mode deny|rewrite] [--dry-run] [--force] [--json]` writes the MCP entry, the slim skill, and the `PreToolUse` hook for Claude Code and Codex (codex gets enforce; gemini advisory only, MCP + hook but no skill), runs the live hook probe, and prints one summary line per host (`init: ok|failed`). `CODEMODE_ENFORCE=0` (also `off`/`false`/`no`) bypasses the hook immediately. The `--hook-eval` fast entry runs through `src/cli.mjs` into `hook-eval-cli.mjs`, removing the module-graph cost; cold Node start is not sub-50 ms, and the host matcher is tool-name-level (enforce keeps the literal `Bash` matcher).

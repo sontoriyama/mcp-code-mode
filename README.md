@@ -6,7 +6,7 @@
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Bun compatible](https://img.shields.io/badge/bun-compatible-fbf0df)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~485.3 kB tarball](https://img.shields.io/badge/tarball-485.3_kB-informational)
+![Size: ~492.9 kB tarball](https://img.shields.io/badge/tarball-492.9_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Collapse 200 MCP tools and verbose CLI output into one typed turn.**
@@ -44,7 +44,7 @@ Tracked savings (upper bound)  110.1 KB (~28,176 tokens, ~$0.08 est. at $3.00/1M
 `mcp-code-mode stats` (alias `gain`; `--json` for scripts) reads only the local per-workspace telemetry store: runs, collapsed calls, compact/spill/cache counters, and a token/USD estimate (bytes/4 at $3/1M input tokens). The combined figure is an explicit **upper bound** (`compact bytes saved + spill bytes`, which can overlap on a run that both compacted and spilled); `--json` reports the two components separately too. It records numeric counters only (zero network, no payloads) and `--no-telemetry` / `CODEMODE_NO_TELEMETRY=1` disables it — see [Trust & Security](#trust--security).
 
 - **Mix MCP + local CLIs in 1 turn:** Collapse upstream stdio/HTTP/SSE MCP catalogs into 5 static tools (`run_code`, `read_spill`, `list_tools`, `search_tools`, `describe_tool`) at ~1.9k tokens (`--catalog-limit 0`, 0 upstream spawns until first use), and combine them with `execTool`/`execJson`, built-in plugins (`gh`, `engram`), or declarative CLI manifests (`--manifest`) in the same script.
-- **Searchable disk spill:** Oversized program outputs spill to `0600` disk files outside the repo (`spill.read()` / `spill.grep()`) so the agent searches exact offsets without blind truncation or re-running tools.
+- **Searchable disk spill:** Oversized program outputs spill to `0600` disk files outside the repo — a **searchable spill — the envelope is always parseable JSON, and truncation is never blind** — so the agent pages (`spill.read()`), regex-searches (`spill.grep()`), or BM25-ranks (`spill.search()`) exact offsets without re-running tools.
 - **Cross-run caching & shared HTTP gateway:** Cache `readOnlyHint: true` calls across runs (`--cache`, ~12x faster warm hits with 1 upstream call) or run one shared `--serve-mcp --http --cache` gateway for all local agents.
 - **Safe by default + host-side guardrails:** Automatic secret redaction (`[redacted]`) that scrubs real credentials (`Bearer <token>`) without false-positiving normal prose (`"Bearer token is required"`), `destructiveHint` blocking on by default, opt-in `--policy readonly`, `--deny-tools`/`--deny-servers`, HMAC-hashed NDJSON `--audit-log` receipts (no payloads), pre-dispatch `QUOTA_*` limits (`--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`), and fail-closed QuickJS-ng WASM isolation (`--sandbox quickjs`).
 - **20+ harnesses & zero-friction DX:** `--setup` and `--doctor` detect 20+ agents (Cursor, Claude Code, Codex, Antigravity, Windsurf, Cline, Jan, LM Studio, Zed, opencode…), catch skill drift via SHA-256, default to `--direct-node` on Windows, and ship compact `--help` (~2 KB) plus full `--help-all`.
@@ -127,7 +127,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 | :--- | :--- | :--- |
 | **Invariant prompt caching (`--serve-mcp --catalog-limit 0`)** | Collapses large catalogs into 5 static tools (~1,900 tok, 7.4 KB) that never mutate between turns and spawn 0 upstreams until first use | GitHub, Cloudflare, Linear/Jira, Postgres, Playwright |
 | **1-turn pagination & fan-out (`mapBounded`)** | Chains cursor-paginated or N-item queries and filters in Node before returning a compact summary | Notion, Stripe, Linear, `gh` issues/PRs/releases/runs |
-| **Searchable disk spill for oversized outputs (`spill.grep()` / `read_spill({ all: true, query })`)** | Spills > 8 KB CLI payloads (proactive spill > 4 KB) or > 32 KB in `--serve-mcp` (or any run with `--always-spill`) to a `0600` file, searches huge files with a sliding window (`windowed: true`), or searches across every project spill via `all: true` without re-running tools | `git log`, `kubectl get -o json`, `docker inspect`, Playwright DOM, Sentry |
+| **Searchable disk spill for oversized outputs (`spill.grep()` / `spill.search()` / `read_spill({ all: true, query })`)** | Spills > 8 KB CLI payloads (proactive spill > 4 KB) or > 32 KB in `--serve-mcp` (or any run with `--always-spill`) to a `0600` file, searches huge files with a sliding window (`windowed: true`), or searches across every project spill via `all: true` without re-running tools | `git log`, `kubectl get -o json`, `docker inspect`, Playwright DOM, Sentry |
 | **Wrap any verbose CLI without an MCP server (`--manifest`)** | Turns existing CLIs into typed, shell-free (`execFile`) batched tools via a declarative JSON manifest | `kubectl`, `aws`, `docker`, `stripe`, `supabase` |
 | **Shared local HTTP gateway + cache (`--serve-mcp --http --cache`)** | Runs one shared HTTP/MCP gateway with `readOnlyHint` caching and a single collapsed catalog for all local agents on the machine | Repeated schema/docs/status lookups (Context7, Sentry, GitHub) |
 
@@ -142,7 +142,17 @@ mcp-code-mode --plugins "gh" --always-spill -e '
 '
 # Follow up on the full spilled payload by regex without re-running git or gh
 mcp-code-mode -e 'return spill.grep({ pattern: "quickjs|serve-mcp", maxMatches: 5, contextChars: 0 });'
+# Rank the spill by relevance (BM25, pure JS, deterministic) instead of file-order regex
+mcp-code-mode spill.search "connection retry timeout handshake" --limit 3 --spill-dir <dir>
 ```
+
+Real `spill.search` output on a 62 KB spill (6 relevant lines planted among 900 noise lines):
+
+```json
+{"matches":[{"index":0,"score":8.1731,"text":"build: test/codemode.test.mjs:1204 flaky: connection handshake retry timeout reproduced when the socket closes mid-handshake\"}","offset":62325},{"index":1,"score":8.0783,"text":"build: src/mcp-client.mjs:590 timeout: the connection retry loop stops after 3 attempts; each handshake retry reopens the socket with a fresh connection and logs the timeout","offset":61684},{"index":2,"score":7.9381,"text":"gh-ci: src/mcp-client.mjs:733 connection pool: handshake timeout triggers one reconnect; retry succeeds only when the socket handshake finishes before the timeout","offset":62031}],"total":426,"query":"connection retry timeout handshake"}
+```
+
+`npm run bench:search` measures why it is sold only when the bench wins: on that spill `spill.grep` returns 0/5 relevant top-5 hits (~361 tokens) while `spill.search` returns 5/5 (~273 tokens).
 
 ### Ready-made programs: raw output on disk, summary in context
 
@@ -206,7 +216,7 @@ See [ADR 0001: Coexistence with Native `codemode`](./docs/adr/0001-coexistence-w
 
 Three deliberate architectural choices shape this repository:
 
-1. **Zero-dependency ESM on Node `>=20.10`:** Avoids transitive supply-chain churn and keeps the tarball small (~485.3 kB), at the cost of implementing compact helpers (bounded concurrency, redaction, NDJSON audit hashing, JSON-RPC framing) directly in `src/`.
+1. **Zero-dependency ESM on Node `>=20.10`:** Avoids transitive supply-chain churn and keeps the tarball small (~492.9 kB), at the cost of implementing compact helpers (bounded concurrency, redaction, NDJSON audit hashing, JSON-RPC framing) directly in `src/`.
 2. **Searchable redacted `0600` disk spill + `readOnlyHint` cache over blind truncation:** Truncating stdout silently forces agents to re-run expensive tools and lose offsets. Spilling oversized outputs outside the repo lets agents grep exact lines without mutating the working tree or repeating upstream calls.
 3. **Defense in depth (opt-in isolation + host guardrails):** `--policy readonly`, default `destructiveHint` blocking, `[redacted]` secret scrubbing, HMAC-hashed NDJSON `--audit-log` receipts, and optional fail-closed QuickJS-ng WASM (`--sandbox quickjs`) protect host state even when the model writes unexpected code.
 
@@ -257,7 +267,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.24.0",
+  "version": "2.25.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -414,6 +424,10 @@ mcp-code-mode -e "return spill.read().result.filter((x) => x.tag === 'b');"
 #    spill.grep({ name?, path?, pattern, flags?, maxMatches?, contextChars? }) searches a spilled
 #    payload by regex and returns { offset, match, before, after } without loading it or re-running anything.
 mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return hits.matches[0] ? spill.read({ offset: hits.matches[0].offset, maxChars: 200 }).text : 'no match';"
+#    spill.search(query, { limit?, offset?, path?|name? }) ranks spill lines by BM25 relevance
+#    (pure JS, deterministic) and returns { matches: [{ index, score, text, offset }], total, query };
+#    CLI equivalent: mcp-code-mode spill.search <query> [--limit <n>] [--offset <n>] [--json].
+mcp-code-mode -e "return spill.search('connection retry timeout', { limit: 3 });"
 
 # 2b. Write + read together with a custom spill directory (pass the same --spill-dir or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR on both runs)
 mcp-code-mode --spill-dir ./tmp-spills --always-spill -e "return { items: [1, 2, 3, 4], note: 'saved' };"
@@ -452,7 +466,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.24.0",
+  "version": "2.25.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -512,7 +526,7 @@ Direct tool-by-tool calling breaks down on multi-step MCP workflows in three way
 
 ## MCP Server Mode (`--serve-mcp`) Details
 
-- **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded` (with optional `{ settle: true }`), `state` (`get`/`set`/`delete`/`keys`/`clear` — bounded in-RAM session scratchpad capped at 64 keys and 2 MiB, JSON-cloned, never persisted to disk, isolated per HTTP session), `execTool`, `execJson`, `signal`, `spill.read()`, `spill.grep()`, `spill.save()`, `await listTools()`, and `await callTool()` in scope. Under `--sandbox quickjs`, `--serve-mcp` and `--http` asynchronously pre-warm an unref'd QuickJS worker in the background and close it cleanly on shutdown. Optional args: `args`, `timeoutMs`, `includeStack`, and `noCache: true` to bypass the read-only call cache for that run. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
+- **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded` (with optional `{ settle: true }`), `state` (`get`/`set`/`delete`/`keys`/`clear` — bounded in-RAM session scratchpad capped at 64 keys and 2 MiB, JSON-cloned, never persisted to disk, isolated per HTTP session), `execTool`, `execJson`, `signal`, `spill.read()`, `spill.grep()`, `spill.search()`, `spill.save()`, `await listTools()`, and `await callTool()` in scope. Under `--sandbox quickjs`, `--serve-mcp` and `--http` asynchronously pre-warm an unref'd QuickJS worker in the background and close it cleanly on shutdown. Optional args: `args`, `timeoutMs`, `includeStack`, and `noCache: true` to bypass the read-only call cache for that run. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
 - **`read_spill`** — paginated read of a spilled envelope (`{ path }` or `{ name }`, plus `offset`, `maxChars`) returning `{ text, totalChars, offset, truncated, nextOffset }` (`totalChars` and `offset` count UTF-16 code units of the spilled JSON envelope, not just `result`). Note: spilled envelopes carry `spill.path` (not `spill.name`), so pass `read_spill({ path: spill.path })` or the file basename as `{ name }`. Last resort: prefer returning summaries from `run_code`.
 - **`list_tools`** — paginated catalog escape hatch (prefer `search_tools` -> `describe_tool` on large catalogs), exposed automatically when the upstream catalog exceeds `--catalog-limit` (default `6000` chars), or always exposed when `--catalog-limit 0` (pure lazy discovery: `tools/list` stays ~1.9k tokens for the 5 static tools, invariant for prompt caching, with zero upstream spawns until first use). Accepts `{ filter?, limit?, offset? }` (default `limit` 50 without `filter`, plus a ~16 KB safety cap when `limit` is omitted so unfiltered calls never dump oversized catalogs into context) and returns `{ tools, total, offset, truncated, nextOffset?, hint?, unavailable?, unavailableReasons? }`. Each tool carries a compact TypeScript `signature` derived from `inputSchema` plus the upstream `outputSchema` (the raw `outputSchema` is not echoed); when the upstream declares no `outputSchema`, the return type is inferred from the last real `structuredContent` or parsed JSON object/array in `content[0].text` (in-memory session LRU capped at 200 entries, marked `[inferred]`). The embedded `run_code` catalog uses the same signature format, so signatures count against the `--catalog-limit` budget and clip like the catalog. Failed upstreams report `unavailable` / `unavailableReasons` (`CODEMODE_CATALOG_TIMEOUT_MS`, default `15000` ms; in `--serve-mcp`, failed upstreams enter a `10 s` backoff so repeat queries resolve in ~1 ms). Hung cold-start child processes are terminated immediately on catalog timeout.
 - **`search_tools`** — progressive discovery step 1: zero-dependency lexical ranking (BM25-style over tool name, parameter names and description, with `camelCase`/`PascalCase` splitting, light singular/plural normalization, and lower-weight prefix scoring) returning the top `limit` hits (default 5) as `{ query, alias?, total, tools: [{ name, signature, description, destructive?, policy?, readOnly? }], unavailable?, unavailableReasons? }`. Accepts an optional `alias` (e.g. `"github"` or `"mcp.github"`) to search one MCP server lazily without waking other upstreams. A catalog smaller than 20 tools skips the ranking detour and returns every tool with `smallCatalog: true` (an explicit `limit` still caps the result). Exposed wherever `list_tools` is (`--catalog-limit 0` or an over-budget catalog), so embedded small catalogs keep the two-tool surface.

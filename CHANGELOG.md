@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.25.0] - 2026-12-27
+
+### Added
+
+- **`spill.search(query, { limit?, offset?, name?, path? })` — BM25-ranked spill search:** pure JavaScript (zero dependencies, deterministic, no network, nothing new persisted) that ranks spill lines by relevance instead of file order and returns `{ matches: [{ index, score, text, offset }], total, query }` with UTF-16 offsets into the spill text. Available inside `run_code` / `--serve-mcp`, under `--sandbox quickjs`, and from the CLI: `mcp-code-mode spill.search <query> [--limit <n>] [--offset <n>] [--name <file> | --path <file>] [--json]`. Same containment as `spill.read` / `spill.grep`; a spill over 4 MiB fails fast with a clear limit error, and `spill.grep` / `spill.read` are unchanged.
+- **`npm run bench:search`:** `bench/spill-search-bench.mjs` compares `spill.grep` against `spill.search` on a 62 KB spill. On that fixture grep finds 0/5 relevant top-5 hits (~361 tokens) while search finds 5/5 (~273 tokens); the benchmark is measurement only and reports its verdict without failing.
+
+### Documentation
+
+- `README.md` and `docs/cli-recipes.md` document `spill.search` with real output and the bench numbers (sell the ranking only where the bench wins).
+- Regenerated `SKILL.md` and `skills/*/SKILL.md` (`skill_version` `21`) for `spill.search`.
+
 ## [2.24.0] - 2026-12-27
 
 ### Added

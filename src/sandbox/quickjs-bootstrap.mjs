@@ -419,6 +419,7 @@ export function buildGuestBootstrapSource({
   const spill = _objectFreeze({
     read: (nameOrPathOrOpts) => invokeSpill('read', nameOrPathOrOpts),
     grep: (opts) => invokeSpill('grep', opts),
+    search: (query, opts) => invokeSpill('search', { query, opts }),
     list: (opts) => invokeSpill('list', opts),
     save: (payload, label) => invokeSpill('save', { payload, label }),
   });

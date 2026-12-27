@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode
-skill_version: "20"
+skill_version: "21"
 description: "Use in Antigravity on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits, targeted single-file reads, and writes/side effects on native parallel tools."
 ---
 
@@ -55,6 +55,10 @@ mcp-code-mode -e "return spill.read(args.path).result.slice(0, 10);" '{"path":"<
 # 5. Search a spilled output by regex instead of paging it by hand
 # Returns { matches: [{ offset, match, before, after }], returned, truncated, totalChars, windowed, hint }.
 mcp-code-mode -e "const hits = spill.grep({ path: args.path, pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return hits.matches[0] ? spill.read({ path: args.path, offset: hits.matches[0].offset, maxChars: 300 }).text : 'no match';" '{"path":"<spill.path>"}'
+
+# 6. Rank a spilled output by relevance (BM25, pure JS, deterministic) instead of exact regex
+# Returns { matches: [{ index, score, text, offset }], total, query } — CLI: mcp-code-mode spill.search <query> [--limit N] [--offset N] [--json]
+mcp-code-mode -e "return spill.search('connection retry timeout', { path: args.path, limit: 3 });" '{"path":"<spill.path>"}'
 ```
 
 One-command host setup: `mcp-code-mode init [--agents <csv|all>|--target generic --dir <dir>] [--enforce-mode deny|rewrite] [--dry-run] [--force] [--json]` writes the MCP entry, the slim skill, and the `PreToolUse` hook for Claude Code and Codex (codex gets enforce; gemini advisory only, MCP + hook but no skill), runs the live hook probe, and prints one summary line per host (`init: ok|failed`). `CODEMODE_ENFORCE=0` (also `off`/`false`/`no`) bypasses the hook immediately. The `--hook-eval` fast entry runs through `src/cli.mjs` into `hook-eval-cli.mjs`, removing the module-graph cost; cold Node start is not sub-50 ms, and the host matcher is tool-name-level (enforce keeps the literal `Bash` matcher).

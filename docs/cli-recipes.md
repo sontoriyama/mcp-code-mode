@@ -150,6 +150,31 @@ Follow up on any line in the saved file without re-running the command:
 
 ```bash
 mcp-code-mode -e "return spill.grep({ path: args.path, pattern: 'NEEDLE_MIDDLE_42' });" '{"path":"<spill.path>"}'
+
+## Rank spilled lines with `spill.search` (BM25)
+
+`spill.grep` returns regex matches in file order; `spill.search` ranks spill lines by BM25
+relevance (pure JavaScript, 0 dependencies, deterministic, zero network, nothing persisted).
+The stable JSON schema is `{ matches: [{ index, score, text, offset }], total, query }`.
+
+```bash
+# CLI (--json prints the schema above; omit --json for the ranked human summary)
+mcp-code-mode spill.search "connection retry timeout handshake" --limit 3 --json --spill-dir <dir>
+# Pick a specific spill file instead of the latest one
+mcp-code-mode spill.search "connection retry timeout handshake" --name <spill-file.json> --json
+# Inside run_code (also available under --sandbox quickjs)
+mcp-code-mode -e "return spill.search('connection retry timeout', { path: args.path, limit: 3 });" '{"path":"<spill.path>"}'
+```
+
+Real output on a 62 KB spill (6 relevant lines planted among 900 noise lines):
+
+```json
+{"matches":[{"index":0,"score":8.1731,"text":"build: test/codemode.test.mjs:1204 flaky: connection handshake retry timeout reproduced when the socket closes mid-handshake\"}","offset":62325},{"index":1,"score":8.0783,"text":"build: src/mcp-client.mjs:590 timeout: the connection retry loop stops after 3 attempts; each handshake retry reopens the socket with a fresh connection and logs the timeout","offset":61684},{"index":2,"score":7.9381,"text":"gh-ci: src/mcp-client.mjs:733 connection pool: handshake timeout triggers one reconnect; retry succeeds only when the socket handshake finishes before the timeout","offset":62031}],"total":426,"query":"connection retry timeout handshake"}
+```
+
+Compare before claiming a saving: `npm run bench:search` prints top-5 relevance and context
+tokens for `spill.grep` vs `spill.search` (grep 0/5 relevant top-5 hits, ~361 tokens; search
+5/5, ~273 tokens on the fixture spill).
 ```
 
 ## Guardrails shared by every recipe

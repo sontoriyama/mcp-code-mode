@@ -124,8 +124,8 @@ const SUPPORTED_CLI_FLAGS = [
   '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
   '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--grep', '--head', '--help',
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--json', '--limit', '--list-tools', '--manifest',
-  '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--no-cache',
-  '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset',
+  '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
+  '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--path',
   '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
@@ -344,6 +344,9 @@ export function parseCliArgs(argv, env = process.env) {
     recipeCommand: [],
     recipeOperands: [],
     recipeMaxItems: null,
+    spillSearchQuery: null,
+    spillSearchName: null,
+    spillSearchPath: null,
     recipeGrep: null,
     recipeThresholdBytes: null,
     recipeHeadLines: null,
@@ -815,6 +818,28 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--offset=')) {
       opts.listOffset = parseNonNegativeIntFlag('--offset', arg.slice('--offset='.length));
       opts.hasListOffsetFlag = true;
+    } else if (arg === '--name') {
+      // A known CLI flag in the value position means the value is missing (--name --json).
+      // Literal names that merely start with -- stay valid; use --name=--my-spill.json for known flags.
+      const next = i + 1 < argv.length ? argv[i + 1] : '';
+      if (i + 1 >= argv.length || next.trim() === '' || SUPPORTED_CLI_FLAGS.includes(next.split('=')[0])) {
+        throw new Error('--name requires a non-empty spill name');
+      }
+      opts.spillSearchName = argv[++i];
+    } else if (arg.startsWith('--name=')) {
+      const name = arg.slice('--name='.length);
+      if (name.trim() === '') throw new Error('--name requires a non-empty spill name');
+      opts.spillSearchName = name;
+    } else if (arg === '--path') {
+      const next = i + 1 < argv.length ? argv[i + 1] : '';
+      if (i + 1 >= argv.length || next.trim() === '' || SUPPORTED_CLI_FLAGS.includes(next.split('=')[0])) {
+        throw new Error('--path requires a non-empty spill path');
+      }
+      opts.spillSearchPath = argv[++i];
+    } else if (arg.startsWith('--path=')) {
+      const p = arg.slice('--path='.length);
+      if (p.trim() === '') throw new Error('--path requires a non-empty spill path');
+      opts.spillSearchPath = p;
     } else if (arg === '--all') {
       opts.listAll = true;
     } else if (arg === '--raw-schemas') {
@@ -1014,6 +1039,8 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg)) {
       opts.recipeName = arg;
       opts.mode = 'recipe';
+    } else if (arg === 'spill.search' && opts.mode === null && positional.length === 0 && opts.recipeName === null) {
+      opts.mode = 'spill-search';
     } else if ((arg === 'stats' || arg === 'gain') && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
       if (opts.mode === 'help') {
         // `--help stats|gain`: keep help mode but route to the stats help text.
@@ -1082,8 +1109,11 @@ export function parseCliArgs(argv, env = process.env) {
   if (opts.dir !== null && opts.mode !== 'setup' && opts.mode !== 'init' && opts.mode !== 'install-skill') {
     throw new Error('--dir requires --setup or --install-skill');
   }
-  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats') {
-    throw new Error('--json is only supported with init and stats');
+  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats' && opts.mode !== 'spill-search') {
+    throw new Error('--json is only supported with init, stats, and spill.search');
+  }
+  if ((opts.spillSearchName !== null || opts.spillSearchPath !== null) && opts.mode !== 'spill-search') {
+    throw new Error('--name / --path require spill.search');
   }
 
   if (opts.slim && opts.mode !== 'print-skill') {
@@ -1092,11 +1122,11 @@ export function parseCliArgs(argv, env = process.env) {
   if (opts.rawSchemas && opts.mode !== 'list-tools') {
     throw new Error('--raw-schemas requires --list-tools');
   }
-  if (opts.listLimit !== null && opts.mode !== 'list-tools') {
-    throw new Error('--limit requires --list-tools');
+  if (opts.listLimit !== null && opts.mode !== 'list-tools' && opts.mode !== 'spill-search') {
+    throw new Error('--limit requires --list-tools or spill.search');
   }
-  if (opts.hasListOffsetFlag && opts.mode !== 'list-tools') {
-    throw new Error('--offset requires --list-tools');
+  if (opts.hasListOffsetFlag && opts.mode !== 'list-tools' && opts.mode !== 'spill-search') {
+    throw new Error('--offset requires --list-tools or spill.search');
   }
   if (opts.hasListFilterFlag && opts.mode !== 'list-tools') {
     throw new Error('--filter requires --list-tools');
@@ -1320,6 +1350,57 @@ export function parseCliArgs(argv, env = process.env) {
     if (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote) {
       throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http), not --setup');
     }
+    return opts;
+  }
+
+  if (opts.mode === 'spill-search') {
+    if (positional.length === 0 || positional[0].trim() === '') {
+      throw new Error('spill.search requires a non-empty query argument');
+    }
+    if (positional.length > 1) {
+      throw new Error('spill.search takes a single query argument (quote multi-word queries)');
+    }
+    if (opts.spillSearchName !== null && opts.spillSearchPath !== null) {
+      throw new Error('spill.search: pass either --name or --path, not both');
+    }
+    if (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote) {
+      throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http), not spill.search');
+    }
+    if (opts.hasCliMcpConfig || opts.mcpSpecs.length > 0) {
+      throw new Error('--mcp-config / --mcp cannot be combined with spill.search');
+    }
+    if (opts.policy !== 'default') {
+      throw new Error('--policy cannot be combined with spill.search');
+    }
+    // Inherited CODEMODE_SANDBOX only affects program execution, not the read-only search;
+    // reject just an explicit --sandbox flag passed alongside spill.search.
+    if (opts.sandboxExplicit) {
+      throw new Error('--sandbox cannot be combined with spill.search');
+    }
+    if (opts.auditLog !== null) {
+      throw new Error('--audit-log cannot be combined with spill.search');
+    }
+    if (opts.alwaysSpill) {
+      throw new Error('--always-spill cannot be combined with spill.search');
+    }
+    if (opts.spillIndex) {
+      throw new Error('--spill-index cannot be combined with spill.search');
+    }
+    // --spill-dir is honored: it is passed to resolveOutDirConfig below.
+    if (opts.cacheTtlMs > 0 || opts.noCache) {
+      throw new Error('--cache / --no-cache cannot be combined with spill.search');
+    }
+    if (opts.allowTools !== null || opts.denyTools !== null || opts.denyServers !== null) {
+      throw new Error('--allow-tools / --deny-tools / --deny-servers cannot be combined with spill.search');
+    }
+    if (opts.compactExplicit || opts.fullExplicit) {
+      throw new Error('--compact / --full cannot be combined with spill.search');
+    }
+    if (opts.validate) {
+      // --validate and --dry-run both set opts.validate (see flag parsing above).
+      throw new Error('--validate / --dry-run cannot be combined with spill.search');
+    }
+    opts.spillSearchQuery = positional[0];
     return opts;
   }
 
@@ -1666,6 +1747,7 @@ function usageShortText() {
     '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run]  Wire codemode MCP into detected agents',
     '  mcp-code-mode init [--agents <csv|all>] [--enforce-mode deny|rewrite]  MCP + skill + hook per host, live probe',
     '  mcp-code-mode stats|gain [--json]  Local savings summary',
+    '  mcp-code-mode spill.search <query> [options] [--json]  BM25-ranked spill search',
     '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync SKILL.md (antigravity, commandcode, pig, muse)',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--compact]  Verify environment, node command, skill drift',
     ...recipeUsageLines(),
@@ -1674,11 +1756,11 @@ function usageShortText() {
     'key options:',
     '  --mcp-config <file> | --mcp "alias=cmd|url"  Connect stdio or HTTP/SSE MCP servers',
     '  --plugins <csv> | --manifest <file>  Enable CLI plugins (gh,engram,moli,obscura) or manifest',
-    '  --always-spill | --spill-dir <dir>  Spill output to 0600 file for spill.grep()/read()',
-    '  --compact / --full / --preset read  Compact 1-line JSON, full envelope, or compact+readonly',
-    '  --cache <dir> [--cache-ttl <s>] | --no-cache  Reuse readOnlyHint results across runs',
+    '  --always-spill | --spill-dir <dir>  Spill output to 0600 for spill.grep()/read()',
+    '  --compact / --full / --preset read  Compact 1-line JSON, full envelope, or read preset',
+    '  --cache <dir> [--cache-ttl <s>] | --no-cache  Reuse readOnlyHint results',
     '  --policy <default|readonly> | --deny-tools|--deny-servers <csv>  Block destructive tools (default) or readonly',
-    '  --sandbox <none|quickjs>  Optional QuickJS-WASM sandbox (fail-closed if missing)',
+    '  --sandbox <none|quickjs>  Optional QuickJS-WASM sandbox (fail-closed)',
     '  --audit-log <file> | --max-tool-calls <n>  HMAC NDJSON receipts and pre-dispatch quotas',
     '  --validate | --dry-run  Check syntax/flags without running',
     '',
@@ -1714,6 +1796,8 @@ function usageText() {
     '      With "all", installs/updates only detected harnesses (commandcode, antigravity, pig, muse) without creating folders for uninstalled agents; pass an explicit target (or "generic --dir <dir>" for Claude Code, Codex, etc.) to install into a new location.',
     '  mcp-code-mode stats|gain [--json]',
     '      Prints the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 tokens at $3/1M input tokens). --json prints the same report without decoration; --no-telemetry or CODEMODE_NO_TELEMETRY=1 shows the disabled notice.',
+    '  mcp-code-mode spill.search <query> [--limit <n>] [--offset <n>] [--name <file> | --path <file>] [--json]',
+    '      Ranks spill lines by BM25 relevance (pure JS, deterministic, zero network; JSON schema { matches: [{ index, score, text, offset }], total, query }). Same containment as spill.read/spill.grep; also available in run_code as spill.search(query, { limit?, offset?, name?, path? }) and under --sandbox quickjs.',
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
@@ -1742,7 +1826,7 @@ function usageText() {
     'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, AKIA/ASIA, tvly-, gsk_, hf_, BSA), PEM private keys, URL user:pass@, sensitive field names (apiKey/api_key/token/secret/password/passwd/authorization/cookie/client_secret in objects and key=value or key: value text) and high-entropy long tokens to [redacted] while leaving paths, UUIDs, 40/64-char hex SHAs, SRI sha256-/sha512- hashes, printable base64 and hyphen/underscore identifiers intact; counted in stats.redaction.count. Add custom patterns with repeatable --redact-pattern <regex> (or config.redactPatterns in the library; invalid regexes, >200-char patterns or patterns outside the safe subset (groups, alternation, wildcard dot, backrefs, nested quantifiers, >1 unbounded quantifier, bounds >1000) exit 2); pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
     'savings: strictly local-only (zero network, no payloads). Runs silently record numeric counters (collapsed calls, --compact bytes before/after, readOnlyHint cache hit rate, spill bytes) to a dedicated local telemetry file outside the spill directory (override with CODEMODE_TELEMETRY_DIR or CODEMODE_TELEMETRY_FILE), surfaced in --doctor. Pass --savings (or CODEMODE_SAVINGS_SUMMARY=1) to print a 1-line summary to stderr after a batch; pass --no-telemetry (or CODEMODE_NO_TELEMETRY=1) to disable recording and display completely.',
-    'runtime: inside -e / - (stdin) / --body-file plain JavaScript async bodies (no TypeScript annotations), helpers are globals: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args (from jsonArgs or --args-file <file>), await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } for per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never written to disk; persists per MCP session in --serve-mcp/--http), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }; opts: { timeout?, signal?, cwd? }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON; opts: { timeout?, signal?, cwd? }), signal (AbortSignal), spill.read(pathOrName) (always pass spill.path from the current envelope; returns parsed envelope object) / spill.read({ path, offset?, maxChars? }), spill.grep({ pattern, path, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), await listTools(), await callTool(name, input, opts?).',
+    'runtime: inside -e / - (stdin) / --body-file plain JavaScript async bodies (no TypeScript annotations), helpers are globals: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args (from jsonArgs or --args-file <file>), await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } for per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never written to disk; persists per MCP session in --serve-mcp/--http), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }; opts: { timeout?, signal?, cwd? }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON; opts: { timeout?, signal?, cwd? }), signal (AbortSignal), spill.read(pathOrName) (always pass spill.path from the current envelope; returns parsed envelope object) / spill.read({ path, offset?, maxChars? }), spill.grep({ pattern, path, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), spill.search(query, { limit?, offset?, path?|name? }) (BM25-ranked spill search: { matches: [{ index, score, text, offset }], total, query }), await listTools(), await callTool(name, input, opts?).',
     '         in <program.mjs> ESM modules, helpers arrive as arguments: export default async function run({ tools, args, mapBounded, state, execTool, execJson, spill, listTools, callTool, signal }) { ... }.',
     '         under --sandbox quickjs, global signal is omitted (use mapBounded\'s callback signal); execTool and execJson are omitted unless --allow-exec is configured.',
     '         for multiline -e scripts (especially via Windows .cmd shims), prefer stdin (-), --body-file <file>, or direct node invocation (and --direct-node in --setup).',
@@ -2159,6 +2243,40 @@ async function main() {
     }
     console.log(safeJsonStringify(report, 2));
     process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
+    return;
+  }
+
+  if (opts.mode === 'spill-search') {
+    try {
+      const { resolveOutDirConfig, searchSpill } = await import('./spill.mjs');
+      // await keeps the try/catch contract if searchSpill ever becomes async.
+      const result = await searchSpill(resolveOutDirConfig(process.env, process.cwd(), opts.spillDir), {
+        query: opts.spillSearchQuery,
+        ...(opts.listLimit !== null ? { limit: opts.listLimit } : {}),
+        // parseNonNegativeIntFlag guarantees hasListOffsetFlag implies an integer listOffset.
+        ...(opts.hasListOffsetFlag ? { offset: opts.listOffset } : {}),
+        ...(opts.spillSearchName !== null ? { name: opts.spillSearchName } : {}),
+        ...(opts.spillSearchPath !== null ? { path: opts.spillSearchPath } : {}),
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(result));
+      } else {
+        const lines = [`spill.search "${result.query}" - ${result.total} matching snippet(s)`];
+        if (result.matches.length === 0) {
+          lines.push('  (no matches; try fewer or different terms, or use spill.grep for exact patterns)');
+        }
+        for (const m of result.matches) {
+          lines.push(`  #${m.index + 1} score ${m.score.toFixed(4)} @${m.offset}  ${m.text}`);
+        }
+        console.log(lines.join('\n'));
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error(`[codemode] ${msg}`);
+      process.exitCode = EXIT_CODES.PROGRAM_ERROR;
+      return;
+    }
+    process.exitCode = EXIT_CODES.OK;
     return;
   }
 
