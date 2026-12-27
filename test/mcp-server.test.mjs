@@ -1118,6 +1118,66 @@ test('read_spill with query searches the spilled payload instead of paging it', 
   }
 });
 
+test('read_spill multi-word query with zero matches hints spill.search BM25, single-word and matching queries stay quiet', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-grep-hint-'));
+  const outDir = join(dir, 'out');
+  const srv = startServer([], { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '300' });
+  try {
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: "const rows = Array.from({ length: 200 }, (_, i) => `row ${i} quick brown fox`); return { text: rows.join('\\n') };" },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.ok(envelope.spill?.path, 'expected a spill path');
+
+    // Regex with adjacent words finds nothing, but both words are present: point at BM25 search.
+    const missed = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, query: 'quick fox' },
+    }).promise;
+    const missedPayload = JSON.parse(missed.result.content[0].text);
+    assert.equal(missedPayload.returned, 0);
+    assert.match(missedPayload.hint, /spill\.search/);
+    assert.match(missedPayload.hint, /BM25/);
+    assert.match(missedPayload.hint, /"quick fox"/);
+
+    // Single-word zero-match query is plain regex territory: no search hint.
+    const single = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, query: 'zebra' },
+    }).promise;
+    const singlePayload = JSON.parse(single.result.content[0].text);
+    assert.equal(singlePayload.returned, 0);
+    assert.doesNotMatch(singlePayload.hint ?? '', /spill\.search/);
+
+    // A multi-word regex that does match stays quiet: nothing was lost.
+    const matched = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, query: 'quick brown' },
+    }).promise;
+    const matchedPayload = JSON.parse(matched.result.content[0].text);
+    assert.ok(matchedPayload.returned > 0);
+    assert.doesNotMatch(matchedPayload.hint ?? '', /spill\.search/);
+
+    // all: true behaves the same across spills.
+    const allMissed = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { all: true, query: 'quick fox' },
+    }).promise;
+    const allPayload = JSON.parse(allMissed.result.content[0].text);
+    assert.equal(allPayload.returned, 0);
+    assert.match(allPayload.hint, /spill\.search/);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('read_spill with query never exceeds MAX_GREP_PAYLOAD_CHARS, hint fields included', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-grep-cap-'));
   const outDir = join(dir, 'out');

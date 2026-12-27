@@ -1131,6 +1131,12 @@ export function createDispatcher({
           contextChars: args?.contextChars,
           offsetsOnly: args?.offsetsOnly,
         });
+        const queryWords = args.query.trim().split(/\s+/).filter(Boolean);
+        if ((found.returned ?? 0) === 0 && queryWords.length > 1) {
+          // Multi-word regex queries miss when the words are not adjacent; BM25 search ranks them.
+          const searchHint = `no matches: read_spill({ query }) is a regular expression; for multi-word queries try spill.search(${JSON.stringify(args.query.trim())}) inside run_code (BM25 relevance ranking)`;
+          found.hint = found.hint ? `${found.hint}; ${searchHint}` : searchHint;
+        }
         return toolStructured(id, all ? found : capGrepPayload(found));
       }
       if (all) {
