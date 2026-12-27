@@ -1599,7 +1599,7 @@ export function parseCliArgs(argv, env = process.env) {
   }
 
   if (opts.mode !== 'recipe' && opts.recipeMaxItems !== null) {
-    throw new Error('--max-items requires a recipe (test, build, gh-prs, gh-ci, mcp-batch, wrap)');
+    throw new Error('--max-items requires a recipe (test, build, gh-prs, gh-issue, gh-ci, mcp-batch, wrap)');
   }
 
   if (opts.mode === 'recipe') {

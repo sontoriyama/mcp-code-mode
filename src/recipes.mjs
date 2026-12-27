@@ -8,8 +8,9 @@ import { safeJsonStringify } from './serializer.mjs';
 import { createSpillStreamWriter, writeSpillArtifact } from './spill.mjs';
 import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory, withRecipeHistoryLock } from './recipe-history.mjs';
 import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput } from './recipe-runners.mjs';
+import { issueTriage as issueTriageCore } from './gh-issue-triage.mjs';
 
-export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch', 'wrap']);
+export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-issue', 'gh-ci', 'mcp-batch', 'wrap']);
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
 export const WRAP_DEFAULT_THRESHOLD_BYTES = 8 * 1024;
 export const WRAP_DEFAULT_GREP = 'error|fail|warn|\\bnot ok\\b';
@@ -68,6 +69,19 @@ const HELP = Object.freeze({
     'example:',
     '  mcp-code-mode gh-prs meta/astryx',
   ].join('\n'),
+  'gh-issue': [
+    'usage: mcp-code-mode gh-issue <owner/repo> <number>',
+    '       mcp-code-mode gh-issue <number>       (repository resolved from the current directory)',
+    '',
+    'Checks the claims of one issue in a single read-only call: crossed PRs with files,',
+    'comment claims, path checks on the default branch, maintainer activity, and explicit',
+    'unknowns for failed sub-queries. Uses the gh CLI and prints bounded JSON (raw gh',
+    'responses live in the spill).',
+    '',
+    'example:',
+    '  mcp-code-mode gh-issue meta/astryx 15578',
+    '  mcp-code-mode gh-issue 15578',
+  ].join('\n'),
   'gh-ci': [
     'usage: mcp-code-mode gh-ci [owner/repo] [--max-items <n>]',
     '',
@@ -117,7 +131,7 @@ export function recipeHelpText(name) {
 
 export function recipeUsageLines() {
   return [
-    '  mcp-code-mode test|build|gh-prs|gh-ci|mcp-batch|wrap One-line recipes (run one for its own --help)',
+    '  mcp-code-mode test|build|gh-prs|gh-issue|gh-ci|mcp-batch|wrap One-line recipes (run one for its own --help)',
   ];
 }
 
@@ -871,6 +885,126 @@ async function executeRecipeInner({
       ...(spillFailed(spill) ? { spillDegraded: true } : {}),
     };
     return { payload, exitCode: outcome.exitCode };
+  }
+  if (name === 'gh-issue') {
+    const first = normRepo(operands[0]);
+    const second = operands[1] === undefined || operands[1] === null ? '' : String(operands[1]).trim();
+    let repo = first;
+    let numberText = second;
+    if (second === '' && first !== null && /^\d+$/.test(first)) {
+      // `gh-issue <number>`: the repository is resolved from the current directory below.
+      numberText = first;
+      repo = null;
+    }
+    if (first === null || numberText === '') {
+      throw new Error('gh-issue requires <owner/repo> <number> (for example: mcp-code-mode gh-issue meta/astryx 15578)');
+    }
+    const number = Number(numberText);
+    if (!/^\d+$/.test(numberText) || !Number.isSafeInteger(number) || number <= 0) {
+      throw new Error('gh-issue requires a positive issue number');
+    }
+    // Every gh call is recorded verbatim (redacted when the spill is written) so the raw
+    // responses — bots and comment bodies included — stay inspectable in the spill while
+    // stdout carries only the bounded triage summary.
+    const recordedCalls = [];
+    const runGhJson = async (args, flags) => {
+      let outcome;
+      try {
+        const effectiveSignal = flags?.signal ?? callSignal;
+        outcome = await spawnFn('gh', args, { cwd, ...(effectiveSignal ? { signal: effectiveSignal } : {}) });
+      } catch (e) {
+        const message = scrubFn(e instanceof Error ? e.message : String(e));
+        recordedCalls.push({ args, exitCode: 1, stdout: '', stderr: message });
+        return { ok: false, error: message };
+      }
+      const stdout = normalizeText(outcome?.stdout ?? '');
+      const stderr = normalizeText(outcome?.stderr ?? '');
+      const exitCode = typeof outcome?.exitCode === 'number' ? outcome.exitCode : 1;
+      recordedCalls.push({ args, exitCode, stdout, stderr });
+      if (exitCode !== 0) {
+        const message = scrubFn(stderr).trim() || `gh exited with code ${exitCode}`;
+        return { ok: false, error: message };
+      }
+      try {
+        return { ok: true, data: JSON.parse(stdout) };
+      } catch {
+        return { ok: false, error: 'gh returned invalid JSON' };
+      }
+    };
+    const scrubDeep = (value) => {
+      if (typeof value === 'string') return scrubFn(value);
+      if (Array.isArray(value)) return value.map(scrubDeep);
+      if (value && typeof value === 'object') {
+        const out = {};
+        for (const [key, entry] of Object.entries(value)) out[key] = scrubDeep(entry);
+        return out;
+      }
+      return value;
+    };
+    const triage = await runAudited(
+      'gh-issue',
+      { repo, number },
+      async () => {
+        let resolvedRepo = repo;
+        let repoFailure = null;
+        if (resolvedRepo === null) {
+          const repoRes = await runGhJson(['repo', 'view', '--json', 'nameWithOwner']);
+          const nameWithOwner = repoRes?.ok && typeof repoRes.data?.nameWithOwner === 'string' ? repoRes.data.nameWithOwner.trim() : '';
+          if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(nameWithOwner)) {
+            resolvedRepo = nameWithOwner;
+          } else {
+            repoFailure = repoRes?.ok ? 'gh repo view returned an unexpected payload' : (repoRes?.error ?? 'gh repo view failed');
+          }
+        }
+        if (repoFailure !== null) {
+          // A repository that cannot be resolved is reported, never guessed from the args.
+          return { ok: false, repoFailure, unresolvedRepo: true, number, unknowns: [{ query: 'repo', reason: repoFailure }] };
+        }
+        return issueTriageCore({ repo: resolvedRepo, number }, { runGhJson, ...(callSignal ? { signal: callSignal } : {}) });
+      },
+      (result) => (result && result.ok === false ? 1 : null),
+    );
+    const spill = spillFullOutput({ text: JSON.stringify(recordedCalls), label: 'gh-issue', spillDir, redact, patterns, noSpill });
+    if (!triage || triage.ok !== true) {
+      return {
+        payload: {
+          ok: false,
+          recipe: 'gh-issue',
+          repo: triage?.unresolvedRepo ? null : scrubFn(triage?.repo ?? repo ?? ''),
+          number,
+          error: scrubDeep(triage?.unresolvedRepo
+            ? `gh-issue could not resolve the repository from the current directory (${triage.repoFailure}); pass <owner/repo>`
+            : (triage?.error ?? 'gh issue lookup failed')),
+          unknowns: scrubDeep(Array.isArray(triage?.unknowns) ? triage.unknowns : []),
+          spill,
+          ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+        },
+        exitCode: 1,
+      };
+    }
+    const safe = scrubDeep({
+      repo: triage.repo,
+      number: triage.number,
+      issue: triage.issue,
+      crossReferencedPRs: triage.crossReferencedPRs,
+      ...(triage.omittedCrossReferencedPRs !== undefined ? { omittedCrossReferencedPRs: triage.omittedCrossReferencedPRs } : {}),
+      claims: triage.claims,
+      pathChecks: triage.pathChecks,
+      maintainerSpokeLast: triage.maintainerSpokeLast,
+      lastMaintainerCommentAt: triage.lastMaintainerCommentAt,
+      botComments: triage.botComments,
+      unknowns: triage.unknowns,
+    });
+    return {
+      payload: {
+        ok: true,
+        recipe: 'gh-issue',
+        ...safe,
+        spill,
+        ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+      },
+      exitCode: 0,
+    };
   }
   if (name === 'gh-prs' || name === 'gh-ci') {
     const repo = normRepo(operands[0]);
