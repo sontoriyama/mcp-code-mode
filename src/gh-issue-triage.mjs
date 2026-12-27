@@ -152,6 +152,19 @@ function isOpenPrState(state) {
   return String(state ?? '').toUpperCase() === 'OPEN';
 }
 
+// The timeline names the repository the cross-reference comes from. A reference
+// from another repository must never be resolved as a same-number PR here.
+function sourceIssueRepo(sourceIssue) {
+  for (const value of [sourceIssue?.repository_url, sourceIssue?.html_url]) {
+    if (typeof value !== 'string' || value === '') continue;
+    const api = /\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)/.exec(value);
+    if (api) return `${api[1]}/${api[2]}`;
+    const web = /^https?:\/\/[^/]+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\//.exec(value);
+    if (web) return `${web[1]}/${web[2]}`;
+  }
+  return null;
+}
+
 function mapCrossReferencedPr(pr, fallbackNumber) {
   const parsedNumber = Number(pr?.number);
   return {
@@ -284,7 +297,16 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
         const sourceIssue = ev.source && typeof ev.source === 'object' ? ev.source.issue : null;
         if (!sourceIssue || !sourceIssue.pull_request) continue;
         const n = Number(sourceIssue.number);
-        if (!Number.isInteger(n) || n <= 0 || seen.has(n)) continue;
+        if (!Number.isInteger(n) || n <= 0) continue;
+        const sourceRepo = sourceIssueRepo(sourceIssue);
+        if (sourceRepo !== null && sourceRepo.toLowerCase() !== repo.toLowerCase()) {
+          unknowns.push({
+            query: `cross-reference:${sourceRepo}#${n}`,
+            reason: 'reference from another repository; not resolved against this repository',
+          });
+          continue;
+        }
+        if (seen.has(n)) continue;
         seen.add(n);
         prNumbers.push(n);
       }

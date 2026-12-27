@@ -17,6 +17,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Standalone `gh-issue` retries no longer exit early:** the delay that waits out a crossed pull request's `UNKNOWN` mergeability used an unref'd timer, so a standalone run (`node src/cli.mjs gh-issue <owner/repo> <n>`) could terminate with no JSON summary before the retry fired. The timer is now referenced and the abortable wait still clears it on cancellation.
 - **Claim paths with `.` or `..` segments are rejected:** a path cited in a comment such as `../secrets.ts` or `src/../x.ts` passed the safety regex and would reach a GraphQL expression or a REST `contents` URL, where dot segments normalize to a different endpoint. Both path extraction and the defense-in-depth check now drop those paths.
 - **Aborting during a sub-query fails the call:** when the `AbortSignal` fired during the timeline, GraphQL, repository, branch or `contents` lookup, the failure was recorded in `unknowns[]` and the call could still report success. Every awaited sub-query now re-checks the signal and throws the abort error.
+- **Cross-repository references are not resolved as local PRs:** a `cross-referenced` timeline event whose source belongs to another repository is reported as an unknown (`cross-reference:<owner>/<repo>#<n>`) instead of querying this repository for an unrelated PR with the same number.
+- **Browser-mode views stay untouched:** `gh issue view <n> --web` / `gh pr view <n> --web` (and `-w`) open the browser and dump nothing raw, so the shared classifier and the generated Pi guard no longer suggest a recipe for them.
 
 ### Changed
 

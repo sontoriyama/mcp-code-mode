@@ -134,3 +134,37 @@ test('R11m recipe-rules: compound gh issue view command is still classified and 
     canRewrite: false,
   });
 });
+
+test('R11m recipe-rules: browser-mode gh issue/pr view is never classified (--web/-w)', async () => {
+  const browser = [
+    'gh issue view 123 --web',
+    'gh pr view 42 --web',
+    'gh issue view 123 -w',
+    'gh pr view 42 -R owner/repo -w',
+  ];
+  for (const cmd of browser) {
+    assert.equal(classifyNoisyCommand(cmd), null, `expected null for ${JSON.stringify(cmd)}`);
+  }
+
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+  const { renderGuardExtensionSource } = await import('../src/pi-extension.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'mcm-web-'));
+  const file = join(dir, 'guard.mjs');
+  try {
+    writeFileSync(file, renderGuardExtensionSource(), 'utf8');
+    const mod = await import(pathToFileURL(file).href + `?t=${Date.now()}${Math.random()}`);
+    for (const cmd of browser) {
+      assert.equal(mod.classifyGuardCommand(cmd), null, `guard must leave ${JSON.stringify(cmd)} alone`);
+    }
+    assert.deepEqual(mod.classifyGuardCommand('gh issue view 123'), {
+      recipe: 'gh-issue',
+      suggestedCommand: 'mcp-code-mode gh-issue 123',
+      canRewrite: false,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

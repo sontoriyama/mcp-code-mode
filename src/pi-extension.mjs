@@ -44,6 +44,9 @@ const GH_API_VALUE_FLAGS = [
   '-R', '--repo', '--hostname', '-X', '--method', '-f', '--raw-field', '-F', '--field',
   '-H', '--header', '-q', '--jq', '-t', '--template', '--input', '--cache', '-p', '--preview',
 ];
+// Declared once at module scope and injected into the generated extension below,
+// so the emitted body and this file agree on the one timeline matcher.
+const TIMELINE_PATH_RE = /^repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/(\d+)\/timeline(?:$|[/?#])/;
 
 export function guardExtensionDir(targetId, homeDir = homedir()) {
   const parts = PI_EXTENSION_TARGETS[targetId];
@@ -135,6 +138,8 @@ function guardMatchGhViewNumber(segment, subcommand) {
   const tokens = guardTokenize(segment);
   const idx = guardGhSubcommandPosition(tokens, subcommand);
   if (idx === -1 || tokens[idx + 1] !== 'view') return null;
+  // Browser mode (--web or -w) dumps nothing raw, so it is never noisy.
+  if (tokens.includes('--web') || tokens.includes('-w')) return null;
   const first = guardPositionals(tokens, idx + 2, GH_ISSUE_VIEW_VALUE_FLAGS)[0];
   if (!first || !/^\d+$/.test(first)) return null;
   return { number: first, repo: guardExtractRepo(segment) };
@@ -300,7 +305,7 @@ const GH_PRE_VALUE_FLAGS = ${JSON.stringify(GH_PRE_VALUE_FLAGS)};
 const GH_VIEW_VALUE_FLAGS = ${JSON.stringify(GH_VIEW_VALUE_FLAGS)};
 const GH_ISSUE_VIEW_VALUE_FLAGS = ${JSON.stringify(GH_ISSUE_VIEW_VALUE_FLAGS)};
 const GH_API_VALUE_FLAGS = ${JSON.stringify(GH_API_VALUE_FLAGS)};
-const TIMELINE_PATH_RE = ${'/^repos\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)\\/issues\\/(\\d+)\\/timeline(?:$|[/?#])/'};
+const TIMELINE_PATH_RE = ${TIMELINE_PATH_RE.toString()};
 const REPO_RE = ${'/^(?:[A-Za-z0-9_.-]+\\/)?[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/'};
 ${ENGINE_SOURCE}`;
   // The hash covers the configuration marker AND the body, so neither can be edited unnoticed.

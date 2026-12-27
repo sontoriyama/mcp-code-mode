@@ -449,3 +449,34 @@ test('issue triage throws when the signal aborts during a sub-query (R3-003/R4-0
     /cancelled-during-timeline/,
   );
 });
+
+test('issue triage never resolves a cross-repository reference as a local PR of the same number', async () => {
+  const timeline = [[
+    {
+      event: 'cross-referenced',
+      source: {
+        type: 'issue',
+        issue: { number: 15605, pull_request: {}, html_url: 'https://github.com/other/repo/pull/15605' },
+      },
+    },
+    {
+      event: 'cross-referenced',
+      source: {
+        type: 'issue',
+        issue: { number: 15605, pull_request: {}, repository_url: 'https://api.github.com/repos/meta/astryx' },
+      },
+    },
+  ]];
+  const { result, calls } = await run({}, { timeline });
+  assert.equal(result.ok, true);
+  const prViews = calls.filter((args) => args[0] === 'pr' && args[1] === 'view');
+  assert.deepEqual(prViews.map((args) => args[2]), ['15605'], 'only the same-repository reference is resolved');
+  assert.equal(prViews[0][4], REPO);
+  assert.deepEqual(result.crossReferencedPRs.map((pr) => pr.number), [15605]);
+  assert.deepEqual(result.unknowns.filter((u) => String(u.query).startsWith('cross-reference:')), [
+    {
+      query: 'cross-reference:other/repo#15605',
+      reason: 'reference from another repository; not resolved against this repository',
+    },
+  ]);
+});

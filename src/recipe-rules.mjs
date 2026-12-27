@@ -139,6 +139,8 @@ function matchGhViewNumber(segment, subcommand) {
   const tokens = tokenizeCommand(segment);
   const idx = ghSubcommandPosition(tokens, subcommand);
   if (idx === -1 || tokens[idx + 1] !== 'view') return null;
+  // `--web`/`-w` opens the browser and dumps nothing raw, so it is never noisy.
+  if (tokens.includes('--web') || tokens.includes('-w')) return null;
   const [first] = ghPositionalTokens(tokens, idx + 2, GH_ISSUE_VIEW_VALUE_FLAGS);
   if (!first || !/^\d+$/.test(first)) return null;
   return { number: first, repo: extractGhRepo(segment) };
