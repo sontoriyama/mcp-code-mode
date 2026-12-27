@@ -127,7 +127,8 @@ export function formatStatsHuman(report) {
   lines.push(`Collapsed      ${formatCount(report.collapsedCalls)} of ${formatCount(report.toolCalls)} (${formatPct(report.collapsedPct)}) calls batched into fewer turns`);
   lines.push('');
   lines.push(`Compact        ${formatBytes(compact.bytesBefore)} -> ${formatBytes(compact.bytesAfter)} | saved ${formatBytes(compact.bytesSaved)} (${formatPct(compact.savingsPct)}) | runs ${formatCount(compact.runs)}`);
-  lines.push(`Spill          ${formatBytes(spill.totalBytesWritten)} moved to disk | runs ${formatCount(spill.runsSpilled)} | ${formatCount(spill.currentFiles)} files, ${formatBytes(spill.currentBytes)} live`);
+  const liveLowerBound = spill.truncated ? ' (lower bound: spill scan capped at 500 files)' : '';
+  lines.push(`Spill          ${formatBytes(spill.totalBytesWritten)} moved to disk | runs ${formatCount(spill.runsSpilled)} | ${formatCount(spill.currentFiles)} files, ${formatBytes(spill.currentBytes)} live${liveLowerBound}`);
   lines.push(`Cache          ${cache.total > 0 ? `${formatCount(cache.hits)}/${formatCount(cache.total)} hits (${formatPct(cache.hitRatePct)})` : 'no cache lookups yet'}`);
   lines.push('');
   const usd = savings.estimatedTokens > 0
