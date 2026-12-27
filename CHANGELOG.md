@@ -12,6 +12,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Issue triage in one read-only call (round 11m):** `gh.issueTriage({ repo, number, me? })` and the `mcp-code-mode gh-issue <owner/repo> <number>` recipe share one core (`src/gh-issue-triage.mjs`): comments that cite repository paths become candidate claims (confirmed only by a maintainer comment or an assignee; bot comments collapse to a counter and stay only in the spill), crossed pull requests are read from the paginated timeline (`?per_page=100 --paginate --slurp`, only `cross-referenced` events carrying a pull request) with their `files[]` (UNKNOWN mergeability retried), and path existence on the default branch is checked in one GraphQL query with a REST `contents` fallback. Every failed sub-query lands in `unknowns[]` with a reason — a partial rate limit never reads as "no rival PRs" and unchecked paths report `checked: false` instead of `null`. `gh.issueStatus` is unchanged.
 - **Loose `gh` commands routed to the recipes (round 11m):** the shared classifier (hooks and the Pi/Gentle Shell guard) now routes `gh issue view <n>`, `gh pr view <n>` and `gh api repos/<owner>/<name>/issues/<n>/timeline` to `gh-issue` / `gh-prs` (deny-only) instead of letting them dump raw output.
 
+### Fixed
+
+- **Standalone `gh-issue` retries no longer exit early:** the delay that waits out a crossed pull request's `UNKNOWN` mergeability used an unref'd timer, so a standalone run (`node src/cli.mjs gh-issue <owner/repo> <n>`) could terminate with no JSON summary before the retry fired. The timer is now referenced and the abortable wait still clears it on cancellation.
+- **Claim paths with `.` or `..` segments are rejected:** a path cited in a comment such as `../secrets.ts` or `src/../x.ts` passed the safety regex and would reach a GraphQL expression or a REST `contents` URL, where dot segments normalize to a different endpoint. Both path extraction and the defense-in-depth check now drop those paths.
+- **Aborting during a sub-query fails the call:** when the `AbortSignal` fired during the timeline, GraphQL, repository, branch or `contents` lookup, the failure was recorded in `unknowns[]` and the call could still report success. Every awaited sub-query now re-checks the signal and throws the abort error.
+
+### Changed
+
+- **Short `--help` recipe note wording:** the recipe usage line reads `(each: --help)` instead of `(run one for its own --help)` so the added `gh-issue` recipe fits in the 2400-character short-help budget (2393 characters).
+
 ## [2.30.0] - 2026-12-27
 
 ### Added

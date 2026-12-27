@@ -56,7 +56,7 @@ export function extractClaimPaths(body, { max = TRIAGE_MAX_CLAIM_PATHS } = {}) {
   const seen = new Set();
   for (const match of body.matchAll(CLAIM_PATH_RE)) {
     const path = match[1].replace(/^\.\//, '');
-    if (!path || seen.has(path)) continue;
+    if (!path || !isSafeRepoPath(path) || seen.has(path)) continue;
     seen.add(path);
     out.push(path);
     if (out.length >= max) break;
@@ -71,6 +71,14 @@ function isMaintainerAssociation(association) {
 // Defense in depth: every path is already produced by extractClaimPaths, but nothing
 // else may reach a GraphQL variable or a REST URL.
 const SAFE_REPO_PATH_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/;
+
+// A `.` or `..` segment would normalize to a different REST endpoint or GraphQL
+// expression than the one the claim cites, so those segments are rejected outright.
+function isSafeRepoPath(path) {
+  return typeof path === 'string'
+    && SAFE_REPO_PATH_RE.test(path)
+    && !path.split('/').some((segment) => segment === '.' || segment === '..');
+}
 const TRIAGE_CONCURRENCY = 4;
 
 function abortError(signal) {
@@ -112,10 +120,15 @@ function defaultSleep(ms, signal) {
   if (signal?.aborted) return Promise.reject(abortError(signal));
   return new Promise((resolve, reject) => {
     const onAbort = () => { clearTimeout(timer); reject(abortError(signal)); };
+    // Referenced on purpose: a standalone recipe run has no other pending handle,
+    // so an unref'd timer lets Node exit before the retry delay completes.
     const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
-    timer.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortError(signal);
 }
 
 function normalizeTimelinePages(data) {
@@ -188,6 +201,7 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
   // 1. Issue + comments.
   const issueArgs = ['issue', 'view', String(issueNumber), '-R', repo, '--json', ISSUE_TRIAGE_FIELDS.join(',')];
   const issueRes = await runGhJson(issueArgs, flags);
+  throwIfAborted(signal);
   if (!issueRes?.ok) {
     const reason = issueRes?.error ?? 'gh issue view failed';
     return { ok: false, error: reason, unknowns: [{ query: 'issue', reason }] };
@@ -245,7 +259,7 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
   const checkPaths = [];
   for (const claim of [...claims].reverse()) {
     for (const path of claim.paths) {
-      if (!SAFE_REPO_PATH_RE.test(path)) continue;
+      if (!isSafeRepoPath(path)) continue;
       if (!checkPaths.includes(path)) checkPaths.push(path);
       if (checkPaths.length >= TRIAGE_MAX_PATHS) break;
     }
@@ -255,6 +269,7 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
   // 3. Timeline (paginated): only `cross-referenced` events that carry a pull request.
   const timelineArgs = ['api', `repos/${repo}/issues/${issueNumber}/timeline?per_page=100`, '--paginate', '--slurp'];
   const timelineRes = await runGhJson(timelineArgs, flags);
+  throwIfAborted(signal);
   let prNumbers = [];
   if (!timelineRes?.ok) {
     unknowns.push({ query: 'timeline', reason: timelineRes?.error ?? 'timeline lookup failed' });
@@ -301,6 +316,7 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
     }
     return { ok: false, reason: lastReason };
   });
+  throwIfAborted(signal);
   const crossReferencedPRs = [];
   prResults.forEach((entry, i) => {
     if (entry.ok) crossReferencedPRs.push(entry.pr);
@@ -312,6 +328,7 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
   let defaultBranchSha = null;
   const pathResults = new Map();
   const graphqlRes = await runGhJson(buildGraphqlArgs(owner, name, checkPaths), flags);
+  throwIfAborted(signal);
   let graphqlOk = false;
   const repository = graphqlRes?.ok && graphqlRes.data && graphqlRes.data.data ? graphqlRes.data.data.repository : null;
   if (repository && typeof repository === 'object') {
@@ -333,6 +350,7 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
       reason: graphqlRes?.ok ? 'gh returned an unexpected graphql payload' : (graphqlRes?.error ?? 'graphql lookup failed'),
     });
     const repoRes = await runGhJson(['api', `repos/${repo}`], flags);
+    throwIfAborted(signal);
     if (repoRes?.ok && repoRes.data && typeof repoRes.data.default_branch === 'string' && repoRes.data.default_branch !== '') {
       defaultBranch = repoRes.data.default_branch;
     } else {
@@ -343,6 +361,7 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
     }
     if (defaultBranch) {
       const branchRes = await runGhJson(['api', `repos/${repo}/branches/${defaultBranch}`], flags);
+      throwIfAborted(signal);
       const sha = branchRes?.ok ? branchRes.data?.commit?.sha : null;
       if (typeof sha === 'string' && sha !== '') {
         defaultBranchSha = sha;
@@ -361,6 +380,7 @@ export async function issueTriage({ repo, number, me = null } = {}, opts = {}) {
         if (/404|not found/i.test(reason)) return { path, entry: { exists: false, checked: true }, unknown: null };
         return { path, entry: { exists: null, checked: false }, unknown: { query: `contents:${path}`, reason } };
       });
+      throwIfAborted(signal);
       for (const result of contentResults) {
         pathResults.set(result.path, result.entry);
         if (result.unknown) unknowns.push(result.unknown);

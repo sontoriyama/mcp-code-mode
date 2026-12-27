@@ -1,6 +1,7 @@
 // Ronda 11m (S1-S3): shared issue triage core, fixture of the real case meta/astryx#15578.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
   extractClaimPaths,
   isBotLogin,
@@ -398,4 +399,53 @@ test('bot login detection collapses vercel, *-bot and [bot] logins', () => {
   assert.equal(isBotLogin('Rival-User'), false);
   assert.equal(isBotLogin(''), false);
   assert.equal(isBotLogin(null), false);
+});
+
+test('issue triage retry sleep keeps a standalone process alive until the retry happens (R3-001/R4-001)', () => {
+  const moduleUrl = new URL('../src/gh-issue-triage.mjs', import.meta.url).href;
+  const child = `
+import { issueTriage } from ${JSON.stringify(moduleUrl)};
+const issue = ${JSON.stringify(ISSUE)};
+const timeline = ${JSON.stringify(TIMELINE_PAGES)};
+const graphql = ${JSON.stringify(GRAPHQL_OK)};
+const base = ${JSON.stringify(PR_15605)};
+let prCalls = 0;
+const runGhJson = async (args) => {
+  if (args[0] === 'issue' && args[1] === 'view') return { ok: true, data: issue };
+  const api = args[0] === 'api' ? String(args[1] ?? '') : '';
+  if (api.includes('/timeline')) return { ok: true, data: timeline };
+  if (api === 'graphql') return { ok: true, data: graphql };
+  if (args[0] === 'pr' && args[1] === 'view') {
+    prCalls += 1;
+    return { ok: true, data: prCalls === 1 ? { ...base, mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' } : base };
+  }
+  return { ok: false, error: 'unexpected gh invocation: ' + args.join(' ') };
+};
+const result = await issueTriage({ repo: ${JSON.stringify(REPO)}, number: ${NUMBER} }, { runGhJson, retryDelayMs: 30 });
+process.stdout.write('DONE:' + result.crossReferencedPRs.length + ':' + prCalls);
+`;
+  const out = spawnSync(process.execPath, ['--input-type=module', '-e', child], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(out.stdout, 'DONE:1:2', `standalone retry must survive its delay; stderr: ${out.stderr}`);
+});
+
+test('claim path extraction rejects current and parent directory segments (R3-004/R2-003)', () => {
+  assert.deepEqual(extractClaimPaths('see ../secrets.ts and src/../x.ts and ./src/./a.ts'), []);
+  assert.deepEqual(extractClaimPaths('./src/a.ts and src/b.ts'), ['src/a.ts', 'src/b.ts']);
+});
+
+test('issue triage throws when the signal aborts during a sub-query (R3-003/R4-003)', async () => {
+  const controller = new AbortController();
+  const runner = makeRunner({ fail: { timeline: 'cancelled' } });
+  const wrapped = async (args, flags) => {
+    const res = await runner(args, flags);
+    if (args[0] === 'api' && String(args[1] ?? '').includes('/timeline')) {
+      controller.abort(new Error('cancelled-during-timeline'));
+    }
+    return res;
+  };
+  await assert.rejects(
+    () => issueTriage({ repo: REPO, number: NUMBER }, { runGhJson: wrapped, sleep: async () => {}, signal: controller.signal }),
+    /cancelled-during-timeline/,
+  );
 });
