@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.0] - 2026-12-27
+
+### Added
+
+- **`mcp-code-mode --setup --agents gentle-shell`:** writes `~/.gentle-shell/agent/mcp.json` (Gentle Shell keeps its own isolated home and does not read `~/.pi/agent/mcp.json`) and is auto-detected when `~/.gentle-shell` exists.
+
+### Fixed
+
+- **`stats` / `gain --help` (and `--help stats|gain`):** prints the command own help text instead of failing with `stats cannot be combined with --help`. Other mode flags (`--version`, `--doctor`, ...) still exit 2.
+- **`stats` with an inherited `CODEMODE_SANDBOX`:** only an explicit `--sandbox` flag is rejected with `--sandbox cannot be combined with stats`; an environment value (`CODEMODE_SANDBOX=quickjs`) no longer breaks the read-only report.
+- **Read-only `stats` spill scan:** `spill.list` / `stats` validate a managed spill directory without `chmod`ing it (permission repair stays on the write path).
+- **Truncated spill scan in `stats`:** when more than 500 spill files are present, the human summary labels the live file/byte counts as a lower bound (JSON already reports `spill.truncated: true`).
+
+### Documentation
+
+- `README.md` and `docs/setup.md` document the `gentle-shell` target.
+
 ## [2.23.0] - 2026-12-27
 
 ### Added
