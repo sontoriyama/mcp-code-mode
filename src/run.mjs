@@ -126,7 +126,7 @@ const SUPPORTED_CLI_FLAGS = [
   '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--grep', '--head', '--help',
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--json', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
-  '--no-default-plugins', '--no-direct-node', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--path',
+  '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--path',
   '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--since', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
@@ -297,6 +297,7 @@ export function parseCliArgs(argv, env = process.env) {
     hookTarget: null,
     hookEnforce: false,
     hookEnforceMode: null,
+    hookNoEnforce: false,
     skillPath: null,
     dir: null,
     json: false,
@@ -880,6 +881,8 @@ export function parseCliArgs(argv, env = process.env) {
         throw new Error(`--enforce-mode requires a mode (${VALID_ENFORCE_MODES.join(', ')})`);
       }
       opts.hookEnforceMode = mode;
+    } else if (arg === '--no-enforce') {
+      opts.hookNoEnforce = true;
     } else if (arg === '--hook-eval') {
       if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
         throw new Error(`--hook-eval requires a target (${ENFORCE_HOOK_TARGETS.join(', ')})`);
@@ -1251,6 +1254,12 @@ export function parseCliArgs(argv, env = process.env) {
   }
   if (opts.hookEnforceMode !== null && !VALID_ENFORCE_MODES.includes(opts.hookEnforceMode)) {
     throw new Error(`unknown --enforce-mode: ${opts.hookEnforceMode} (supported: ${VALID_ENFORCE_MODES.join(', ')})`);
+  }
+  if (opts.hookNoEnforce && opts.mode !== 'init') {
+    throw new Error('--no-enforce can only be used with init');
+  }
+  if (opts.hookNoEnforce && opts.hookEnforceMode !== null) {
+    throw new Error('--no-enforce cannot be combined with --enforce-mode (--no-enforce installs the advisory-only hook)');
   }
 
   if (opts.mode === 'hook-eval') {
@@ -1784,7 +1793,7 @@ function usageShortText() {
     '  mcp-code-mode --verify-plan <file> | --execute-plan <file> [--replay-store <dir>]  Verify/execute signed WritePlan',
     '  mcp-code-mode verify-audit <file>  Verify --audit-log HMACs offline',
     '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run]  Wire codemode MCP into detected agents',
-    '  mcp-code-mode init [--agents <csv|all>] [--enforce-mode deny|rewrite]  MCP + skill + hook per host, live probe',
+    '  mcp-code-mode init [--agents <csv|all>] [--enforce-mode deny|rewrite] [--no-enforce]  MCP+skill+hook per host (rewrite default)',
     '  mcp-code-mode stats|gain [--json]  Local savings summary',
     '  mcp-code-mode spill.search <query> [options] [--json]  BM25-ranked spill search',
     '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync SKILL.md (antigravity, commandcode, pig, muse)',
@@ -1841,8 +1850,9 @@ function usageText() {
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
     '      Without --agents it touches only agents detected on this machine; every write is atomic, backs up the previous file, and never removes an entry it did not write.',
-    '  mcp-code-mode init [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--enforce-mode <deny|rewrite>] [--dry-run] [--force] [--json]',
+    '  mcp-code-mode init [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--enforce-mode <deny|rewrite>] [--no-enforce] [--dry-run] [--force] [--json]',
     '      One command per host (claude, codex; gemini advisory only, no skill): writes the MCP entry, the slim skill to the --install-skill destination (claude/codex only), and merges the PreToolUse hook into the host settings JSON preserving unrelated keys (literal Bash matcher; CODEMODE_ENFORCE=0 bypasses).',
+    '      claude/codex hooks install in rewrite mode by default (mcp-code-mode --hook-eval <host> --enforce-mode rewrite); pass --enforce-mode deny to block noisy commands instead, or --no-enforce for the advisory-only hook (informational message, no rewrite or deny; conflicts with --enforce-mode).',
     '      Runs the --doctor live hook probe and prints one summary line per host (<host>: mcp=<status> skill=<status> hook=<status> probe=<status>) plus init: ok|failed; --json prints only the report object.',
     '      --hook-eval runs through the fast entry (src/cli.mjs short-circuits it before the heavy CLI module graph), and host matchers see tool names only, so enforce keeps the literal Bash matcher. Cold Node start is not sub-50 ms.',
     '  mcp-code-mode --serve-mcp --http [--host <addr>] [--port <n>] [--allow-remote] [same options as --serve-mcp]',
@@ -2360,7 +2370,8 @@ async function main() {
         directNode: opts.directNode,
         force: opts.force,
         dryRun: opts.validate,
-        enforceMode: opts.hookEnforceMode ?? 'deny',
+        enforceMode: opts.hookEnforceMode ?? 'rewrite',
+        noEnforce: opts.hookNoEnforce,
         json: opts.json,
       });
     } catch (e) {

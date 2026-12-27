@@ -307,7 +307,7 @@ test('R11d S2/S3: init writes MCP, slim skill, hook and probe per host, idempote
     const claudeHookGroup = claudeSettings.hooks.PreToolUse.find((g) => g.hooks?.some((h) => h.command?.includes('--hook-eval claude')));
     assert.deepEqual(claudeHookGroup, {
       matcher: 'Bash',
-      hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval claude' }],
+      hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval claude --enforce-mode rewrite' }],
     });
     assert.equal(byHost.claude.hook.status, 'added');
     assert.equal(byHost.claude.mcp.status, 'added');
@@ -317,7 +317,7 @@ test('R11d S2/S3: init writes MCP, slim skill, hook and probe per host, idempote
     const codexHooks = readJson(join(ws.home, '.codex', 'hooks.json'));
     assert.deepEqual(codexHooks.hooks.PreToolUse[0], {
       matcher: 'Bash',
-      hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval codex' }],
+      hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval codex --enforce-mode rewrite' }],
     });
     assert.equal(byHost.codex.hook.status, 'added');
     assert.equal(byHost.codex.probe.status, 'verified');
@@ -456,7 +456,7 @@ test('R11d S2/S3: init conflict handling (--force), skill conflicts, backups, an
     assert.equal(forcedSettings.keep, true);
     assert.deepEqual(forcedSettings.hooks.PreToolUse, [{
       matcher: 'Bash',
-      hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval claude' }],
+      hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval claude --enforce-mode rewrite' }],
     }]);
     assert.equal(readFileSync(skillPath, 'utf8'), renderSlimSkill('claude'));
 
@@ -548,7 +548,7 @@ test('R11d S2: init --force conflict coverage for codex, gemini stays advisory w
     assert.equal(forcedHooks.keep, true);
     assert.deepEqual(forcedHooks.hooks.PreToolUse, [{
       matcher: 'Bash',
-      hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval codex' }],
+      hooks: [{ type: 'command', command: 'mcp-code-mode --hook-eval codex --enforce-mode rewrite' }],
     }]);
     assert.equal(forcedByHost.gemini.hook.status, 'advisory');
     assert.equal(forcedByHost.gemini.skill.status, 'unsupported');
@@ -621,12 +621,12 @@ test('R11d S2: init default detection is restricted to claude/codex/gemini and g
   }
 });
 
-test('R11d S2/S4: hook written by init really denies npm test and CODEMODE_ENFORCE=0 bypasses it', () => {
+test('R11d S2/S4: hook written by init --enforce-mode deny really denies npm test and CODEMODE_ENFORCE=0 bypasses it', () => {
   const ws = makeWorkspace();
   try {
     mkdirSync(join(ws.home, '.claude'), { recursive: true });
     const env = isolatedEnv(ws.home, { binDir: ws.bin });
-    const initRes = runNode(RUN_MJS, ['init', '--agents', 'claude', '--json', '--no-direct-node'], { cwd: ws.cwd, env });
+    const initRes = runNode(RUN_MJS, ['init', '--agents', 'claude', '--enforce-mode', 'deny', '--json', '--no-direct-node'], { cwd: ws.cwd, env });
     assert.equal(initRes.status, 0, initRes.stderr + initRes.stdout);
 
     const settings = readJson(join(ws.home, '.claude', 'settings.json'));

@@ -2,7 +2,7 @@
 // Generates SKILL.md, skills/commandcode/SKILL.md, skills/antigravity/SKILL.md, and skills/pig/SKILL.md.
 // Zero external dependencies.
 
-export const CANONICAL_SKILL_VERSION = '21';
+export const CANONICAL_SKILL_VERSION = '22';
 
 export const SKILL_TARGETS = Object.freeze(['default', 'commandcode', 'antigravity', 'pig']);
 
@@ -91,7 +91,7 @@ mcp-code-mode -e "const hits = spill.grep({ path: args.path, pattern: 'NEEDLE_[A
 mcp-code-mode -e "return spill.search('connection retry timeout', { path: args.path, limit: 3 });" '{"path":"<spill.path>"}'
 \`\`\`
 
-One-command host setup: \`mcp-code-mode init [--agents <csv|all>|--target generic --dir <dir>] [--enforce-mode deny|rewrite] [--dry-run] [--force] [--json]\` writes the MCP entry, the slim skill, and the \`PreToolUse\` hook for Claude Code and Codex (codex gets enforce; gemini advisory only, MCP + hook but no skill), runs the live hook probe, and prints one summary line per host (\`init: ok|failed\`). \`CODEMODE_ENFORCE=0\` (also \`off\`/\`false\`/\`no\`) bypasses the hook immediately. The \`--hook-eval\` fast entry runs through \`src/cli.mjs\` into \`hook-eval-cli.mjs\`, removing the module-graph cost; cold Node start is not sub-50 ms, and the host matcher is tool-name-level (enforce keeps the literal \`Bash\` matcher).
+One-command host setup: \`mcp-code-mode init [--agents <csv|all>|--target generic --dir <dir>] [--enforce-mode deny|rewrite] [--dry-run] [--force] [--json]\` writes the MCP entry, the slim skill, and the \`PreToolUse\` hook for Claude Code and Codex (codex gets enforce in rewrite mode by default, gemini advisory only, MCP + hook but no skill), runs the live hook probe, and prints one summary line per host. \`--no-enforce\` installs the advisory-only hook for every host. Pi and Gentle Shell get the guard from \`--setup\` as a self-contained tool_call extension written to \`<home>/agent/extensions/mcp-code-mode-guard.js\` (it rewrites noisy bash test/build/log commands to \`mcp-code-mode <recipe> -- <cmd>\` or blocks them with the exact command; bypass with CODEMODE_ENFORCE=0). Harnesses with no shell hook (Cursor, Command Code, editors) get a note instead of a config write: call the recipes directly. \`--doctor\` reports the guard status per harness (guards, shellHooks) (\`init: ok|failed\`). \`CODEMODE_ENFORCE=0\` (also \`off\`/\`false\`/\`no\`) bypasses the hook immediately. The \`--hook-eval\` fast entry runs through \`src/cli.mjs\` into \`hook-eval-cli.mjs\`, removing the module-graph cost; cold Node start is not sub-50 ms, and the host matcher is tool-name-level (enforce keeps the literal \`Bash\` matcher).
 
 Local savings summary: \`mcp-code-mode stats\` (alias \`gain\`; \`--json\` for scripts, optional \`--since <epochMs|ISO>\`) reads the local per-workspace telemetry store and prints runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 at $3/1M input tokens; zero network, no payloads). \`--since\` windows the report to runs recorded at or after that instant from the bounded per-run ledger (last 500 runs; older runs predate per-run timestamps and are reported via \`note\` rather than attributed). With telemetry disabled (\`--no-telemetry\` or \`CODEMODE_NO_TELEMETRY=1\`) it prints the disabled notice instead.
 

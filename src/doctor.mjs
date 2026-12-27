@@ -9,6 +9,7 @@ import { loadMcpConfig } from './mcp-client.mjs';
 import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { describeMcpEntry, KNOWN_MCP_TARGETS } from './setup.mjs';
 import { probeInstalledHooks } from './hook-enforce.mjs';
+import { probeHarnessGuards } from './pi-extension.mjs';
 import { probeQuickJSSandbox } from './sandbox/index.mjs';
 import { normalizeSkillTarget } from './skills-source.mjs';
 import { resolveOutDirConfig, safeRealpath } from './spill.mjs';
@@ -354,6 +355,39 @@ function checkSkillFile({ target, filePath, explicit, inferTarget = false }) {
   };
 }
 
+// Harnesses that support shell hooks but are outside the PreToolUse family. Read-only probe: it
+// never writes or "fixes" their config, so a missing hook degrades to a documented note instead.
+const SHELL_HOOK_HARNESSES = Object.freeze([
+  Object.freeze({ id: 'cursor', file: Object.freeze(['.cursor', 'hooks.json']), key: 'beforeShellExecution' }),
+]);
+
+function probeShellHookGuards({ homeDir = homedir() } = {}) {
+  const out = {};
+  for (const h of SHELL_HOOK_HARNESSES) {
+    if (!existsSync(join(homeDir, h.file[0]))) {
+      out[h.id] = null;
+      continue;
+    }
+    const filePath = join(homeDir, ...h.file);
+    if (!existsSync(filePath)) {
+      out[h.id] = { status: 'missing', path: filePath };
+      continue;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    } catch {
+      out[h.id] = { status: 'unreadable', path: filePath };
+      continue;
+    }
+    const entry = parsed?.hooks?.[h.key] ?? parsed?.[h.key] ?? null;
+    const serialized = JSON.stringify(entry);
+    const configured = serialized.includes('mcp-code-mode') || serialized.includes('--hook-eval');
+    out[h.id] = { status: configured ? 'verified' : 'missing', path: filePath };
+  }
+  return out;
+}
+
 export function runDoctor({
   version,
   outDir = resolveOutDirConfig(),
@@ -533,6 +567,8 @@ export function runDoctor({
 
   const sandbox = probeQuickJSSandbox();
   const hooks = probeInstalledHooks({ homeDir, cwd, env });
+  const guards = probeHarnessGuards({ homeDir });
+  const shellHooks = probeShellHookGuards({ homeDir, env });
   const globalMismatch = detectGlobalVersionMismatch(version, env);
   const pathShadowing = detectPathShadowing(version, env);
   const savings = readLocalSavingsSummary({ outDir, env, disabled: Boolean(telemetryDisabled) });
@@ -596,6 +632,35 @@ export function runDoctor({
       });
     }
   }
+  for (const [target, guard] of Object.entries(guards)) {
+    if (guard === null) continue;
+    if (guard.status === 'not-installed') {
+      warnings.push({
+        code: 'GUARD_NOT_INSTALLED',
+        target,
+        message: `No recipe guard extension installed for "${target}": noisy test/build commands are not rewritten`,
+        fix: `mcp-code-mode --setup --agents ${target}`,
+      });
+    } else if (guard.status === 'advisory-only') {
+      warnings.push({
+        code: 'GUARD_ADVISORY_ONLY',
+        target,
+        message: `The recipe guard for "${target}" is installed in advisory mode (it neither rewrites nor blocks)`,
+        fix: `mcp-code-mode --setup --agents ${target}`,
+      });
+    }
+  }
+  for (const [harness, probe] of Object.entries(shellHooks)) {
+    if (probe === null) continue;
+    if (probe.status === 'missing') {
+      warnings.push({
+        code: 'SHELL_HOOK_NOT_INSTALLED',
+        target: harness,
+        message: `${harness} supports shell hooks but no mcp-code-mode guard hook is configured (${probe.path})`,
+        fix: `add a beforeShellExecution hook that runs the recipe guard in ${probe.path}`,
+      });
+    }
+  }
   if (warningIds.size > 0) {
     warnings.push({
       code: 'MCP_WRAPPER_WARNING',
@@ -622,6 +687,8 @@ export function runDoctor({
     entrypoint: getEntrypointInfo(),
     sandbox,
     hooks,
+    guards,
+    shellHooks,
     catalogTimeoutMs,
     outDir: outDirCheck,
     savings,
@@ -684,6 +751,16 @@ export function projectCompactDoctor(report) {
         claude: report.hooks.claude?.status ?? 'not-installed',
         codex: report.hooks.codex?.status ?? 'not-installed',
       },
+    } : {}),
+    ...(report.guards ? {
+      guards: Object.fromEntries(
+        Object.entries(report.guards).filter(([, g]) => g !== null).map(([k, g]) => [k, g.status]),
+      ),
+    } : {}),
+    ...(report.shellHooks ? {
+      shellHooks: Object.fromEntries(
+        Object.entries(report.shellHooks).filter(([, h]) => h !== null).map(([k, h]) => [k, h.status]),
+      ),
     } : {}),
   };
   // Long fix commands are the only unbounded part: drop them (then extra warnings) to stay small.

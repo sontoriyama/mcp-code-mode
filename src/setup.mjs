@@ -9,6 +9,7 @@ import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSy
 import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PI_EXTENSION_TARGETS, setupGuardExtensions } from './pi-extension.mjs';
 
 // A caller mistake (bad --agents) must not be reported as an internal failure, and the reverse.
 export class SetupUsageError extends Error {
@@ -1564,12 +1565,25 @@ export function setupMcpEntries({
     };
     return spec.form === 'toml' ? setupTomlTarget(common) : setupJsonTarget(common);
   });
+  // Pi and Gentle Shell read Pi-style extensions: install the recipe guard alongside the MCP entry.
+  const guardTargets = targets.map((t) => t.id).filter((id) => Object.hasOwn(PI_EXTENSION_TARGETS, id));
+  const guard = guardTargets.length > 0
+    ? setupGuardExtensions({ targets: guardTargets, homeDir, force, dryRun })
+    : null;
+  const resultsWithGuard = guard
+    ? results.map((r) => {
+        const g = guard.results.find((x) => x.target === r.target);
+        return g ? { ...r, guard: g } : r;
+      })
+    : results;
   // Un agente no soportado se informa, pero no convierte en fallo una corrida correcta.
   return {
-    ok: results.every((r) => r.ok || r.status === 'unsupported'),
+    ok: resultsWithGuard.every((r) => r.ok || r.status === 'unsupported')
+      && (guard === null || guard.results.every((g) => g.ok)),
     ...header,
-    ...(results.length === 0 ? { message: 'no known agent configuration was detected; pass --agents <csv> or --agents all' } : {}),
-    results,
+    ...(guard ? { guard: { enforce: guard.enforce, enforceMode: guard.enforceMode } } : {}),
+    ...(resultsWithGuard.length === 0 ? { message: 'no known agent configuration was detected; pass --agents <csv> or --agents all' } : {}),
+    results: resultsWithGuard,
   };
 }
 
