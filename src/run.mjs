@@ -257,7 +257,7 @@ export function parseCliArgs(argv, env = process.env) {
   const rawEnvCatalogLimit = env.CODEMODE_CATALOG_LIMIT;
   const hasEnvCatalogLimit = rawEnvCatalogLimit !== undefined && rawEnvCatalogLimit !== null && String(rawEnvCatalogLimit) !== '';
   const opts = {
-    mode: null, // 'file' | 'body-file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp' | 'print-skill' | 'doctor' | 'install-skill' | 'version' | 'help'
+    mode: null, // 'file' | 'body-file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp' | 'print-skill' | 'doctor' | 'install-skill' | 'init' | 'setup' | 'stats' | 'version' | 'help'
     slim: false,
     programPath: null,
     code: null,
@@ -350,6 +350,7 @@ export function parseCliArgs(argv, env = process.env) {
     recipeMaxLineChars: null,
     recipeDiff: false,
     recipeRerunFailed: false,
+    statsRequested: false,
   };
   let hasCliCatalogLimit = false;
   let hasCliPlugins = false;
@@ -1010,6 +1011,9 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg)) {
       opts.recipeName = arg;
       opts.mode = 'recipe';
+    } else if ((arg === 'stats' || arg === 'gain') && opts.mode === null && positional.length === 0 && opts.recipeName === null) {
+      opts.mode = 'stats';
+      opts.statsRequested = true;
     } else {
       positional.push(arg);
     }
@@ -1020,6 +1024,12 @@ export function parseCliArgs(argv, env = process.env) {
   }
   if (opts.recipeRerunFailed && opts.recipeName !== 'test') {
     throw new Error('--rerun-failed requires the test subcommand');
+  }
+  if (opts.statsRequested && opts.mode !== 'stats') {
+    const flag = opts.mode === 'version'
+      ? '--version'
+      : (opts.mode === 'help' || opts.mode === 'help-all') ? '--help' : `--${opts.mode}`;
+    throw new Error(`stats cannot be combined with ${flag}`);
   }
 
   if (opts.mode === 'version' || opts.mode === 'help' || opts.mode === 'help-all') {
@@ -1064,8 +1074,8 @@ export function parseCliArgs(argv, env = process.env) {
   if (opts.dir !== null && opts.mode !== 'setup' && opts.mode !== 'init' && opts.mode !== 'install-skill') {
     throw new Error('--dir requires --setup or --install-skill');
   }
-  if (opts.json && opts.mode !== 'init') {
-    throw new Error('--json is only supported with init');
+  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats') {
+    throw new Error('--json is only supported with init and stats');
   }
 
   if (opts.slim && opts.mode !== 'print-skill') {
@@ -1305,6 +1315,82 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
+  if (opts.mode === 'stats') {
+    if (positional.length > 0) {
+      throw new Error('stats does not take positional arguments');
+    }
+    if (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote) {
+      throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http), not stats');
+    }
+    if (opts.hasCliMcpConfig || opts.mcpSpecs.length > 0) {
+      throw new Error('--mcp-config / --mcp cannot be combined with stats');
+    }
+    if (opts.policy !== 'default') {
+      throw new Error('--policy cannot be combined with stats');
+    }
+    if (opts.sandbox !== 'none') {
+      throw new Error('--sandbox cannot be combined with stats');
+    }
+    if (opts.hookEnforceMode !== null) {
+      throw new Error('--enforce-mode can only be used with --print-hook --enforce or --hook-eval');
+    }
+    if (opts.auditLog !== null) {
+      throw new Error('--audit-log cannot be combined with stats');
+    }
+    if (opts.replayStore !== null) {
+      throw new Error('--replay-store cannot be combined with stats');
+    }
+    if (opts.skillPath) {
+      throw new Error('--skill-path cannot be combined with stats');
+    }
+    if (opts.skillsPolicyExplicit) {
+      throw new Error('--skills cannot be combined with stats');
+    }
+    if (opts.hasCliCatalogLimit) {
+      throw new Error('--catalog-limit cannot be combined with stats');
+    }
+    if (opts.directNodeExplicit) {
+      throw new Error('--direct-node / --no-direct-node cannot be combined with stats');
+    }
+    if (opts.force) {
+      throw new Error('--force cannot be combined with stats');
+    }
+    if (opts.preset !== null) {
+      throw new Error('--preset cannot be combined with stats');
+    }
+    if (opts.fullExplicit) {
+      throw new Error('--full cannot be combined with stats');
+    }
+    if (opts.alwaysSpill) {
+      throw new Error('--always-spill cannot be combined with stats');
+    }
+    if (opts.cacheTtlMs > 0 || opts.noCache) {
+      throw new Error('--cache / --no-cache cannot be combined with stats');
+    }
+    if (opts.hasCliPlugins) {
+      throw new Error('--plugins cannot be combined with stats');
+    }
+    if (opts.allowTools !== null || opts.denyTools !== null || opts.denyServers !== null) {
+      throw new Error('--allow-tools / --deny-tools / --deny-servers cannot be combined with stats');
+    }
+    if (opts.hasCliCallTraceLimit) {
+      throw new Error('--call-trace-limit cannot be combined with stats');
+    }
+    if (opts.spillDir !== null) {
+      throw new Error('--spill-dir cannot be combined with stats');
+    }
+    if (opts.maxToolCalls !== undefined || opts.maxUpstreamBytes !== undefined || opts.maxInflight !== undefined || opts.subcallTimeoutMs !== undefined) {
+      throw new Error('quota flags cannot be combined with stats');
+    }
+    if (opts.compactExplicit) {
+      throw new Error('--compact cannot be combined with stats');
+    }
+    if (opts.validate) {
+      throw new Error('--validate / --dry-run cannot be combined with stats');
+    }
+    return opts;
+  }
+
   if (opts.mode !== 'serve-mcp' && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
     throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http)');
   }
@@ -1537,31 +1623,32 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 function usageShortText() {
   return [
     'usage:',
-    '  mcp-code-mode -e <jsBody> [jsonArgs] [options]        Run inline JS body (`-` stdin, `--body-file <file>`, `<program.mjs>`)',
-    '  mcp-code-mode --list-tools [filter] [options]         List compact MCP + CLI tool signatures (paginated)',
-    '  mcp-code-mode --serve-mcp [--catalog-limit 0] [...]   Run as stdio MCP proxy (5 static tools, ~1.9k tok, 0 spawns until use)',
+    '  mcp-code-mode -e <jsBody> [jsonArgs] [options]  Run inline JS body (`-` stdin, `--body-file <file>`, `<program.mjs>`)',
+    '  mcp-code-mode --list-tools [filter] [options]  List compact MCP + CLI tool signatures (paginated)',
+    '  mcp-code-mode --serve-mcp [--catalog-limit 0] [...]  Run as stdio MCP proxy (5 static tools, ~1.9k tok, 0 spawns until use)',
     '  mcp-code-mode --serve-mcp --http [--port 8787] [...]  Run Streamable HTTP gateway (127.0.0.1 default)',
     '  mcp-code-mode --verify-plan <file> | --execute-plan <file> [--replay-store <dir>]  Verify/execute signed WritePlan',
-    '  mcp-code-mode verify-audit <file>                     Verify --audit-log HMACs offline',
-    '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run] Wire codemode MCP into detected agents',
+    '  mcp-code-mode verify-audit <file>  Verify --audit-log HMACs offline',
+    '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run]  Wire codemode MCP into detected agents',
     '  mcp-code-mode init [--agents <csv|all>] [--enforce-mode deny|rewrite]  MCP + skill + hook per host, live probe',
+    '  mcp-code-mode stats|gain [--json]  Local savings summary',
     '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync SKILL.md (antigravity, commandcode, pig, muse)',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--compact]  Verify environment, node command, skill drift',
     ...recipeUsageLines(),
     '  mcp-code-mode --version|-v | --help|-h | --help-all',
     '',
     'key options:',
-    '  --mcp-config <file> | --mcp "alias=cmd|url"           Connect stdio or HTTP/SSE MCP servers',
-    '  --plugins <csv> | --manifest <file>                   Enable CLI plugins (gh,engram,moli,obscura) or manifest',
-    '  --always-spill | --spill-dir <dir>                    Spill output to 0600 file for spill.grep()/read()',
-    '  --compact / --full / --preset read                    Compact 1-line JSON, full envelope, or compact+readonly',
-    '  --cache <dir> [--cache-ttl <s>] | --no-cache          Reuse readOnlyHint results across runs',
+    '  --mcp-config <file> | --mcp "alias=cmd|url"  Connect stdio or HTTP/SSE MCP servers',
+    '  --plugins <csv> | --manifest <file>  Enable CLI plugins (gh,engram,moli,obscura) or manifest',
+    '  --always-spill | --spill-dir <dir>  Spill output to 0600 file for spill.grep()/read()',
+    '  --compact / --full / --preset read  Compact 1-line JSON, full envelope, or compact+readonly',
+    '  --cache <dir> [--cache-ttl <s>] | --no-cache  Reuse readOnlyHint results across runs',
     '  --policy <default|readonly> | --deny-tools|--deny-servers <csv>  Block destructive tools (default) or readonly',
-    '  --sandbox <none|quickjs>                              Optional QuickJS-WASM sandbox (fail-closed if missing)',
-    '  --audit-log <file> | --max-tool-calls <n>             HMAC NDJSON receipts and pre-dispatch quotas',
-    '  --validate | --dry-run                                Check syntax/flags without running',
+    '  --sandbox <none|quickjs>  Optional QuickJS-WASM sandbox (fail-closed if missing)',
+    '  --audit-log <file> | --max-tool-calls <n>  HMAC NDJSON receipts and pre-dispatch quotas',
+    '  --validate | --dry-run  Check syntax/flags without running',
     '',
-    'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]).',
+    'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]). Stats/gain print a text summary unless --json.',
     'Run "mcp-code-mode --help-all" for all 50+ flags, guardrails, and runtime details.',
   ].join('\n');
 }
@@ -1591,6 +1678,8 @@ function usageText() {
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>] [--compact]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
     '      With "all", installs/updates only detected harnesses (commandcode, antigravity, pig, muse) without creating folders for uninstalled agents; pass an explicit target (or "generic --dir <dir>" for Claude Code, Codex, etc.) to install into a new location.',
+    '  mcp-code-mode stats|gain [--json]',
+    '      Prints the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 tokens at $3/1M input tokens). --json prints the same report without decoration; --no-telemetry or CODEMODE_NO_TELEMETRY=1 shows the disabled notice.',
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
@@ -2036,6 +2125,25 @@ async function main() {
     }
     console.log(safeJsonStringify(report, 2));
     process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
+    return;
+  }
+
+  if (opts.mode === 'stats') {
+    try {
+      const { buildStatsReport, formatStatsHuman, formatStatsJson } = await import('./stats.mjs');
+      const report = buildStatsReport({
+        cwd: process.cwd(),
+        env: process.env,
+        disabled: opts.noTelemetry,
+      });
+      console.log(opts.json ? formatStatsJson(report) : formatStatsHuman(report));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error(`[codemode] ${msg}`);
+      process.exitCode = EXIT_CODES.PROGRAM_ERROR;
+      return;
+    }
+    process.exitCode = EXIT_CODES.OK;
     return;
   }
 

@@ -1,0 +1,16 @@
+{
+  "name": "mcp-code-mode",
+  "description": "MCP Code Mode: batch MCP/CLI calls in one turn or collapse upstream MCP servers into run_code + read_spill.",
+  "owner": {
+    "name": "sontoriyama",
+    "url": "https://github.com/sontoriyama"
+  },
+  "plugins": [
+    {
+      "name": "mcp-code-mode",
+      "source": "./",
+      "description": "Zero-dependency MCP Code Mode bridge (stdio + Streamable HTTP/SSE, Node.js >=20 & Bun) to cut tool bloat and context tokens.",
+      "version": "2.23.0"
+    }
+  ]
+}

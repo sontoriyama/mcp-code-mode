@@ -6,12 +6,12 @@
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Bun compatible](https://img.shields.io/badge/bun-compatible-fbf0df)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~374.5 kB tarball](https://img.shields.io/badge/tarball-374.5_kB-informational)
+![Size: ~484.2 kB tarball](https://img.shields.io/badge/tarball-484.2_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Collapse 200 MCP tools and verbose CLI output into one typed turn.**
 
-*Many tools. One turn. One bounded answer. Nothing lost — the envelope is always parseable JSON, and truncation is never blind.*
+*Many tools. One turn. One bounded answer. Searchable spill — the envelope is always parseable JSON, and truncation is never blind.*
 
 Not just an MCP proxy: portable JS code mode (`Node.js >= 20` & `Bun`, `0` core npm deps, no Docker, no daemon) that lets your agent combine **MCP servers + local CLIs + searchable `spill.grep()` + cross-run caching + production host guardrails** in one turn.
 
@@ -20,6 +20,28 @@ Not just an MCP proxy: portable JS code mode (`Node.js >= 20` & `Bun`, `0` core 
 - **Use it when:** your MCP catalog is large (roughly 15+ real tools) or the work is a batch — many `gh`/`git`/API/MCP lookups, noisy test or build logs, cross-file sweeps that would otherwise flood context.
 - **Skip it when:** you connect one tiny server (< 8 simple tools) or run a single 1-step call — direct calls are cheaper (see the honest break-even rows in [Measured Savings](#measured-savings-npm-run-bench)).
 - **How it differs from the other two token-savers:** `rtk` filters CLI stdout, `context-mode` keeps session memory in SQLite FTS5, and `mcp-code-mode` removes the MCP schema tax plus the multi-turn round trip. They compose instead of competing — see [Honest Comparison](#honest-comparison).
+
+**Proof in one command — real `mcp-code-mode stats` output from a local workspace** (3 sample runs; telemetry never leaves the machine):
+
+```text
+mcp-code-mode stats - local savings summary
+
+Workspace  C:\proves\agent-maxicodemode
+Scope      local
+Updated    2026-12-27T01:31:34.379Z
+
+Runs           3
+Tool calls     10
+Collapsed      8 of 10 (80.0%) calls batched into fewer turns
+
+Compact        56.9 KB -> 3.7 KB | saved 53.2 KB (93.4%) | runs 3
+Spill          56.9 KB moved to disk | runs 3 | 3 files, 56.9 KB live
+Cache          no cache lookups yet
+
+Tracked savings (upper bound)  110.1 KB (~28,176 tokens, ~$0.08 est. at $3.00/1M input tokens; compact + spill)
+```
+
+`mcp-code-mode stats` (alias `gain`; `--json` for scripts) reads only the local per-workspace telemetry store: runs, collapsed calls, compact/spill/cache counters, and a token/USD estimate (bytes/4 at $3/1M input tokens). The combined figure is an explicit **upper bound** (`compact bytes saved + spill bytes`, which can overlap on a run that both compacted and spilled); `--json` reports the two components separately too. It records numeric counters only (zero network, no payloads) and `--no-telemetry` / `CODEMODE_NO_TELEMETRY=1` disables it — see [Trust & Security](#trust--security).
 
 - **Mix MCP + local CLIs in 1 turn:** Collapse upstream stdio/HTTP/SSE MCP catalogs into 5 static tools (`run_code`, `read_spill`, `list_tools`, `search_tools`, `describe_tool`) at ~1.9k tokens (`--catalog-limit 0`, 0 upstream spawns until first use), and combine them with `execTool`/`execJson`, built-in plugins (`gh`, `engram`), or declarative CLI manifests (`--manifest`) in the same script.
 - **Searchable disk spill:** Oversized program outputs spill to `0600` disk files outside the repo (`spill.read()` / `spill.grep()`) so the agent searches exact offsets without blind truncation or re-running tools.
@@ -184,7 +206,7 @@ See [ADR 0001: Coexistence with Native `codemode`](./docs/adr/0001-coexistence-w
 
 Three deliberate architectural choices shape this repository:
 
-1. **Zero-dependency ESM on Node `>=20.10`:** Avoids transitive supply-chain churn and keeps the tarball small (~374.5 kB), at the cost of implementing compact helpers (bounded concurrency, redaction, NDJSON audit hashing, JSON-RPC framing) directly in `src/`.
+1. **Zero-dependency ESM on Node `>=20.10`:** Avoids transitive supply-chain churn and keeps the tarball small (~484.2 kB), at the cost of implementing compact helpers (bounded concurrency, redaction, NDJSON audit hashing, JSON-RPC framing) directly in `src/`.
 2. **Searchable redacted `0600` disk spill + `readOnlyHint` cache over blind truncation:** Truncating stdout silently forces agents to re-run expensive tools and lose offsets. Spilling oversized outputs outside the repo lets agents grep exact lines without mutating the working tree or repeating upstream calls.
 3. **Defense in depth (opt-in isolation + host guardrails):** `--policy readonly`, default `destructiveHint` blocking, `[redacted]` secret scrubbing, HMAC-hashed NDJSON `--audit-log` receipts, and optional fail-closed QuickJS-ng WASM (`--sandbox quickjs`) protect host state even when the model writes unexpected code.
 
@@ -200,6 +222,13 @@ npm install -g @sontoriyama/mcp-code-mode
 mcp-code-mode init --dry-run      # what it would change on this machine, writing nothing
 mcp-code-mode init                # detected hosts: MCP entry + slim skill + PreToolUse hook, then live probe
 mcp-code-mode init --agents claude,codex --enforce-mode rewrite --json
+
+# 1c. Or install the native plugin/extension manifests shipped in this repo:
+#     Claude Code (marketplace):
+claude plugin marketplace add sontoriyama/mcp-code-mode
+claude plugin install mcp-code-mode@mcp-code-mode
+#     Gemini CLI (extension):
+gemini extensions install https://github.com/sontoriyama/mcp-code-mode
 
 # 2a. Wire it into your agent's MCP config (writes the entry for you, atomically, with a backup)
 mcp-code-mode --setup --dry-run   # what it would change on this machine, writing nothing
@@ -228,7 +257,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.22.0",
+  "version": "2.23.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -307,8 +336,23 @@ Only claims this repository can reproduce:
   `0600` spill file that `spill.read()` and `spill.grep()` page through without re-running a single tool call.
 - **`--setup` is atomic and reversible.** It backs the file up, writes the same bytes twice as a no-op, refuses a
   config it cannot parse, and never removes an entry it did not write (see [`docs/setup.md`](./docs/setup.md)).
-- **It works offline and quietly.** No telemetry, no network beyond the MCP servers and CLIs you configure.
+- **It works offline and quietly.** No network beyond the MCP servers and CLIs you configure; savings telemetry is local-only numeric counters (one local file, `0600`; see `mcp-code-mode stats`).
 - **The behaviour is pinned by tests.** The suite runs on every push and PR as 15 CI jobs: Ubuntu and Windows under Node 20, 22 and 24, macOS under Node 24 only (Node 20 and 22 are excluded), Bun on Ubuntu and Windows, a packed-tarball smoke on Ubuntu, standalone-binary smokes on Ubuntu, Windows and macOS, and dedicated QuickJS-WASM sandbox jobs on Ubuntu and Windows.
+
+## Trust & Security
+
+Short answers first; evidence and honest gaps below.
+
+| Question | Answer | Verify it yourself |
+| :--- | :--- | :--- |
+| **What runs on my machine?** | One Node `>=20.10` (or Bun) process with **0 runtime dependencies** and **0 install scripts**. Optional QuickJS-WASM peer packages only for `--sandbox quickjs`. | `npm run pack:check`; `package.json` |
+| **Does it phone home?** | **No.** Savings telemetry is local-only: numeric counters in one local file (`0600`, `%LOCALAPPDATA%\mcp-code-mode\telemetry\<cwdHash>.json` on Windows, `<tmpdir>/mcp-code-mode[-<uid>]-telemetry/` on POSIX), zero network, no payloads or arguments. Disable with `--no-telemetry` / `CODEMODE_NO_TELEMETRY=1`. | `mcp-code-mode stats --json`; `src/telemetry.mjs` |
+| **Can a model leak secrets?** | Secrets are scrubbed to `[redacted]` by default in spills, bounded previews, `spill.save()` and worker errors (Authorization headers, JWTs, known token prefixes, PEM keys, URL userinfo, sensitive field names, high-entropy tokens) while paths, UUIDs, SHAs and SRI hashes stay intact. `--redact=off` is the explicit escape hatch. | `test/redact.test.mjs`, `test/redaction-r2.test.mjs` |
+| **Can a model run destructive tools?** | Tools declaring `annotations.destructiveHint: true` are rejected before dispatch unless you pass `--allow-destructive`; `--policy readonly` lets only `readOnlyHint: true` tools pass. | `test/destructive-policy.test.mjs` |
+| **Can untrusted code touch my files?** | Only if you let it. Default `--sandbox none` is **not** a sandbox (host Node with your OS privileges). `--sandbox quickjs` is fail-closed QuickJS-ng WASM with no fs, network or dynamic imports and host-enforced `--allow-tools`; `execTool`/`execJson` stay blocked unless you add `--allow-exec`. | [Sandbox Boundary](#sandbox-boundary); [`docs/security-threat-model.md`](./docs/security-threat-model.md) |
+| **Is there an audit trail?** | Opt-in `--audit-log <file>` writes one HMAC-hashed NDJSON receipt per tool sub-call (`0600`, no payloads); `verify-audit` checks it offline. | `test/v190-audit.test.mjs` |
+| **Are releases traceable?** | npm publishes with OIDC provenance; every push/PR runs the multi-OS CI matrix (Linux, Windows, macOS, Bun, packed-tarball and standalone-binary smokes). | `npm run release:verify`; `.github/workflows/` |
+| **What does it NOT protect against?** | Prompt injection from untrusted tool output under `--sandbox none`, an unauthenticated `--serve-mcp --http` bound beyond loopback, and the documented gaps in [Explicit Limitations & Security Model](#explicit-limitations--security-model). | [`SECURITY.md`](./SECURITY.md) |
 
 ### Explicit Limitations & Security Model
 
@@ -408,7 +452,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.22.0",
+  "version": "2.23.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -511,6 +555,7 @@ Each recipe takes `--help` and `--max-items <n>`, honours `--no-spill` and an ex
 - `--no-spill`: disable all disk spills (overrides `--always-spill` and proactive 4 KB CLI spills; equivalent to `CODEMODE_NO_SPILL=1`) across CLI, `--serve-mcp`, and `--http`. Does **not** inhibit local savings telemetry (use `--no-telemetry` / `CODEMODE_NO_TELEMETRY=1` to disable telemetry).
 - `--compact`: emit a minified single-line JSON envelope on `stdout` for program execution modes only (`<program.mjs>`, `--body-file`, `--code`/`-e`, `-`/`--stdin`; rejected with `exit 2` on non-program modes or `--validate`). Enabled by default in read mode (`--policy readonly` / `--preset read`) and in `--serve-mcp` `run_code` (pass `--full` or `run_code({ verbose: true })` for the full canonical debug envelope). Keeps `ok`, `result` (or redacted `error`), single-line recovery `hint` on error/truncation, `spill.path`, non-empty `logs` and `unavailable`, `timedOut`, `cancelled`, `quota`, `sandbox` (when non-none), truncation fields (`truncated`, `totalChars`, `spill.path` and `truncation: { head, tail, omittedChars, omittedBytes }` when the budget permits), and `redacted` (count when at least one secret was scrubbed), while omitting `version`, `program`, `startedAt`, `finishedAt`, empty `logs`, and `stats`. Disk spills and `read_spill` always store/return the full canonical envelope.
 - `--savings` / `--no-telemetry`: **100% local-only** savings summary (zero network, no payloads or arguments stored — only numeric counters in a dedicated local telemetry file outside the spill directory; override with `CODEMODE_TELEMETRY_DIR` or `CODEMODE_TELEMETRY_FILE`). Runs silently record collapsed calls, `--compact` bytes before/after, `readOnlyHint` cache hit rate, and spill bytes, surfaced under `savings` in `--doctor` (decoupled from `--no-spill`, which disables only disk spills). Pass `--savings` (or `CODEMODE_SAVINGS_SUMMARY=1`) to print a single `[codemode] savings: ...` line to `stderr` after a batch without affecting pure JSON `stdout`; pass `--no-telemetry` (or `CODEMODE_NO_TELEMETRY=1`) to disable recording and display completely.
+- `stats` / `gain` `[--json]`: print the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, tool calls, collapsed calls, compact/spill/cache counters, and a token/USD estimate (bytes/4 at $3/1M input tokens; the combined figure is an upper bound over `compact bytes saved + spill bytes`). `--json` prints the same report without decoration; `--no-telemetry` or `CODEMODE_NO_TELEMETRY=1` prints the disabled notice. The store is per workspace (`scope: local`), so no cross-workspace global total is computed. Runtime-only flags (`--mcp-config`, `--policy`, `--sandbox`, `--audit-log`, `--replay-store`, `--enforce-mode`, `--skill-path`, `--skills`, `--catalog-limit`, `--direct-node`, `--force`, `--preset`, `--full`, `--always-spill`, `--compact`, `--validate`) are rejected with exit `2`.
 - `--redact` / `--redact=off` / `--redact-pattern <regex>`: secret scrubbing boundary for spill files, bounded envelope previews, `spill.save()` payloads, worker error stacks and `run_code` error replies (default on in CLI, `--serve-mcp`, `--http` and the library; `--redact=off` is the escape hatch). Scrubs `Authorization: Bearer`/`Basic` headers (preserving the scheme), JWTs (single redaction), known credential prefixes (`github_pat_`, `gh[pousr]_`, `glpat-`, `xox[baprs]-`, `AIza`, `npm_`, `pypi-`, `(?:sk|rk)_(?:live|test)_`, `sk-`, `AKIA`/`ASIA`, `tvly-`, `gsk_`, `hf_`, `BSA[A-Za-z0-9_-]{20,}`, PEM private keys), URL `user:pass@` userinfo, sensitive field-name values in objects and in `key=value` / `key: value` text (`apiKey`, `api_key`, `token`, `secret`, `password`, `passwd`, `authorization`, `cookie`, `client_secret`, and normalized variants), and high-entropy long tokens (`[A-Za-z0-9+/=_-]{32,}` via Shannon entropy while preserving Windows/POSIX paths, UUIDs, 40/64-char hex SHAs, SRI `sha256-`/`sha384-`/`sha512-` hashes, printable base64 and hyphen/underscore identifiers), replacing each with `[redacted]` and reporting `stats.redaction.count` when any match is found. Repeatable `--redact-pattern <regex>` (or `--redact-pattern=<regex>`, library `redactPatterns: [...]`) adds custom project patterns; invalid regexes, patterns over 200 chars, or patterns outside the safe subset (groups, alternation, wildcard `.` outside classes, backreferences, nested quantifiers, more than one unbounded quantifier, bounds over 1000 — i.e. `(a+)+`, `(?:a+)+`, `(a|aa)+`, `a.*b.*c`, `a+a+`, `(a+){2,}`) exit `2` before executing or spilling, matches inside existing `[redacted]` markers are left untouched (idempotent), and caller-supplied `RegExp` objects are cloned (no shared `lastIndex`). Custom `RegExp` flags are limited to `i`/`m`/`g` (sticky `y` is dropped); patterns are host-operator configuration run synchronously in the host process, so keep them simple; models cannot set them through `run_code`.
 - `--audit-log <file>`: append one host-side NDJSON audit receipt per tool sub-call to `<file>` (`0600`, rejects symlinks; empty path is a usage error). Works in CLI, `--serve-mcp` (stdio and `--http`) and with `--sandbox quickjs`; the key is read from `MCP_AUDIT_HMAC_KEY` (strict hex/base64, >= 32 bytes) or generated ephemerally.
 - `--audit-actor <id>`: host-injected actor label stored in every receipt (max 128 chars, control characters stripped; never settable by the program).

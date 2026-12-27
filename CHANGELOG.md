@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.23.0] - 2026-12-27
+
+### Added
+
+- **`mcp-code-mode stats` report (alias `gain`, `--json`):** prints the local, per-workspace savings ledger as an upper bound in tokens and estimated USD (compact + spill), alongside the runs counted and the disabled-state hint when tracking is off. `--json` emits the same report as machine-readable JSON, and the ledger is stored locally per workspace.
+- **Native packaging manifests:** ships `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` (Claude Code marketplace) and `gemini-extension.json` (Gemini CLI extension), all pinned to the package version and carrying the `codemode` MCP server entry.
+
+### Changed
+
+- **README:** shows the real `stats` output, adds a `## Trust & Security` section, documents the native Claude Code and Gemini CLI installs, and tightens the hero wording.
+
+### Documentation
+
+- Updated `README.md` and regenerated `SKILL.md` / `skills/*/SKILL.md` (`skill_version` `20`) for the `stats` command and native installs.
+
 ## [2.22.0] - 2026-12-27
 
 ### Added
