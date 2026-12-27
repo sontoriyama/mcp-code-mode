@@ -602,6 +602,17 @@ export function runDoctor({
       message: 'One or more agent MCP configs invoke a batch wrapper; see mcpWarnings and mcpEntries',
     });
   }
+  const entriesWithoutUpstreams = [...new Set(mcpEntries.filter((e) => e.noUpstreams === true && typeof e.id === 'string' && e.id.length > 0).map((e) => e.id))];
+  if (entriesWithoutUpstreams.length > 0) {
+    const ids = entriesWithoutUpstreams.join(', ');
+    const single = entriesWithoutUpstreams.length === 1;
+    warnings.push({
+      code: 'AGENT_NO_UPSTREAMS',
+      ...(single ? { target: entriesWithoutUpstreams[0] } : {}),
+      message: `${single ? '1 agent entry runs' : `${entriesWithoutUpstreams.length} agent entries run`} mcp-code-mode --serve-mcp without --mcp-config/--mcp/--plugins/--manifest (${ids}): run_code exposes an empty tools.* — add --mcp-config <file> to those entries`,
+      fix: `add --mcp-config <file> to the mcp-code-mode args in: ${ids}`,
+    });
+  }
 
   return {
     ok,

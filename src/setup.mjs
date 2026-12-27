@@ -182,6 +182,40 @@ function matchPackagedCommandAndArgs({ storedCommand, storedArgs, defaultCommand
   return null;
 }
 
+const UPSTREAM_FLAGS = ['--mcp-config', '--mcp', '--plugins', '--manifest'];
+
+// Only an entry that really launches mcp-code-mode can be missing upstreams. A different server or
+// a user wrapper that happens to use --serve-mcp is none of this diagnostic's business.
+function selfServerArgs(command, args) {
+  if (!Array.isArray(args)) return null;
+  const strings = args.filter((a) => typeof a === 'string');
+  const base = typeof command === 'string' ? (command.trim().split(/[\\/]/).pop() ?? '').toLowerCase() : '';
+  if (/^mcp-code-mode(\.(cmd|exe|bat|ps1|mjs))?$/.test(base)) return strings;
+  const first = strings[0] ? (strings[0].split(/[\\/]/).pop() ?? '').toLowerCase() : '';
+  if (/^node(\.exe)?$/.test(base) && first === 'run.mjs') return strings.slice(1);
+  return null;
+}
+
+// Entries that start --serve-mcp with no upstream flag expose an empty tools.* inside run_code.
+// --doctor surfaces that cause instead of folding the config silently into agentsDrift. Like
+// parsePackagedServerArgs, the serve flag must lead the command: anything else is a config this
+// diagnostic does not claim to understand (no false alarms on hand-written guesses).
+function upstreamGap(command, args) {
+  const strings = selfServerArgs(command, args);
+  if (!strings || strings[0] !== '--serve-mcp') return {};
+  const flagged = new Set(strings.slice(1).map((token) => (token.includes('=') ? token.slice(0, token.indexOf('=')) : token)));
+  return UPSTREAM_FLAGS.some((flag) => flagged.has(flag)) ? {} : { noUpstreams: true };
+}
+
+function storedArgsOf(spec, stored) {
+  const extracted = extractEntryCommandAndArgs(spec, stored);
+  if (extracted && Array.isArray(extracted.args)) return extracted.args;
+  if (!isPlainObject(stored)) return null;
+  if (Array.isArray(stored.args)) return stored.args;
+  if (isPlainObject(stored.transport) && Array.isArray(stored.transport.args)) return stored.transport.args;
+  return null;
+}
+
 function extractEntryCommandAndArgs(spec, stored) {
   if (!isPlainObject(stored)) return null;
   if (spec.argv) {
@@ -1652,7 +1686,8 @@ export function describeMcpEntry({
       `command = ${tomlString(entry.command)}`,
       `args = [${entry.args.map(tomlString).join(', ')}]`,
     ].join(eol);
-    const recorded = warn(tomlEntryCommand(current, command));
+    const parsedTomlEntry = parseTomlTableCommandAndArgs(current);
+    const recorded = { ...warn(tomlEntryCommand(current, command)), ...upstreamGap(parsedTomlEntry?.command, parsedTomlEntry?.args) };
     if (withoutHeaderComment(current).trim() === withoutHeaderComment(expected).trim()) {
       return { ...base, ...recorded, status: 'ok', entry, commandResolved: commandResolves(command) };
     }
@@ -1687,7 +1722,7 @@ export function describeMcpEntry({
       }
     }
     if (args === DEFAULT_ARGS) {
-      const parsedToml = parseTomlTableCommandAndArgs(current);
+      const parsedToml = parsedTomlEntry;
       if (parsedToml) {
         const matched = matchPackagedCommandAndArgs({
           storedCommand: parsedToml.command,
@@ -1732,7 +1767,8 @@ export function describeMcpEntry({
   // real installation ends up holding both shapes side by side. An entry that says the same thing in
   // either shape is not a conflict: calling it one would push the user to rewrite a config that
   // already works. `sameEntry` is a plain comparison for every target that does not wrap its entry.
-  const present = warn(entryCommandOf(servers[serverName], command));
+  const storedCommand = entryCommandOf(servers[serverName], command);
+  const present = { ...warn(storedCommand), ...upstreamGap(storedCommand, storedArgsOf(spec, servers[serverName])) };
   if (sameEntry(spec, servers[serverName], entry)) {
     return { ...base, ...present, status: 'ok', entry, commandResolved: commandResolves(command) };
   }
