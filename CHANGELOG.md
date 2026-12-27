@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.26.0] - 2026-12-27
+
+### Changed
+
+- **`execTool`/`execJson` error message keeps the real cause:** `formatExecErrorDetail` composes the first non-empty output line (the cause) with the last one (the detail), keeps the `(code:N)`/`(killed:SIG)` suffix and the win32 ENOENT hint, and clips each line to 200 chars. `ToolCallError` also exposes the full captured `stdout`/`stderr`, which until now were only reachable through `err.cause`.
+- **`--doctor --compact` stops listing per-target config noise:** `agents` no longer counts `differs`/`unsupported`; they fold into a single `agentsDrift` counter, so an untouched machine does not look broken while drift stays visible. The full report is unchanged.
+
 ## [2.25.0] - 2026-12-27
 
 ### Added

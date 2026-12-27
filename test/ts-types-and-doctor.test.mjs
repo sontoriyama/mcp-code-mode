@@ -555,3 +555,25 @@ test('doctor compact projection stays under 1.5 KB and drops fix commands when t
   assert.equal(compact.warnings[0].fix, undefined);
   assert.match(compact.hint, /--doctor without --compact/);
 });
+
+test('doctor compact projection hides per-target differs/unsupported noise from agents', () => {
+  const report = {
+    ok: true,
+    version: '9.9.9',
+    node: { ok: true },
+    outDir: { ok: true },
+    warnings: [],
+    skills: [],
+    pathShadowing: { shadowed: false },
+    savings: { enabled: false },
+    mcpEntries: [
+      { status: 'ok' },
+      { status: 'differs' },
+      { status: 'differs' },
+      { status: 'unsupported' },
+    ],
+  };
+  const compact = projectCompactDoctor(report);
+  assert.deepEqual(compact.agents, { ok: 1 });
+  assert.equal(compact.agentsDrift, 3);
+});
