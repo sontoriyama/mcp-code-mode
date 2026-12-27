@@ -48,7 +48,7 @@ const SERVER_NAME = 'mcp-code-mode';
 const SERVER_INSTRUCTIONS = [
   'Code-mode runner: call run_code with { code, args? } to execute plain JavaScript (no TypeScript annotations) in a local Node process',
   '(not a sandbox). Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } to return per-item { ok, value|error } without aborting siblings),',
-  'state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never persisted to disk), await execTool, await execJson, await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep() on a spill.path.',
+  'state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never persisted to disk), await execTool, await execJson, await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep()/spill.search() on a spill.path.',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
@@ -59,7 +59,7 @@ const SERVER_INSTRUCTIONS = [
 const SERVER_INSTRUCTIONS_SANDBOX = [
   'Code-mode runner (QuickJS-WASM sandbox): call run_code with { code, args? } to execute plain JavaScript (no TypeScript annotations) inside an isolated',
   'QuickJS-WASM sandbox (no fs/child_process/network). Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args,',
-  'await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } to return per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never persisted to disk), spill.read()/spill.grep(), await listTools(filter) and await callTool(name, args).',
+  'await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } to return per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never persisted to disk), spill.read()/spill.grep()/spill.search(), await listTools(filter) and await callTool(name, args).',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',

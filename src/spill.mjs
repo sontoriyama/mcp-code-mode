@@ -21,7 +21,8 @@ import {
   writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
+import { basename, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
+import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, searchSpillText } from './spill-search.mjs';
 
 export function safeRealpath(targetPath, { realpathNative = realpathSync.native, realpathFallback = realpathSync } = {}) {
   if (typeof realpathNative === 'function') {
@@ -697,4 +698,86 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardM
   }
 
   return { removed };
+}
+
+// A spill search reads and ranks the file synchronously like spill.read/grep (same helper contract,
+// including the QuickJS sync bridge; the spill helper API is synchronous by design). Cap the input
+// at 4 MiB (~130 ms worst case on a laptop) so a long-lived --serve-mcp/--http process never blocks
+// the event loop or allocates unbounded memory on an enormous artifact; larger spills must be
+// narrowed with spill.grep or split with spill.save. Offsets in the returned matches are UTF-16
+// string indices (String.prototype.slice units) of the decoded UTF-8 text.
+export const MAX_SEARCH_SPILL_BYTES = 4 * 1024 * 1024;
+
+// Decodes UTF-8 without fabricating a trailing U+FFFD: a complete sequence is decoded normally,
+// while an incomplete trailing multibyte sequence (file grew or shrank mid-read) stays buffered and
+// is dropped, so offsets always point into the decoded prefix.
+function decodeUtf8Bounded(bytes) {
+  return new TextDecoder('utf-8').decode(bytes, { stream: true });
+}
+
+// BM25-ranked search over one spill file. Same containment/redaction-free contract as grepSpill:
+// the caller supplies a name/path or the latest spill is resolved by resolveSpillTarget (unchanged:
+// it rejects anything outside the spill directory and symlink escapes, exactly as spill.read/grep),
+// and the file itself is never modified.
+export function searchSpill(outDirOrConfig, { query, name, path, limit, offset = 0, onImplicitRead } = {}) {
+  if (typeof query !== 'string' || query.trim().length === 0) {
+    throw new TypeError('spill.search expects a non-empty string query');
+  }
+  if (name !== undefined && name !== null && path !== undefined && path !== null) {
+    throw new TypeError('spill.search: pass either name or path, not both');
+  }
+  if (limit !== undefined && limit !== null && (!Number.isInteger(limit) || limit < 1)) {
+    throw new TypeError('spill.search expects a positive integer limit');
+  }
+  if (offset !== undefined && offset !== null && (!Number.isInteger(offset) || offset < 0)) {
+    throw new TypeError('spill.search expects a non-negative integer offset');
+  }
+  const targetArg = name ?? path;
+  const target = resolveSpillTarget(outDirOrConfig, targetArg);
+  const result = searchSpillFile(target, query, { limit, offset: offset ?? 0 });
+  // Record the implicit read only after the spill was actually opened, bracketed and ranked.
+  // null/undefined/'' all resolve to the latest spill, so all of them count as implicit here.
+  const isImplicit = targetArg === undefined || targetArg === null || targetArg === '';
+  if (isImplicit && typeof onImplicitRead === 'function') {
+    onImplicitRead({ path: target, name: basename(target), op: 'search' });
+  }
+  return result;
+}
+
+// Bounded single-open read: one fd for fstat + read (no TOCTOU growth window), regular files only
+// (a FIFO or device would make readSync block the event loop), and never more than the cap.
+function searchSpillFile(target, query, { limit, offset = 0 } = {}) {
+  const safeOffset = offset ?? 0;
+  const fd = openSync(target, 'r');
+  let text;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error('spill.search: spill path is not a regular file');
+    }
+    if (st.size > MAX_SEARCH_SPILL_BYTES) {
+      throw new RangeError(`spill.search: spill file is ${st.size} bytes, over the ${MAX_SEARCH_SPILL_BYTES}-byte search limit`);
+    }
+    const cap = MAX_SEARCH_SPILL_BYTES + 1;
+    const buf = Buffer.allocUnsafe(Math.min(st.size + 1, cap));
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, total);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total > MAX_SEARCH_SPILL_BYTES) {
+      throw new RangeError(`spill.search: spill file exceeds the ${MAX_SEARCH_SPILL_BYTES}-byte search limit`);
+    }
+    if (total < st.size) {
+      throw new Error('spill.search: spill file changed while being read');
+    }
+    text = decodeUtf8Bounded(buf.subarray(0, total));
+  } finally {
+    closeSync(fd);
+  }
+  const effectiveLimit = limit === undefined || limit === null
+    ? DEFAULT_SEARCH_LIMIT
+    : Math.min(limit, MAX_SEARCH_LIMIT);
+  return searchSpillText(text, query, { limit: effectiveLimit, offset: safeOffset });
 }

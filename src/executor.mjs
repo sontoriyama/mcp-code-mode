@@ -33,6 +33,7 @@ import {
   pruneSpillDir,
   resolveOutDirConfig,
   resolveSpillTarget,
+  searchSpill,
   parseSpillSaveMaxBytes,
   sanitizeSpillLabel,
   SpillSecurityError,
@@ -354,7 +355,7 @@ function prepareQuickJSSingleFileModule(fileSource, { allowExec = false } = {}) 
   ].join('\n');
 }
 
-export { ensureOutDir, listSpills, resolveOutDirConfig, SpillSecurityError };
+export { ensureOutDir, listSpills, resolveOutDirConfig, searchSpill, SpillSecurityError };
 
 export const DEFAULT_MCP_MAX_CHARS = 32_000;
 export const DEFAULT_MAX_CHARS = DEFAULT_MCP_MAX_CHARS;
@@ -1682,6 +1683,7 @@ function normalizeSavePolicy(policy) {
 const SPILL_READ_OPTION_KEYS = ['name', 'path', 'offset', 'maxChars'];
 const SPILL_LIST_OPTION_KEYS = ['limit', 'sinceMs'];
 const SPILL_GREP_OPTION_KEYS = ['pattern', 'name', 'path', 'all', 'flags', 'maxMatches', 'limit', 'contextChars', 'offsetsOnly'];
+const SPILL_SEARCH_OPTION_KEYS = ['name', 'path', 'limit', 'offset'];
 const SPILL_READ_OPTION_ALIASES = Object.assign(Object.create(null), { limit: 'maxChars' });
 
 function assertKnownSpillOptions(fnName, opts, allowedKeys) {
@@ -1824,6 +1826,25 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       assertKnownSpillOptions('spill.grep', opts, SPILL_GREP_OPTION_KEYS);
       if (opts.name !== undefined || opts.path !== undefined) onExplicitRead?.();
       return grepSpill(config, { ...opts, onImplicitRead });
+    },
+    // spill.search(query, { limit?, offset?, name?, path? })
+    // Ranks spill lines/chunks by BM25 relevance (pure JS, 0 deps, deterministic):
+    // { matches: [{ index, score, text, offset }], total, query }.
+    search(query, opts = {}) {
+      if (opts !== undefined && (opts === null || typeof opts !== 'object' || Array.isArray(opts))) {
+        throw new TypeError('spill.search(query, opts) expects an optional object: { limit?, offset?, name?, path? }');
+      }
+      const picked = opts ?? {};
+      assertKnownSpillOptions('spill.search', picked, SPILL_SEARCH_OPTION_KEYS);
+      if (picked.name !== undefined || picked.path !== undefined) onExplicitRead?.();
+      return searchSpill(config, {
+        query,
+        name: picked.name,
+        path: picked.path,
+        limit: picked.limit,
+        offset: picked.offset,
+        onImplicitRead,
+      });
     },
   };
   Object.defineProperty(helper, SPILL_OUT_CONFIG, {

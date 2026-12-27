@@ -500,13 +500,24 @@ export async function executeInQuickJSInProcess({
       try {
         assertBridgeBytes(argsJson, `spill.${op}`);
         const parsedArg = argsJson === 'undefined' ? undefined : JSON.parse(argsJson);
-        if (!spill || typeof spill[op] !== 'function' || (op !== 'read' && op !== 'grep' && op !== 'list' && op !== 'save')) {
+        if (!spill || typeof spill[op] !== 'function' || (op !== 'read' && op !== 'grep' && op !== 'search' && op !== 'list' && op !== 'save')) {
           throw new Error(`spill.${op} is not available`);
         }
-        // save(payload, label?) crosses the bridge packed as one { payload, label } argument.
+        if (op === 'search') {
+          if (parsedArg === null || typeof parsedArg !== 'object' || typeof parsedArg.query !== 'string') {
+            throw new TypeError('spill.search bridge expects { query: string, opts?: object }');
+          }
+          if (parsedArg.opts !== undefined && (parsedArg.opts === null || typeof parsedArg.opts !== 'object' || Array.isArray(parsedArg.opts))) {
+            throw new TypeError('spill.search bridge expects opts to be an object');
+          }
+        }
+        // save(payload, label?) crosses the bridge packed as one { payload, label } argument;
+        // search(query, opts?) crosses as one { query, opts } argument.
         const res = op === 'save'
           ? spill.save(parsedArg?.payload, parsedArg?.label)
-          : spill[op](parsedArg);
+          : op === 'search'
+            ? spill.search(parsedArg.query, parsedArg.opts)
+            : spill[op](parsedArg);
         // quickjs-emscripten-core automatically disposes the returned handle via scope.manage().
         return vm.newString(safeJsonStringify(res ?? null));
       } catch (err) {
