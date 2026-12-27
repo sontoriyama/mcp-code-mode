@@ -315,13 +315,13 @@ export function evaluatePreToolUseHook(target, rawInput, { mode = 'deny', env = 
 
   if (shouldRewrite && toolInput) {
     const updatedInput = { ...toolInput, command: match.suggestedCommand };
-    const message = `Rewrote noisy ${match.recipe} command to: ${match.suggestedCommand}`;
+    const message = `Rewrote noisy ${match.recipe} command to: ${match.suggestedCommand} (set CODEMODE_ENFORCE=0 to bypass).`;
     const output = {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'allow',
         updatedInput,
-        additionalContext: `${message}. ${baseContext}`,
+        additionalContext: `${message} ${baseContext}`,
       },
       ...(target === 'codex' ? { systemMessage: message } : {}),
     };
