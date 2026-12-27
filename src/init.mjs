@@ -227,7 +227,7 @@ function isMcpCodeModeGroup(group) {
   return hooks.some((entry) => typeof entry?.command === 'string' && /mcp-code-mode|--hook-eval/i.test(entry.command));
 }
 
-function mergeHostHook({ target, homeDir, env, enforceMode, force, dryRun }) {
+function mergeHostHook({ target, homeDir, env, enforceMode, noEnforce, force, dryRun }) {
   const filePath = hookPathForHost(target, { homeDir, env });
   if (!filePath) {
     return {
@@ -238,9 +238,10 @@ function mergeHostHook({ target, homeDir, env, enforceMode, force, dryRun }) {
       message: `${target} has no known PreToolUse hook settings file`,
     };
   }
-  const isGemini = target === 'gemini';
+  // Gemini has no enforce-capable hook; --no-enforce opts claude/codex into the same advisory form.
+  const advisory = target === 'gemini' || Boolean(noEnforce);
   const desiredPayload = JSON.parse(
-    renderHookConfig(target, isGemini ? {} : { enforce: true, enforceMode }),
+    renderHookConfig(target, advisory ? {} : { enforce: true, enforceMode }),
   );
   const desiredGroup = desiredPayload.hooks.PreToolUse[0];
 
@@ -317,8 +318,8 @@ function mergeHostHook({ target, homeDir, env, enforceMode, force, dryRun }) {
   }
 
   const status = action === 'ok'
-    ? (isGemini ? 'advisory' : 'ok')
-    : (isGemini ? 'advisory' : action);
+    ? (advisory ? 'advisory' : 'ok')
+    : (advisory ? 'advisory' : action);
 
   if (action === 'ok') {
     return { status, action, ok: true, path: filePath, written: false };
@@ -395,7 +396,8 @@ export function runInit({
   directNode = undefined,
   force = false,
   dryRun = false,
-  enforceMode = 'deny',
+  enforceMode = 'rewrite',
+  noEnforce = false,
   json = false,
 } = {}) {
   const { targets, detected } = resolveInitTargets({ agents, dir, homeDir });
@@ -431,7 +433,7 @@ export function runInit({
     const target = spec.id;
     const mcp = mapMcpResult(mcpById.get(target));
     const skill = writeSlimSkill({ target, homeDir, dir, force, dryRun });
-    const hook = mergeHostHook({ target, homeDir, env, enforceMode, force, dryRun });
+    const hook = mergeHostHook({ target, homeDir, env, enforceMode, noEnforce, force, dryRun });
     written.push({ target, id: target, label: spec.label ?? target, mcp, skill, hook });
   }
 
@@ -464,7 +466,10 @@ export function runInit({
     let probeOk = true;
     if (!dryRun && !probeSkipped) {
       if (target === 'claude' || target === 'codex') {
-        probeOk = probe.status === 'verified' || probe.status === 'bypassed';
+        // With --no-enforce the installed hook is advisory, so advisory-only is the expected probe.
+        probeOk = noEnforce
+          ? (probe.status === 'advisory-only' || probe.status === 'bypassed')
+          : (probe.status === 'verified' || probe.status === 'bypassed');
       } else if (target === 'gemini') {
         probeOk = probe.status === 'advisory-only';
       }
@@ -492,7 +497,7 @@ export function runInit({
   return {
     ok,
     dryRun: Boolean(dryRun),
-    enforceMode,
+    enforceMode: noEnforce ? null : enforceMode,
     detected,
     ...(results.length === 0 ? { message: 'no supported host configuration was detected; pass --agents claude,codex,gemini (or --target generic --dir <dir>)' } : {}),
     results,
