@@ -65,6 +65,9 @@ test('validatePackTarballEntries: blocks residual files, dotfiles, audit logs, a
     { path: 'src/lib.mjs', size: 3000 },
     { path: 'docs/security-threat-model.md', size: 2500 },
     { path: 'schemas/compact-envelope.schema.json', size: 1200 },
+    { path: '.claude-plugin/plugin.json', size: 700 },
+    { path: '.claude-plugin/marketplace.json', size: 500 },
+    { path: 'gemini-extension.json', size: 600 },
   ];
   assert.doesNotThrow(() => validatePackTarballEntries({ files: cleanFiles, bundled: [] }));
 

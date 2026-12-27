@@ -32,6 +32,14 @@ const ALLOWED_ROOT_FILES = new Set([
   'SKILL.md',
   'server.json',
   'types.d.ts',
+  'gemini-extension.json',
+]);
+
+// Explicit dotfile allowlist: these manifests are packed by design; every other
+// dotfile or dot-directory (.env.local, docs/.DS_Store, .git, ...) stays forbidden.
+const ALLOWED_DOT_FILES = new Set([
+  '.claude-plugin/plugin.json',
+  '.claude-plugin/marketplace.json',
 ]);
 
 const ALLOWED_DIR_PREFIXES = [
@@ -52,10 +60,15 @@ const REQUIRED_TARBALL_FILES = [
   'src/run.mjs',
   'src/lib.mjs',
   'docs/security-threat-model.md',
+  'gemini-extension.json',
+  '.claude-plugin/plugin.json',
+  '.claude-plugin/marketplace.json',
 ];
 
+const DOTFILE_PATH_RE = /(^|\/)\./;
+
 const FORBIDDEN_PATH_RES = [
-  /(^|\/)\./, // dotfiles and dot-directories (.env, .DS_Store, .git, .agent, etc.)
+  DOTFILE_PATH_RE, // dotfiles and dot-directories (.env, .DS_Store, .git, .agent, etc.)
   /(^|\/)node_modules(\/|$)/i,
   /\.(ndjson|log|tgz|tar|gz|zip|db|sqlite|bak|tmp|orig|rej|swp)$/i,
   /(^|\/)(respuesta-|ultima_respuesta|DIFF-|Thumbs\.db)/i,
@@ -147,17 +160,25 @@ export function validatePackTarballEntries(packEntry) {
 
   const seenPaths = new Set();
   for (const item of packEntry.files) {
-    const p = String(item?.path ?? '').replace(/\\/g, '/');
+    const p = String(item?.path ?? '')
+      .replace(/\\/g, '/')
+      .replace(/^\.\//, '')
+      .replace(/\/{2,}/g, '/');
     if (!p) throw new Error('empty file path in npm pack output');
     seenPaths.add(p);
 
     for (const re of FORBIDDEN_PATH_RES) {
-      if (re.test(p)) {
+      // Only the dotfile rule is relaxed for the exact allow-listed plugin manifests.
+      const allowedDot = re === DOTFILE_PATH_RE && ALLOWED_DOT_FILES.has(p);
+      if (re.test(p) && !allowedDot) {
         throw new Error(`forbidden residual or sensitive file in tarball: "${p}"`);
       }
     }
 
-    const allowed = ALLOWED_ROOT_FILES.has(p) || ALLOWED_DIR_PREFIXES.some((prefix) => p.startsWith(prefix));
+    const allowed =
+      ALLOWED_ROOT_FILES.has(p) ||
+      ALLOWED_DOT_FILES.has(p) ||
+      ALLOWED_DIR_PREFIXES.some((prefix) => p.startsWith(prefix));
     if (!allowed) {
       throw new Error(`unlisted file outside package allowlist in tarball: "${p}"`);
     }
