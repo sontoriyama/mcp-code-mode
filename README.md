@@ -11,7 +11,7 @@
 
 **Collapse 200 MCP tools and verbose CLI output into one typed turn.**
 
-*Many tools. One turn. One bounded answer. Nothing lost — the envelope is always parseable JSON, and truncation is never blind.*
+*Many tools. One turn. One bounded answer. Searchable spill — the envelope is always parseable JSON, and truncation is never blind.*
 
 Not just an MCP proxy: portable JS code mode (`Node.js >= 20` & `Bun`, `0` core npm deps, no Docker, no daemon) that lets your agent combine **MCP servers + local CLIs + searchable `spill.grep()` + cross-run caching + production host guardrails** in one turn.
 
