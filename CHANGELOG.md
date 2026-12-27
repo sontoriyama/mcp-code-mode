@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.27.0] - 2026-12-27
+
+### Added
+
+- **`--doctor` reports `mcp-code-mode --serve-mcp` entries with no upstream flags:** `AGENT_NO_UPSTREAMS` is an advisory warning (never fails `--doctor`) that lists the agent entries running `mcp-code-mode --serve-mcp` without `--mcp-config`/`--mcp`/`--plugins`/`--manifest`, the cause of an empty `tools.*` in `run_code`, and points at the fix. `describeMcpEntry` exposes the same finding as `noUpstreams: true` for JSON and TOML entries; other commands or a `--serve-mcp` swallowed as another flag's value are never flagged. The compact projection keeps the warning and its fix within budget.
+
 ## [2.26.0] - 2026-12-27
 
 ### Changed
