@@ -5,7 +5,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { E2E_SECRET } from '../bench/fixtures/e2e-fixture-data.mjs';
 
 const SCRIPT = resolve('bench/e2e-workflow.mjs');
@@ -76,6 +78,38 @@ test('bench e2e --json separates measured from estimated chars/4 and proves work
   // The E2E comparison itself is coherent.
   assert.ok(report.workflow.turns.codemode < report.workflow.turns.direct);
   assert.ok(report.estimated.figures.codemodeView.chars < report.estimated.figures.directPayload.chars);
+});
+
+test('bench e2e rejects unknown flags, stray positionals, and missing option values with exit 2', () => {
+  const cases = [
+    [['--bogus'], /unknown option: --bogus/i],
+    [['stray-positional'], /unexpected argument: stray-positional/i],
+    [['--out'], /--out requires a value/i],
+    [['--out='], /--out requires a value/i],
+    [['--out', '--json'], /--out requires a value/i],
+    [['--provider'], /--provider requires a value/i],
+    [['--provider='], /--provider requires a value/i],
+    [['--provider', 'openai'], /unsupported --provider/i],
+  ];
+  for (const [args, pattern] of cases) {
+    const res = runBench(args);
+    assert.equal(res.status, 2, `expected exit 2 for [${args.join(' ')}], got status=${res.status} stderr=${res.stderr}`);
+    assert.equal(res.stdout, '', `usage errors must not write a report for [${args.join(' ')}]`);
+    assert.match(res.stderr, pattern);
+  }
+});
+
+test('bench e2e --out resolves relative to cwd and creates missing parent directories', { timeout: 120000 }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-e2e-out-'));
+  try {
+    const outFile = join(dir, 'nested', 'reports', 'e2e.md');
+    const res = runBench(['--markdown', '--out', outFile]);
+    assert.equal(res.status, 0, `bench failed: ${res.stderr || res.stdout}`);
+    assert.ok(existsSync(outFile), '--out must create missing parent directories and write the file');
+    assert.ok(res.stdout.includes('E2E workflow benchmark'), 'markdown report still goes to stdout');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('bench e2e --markdown renders both token sections and a workflow summary', { timeout: 120000 }, () => {

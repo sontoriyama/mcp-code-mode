@@ -18,9 +18,9 @@
 //   - redaction before spill (src/redact.mjs) + 0600 spill write (src/spill.mjs)
 //   - BM25 read_spill search (src/spill-search.mjs searchSpillText)
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createMcpBridge } from '../src/mcp-client.mjs';
 import { projectAriaSnapshot } from '../src/project.mjs';
@@ -42,25 +42,72 @@ const MOCK_SERVER = resolve(HERE, 'fixtures/e2e-mock-mcp-server.mjs');
 const estTokens = (chars) => Math.ceil(chars / 4);
 const round1 = (n) => Math.round(n * 10) / 10;
 
+class UsageError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'UsageError';
+  }
+}
+
+const USAGE = 'usage: node bench/e2e-workflow.mjs [--json | --markdown] [--out <file>] [--provider anthropic|gemini]';
+
+function requireValue(argv, index, flag) {
+  const value = argv[index + 1];
+  if (value === undefined || value === '' || value.startsWith('--')) {
+    throw new UsageError(`${flag} requires a value`);
+  }
+  return value;
+}
+
 function parseArgs(argv) {
   const args = { json: false, markdown: false, provider: null, out: null };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--json') args.json = true;
-    else if (a === '--markdown') args.markdown = true;
-    else if (a === '--out') { args.out = argv[++i] ?? null; }
-    else if (a.startsWith('--out=')) args.out = a.slice('--out='.length);
-    else if (a === '--provider') args.provider = argv[++i] ?? null;
-    else if (a.startsWith('--provider=')) args.provider = a.slice('--provider='.length);
+    if (a === '--json') {
+      args.json = true;
+    } else if (a === '--markdown') {
+      args.markdown = true;
+    } else if (a === '--out') {
+      args.out = requireValue(argv, i, '--out');
+      i += 1;
+    } else if (a.startsWith('--out=')) {
+      const value = a.slice('--out='.length);
+      if (!value) throw new UsageError('--out requires a value');
+      args.out = value;
+    } else if (a === '--provider') {
+      args.provider = requireValue(argv, i, '--provider');
+      i += 1;
+    } else if (a.startsWith('--provider=')) {
+      const value = a.slice('--provider='.length);
+      if (!value) throw new UsageError('--provider requires a value');
+      args.provider = value;
+    } else if (a.startsWith('-')) {
+      throw new UsageError(`unknown option: ${a}`);
+    } else {
+      throw new UsageError(`unexpected argument: ${a}`);
+    }
   }
   if (args.provider !== null) {
     const norm = String(args.provider).trim().toLowerCase();
     if (!['anthropic', 'gemini'].includes(norm)) {
-      throw new Error(`unsupported --provider: ${args.provider} (supported: anthropic, gemini)`);
+      throw new UsageError(`unsupported --provider: ${args.provider} (supported: anthropic, gemini)`);
     }
     args.provider = norm;
   }
   return args;
+}
+
+const PROVIDER_FETCH_TIMEOUT_MS = 30000;
+
+async function providerFetch(label, url, options) {
+  try {
+    return await fetch(url, { ...options, signal: AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS) });
+  } catch (err) {
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      throw new Error(`${label} count_tokens request timed out after ${PROVIDER_FETCH_TIMEOUT_MS}ms`);
+    }
+    throw new Error(`${label} count_tokens network error: ${err?.message ?? String(err)}`);
+  }
 }
 
 async function countProviderTokens(provider, text) {
@@ -68,7 +115,7 @@ async function countProviderTokens(provider, text) {
   if (provider === 'anthropic') {
     const key = process.env.ANTHROPIC_API_KEY;
     if (!key) throw new Error('--provider anthropic requires ANTHROPIC_API_KEY');
-    const res = await fetch('https://api.anthropic.com/v1/messages/count_tokens', {
+    const res = await providerFetch('Anthropic', 'https://api.anthropic.com/v1/messages/count_tokens', {
       method: 'POST',
       headers: {
         'x-api-key': key,
@@ -87,11 +134,15 @@ async function countProviderTokens(provider, text) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) throw new Error('--provider gemini requires GEMINI_API_KEY');
   const model = process.env.BENCH_GEMINI_MODEL || 'gemini-2.5-flash';
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:countTokens`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({ contents: [{ parts: [{ text }] }] }),
-  });
+  const res = await providerFetch(
+    'Gemini',
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:countTokens`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ contents: [{ parts: [{ text }] }] }),
+    },
+  );
   if (!res.ok) throw new Error(`Gemini countTokens HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const data = await res.json();
   return Number(data.totalTokens);
@@ -126,6 +177,18 @@ const NOISY_TEST_FIXTURE = [
   '',
 ].join('\n');
 
+function assertChildCompleted(label, res) {
+  if (res.error?.code === 'ENOBUFS') {
+    throw new Error(`${label} output exceeded maxBuffer (ENOBUFS): ${res.error.message}`);
+  }
+  if (res.status === null) {
+    const signal = res.signal ?? 'none';
+    const code = res.error?.code ?? 'none';
+    const detail = res.error?.message ? `: ${res.error.message}` : '';
+    throw new Error(`${label} did not exit normally (signal=${signal}, error=${code})${detail}`);
+  }
+}
+
 function runNoisyTestFixture(dir) {
   const fixturePath = join(dir, 'noisy.test.mjs');
   writeFileSync(fixturePath, NOISY_TEST_FIXTURE, 'utf8');
@@ -136,10 +199,11 @@ function runNoisyTestFixture(dir) {
     timeout: 30000,
     maxBuffer: 16 * 1024 * 1024,
   });
+  assertChildCompleted('noisy test fixture', res);
   const raw = `${res.stdout ?? ''}${res.stderr ?? ''}`;
   const normalized = normalizeOutput(raw);
   return {
-    exitCode: res.status ?? 1,
+    exitCode: res.status,
     rawChars: raw.length,
     normalizedChars: normalized.text.length,
     normalized: normalized.stats,
@@ -176,11 +240,22 @@ return {
 `;
 
 async function main() {
-  const args = parseArgs(process.argv.slice(2));
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    if (err instanceof UsageError) {
+      process.stderr.write(`${err.message}\n${USAGE}\n`);
+      process.exitCode = 2;
+      return;
+    }
+    throw err;
+  }
   const dir = mkdtempSync(join(tmpdir(), 'codemode-e2e-'));
   const spillDir = join(dir, 'spill');
   const callLogPath = join(dir, 'calls.log');
   const mcpConfigPath = join(dir, 'mcp-config.json');
+  const outPath = args.out ? resolve(process.cwd(), args.out) : null;
 
   try {
     writeFileSync(
@@ -232,6 +307,7 @@ async function main() {
         maxBuffer: 16 * 1024 * 1024,
       },
     );
+    assertChildCompleted('runner', runnerRes);
     if (runnerRes.status !== 0) {
       throw new Error(`runner failed (status=${runnerRes.status}): ${runnerRes.stderr || runnerRes.stdout}`);
     }
@@ -380,9 +456,20 @@ async function main() {
       text = renderMarkdown(report);
     }
     process.stdout.write(text);
-    if (args.out) writeFileSync(args.out, text, 'utf8');
+    if (outPath) {
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, text, 'utf8');
+    }
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    const relOut = outPath ? relative(dir, outPath) : '';
+    const outInsideTemp = Boolean(outPath) && !relOut.startsWith('..') && !isAbsolute(relOut);
+    if (!outInsideTemp) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Cleanup failure must never mask the benchmark result.
+      }
+    }
   }
 }
 

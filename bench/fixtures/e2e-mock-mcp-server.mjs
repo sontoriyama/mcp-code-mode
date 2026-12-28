@@ -6,14 +6,31 @@
 //   - delete_issue: destructive tool (destructiveHint: true) blocked inside run_code by default
 // Optionally logs every dispatched tool call to E2E_MOCK_CALL_LOG so the benchmark can
 // prove a blocked destructive call never reached the upstream server.
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import { ARIA_SNAPSHOT, E2E_ISSUES_QUERY, REPO_CONFIG, buildGithubPayload } from './e2e-fixture-data.mjs';
 
 const callLog = process.env.E2E_MOCK_CALL_LOG || '';
+if (callLog) {
+  try {
+    mkdirSync(dirname(callLog), { recursive: true });
+  } catch {
+    // Logging setup must never prevent the mock server from starting.
+  }
+}
+
+// An abruptly-closed client pipe raises EPIPE on stdout; ignore it so the mock
+// does not die with an uncaught exception while a run is tearing down.
+process.stdout.on('error', () => {});
 
 function recordCall(name) {
-  if (callLog) appendFileSync(callLog, `${name}\n`);
+  if (!callLog) return;
+  try {
+    appendFileSync(callLog, `${name}\n`);
+  } catch {
+    // A logging failure must never kill the mock server.
+  }
 }
 
 function send(msg) {
