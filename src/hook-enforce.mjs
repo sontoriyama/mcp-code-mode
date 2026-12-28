@@ -121,7 +121,7 @@ function extractCommandFromPayload(payload) {
   return null;
 }
 
-export function evaluatePreToolUseHook(target, rawInput, { mode = 'deny', env = process.env } = {}) {
+export function evaluatePreToolUseHook(target, rawInput, { mode = 'deny', env = process.env, extraRules = [] } = {}) {
   if (!ENFORCE_HOOK_TARGETS.includes(target)) {
     throw new Error(`--hook-eval only supports: ${ENFORCE_HOOK_TARGETS.join(', ')}`);
   }
@@ -141,7 +141,7 @@ export function evaluatePreToolUseHook(target, rawInput, { mode = 'deny', env = 
   }
 
   const command = extractCommandFromPayload(payload);
-  const match = classifyNoisyCommand(command);
+  const match = classifyNoisyCommand(command, { extraRules });
   if (!match) {
     return { exitCode: 0, output: null };
   }

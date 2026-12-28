@@ -189,7 +189,7 @@ export function buildGhCiSuggestion(rawCommand) {
   return repo ? `mcp-code-mode gh-ci ${repo}` : 'mcp-code-mode gh-ci';
 }
 
-export function classifyNoisyCommand(rawCommand) {
+export function classifyNoisyCommand(rawCommand, options = {}) {
   if (typeof rawCommand !== 'string') return null;
   const trimmed = rawCommand.trim();
   if (!trimmed) return null;
@@ -217,6 +217,58 @@ export function classifyNoisyCommand(rawCommand) {
         canRewrite: rule.canRewrite === false ? false : canRewrite,
       };
     }
+  }
+
+  const extraRules = Array.isArray(options?.extraRules) ? options.extraRules : [];
+  for (const rule of extraRules) {
+    if (!rule || typeof rule !== 'object') continue;
+    if (typeof rule.match === 'function') {
+      let outcome;
+      try {
+        outcome = rule.match(firstSegment, { rawCommand: trimmed, canRewrite });
+      } catch {
+        continue;
+      }
+      if (!outcome) continue;
+      if (typeof outcome === 'string') {
+        return { recipe: rule.recipe, suggestedCommand: outcome, canRewrite: false };
+      }
+      if (typeof outcome === 'object' && typeof outcome.suggestedCommand === 'string') {
+        return {
+          recipe: typeof outcome.recipe === 'string' ? outcome.recipe : rule.recipe,
+          suggestedCommand: outcome.suggestedCommand,
+          canRewrite: outcome.canRewrite === undefined ? false : Boolean(outcome.canRewrite),
+        };
+      }
+      continue;
+    }
+    if (!(rule.re instanceof RegExp)) continue;
+    const testRe = (rule.re.global || rule.re.sticky)
+      ? new RegExp(rule.re.source, rule.re.flags.replace(/[gy]/g, ''))
+      : rule.re;
+    if (!testRe.test(firstSegment)) continue;
+    let suggestedCommand;
+    try {
+      if (typeof rule.suggest === 'function') {
+        const suggested = rule.suggest({ rawCommand: trimmed, firstSegment, canRewrite });
+        if (typeof suggested !== 'string' || suggested === '') continue;
+        suggestedCommand = suggested;
+      } else {
+        suggestedCommand = rule.canRewrite === false
+          ? `mcp-code-mode ${rule.recipe}`
+          : buildWrapperCommand(rule.recipe, trimmed);
+      }
+    } catch {
+      continue;
+    }
+    const ruleCanRewrite = rule.canRewrite === undefined
+      ? (typeof rule.suggest === 'function' ? false : canRewrite)
+      : Boolean(rule.canRewrite);
+    return {
+      recipe: rule.recipe,
+      suggestedCommand,
+      canRewrite: ruleCanRewrite,
+    };
   }
   return null;
 }

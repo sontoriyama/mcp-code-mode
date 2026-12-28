@@ -22,7 +22,7 @@ const { envelope } = await runProgram({
 - `{ code }` is inline source, `{ file }` is a path. Passing both, or neither, throws a
   `TypeError`.
 - `config` uses the same names and defaults as the CLI flags: `mcpConfigPath`,
-  `mcpServers`, `plugins`, `manifestPath`, `allowTools`, `denyTools` (exact,
+  `mcpServers`, `plugins`, `pluginDirs` (array of explicit existing plugin paths — directories containing `index.mjs`, or `.mjs`/`.js` files — loaded with the same contract as `--plugin-dir`; `MCP_CODE_MODE_PLUGIN_DIRS` is also honored, and under `sandbox: 'quickjs'` external plugins are rejected unless `allowCliPlugins: true` before any plugin code is imported), `manifestPath`, `allowTools`, `denyTools` (exact,
   `prefix*`, `*suffix`, `*substr*`; patterns without `.` also match the short
   tool name after the last `.`), `denyServers` (array of valid MCP server
   aliases, expanded to `mcp.<alias>.*`; any 100%-denied MCP server is never
