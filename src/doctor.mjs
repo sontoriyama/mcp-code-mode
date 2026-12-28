@@ -687,7 +687,9 @@ export function runDoctor({
       code: 'AGENT_DUPLICATE_MCP_ENTRY',
       ...(single ? { target: ids[0] } : {}),
       message: `${single ? '1 agent config has' : `${ids.length} agent configs have`} duplicate/alternate mcp-code-mode server key(s): ${details}`,
-      fix: `mcp-code-mode --setup --agents ${ids.join(',')} --force`,
+      // --force rewrites the canonical entry with only the arguments passed on the command line,
+      // dropping working flags such as --plugins/--policy: tell the user to keep them.
+      fix: `remove the duplicate/alternate server key(s) from the config (${details}), or re-run \`mcp-code-mode --setup --agents ${ids.join(',')}\` with the canonical entry's own flags (--plugins, --policy, --mcp-config, ...) and --force: --force replaces the entry with only the arguments given on the command line`,
     });
   }
 

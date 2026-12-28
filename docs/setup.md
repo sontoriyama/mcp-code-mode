@@ -348,6 +348,11 @@ command the entry names, then read that host's own log. On Jan the confirming li
 wrapper warnings are deduplicated into a top-level `mcpWarnings` map and referenced via `commandWarningRef`
 on each affected row. It is advisory: a missing MCP entry never fails `--doctor` on its own.
 
+When a config holds a duplicate/alternate mcp-code-mode server key, `AGENT_DUPLICATE_MCP_ENTRY` warns about it but
+does not present `--force` as a one-click repair: `--force` rewrites the entry with only the arguments passed on the
+command line, so working flags such as `--plugins` or `--policy` would be lost. Delete the duplicate key by hand, or
+re-run `mcp-code-mode --setup --agents <id>` with the canonical entry's own flags plus `--force`.
+
 ## Skill file and MCP entry are different things
 
 `--setup` makes the server reachable; `--install-skill <target>` writes the usage skill
