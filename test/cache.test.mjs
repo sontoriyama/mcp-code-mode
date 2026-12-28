@@ -509,13 +509,13 @@ console.log(JSON.stringify({ number: 1, state: 'OPEN', actor: process.env.GH_TOK
     assert.equal(countGh(), 1);
     assert.equal(r1.envelope.stats.cache.hits, 0);
     assert.equal(r1.envelope.stats.cache.misses, 1);
-    assert.equal(r1.envelope.stats.cache.cacheableTools, 3);
+    assert.equal(r1.envelope.stats.cache.cacheableTools, 4);
 
     // Warm hit: same args, cwd, GH_TOKEN
     const r2 = await runIn(repoA, ['--plugins', 'gh', '--cache', s.cacheDir, '-e', prProg]);
     assert.equal(r2.code, 0, r2.stderr);
     assert.equal(countGh(), 1);
-    assertCacheHitStats(r2.envelope.stats.cache, 3);
+    assertCacheHitStats(r2.envelope.stats.cache, 4);
 
     // Different GH_TOKEN -> must NOT leak cached result from tok-user-a
     const r3 = await runIn(repoA, ['--plugins', 'gh', '--cache', s.cacheDir, '-e', prProg], { GH_TOKEN: 'tok-user-b' });
