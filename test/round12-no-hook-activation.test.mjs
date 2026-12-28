@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   AGENTS_RULE_END,
   AGENTS_RULE_START,
+  GLOBAL_RULE_TARGETS,
   installAgentsRule,
   installGlobalAgentsRules,
   mergeAgentsRuleBlock,
@@ -80,6 +81,23 @@ test('mergeAgentsRuleBlock creates, appends non-destructively, updates in place,
   assert.ok(!updated.content.includes('old stale rule'));
 });
 
+test('mergeAgentsRuleBlock keeps trailing newlines and whitespace-only content verbatim when appending', () => {
+  const trailing = mergeAgentsRuleBlock('# Rules\n\n\n');
+  assert.equal(trailing.ok, true);
+  assert.equal(trailing.status, 'appended');
+  assert.ok(trailing.content.startsWith('# Rules\n\n\n'), 'trailing newlines must stay a prefix');
+  assert.ok(trailing.content.includes(AGENTS_RULE_START));
+  assert.equal(mergeAgentsRuleBlock(trailing.content).status, 'up-to-date');
+
+  for (const whitespace of ['   ', '\n\n']) {
+    const res = mergeAgentsRuleBlock(whitespace);
+    assert.equal(res.ok, true);
+    assert.ok(res.content.startsWith(whitespace), 'existing whitespace must stay a prefix');
+    assert.ok(res.content.includes(AGENTS_RULE_START));
+    assert.equal(mergeAgentsRuleBlock(res.content).status, 'up-to-date');
+  }
+});
+
 test('mergeAgentsRuleBlock preserves CRLF line endings on Windows files', () => {
   const crlfDoc = '# Rules\r\n\r\nKeep things clean.\r\n';
   const res = mergeAgentsRuleBlock(crlfDoc);
@@ -143,6 +161,61 @@ test('installAgentsRule writes atomically, creates backup on existing file, supp
       assert.equal(sym.ok, false);
       assert.match(sym.message, /symbolic link/i);
     }
+  });
+});
+
+test('CLI --agents-rule --global accepts explicit --agents targets and still requires --global', () => {
+  withTempDir((dir) => {
+    const env = { ...process.env, HOME: dir, USERPROFILE: dir, CODEX_HOME: '' };
+    const explicit = spawnSync(process.execPath, [RUN_MJS, '--agents-rule', '--global', '--agents', 'codex', '--dry-run'], {
+      cwd: dir,
+      env,
+      encoding: 'utf8',
+    });
+    assert.equal(explicit.status, 0, explicit.stderr || explicit.stdout);
+    const parsed = JSON.parse(explicit.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.dryRun, true);
+    assert.deepEqual(parsed.results.map((r) => r.target), ['codex']);
+
+    const all = spawnSync(process.execPath, [RUN_MJS, '--agents-rule', '--global', '--agents=all', '--dry-run'], {
+      cwd: dir,
+      env,
+      encoding: 'utf8',
+    });
+    assert.equal(all.status, 0, all.stderr || all.stdout);
+    assert.equal(JSON.parse(all.stdout).results.length, GLOBAL_RULE_TARGETS.length);
+
+    const noGlobal = spawnSync(process.execPath, [RUN_MJS, '--agents-rule', '--agents', 'codex', '--dry-run'], {
+      cwd: dir,
+      env,
+      encoding: 'utf8',
+    });
+    assert.equal(noGlobal.status, 2);
+    assert.match(noGlobal.stderr, /--agents with --agents-rule requires --global/);
+
+    const globalAlone = spawnSync(process.execPath, [RUN_MJS, '--global', '--dry-run'], { cwd: dir, env, encoding: 'utf8' });
+    assert.equal(globalAlone.status, 2);
+    assert.match(globalAlone.stderr, /--global is only supported with --agents-rule/);
+  });
+});
+
+test('installAgentsRule restores the existing file mode under a restrictive umask', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('POSIX file modes');
+    return;
+  }
+  withTempDir((dir) => {
+    const file = join(dir, 'CLAUDE.md');
+    writeFileSync(file, '# Rules\n', 'utf8');
+    chmodSync(file, 0o644);
+    const res = spawnSync('/bin/sh', ['-c', `umask 077; "${process.execPath}" "${RUN_MJS}" --agents-rule "${file}"`], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.ok(readFileSync(file, 'utf8').includes(AGENTS_RULE_START));
+    assert.equal(statSync(file).mode & 0o777, 0o644, 'existing 0644 mode must survive umask 0077');
   });
 });
 

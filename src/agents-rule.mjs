@@ -2,7 +2,7 @@
 // Uses HTML comment markers so existing user content is always preserved verbatim.
 // Zero external dependencies.
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -43,15 +43,14 @@ export function mergeAgentsRuleBlock(existingText, block = renderAgentsRuleBlock
   const endCount = countOccurrences(text, AGENTS_RULE_END);
 
   if (startCount === 0 && endCount === 0) {
-    if (text.trim() === '') {
-      return { ok: true, status: 'updated', changed: true, content: `${normalizedBlock}${eol}` };
-    }
-    const trimmedEnd = text.replace(/(?:\r?\n)+$/, '');
+    // Append only: every byte of the existing file stays a prefix (including whitespace-only
+    // files and trailing blank lines). Add just the separator the block needs after that text.
+    const separator = text === '' || text.endsWith(`${eol}${eol}`) ? '' : text.endsWith(eol) ? eol : `${eol}${eol}`;
     return {
       ok: true,
       status: 'appended',
       changed: true,
-      content: `${trimmedEnd}${eol}${eol}${normalizedBlock}${eol}`,
+      content: `${text}${separator}${normalizedBlock}${eol}`,
     };
   }
 
@@ -83,12 +82,15 @@ function stamp() {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
-function writeAtomic(filePath, text, mode = 0o644) {
+function writeAtomic(filePath, text, mode = 0o644, preserveMode = false) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const tmpPath = join(dir, `.mcp-agents-rule.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
   try {
     writeFileSync(tmpPath, text, { encoding: 'utf8', mode, flag: 'wx' });
+    // The requested mode is filtered by the process umask, so an existing file would silently
+    // lose permissions (0644 -> 0600 under umask 0077). Apply the saved mode explicitly.
+    if (preserveMode) chmodSync(tmpPath, mode);
     renameSync(tmpPath, filePath);
   } catch (e) {
     try { unlinkSync(tmpPath); } catch {}
@@ -196,7 +198,7 @@ export function installAgentsRule({
   try {
     if (stat) backup = backupFile(targetPath);
     const mode = stat ? (stat.mode & 0o777) : 0o644;
-    writeAtomic(targetPath, merged.content, mode);
+    writeAtomic(targetPath, merged.content, mode, Boolean(stat));
   } catch (e) {
     return {
       ok: false,

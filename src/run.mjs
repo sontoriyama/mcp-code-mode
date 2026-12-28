@@ -1187,7 +1187,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     throw new Error('--max-line-chars requires the wrap subcommand');
   }
 
-  if (opts.setupAgents !== null && opts.mode !== 'setup' && opts.mode !== 'init') {
+  if (opts.setupAgents !== null && opts.mode !== 'setup' && opts.mode !== 'init' && opts.mode !== 'agents-rule') {
     throw new Error('--agents requires --setup');
   }
   if (opts.setupTarget !== null && opts.mode !== 'setup' && opts.mode !== 'init') {
