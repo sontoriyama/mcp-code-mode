@@ -227,16 +227,25 @@ function execNpmPackDryRunJson(cwd = ROOT) {
   }
   const stdout = String(res.stdout ?? '').trim();
   // npm <=10 prints an array of pack entries; npm 11 prints an object keyed by package name.
-  const start = stdout.search(/[[{]/);
-  if (start === -1) {
+  // CLI chatter before the JSON (an '[warn]' line, for instance) can shift the start, so try
+  // every candidate opening bracket and keep the first value that really looks like a pack entry.
+  let entry = null;
+  for (let i = 0; i < stdout.length && entry === null; i += 1) {
+    const ch = stdout[i];
+    if (ch !== '[' && ch !== '{') continue;
+    try {
+      const decoded = JSON.parse(stdout.slice(i));
+      const candidates = Array.isArray(decoded) ? decoded : Object.values(decoded ?? {});
+      const found = candidates.find((c) => c && Array.isArray(c.files));
+      if (found) entry = found;
+    } catch {
+      // not the JSON payload; keep scanning
+    }
+  }
+  if (entry === null) {
     throw new Error(`unexpected npm pack --dry-run --json output: ${stdout.slice(0, 200)}`);
   }
-  const decoded = JSON.parse(stdout.slice(start));
-  const parsed = Array.isArray(decoded) ? decoded : Object.values(decoded ?? {});
-  if (parsed.length === 0) {
-    throw new Error('npm pack --dry-run --json returned an empty array');
-  }
-  return parsed[0];
+  return entry;
 }
 
 export function runPackVerification({ cwd = ROOT } = {}) {

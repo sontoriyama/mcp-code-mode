@@ -4,6 +4,7 @@
 // docker-logs preset and the guard; only Kiri's management CLI needs a preset.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { WRAP_PRESETS, resolveWrapPreset } from '../src/recipes.mjs';
 import { NOISY_RULES } from '../src/recipe-rules.mjs';
 
@@ -30,6 +31,23 @@ test('round13: git-status preset keeps the porcelain summary lines', () => {
   assert.match('On branch release/v2.33.0', re);
   assert.match('\tmodified:   src/run.mjs', re);
   assert.doesNotMatch('nothing to commit, working tree clean', re);
+});
+
+test('round13: rg preset keeps file:line matches and ignores timestamp-only lines', () => {
+  const { grep } = resolveWrapPreset('rg');
+  const re = new RegExp(grep, 'i');
+  assert.match('src/run.mjs:412:  const preset = resolveWrapPreset(name);', re);
+  assert.match('test/round13-quiet-recipes.test.mjs:12:import test from', re);
+  assert.doesNotMatch('12:30:45 INFO server listening on :8080', re);
+});
+
+test('round13: the synced SKILL.md copies carry the new preset list', () => {
+  for (const file of ['SKILL.md', 'skills/antigravity/SKILL.md', 'skills/commandcode/SKILL.md']) {
+    const text = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    for (const name of ['lint', 'rg', 'git-status', 'kiri']) {
+      assert.ok(text.includes(name), `${file} is out of sync: missing preset ${name}`);
+    }
+  }
 });
 
 test('round13: the guard rewrites kiri diag logs to the wrap recipe', () => {

@@ -41,7 +41,7 @@ export const WRAP_PRESETS = Object.freeze({
   // Linters and typecheckers: keep only diagnostics, drop the compile/scan progress chatter.
   lint: Object.freeze({ thresholdBytes: 8192, headLines: 15, tailLines: 15, grep: 'error|warning|warn|✖|×|TS[0-9]{2,5}' }),
   // Text search: matches only, no summary or context padding.
-  rg: Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, maxLineChars: 300, grep: ':[0-9]+:' }),
+  rg: Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, maxLineChars: 300, grep: '\\.[A-Za-z0-9]+:[0-9]+:' }),
   // git status / branch listing: porcelain summary lines, never the whole untracked dump.
   'git-status': Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, grep: '^(?:On branch|HEAD detached|Changes|Untracked|modified:|new file:|deleted:|renamed:|\\t)|error|fail' }),
 });
