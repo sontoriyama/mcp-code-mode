@@ -185,16 +185,98 @@ function matchPackagedCommandAndArgs({ storedCommand, storedArgs, defaultCommand
 
 const UPSTREAM_FLAGS = ['--mcp-config', '--mcp', '--plugins', '--manifest'];
 
-// Only an entry that really launches mcp-code-mode can be missing upstreams. A different server or
-// a user wrapper that happens to use --serve-mcp is none of this diagnostic's business.
+const NPX_BOOL_FLAGS = new Set(['-y', '--yes', '-q', '--quiet', '--no', '--no-install', '--prefer-offline']);
+
+// Only an entry that really launches mcp-code-mode can be missing upstreams or duplicate our
+// canonical server key. A different server or a user wrapper is none of this diagnostic's business.
 function selfServerArgs(command, args) {
   if (!Array.isArray(args)) return null;
   const strings = args.filter((a) => typeof a === 'string');
   const base = typeof command === 'string' ? (command.trim().split(/[\\/]/).pop() ?? '').toLowerCase() : '';
   if (/^mcp-code-mode(\.(cmd|exe|bat|ps1|mjs))?$/.test(base)) return strings;
   const first = strings[0] ? (strings[0].split(/[\\/]/).pop() ?? '').toLowerCase() : '';
-  if (/^node(\.exe)?$/.test(base) && first === 'run.mjs') return strings.slice(1);
+  if (/^node(\.exe)?$/.test(base) && (first === 'run.mjs' || first === 'cli.mjs')) return strings.slice(1);
+  if (/^(npx|bunx)(\.(cmd|exe|bat|ps1))?$/.test(base)) {
+    let idx = 0;
+    while (idx < strings.length && NPX_BOOL_FLAGS.has(strings[idx])) idx++;
+    if (idx < strings.length && /^(@sontoriyama\/)?mcp-code-mode(@[^\s]+)?$/i.test(strings[idx])) {
+      return strings.slice(idx + 1);
+    }
+  }
   return null;
+}
+
+function isSelfServeMcpEntry(command, args) {
+  const strings = selfServerArgs(command, args);
+  return Boolean(strings && strings[0] === '--serve-mcp');
+}
+
+function isDisabledMcpEntry(record) {
+  if (!isPlainObject(record)) return false;
+  return record.disabled === true || record.enabled === false;
+}
+
+function findDuplicateJsonEntries(spec, servers, serverName) {
+  const duplicates = [];
+  for (const [key, value] of Object.entries(servers)) {
+    if (key === serverName || isDisabledMcpEntry(value)) continue;
+    const cmd = entryCommandOf(value, null);
+    const args = storedArgsOf(spec, value);
+    if (isSelfServeMcpEntry(cmd, args)) {
+      duplicates.push({ key, command: cmd, args });
+    }
+  }
+  return duplicates;
+}
+
+function findDuplicateChatboxEntries(spec, servers, serverName) {
+  const duplicates = [];
+  for (let i = 0; i < servers.length; i++) {
+    const s = servers[i];
+    if (!isPlainObject(s) || s.name === serverName || isDisabledMcpEntry(s)) continue;
+    const cmd = entryCommandOf(s, null);
+    const args = storedArgsOf(spec, s);
+    if (isSelfServeMcpEntry(cmd, args)) {
+      duplicates.push({ index: i, key: typeof s.name === 'string' && s.name ? s.name : `#${i}`, command: cmd, args });
+    }
+  }
+  return duplicates;
+}
+
+const ANY_MCP_SERVER_TABLE_RE = /^[ \t]*\[mcp_servers\.("([^"]+)"|'([^']+)'|([^\].\s#]+))\][ \t]*(?:#.*)?$/gm;
+
+function findDuplicateTomlEntries(text, serverName) {
+  const duplicates = [];
+  const src = String(text ?? '');
+  ANY_MCP_SERVER_TABLE_RE.lastIndex = 0;
+  let match;
+  while ((match = ANY_MCP_SERVER_TABLE_RE.exec(src)) !== null) {
+    const rawKey = match[1];
+    const name = match[2] ?? match[3] ?? match[4];
+    if (!name || name === serverName) continue;
+    const afterHeader = match.index + match[0].length;
+    const end = findTableEnd(src, afterHeader);
+    const tableText = src.slice(match.index, end);
+    const parsed = parseTomlTableCommandAndArgs(tableText);
+    if (parsed && isSelfServeMcpEntry(parsed.command, parsed.args)) {
+      duplicates.push({ key: name, rawKey, start: match.index, end, command: parsed.command, args: parsed.args });
+    }
+  }
+  return duplicates;
+}
+
+function removeExactSpans(text, spans) {
+  if (spans.length === 0) return text;
+  const ordered = [...spans].sort((a, b) => b.start - a.start);
+  let out = text;
+  for (const { start, end } of ordered) {
+    out = out.slice(0, start) + out.slice(end);
+  }
+  return out;
+}
+
+function duplicateUpstreamGap(duplicates) {
+  return duplicates.some((d) => upstreamGap(d.command, d.args).noUpstreams === true) ? { noUpstreams: true } : {};
 }
 
 // Entries that start --serve-mcp with no upstream flag expose an empty tools.* inside run_code.
@@ -998,14 +1080,36 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
 
   const servers = isPlainObject(root[container]) ? root[container] : {};
   const before = Object.hasOwn(servers, serverName) ? servers[serverName] : undefined;
+  const duplicateKeys = findDuplicateJsonEntries(spec, servers, serverName).map((d) => d.key);
+  const duplicateSet = new Set(duplicateKeys);
   const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
 
-  if (before !== undefined && sameEntry(spec, before, entry)) {
+  if (before !== undefined && sameEntry(spec, before, entry) && duplicateKeys.length === 0) {
     return { ok: true, status: 'up-to-date', written: false, ...base };
   }
 
-  const conflict = before !== undefined && !force;
-  const nextRoot = { ...root, [container]: { ...servers, [serverName]: entry } };
+  if ((before !== undefined || duplicateKeys.length > 0) && !force) {
+    const dupMessage = duplicateKeys.length > 0
+      ? `found duplicate mcp-code-mode entry under key(s) ${duplicateKeys.map((k) => `"${k}"`).join(', ')} in ${filePath}; re-run with --force to replace and deduplicate into "${serverName}"`
+      : `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`;
+    return {
+      ok: false,
+      status: 'conflict',
+      written: false,
+      ...base,
+      ...(duplicateKeys.length > 0 ? { duplicateEntries: duplicateKeys } : {}),
+      message: dupMessage,
+      fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
+    };
+  }
+
+  const nextServers = {};
+  for (const [key, value] of Object.entries(servers)) {
+    if (duplicateSet.has(key)) continue;
+    nextServers[key] = value;
+  }
+  nextServers[serverName] = entry;
+  const nextRoot = { ...root, [container]: nextServers };
   const eol = text !== null && text.includes('\r\n') ? '\r\n' : '\n';
   let serialized = JSON.stringify(nextRoot, null, text === null ? '  ' : detectIndent(text));
   if (eol === '\r\n') serialized = serialized.replace(/\n/g, '\r\n');
@@ -1031,28 +1135,21 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
     if (!sameJson(verify[key], root[key])) return verifyFailed(`top-level key "${key}" would change`);
   }
   for (const key of Object.keys(servers)) {
-    if (key === serverName) continue;
+    if (key === serverName || duplicateSet.has(key)) continue;
     if (!sameJson(verify[container][key], servers[key])) return verifyFailed(`server "${key}" would change`);
   }
-
-  if (conflict) {
-    return {
-      ok: false,
-      status: 'conflict',
-      written: false,
-      ...base,
-      message: `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`,
-      fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
-    };
+  for (const dupKey of duplicateKeys) {
+    if (Object.hasOwn(verify[container], dupKey)) return verifyFailed(`duplicate server "${dupKey}" was not removed`);
   }
 
-  const status = before !== undefined ? 'updated' : (text === null ? 'created' : 'added');
+  const status = (before !== undefined || duplicateKeys.length > 0) ? 'updated' : (text === null ? 'created' : 'added');
   const preview = {
     bytesBefore: text === null ? 0 : Buffer.byteLength(text, 'utf8'),
     bytesAfter: Buffer.byteLength(serialized, 'utf8'),
   };
+  const removedMeta = duplicateKeys.length > 0 ? { removedDuplicates: duplicateKeys } : {};
   if (dryRun) {
-    return { ok: true, status, written: false, dryRun: true, preview, ...base };
+    return { ok: true, status, written: false, dryRun: true, preview, ...removedMeta, ...base };
   }
   let backup;
   try {
@@ -1066,7 +1163,7 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
       message: `could not write ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
     };
   }
-  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
+  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...removedMeta, ...base };
 }
 
 // Chatbox's writer: same guarantees as the map targets (atomic write, backup, idempotent, --force for a
@@ -1091,26 +1188,35 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
   const servers = read.servers;
   const index = servers.findIndex((s) => isPlainObject(s) && s.name === serverName);
   const existing = index === -1 ? undefined : servers[index];
+  const duplicates = findDuplicateChatboxEntries(spec, servers, serverName);
+  const duplicateKeys = duplicates.map((d) => d.key);
+  const duplicateIndices = new Set(duplicates.map((d) => d.index));
   const id = typeof existing?.id === 'string' && existing.id ? existing.id : randomUUID();
   const enabled = typeof existing?.enabled === 'boolean' ? existing.enabled : true;
   const entry = { id, name: serverName, enabled, transport: { type: 'stdio', command, args: [...args] } };
   const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
 
-  if (existing !== undefined && sameChatboxServer(existing, { name: serverName, command, args })) {
+  if (existing !== undefined && sameChatboxServer(existing, { name: serverName, command, args }) && duplicateKeys.length === 0) {
     return { ok: true, status: 'up-to-date', written: false, ...base, entry: existing };
   }
-  if (existing !== undefined && !force) {
+  if ((existing !== undefined || duplicateKeys.length > 0) && !force) {
+    const dupMessage = duplicateKeys.length > 0
+      ? `found duplicate mcp-code-mode entry under key(s) ${duplicateKeys.map((k) => `"${k}"`).join(', ')} in ${filePath}; re-run with --force to replace and deduplicate into "${serverName}"`
+      : `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`;
     return {
       ok: false,
       status: 'conflict',
       written: false,
       ...base,
-      message: `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`,
+      ...(duplicateKeys.length > 0 ? { duplicateEntries: duplicateKeys } : {}),
+      message: dupMessage,
       fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
     };
   }
 
-  const nextServers = index === -1 ? [...servers, entry] : servers.map((s, i) => (i === index ? entry : s));
+  const filtered = servers.filter((_, i) => !duplicateIndices.has(i));
+  const filteredIndex = filtered.findIndex((s) => isPlainObject(s) && s.name === serverName);
+  const nextServers = filteredIndex === -1 ? [...filtered, entry] : filtered.map((s, i) => (i === filteredIndex ? entry : s));
   const nextRoot = withChatboxServers(root, nextServers, arrayPath);
   const eol = text !== null && text.includes('\r\n') ? '\r\n' : '\n';
   let serialized = JSON.stringify(nextRoot, null, text === null ? '  ' : detectIndent(text));
@@ -1118,8 +1224,7 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
   serialized += eol;
 
   // Verify before writing: the output parses back to the intended object, and removing our own element
-  // from both sides leaves two identical documents (our containers are created on both sides, so an
-  // absent `settings.mcp.servers` and an empty one compare equal).
+  // (and any deduplicated entries) from both sides leaves two identical documents.
   const verifyFailed = (why) => ({ ok: false, status: 'verify-failed', written: false, ...base, message: `refusing to write ${filePath}: ${why}` });
   let verify;
   try {
@@ -1128,26 +1233,30 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
     return verifyFailed('the serialized config does not parse back as JSON');
   }
   if (!sameJson(verify, nextRoot)) return verifyFailed('the serialized config is not the object it should be');
-  const newIndex = index === -1 ? servers.length : index;
-  const beforeDoc = withChatboxServers(root, servers.filter((_, i) => i !== index), arrayPath);
+  const newIndex = filteredIndex === -1 ? filtered.length : filteredIndex;
+  const beforeDoc = withChatboxServers(root, servers.filter((_, i) => i !== index && !duplicateIndices.has(i)), arrayPath);
   const verified = readChatboxServers(verify, arrayPath);
   if (verified.error) return verifyFailed('the serialized config lost its server array');
   const afterDoc = withChatboxServers(verify, verified.servers.filter((_, i) => i !== newIndex), arrayPath);
   if (!sameJson(beforeDoc, afterDoc)) return verifyFailed('the edit would change another part of the configuration');
+  if (duplicateKeys.length > 0 && findDuplicateChatboxEntries(spec, verified.servers, serverName).length > 0) {
+    return verifyFailed('duplicate server entry was not removed');
+  }
 
-  const status = index !== -1 ? 'updated' : (text === null ? 'created' : 'added');
+  const status = (index !== -1 || duplicateKeys.length > 0) ? 'updated' : (text === null ? 'created' : 'added');
   const preview = {
     bytesBefore: text === null ? 0 : Buffer.byteLength(text, 'utf8'),
     bytesAfter: Buffer.byteLength(serialized, 'utf8'),
   };
-  if (dryRun) return { ok: true, status, written: false, dryRun: true, preview, ...base };
+  const removedMeta = duplicateKeys.length > 0 ? { removedDuplicates: duplicateKeys } : {};
+  if (dryRun) return { ok: true, status, written: false, dryRun: true, preview, ...removedMeta, ...base };
   let backup;
   try {
     backup = commit({ filePath, next: serialized, previous: text });
   } catch (e) {
     return { ok: false, status: 'error', written: false, ...base, message: `could not write ${filePath}: ${e instanceof Error ? e.message : String(e)}` };
   }
-  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
+  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...removedMeta, ...base };
 }
 
 function tomlString(value) {
@@ -1217,41 +1326,79 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
     };
   }
 
+  const duplicateTables = findDuplicateTomlEntries(src, serverName);
+  const duplicateKeys = duplicateTables.map((d) => d.key);
   const header = tableHeaderRegExp(serverName).exec(src);
   let next;
   let status;
+  let ownSpan = null;
   if (!header) {
-    // Keep a blank line between the previous table and ours: TOML does not need it, readers do.
-    const lead = src === '' ? '' : (src.endsWith('\n') ? eol : eol + eol);
-    next = src + lead + block;
-    status = text === null ? 'created' : 'added';
-  } else {
-    const afterHeader = header.index + header[0].length;
-    const end = findTableEnd(src, afterHeader);
-    const current = src.slice(header.index, end);
-    if (withoutHeaderComment(current).trim() === withoutHeaderComment(block).trim()) {
-      return { ok: true, status: 'up-to-date', written: false, ...base };
-    }
-    if (!force) {
+    if (duplicateKeys.length > 0 && !force) {
       return {
         ok: false,
         status: 'conflict',
         written: false,
         ...base,
-        message: `an existing [mcp_servers.${serverName}] table in ${filePath} differs from the packaged one; re-run with --force to replace it`,
+        duplicateEntries: duplicateKeys,
+        message: `found duplicate mcp-code-mode table(s) ${duplicateKeys.map((k) => `[mcp_servers.${k}]`).join(', ')} in ${filePath}; re-run with --force to replace and deduplicate into [mcp_servers.${serverName}]`,
         fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
       };
     }
-    next = src.slice(0, header.index) + block + src.slice(end);
+    const cleaned = removeExactSpans(src, duplicateTables);
+    // Keep a blank line between the previous table and ours: TOML does not need it, readers do.
+    const lead = cleaned === '' ? '' : (cleaned.endsWith('\n') ? eol : eol + eol);
+    next = cleaned + lead + block;
+    status = duplicateKeys.length > 0 ? 'updated' : (text === null ? 'created' : 'added');
+  } else {
+    const afterHeader = header.index + header[0].length;
+    const end = findTableEnd(src, afterHeader);
+    ownSpan = { start: header.index, end };
+    const current = src.slice(header.index, end);
+    if (withoutHeaderComment(current).trim() === withoutHeaderComment(block).trim() && duplicateKeys.length === 0) {
+      return { ok: true, status: 'up-to-date', written: false, ...base };
+    }
+    if (!force) {
+      const dupMessage = duplicateKeys.length > 0
+        ? `found duplicate mcp-code-mode table(s) ${duplicateKeys.map((k) => `[mcp_servers.${k}]`).join(', ')} in ${filePath}; re-run with --force to replace and deduplicate into [mcp_servers.${serverName}]`
+        : `an existing [mcp_servers.${serverName}] table in ${filePath} differs from the packaged one; re-run with --force to replace it`;
+      return {
+        ok: false,
+        status: 'conflict',
+        written: false,
+        ...base,
+        ...(duplicateKeys.length > 0 ? { duplicateEntries: duplicateKeys } : {}),
+        message: dupMessage,
+        fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
+      };
+    }
+    // Apply exact span edits in reverse offset order so offsets never shift across tables.
+    const editsAsc = [
+      { start: header.index, end, replacement: block },
+      ...duplicateTables.map((d) => ({ start: d.start, end: d.end, replacement: '' })),
+    ].sort((a, b) => a.start - b.start);
+    for (let i = 1; i < editsAsc.length; i++) {
+      if (editsAsc[i].start < editsAsc[i - 1].end) {
+        return {
+          ok: false,
+          status: 'verify-failed',
+          ...base,
+          message: `refusing to write ${filePath}: overlapping TOML table spans detected`,
+        };
+      }
+    }
+    next = src;
+    for (let i = editsAsc.length - 1; i >= 0; i--) {
+      const edit = editsAsc[i];
+      next = next.slice(0, edit.start) + edit.replacement + next.slice(edit.end);
+    }
     status = 'updated';
   }
 
-  // Verify: outside our table, the file must be byte-identical to what it was. Appending at the
-  // end also adds one blank separator line, so trailing blank lines are the only normalisation.
-  // Strip, do not normalise to '\n': a config whose last line has no trailing newline must compare
-  // equal to itself, or every such file is rejected as verify-failed.
+  // Verify: outside our table (and the exact deduplicated spans in src), the file must be
+  // byte-identical, and no duplicate mcp-code-mode tables may remain in `next`.
+  const expectedOutside = removeExactSpans(src, ownSpan ? [ownSpan, ...duplicateTables] : duplicateTables);
   const squashEnd = (value) => value.replace(/(\r?\n[ \t]*)+$/, '');
-  if (squashEnd(removeOwnTable(next, serverName)) !== squashEnd(removeOwnTable(src, serverName))) {
+  if (squashEnd(removeOwnTable(next, serverName)) !== squashEnd(expectedOutside)) {
     return {
       ok: false,
       status: 'verify-failed',
@@ -1259,13 +1406,22 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
       message: `refusing to write ${filePath}: the edit would change lines outside the [mcp_servers.${serverName}] table`,
     };
   }
+  if (duplicateTables.length > 0 && findDuplicateTomlEntries(next, serverName).length > 0) {
+    return {
+      ok: false,
+      status: 'verify-failed',
+      ...base,
+      message: `refusing to write ${filePath}: duplicate mcp-code-mode table(s) were not removed`,
+    };
+  }
 
   const preview = {
     bytesBefore: text === null ? 0 : Buffer.byteLength(text, 'utf8'),
     bytesAfter: Buffer.byteLength(next, 'utf8'),
   };
+  const removedMeta = duplicateKeys.length > 0 ? { removedDuplicates: duplicateKeys } : {};
   if (dryRun) {
-    return { ok: true, status, written: false, dryRun: true, preview, ...base };
+    return { ok: true, status, written: false, dryRun: true, preview, ...removedMeta, ...base };
   }
   let backup;
   try {
@@ -1279,7 +1435,7 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
       message: `could not write ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
     };
   }
-  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
+  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...removedMeta, ...base };
 }
 
 // The folder a program recorded in a settings file of its own, rather than in an environment variable: a
@@ -1608,10 +1764,19 @@ function describeChatboxEntry({ spec, filePath, text, serverName, command, args,
   const read = readChatboxServers(root, spec.arrayContainer ?? CHATBOX_MCP_PATH);
   if (read.error) return { ...base, status: 'unparseable' };
   const existing = read.servers.find((s) => isPlainObject(s) && s.name === serverName);
+  const duplicates = findDuplicateChatboxEntries(spec, read.servers, serverName);
+  const dupMeta = duplicates.length > 0 ? { duplicateEntries: duplicates.map((d) => d.key) } : {};
   if (existing === undefined) {
-    return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+    return {
+      ...base,
+      ...dupMeta,
+      ...duplicateUpstreamGap(duplicates),
+      status: 'missing',
+      commandResolved: commandResolves(command),
+      fix: duplicates.length > 0 ? `mcp-code-mode --setup --agents ${spec.id} --force` : `mcp-code-mode --setup --agents ${spec.id}`,
+    };
   }
-  const present = warn(entryCommandOf(existing, command));
+  const present = { ...warn(entryCommandOf(existing, command)), ...dupMeta, ...upstreamGap(entryCommandOf(existing, command), storedArgsOf(spec, existing)), ...duplicateUpstreamGap(duplicates) };
   if (sameChatboxServer(existing, { name: serverName, command, args })) {
     return { ...base, ...present, status: 'ok', entry: existing, commandResolved: commandResolves(command) };
   }
@@ -1681,17 +1846,27 @@ export function describeMcpEntry({
   const text = readText(filePath);
   if (text === null) return { ...base, status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
   if (spec.form === 'toml') {
+    const duplicates = findDuplicateTomlEntries(text, serverName);
+    const dupMeta = duplicates.length > 0 ? { duplicateEntries: duplicates.map((d) => d.key) } : {};
     const header = tableHeaderRegExp(serverName).exec(text);
     if (!header) {
       const dotted = new RegExp(`^\\s*mcp_servers\\.${escapeRegExp(serverName)}\\.`, 'm').test(text);
       if (dotted) {
         return {
           ...base,
+          ...dupMeta,
           status: 'differs',
           message: `"${serverName}" is defined with dotted keys in ${filePath}; --setup does not rewrite that form, edit it by hand`,
         };
       }
-      return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+      return {
+        ...base,
+        ...dupMeta,
+        ...duplicateUpstreamGap(duplicates),
+        status: 'missing',
+        commandResolved: commandResolves(command),
+        fix: duplicates.length > 0 ? `mcp-code-mode --setup --agents ${spec.id} --force` : `mcp-code-mode --setup --agents ${spec.id}`,
+      };
     }
     const afterHeader = header.index + header[0].length;
     const end = findTableEnd(text, afterHeader);
@@ -1703,7 +1878,7 @@ export function describeMcpEntry({
       `args = [${entry.args.map(tomlString).join(', ')}]`,
     ].join(eol);
     const parsedTomlEntry = parseTomlTableCommandAndArgs(current);
-    const recorded = { ...warn(tomlEntryCommand(current, command)), ...upstreamGap(parsedTomlEntry?.command, parsedTomlEntry?.args) };
+    const recorded = { ...warn(tomlEntryCommand(current, command)), ...dupMeta, ...upstreamGap(parsedTomlEntry?.command, parsedTomlEntry?.args), ...duplicateUpstreamGap(duplicates) };
     if (withoutHeaderComment(current).trim() === withoutHeaderComment(expected).trim()) {
       return { ...base, ...recorded, status: 'ok', entry, commandResolved: commandResolves(command) };
     }
@@ -1776,15 +1951,24 @@ export function describeMcpEntry({
     return { ...base, status: 'unparseable' };
   }
   const servers = isPlainObject(root[container]) ? root[container] : {};
+  const duplicates = findDuplicateJsonEntries(spec, servers, serverName);
+  const dupMeta = duplicates.length > 0 ? { duplicateEntries: duplicates.map((d) => d.key) } : {};
   if (!Object.hasOwn(servers, serverName)) {
-    return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+    return {
+      ...base,
+      ...dupMeta,
+      ...duplicateUpstreamGap(duplicates),
+      status: 'missing',
+      commandResolved: commandResolves(command),
+      fix: duplicates.length > 0 ? `mcp-code-mode --setup --agents ${spec.id} --force` : `mcp-code-mode --setup --agents ${spec.id}`,
+    };
   }
   // Cline's own migration rewrites an entry as `{transport: {type: 'stdio', command, args}}`, and a
   // real installation ends up holding both shapes side by side. An entry that says the same thing in
   // either shape is not a conflict: calling it one would push the user to rewrite a config that
   // already works. `sameEntry` is a plain comparison for every target that does not wrap its entry.
   const storedCommand = entryCommandOf(servers[serverName], command);
-  const present = { ...warn(storedCommand), ...upstreamGap(storedCommand, storedArgsOf(spec, servers[serverName])) };
+  const present = { ...warn(storedCommand), ...dupMeta, ...upstreamGap(storedCommand, storedArgsOf(spec, servers[serverName])), ...duplicateUpstreamGap(duplicates) };
   if (sameEntry(spec, servers[serverName], entry)) {
     return { ...base, ...present, status: 'ok', entry, commandResolved: commandResolves(command) };
   }
