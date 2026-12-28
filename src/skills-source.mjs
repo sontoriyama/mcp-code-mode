@@ -2,7 +2,7 @@
 // Generates SKILL.md, skills/commandcode/SKILL.md, skills/antigravity/SKILL.md, and skills/pig/SKILL.md.
 // Zero external dependencies.
 
-export const CANONICAL_SKILL_VERSION = '23';
+export const CANONICAL_SKILL_VERSION = '24';
 
 export const SKILL_TARGETS = Object.freeze(['default', 'commandcode', 'antigravity', 'pig']);
 
@@ -144,10 +144,10 @@ function frontmatter({ name = 'mcp-code-mode', description }) {
 }
 
 const DESCRIPTIONS = {
-  default: 'Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits and targeted single-file reads on native tools.',
-  commandcode: 'Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits, targeted single-file reads, and writes/side effects on native tools.',
-  antigravity: 'Use in Antigravity on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits, targeted single-file reads, and writes/side effects on native parallel tools.',
-  pig: 'Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), triaging noisy test/build runs with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG\'s native codemode tool for local harness logic when enabled; keep local file edits native.',
+  default: 'Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in shell: route them through mcp-code-mode test -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native tools.',
+  commandcode: 'Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in shell: route them through mcp-code-mode test -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native tools.',
+  antigravity: 'Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in run_command: route them through mcp-code-mode test -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native parallel tools.',
+  pig: 'Use on turn 1 whenever reading verbose CLI/MCP outputs, triaging noisy test/build runs (mcp-code-mode test -- <cmd>), mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG\'s native codemode tool for local harness logic when enabled; keep local file edits native.',
 };
 
 export function buildSkillContent(target = 'default') {
@@ -402,7 +402,7 @@ export function renderSlimSkill(_target = 'default') {
   return [
     '# mcp-code-mode (slim)',
     '',
-    'Use `mcp-code-mode --compact --always-spill` for verbose CLIs (`gh`, `git`, `kubectl`), noisy test/build triage (> 8 KB) & cross-file sweeps (`O(N²)` context-bloat defense; keep local file edits native), 1-turn MCP fan-outs, or catalog collapse (`--serve-mcp --catalog-limit 0`).',
+    'Never run `npm test`, `node --test`, `pnpm test`, `pytest`, `cargo test`, `git diff`, `git log`, `gh`, or `kubectl` raw in shell: route them through `mcp-code-mode test -- <cmd>`, `mcp-code-mode wrap --preset <p> -- <cmd>`, or `run_code` + `spill.grep()` (`O(N²)` context-bloat defense; keep local file edits native). Also use for 1-turn MCP fan-outs or catalog collapse (`--serve-mcp --catalog-limit 0`).',
     '',
     '## Run',
     '- Inline: `mcp-code-mode --plugins gh,engram -e \'return await mapBounded(args.ids, 4, (id, _i, signal) => tools.gh.prStatus({ repo: args.repo, number: id }, { signal }));\' \'{"repo":"o/r","ids":[1,2]}\'`',

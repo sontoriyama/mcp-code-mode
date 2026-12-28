@@ -1,7 +1,7 @@
 ---
 name: mcp-code-mode
-skill_version: "23"
-description: "Use in Antigravity on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits, targeted single-file reads, and writes/side effects on native parallel tools."
+skill_version: "24"
+description: "Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in run_command: route them through mcp-code-mode test -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native parallel tools."
 ---
 
 # mcp-code-mode (Antigravity)
