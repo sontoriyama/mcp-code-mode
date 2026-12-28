@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.33.0] - 2026-12-28
+
+### Added
+
+- **Optional `himalaya` example plugin (`examples/plugins/himalaya/index.mjs`):** opt-in reference plugin (`--plugin-dir examples/plugins/himalaya himalaya-triage`) for strictly read-only email triage over `himalaya v3 --json`: defaults to `INBOX` (or `HIMALAYA_DEFAULT_MAILBOX`), accepts an optional `--preset jobs`, never passes `--seen`, strips HTML, quoted replies, EN-ES footers and tracking URLs, reports `skippedBytes` and token savings, exposes `himalaya.{mailboxes,list,search,read,scan}`, and spills cleaned bodies to disk.
+- **`--agents-rule [path | --global [--agents <csv|all>]] [--dry-run]`:** non-destructively inserts or updates the short shell-output rule block (`<!-- mcp-code-mode:start -->` ... `<!-- mcp-code-mode:end -->`) in `AGENTS.md`, a custom file, or the detected global harness instruction files (`claude`, `codex`, `gemini`, `antigravity`, `opencode`), preserving all existing content verbatim with an atomic write and a backup. `--agents` with `--agents-rule` requires `--global`, and `--global` is rejected elsewhere.
+- **Quiet presets `lint`, `rg`, `git-status` and `kiri`:** `wrap --preset` gains a linter/typechecker filter, a text-search match filter (`4096` threshold, `300`-char lines), a `git status`/branch summary filter, and `kiri` for Kiri's own CLI. Kiri is a drop-in Docker engine, so docker commands and presets keep working through its context; the shared classifier now also rewrites `kiri logs` and `kiri diag logs`/`dump` to `wrap`.
+
+### Changed
+
+- **Slim skill and server instructions carry the shell rule:** the skill descriptions (skill version 24) and the MCP `server_instructions`/`run_code` description state the raw-shell rule (`npm test`, `node --test`, `git diff`, `git log`, `gh`, `kubectl`, ...) and route to `mcp-code-mode test -- <cmd>`, `wrap --preset <p> -- <cmd>` or `run_code` + `spill.grep()`, while the slim skill stays within its size budget and keeps a compact Windows `.cmd` note.
+
+### Fixed
+
+- **MCP duplicate self-healing in `--setup`:** JSON (Claude/Codex/Gemini), Chatbox `mcpServers` arrays and TOML configs are scanned for alternate or duplicate `mcp-code-mode` entries. Without `--force` a conflicting or duplicate config is refused with a message naming the keys; `--force` replaces and deduplicates them into `mcp-code-mode` and reports `removedDuplicates`; `--doctor` warns `AGENT_DUPLICATE_MCP_ENTRY` with the rerun command.
+- **`verify-pack` parses npm 11 `npm pack --dry-run --json` output:** npm 11 prints an object keyed by package name instead of an array, and CLI chatter can precede the payload; the parser scans at most 32 line-initial bracket candidates and keeps the first entry carrying `files`, `name` and `entryCount`.
+
 ## [2.32.0] - 2026-12-28
 
 ### Added
