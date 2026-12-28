@@ -8,8 +8,10 @@ import { safeJsonStringify } from './serializer.mjs';
 import { createSpillStreamWriter, writeSpillArtifact } from './spill.mjs';
 import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory, withRecipeHistoryLock } from './recipe-history.mjs';
 import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput } from './recipe-runners.mjs';
+import { findPluginRecipe } from './plugin-loader.mjs';
 
-export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch', 'wrap']);
+import { BUILTIN_RECIPE_NAMES as RECIPE_NAMES } from './builtin-plugins.mjs';
+export { RECIPE_NAMES };
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
 export const WRAP_DEFAULT_THRESHOLD_BYTES = 8 * 1024;
 export const WRAP_DEFAULT_GREP = 'error|fail|warn|\\bnot ok\\b';
@@ -28,8 +30,9 @@ export const RECIPE_MAX_SPILL_CHARS = 4 * 1024 * 1024; // whole mcp-batch spill 
 // Grace period between SIGTERM and forced SIGKILL when a recipe child ignores the graceful signal.
 export const ABORT_KILL_GRACE_MS = 2000;
 
-export function isRecipeName(value) {
-  return typeof value === 'string' && RECIPE_NAMES.includes(value);
+export function isRecipeName(value, externalPlugins = []) {
+  if (typeof value !== 'string') return false;
+  return RECIPE_NAMES.includes(value) || findPluginRecipe(externalPlugins, value) !== null;
 }
 
 const HELP = Object.freeze({
@@ -111,8 +114,10 @@ const HELP = Object.freeze({
   ].join('\n'),
 });
 
-export function recipeHelpText(name) {
-  return HELP[name] ?? `unknown recipe: ${name}`;
+export function recipeHelpText(name, externalPlugins = []) {
+  if (HELP[name]) return HELP[name];
+  const external = findPluginRecipe(externalPlugins, name);
+  return external ? external.help : `unknown recipe: ${name}`;
 }
 
 export function recipeUsageLines() {
@@ -133,7 +138,13 @@ const scrub = (text, redact = true, patterns = []) => (redact
 // of them, so sequential calls (gh-ci views, mcp-batch) are all covered, not just the first.
 const activeChildren = new Set();
 const hostInterrupt = { signal: null };
+const readOnlyHostInterrupt = Object.freeze({
+  get signal() {
+    return hostInterrupt.signal;
+  },
+});
 let signalHandler = null;
+let activeRecipeExecutions = 0;
 
 // Kill the whole process tree: a lone child.kill() leaves grandchildren holding the pipes open.
 function killProcessTree(child, sig) {
@@ -207,19 +218,24 @@ function disarmEscalation(pgid) {
   }
 }
 
+function handleHostSignal(sig) {
+  hostInterrupt.signal = sig;
+  for (const child of [...activeChildren]) killProcessTree(child, sig);
+}
 function bridgeHostSignals() {
   if (signalHandler) return;
-  signalHandler = (sig) => {
-    hostInterrupt.signal = sig;
-    for (const child of activeChildren) killProcessTree(child, sig);
+  // One listener per signal: Node does not always pass the signal name to the listener.
+  signalHandler = {
+    SIGINT: () => handleHostSignal('SIGINT'),
+    SIGTERM: () => handleHostSignal('SIGTERM'),
   };
-  process.on('SIGINT', signalHandler);
-  process.on('SIGTERM', signalHandler);
+  process.on('SIGINT', signalHandler.SIGINT);
+  process.on('SIGTERM', signalHandler.SIGTERM);
 }
 function releaseHostSignals() {
-  if (!signalHandler || activeChildren.size > 0) return;
-  process.removeListener('SIGINT', signalHandler);
-  process.removeListener('SIGTERM', signalHandler);
+  if (!signalHandler || activeChildren.size > 0 || activeRecipeExecutions > 0) return;
+  process.removeListener('SIGINT', signalHandler.SIGINT);
+  process.removeListener('SIGTERM', signalHandler.SIGTERM);
   signalHandler = null;
 }
 
@@ -296,6 +312,7 @@ export function spawnRecipeCommand(command, args, {
     try {
       spec = buildSpawnSpec(command, args, process.env, cwd);
     } catch (e) {
+      releaseHostSignals();
       resolvePromise({ exitCode: 127, signal: null, stdout: '', stderr: e instanceof Error ? e.message : String(e) });
       return;
     }
@@ -313,6 +330,7 @@ export function spawnRecipeCommand(command, args, {
         ...(spec.argv0 ? { argv0: spec.argv0 } : {}),
       });
     } catch (e) {
+      releaseHostSignals();
       resolvePromise({ exitCode: 127, signal: null, stdout: '', stderr: e instanceof Error ? e.message : String(e) });
       return;
     }
@@ -653,11 +671,18 @@ export async function executeRecipe(options = {}) {
     }, timeoutMs);
     state.timer.unref?.();
   }
-  hostInterrupt.signal = null;
+  if (activeRecipeExecutions === 0) {
+    hostInterrupt.signal = null;
+  }
+  activeRecipeExecutions += 1;
   try {
     return await executeRecipeInner(options, state);
   } finally {
     if (state.timer) clearTimeout(state.timer);
+    activeRecipeExecutions -= 1;
+    if (activeRecipeExecutions === 0) {
+      releaseHostSignals();
+    }
   }
 }
 
@@ -685,8 +710,10 @@ async function executeRecipeInner({
   rerunFailed = false,
   maxResultChars = RECIPE_MAX_RESULT_CHARS,
   maxSpillChars = RECIPE_MAX_SPILL_CHARS,
+  externalPlugins = [],
 } = {}, state) {
-  if (!isRecipeName(name)) throw new Error(`unknown recipe: ${name}`);
+  const externalRecipe = findPluginRecipe(externalPlugins, name);
+  if (!externalRecipe && !isRecipeName(name)) throw new Error(`unknown recipe: ${name}`);
   const scrubFn = (text) => scrub(text, redact, patterns);
   const callSignal = state.signal?.signal ?? null;
   // Audit receipts must record whether the requested work succeeded, not just that the wrapper
@@ -710,6 +737,35 @@ async function executeRecipeInner({
       throw e;
     }
   };
+  if (externalRecipe) {
+    const result = await externalRecipe.run({
+      name,
+      command,
+      operands,
+      maxItems,
+      spillDir,
+      noSpill,
+      redact,
+      patterns,
+      cwd,
+      spawnFn,
+      signal: callSignal,
+      scrubFn,
+      bounded,
+      spillFullOutput,
+      spillFailed,
+      runAudited,
+      audit,
+      hostInterrupt: readOnlyHostInterrupt,
+      normalizeText,
+      normRepo,
+    });
+    if (!result || typeof result !== 'object' || !Number.isInteger(result.exitCode)
+      || !result.payload || typeof result.payload !== 'object' || Array.isArray(result.payload)) {
+      throw new Error(`plugin recipe ${name} returned an invalid result (expected { payload, exitCode })`);
+    }
+    return result;
+  }
   if (name === 'test' || name === 'build') {
     let effectiveCommand = command;
     let isRerun = Boolean(name === 'test' && rerunFailed);

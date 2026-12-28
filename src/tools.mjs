@@ -2,6 +2,8 @@
 // Built-in plugins (gh, engram) are decoupled into src/plugins/ and can be
 // selectively enabled or replaced via declarative CLI manifests.
 import { gateUpstreamTool } from './policy.mjs';
+import { BUILTIN_PLUGIN_NAMES } from './builtin-plugins.mjs';
+import { RESERVED_PLUGIN_NAMES } from './plugin-loader.mjs';
 import {
   assertFields,
   assertPositiveInt,
@@ -35,7 +37,10 @@ const BUILTIN_PLUGINS = {
   obscura: { namespace: 'obscura', api: obscura, catalog: obscuraCatalog },
 };
 
-export const BUILTIN_PLUGIN_NAMES = Object.freeze(Object.keys(BUILTIN_PLUGINS));
+export { BUILTIN_PLUGIN_NAMES };
+if (Object.keys(BUILTIN_PLUGINS).join(',') !== BUILTIN_PLUGIN_NAMES.join(',')) {
+  throw new Error('built-in plugin table is out of sync with src/builtin-plugins.mjs');
+}
 
 function setNested(root, dottedName, fn) {
   const parts = dottedName.split('.');
@@ -118,7 +123,7 @@ export function wrapPluginToolWithCache({ namespace, fullName, fn, callCache, cw
 
 export const CACHEABLE_TOOLS_SYM = Symbol.for('mcp-code-mode.cacheableTools');
 
-export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge, callCache, cwd } = {}) {
+export function createRegistry({ plugins = [], externalPlugins = [], manifestPath, manifest, mcpBridge, callCache, cwd } = {}) {
   const registry = Object.create(null);
   const flat = new Map();
   const catalog = [];
@@ -156,6 +161,64 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
     }
     registry[plugin.namespace] = apiCopy;
     catalog.push(...plugin.catalog);
+  }
+
+  for (const external of Array.isArray(externalPlugins) ? externalPlugins : []) {
+    const namespace = external?.name;
+    if (typeof namespace !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]*$/.test(namespace)) {
+      throw new Error(`cannot register external plugin namespace: ${String(namespace)}`);
+    }
+    if (RESERVED_PLUGIN_NAMES.has(namespace)
+      || Object.hasOwn(BUILTIN_PLUGINS, namespace) || Object.hasOwn(registry, namespace)) {
+      throw new Error(`cannot register external plugin namespace: ${String(namespace)}`);
+    }
+    const extCatalog = Array.isArray(external?.tools?.catalog) ? external.tools.catalog : [];
+    const extApi = external?.tools?.api ?? {};
+    const apiNames = new Set(Object.keys(extApi));
+    const readOnlyNames = new Set(
+      extCatalog.filter((entry) => entry?.annotations?.readOnlyHint === true).map((entry) => entry.name),
+    );
+    const catalogNames = new Set();
+    for (const entry of extCatalog) {
+      if (!entry || typeof entry.name !== 'string' || !entry.name.startsWith(`${namespace}.`)) {
+        throw new Error(`external plugin ${namespace}: catalog entries must be named ${namespace}.<tool>`);
+      }
+      const fnName = entry.name.slice(namespace.length + 1);
+      if (!fnName || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(fnName)) {
+        throw new Error(`external plugin ${namespace}: catalog entry ${entry.name} has an invalid tool name`);
+      }
+      if (!apiNames.has(fnName)) {
+        throw new Error(`external plugin ${namespace}: catalog entry ${entry.name} has no matching api function`);
+      }
+      if (catalogNames.has(entry.name)) {
+        throw new Error(`external plugin ${namespace}: duplicate catalog entry: ${entry.name}`);
+      }
+      catalogNames.add(entry.name);
+    }
+    for (const fnName of apiNames) {
+      if (!catalogNames.has(`${namespace}.${fnName}`)) {
+        throw new Error(`external plugin ${namespace}: api function ${fnName} has no matching catalog entry`);
+      }
+    }
+    const apiCopy = Object.create(null);
+    for (const [fnName, fn] of Object.entries(extApi)) {
+      const fullName = `${namespace}.${fnName}`;
+      if (typeof fn !== 'function') throw new Error(`external plugin tool ${fullName} must be a function`);
+      if (flat.has(fullName)) throw new Error(`duplicate tool registration: ${fullName}`);
+      const isWrapped = Boolean(callCache && readOnlyNames.has(fullName));
+      if (isWrapped) wrappedCacheableTools.push(fullName);
+      const wrapped = isWrapped
+        ? wrapPluginToolWithCache({ namespace, fullName, fn, callCache, cwd })
+        : fn;
+      apiCopy[fnName] = wrapped;
+      flat.set(fullName, wrapped);
+    }
+    registry[namespace] = apiCopy;
+    catalog.push(...extCatalog.map((entry) => ({
+      ...entry,
+      params: entry.params && typeof entry.params === 'object' && !Array.isArray(entry.params) ? { ...entry.params } : {},
+      annotations: entry.annotations && typeof entry.annotations === 'object' && !Array.isArray(entry.annotations) ? { ...entry.annotations } : {},
+    })));
   }
 
   const loadedManifest = manifest

@@ -11,6 +11,7 @@
 // Zero external dependencies; Node.js >=20 ESM.
 
 import { createHash } from 'node:crypto';
+import { isUnsafeRegexSource } from './plugin-loader.mjs';
 import { existsSync, mkdirSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -57,6 +58,65 @@ const COMPILED_RULES = RULES.map(function (r) {
   return { recipe: r.recipe, re: new RegExp(r.source, String(r.flags || '').replace(/[gy]/g, '')) };
 });
 const BYPASS_VALUES = new Set(['0', 'off', 'false', 'no']);
+const PI_RULES_ENV = 'MCP_CODE_MODE_PI_RULES_FILE';
+const PI_RULES_MAX_BYTES = 1024 * 1024;
+let guardLocalRulesCache = { key: null, rules: [] };
+
+function guardLoadLocalPiRules() {
+  const env = typeof process !== 'undefined' ? process.env : null;
+  const configured = env && typeof env[PI_RULES_ENV] === 'string' ? env[PI_RULES_ENV].trim() : '';
+  if (!configured) {
+    guardLocalRulesCache = { key: null, rules: [] };
+    return [];
+  }
+  let fd = null;
+  let stat;
+  try {
+    fd = guardOpenSync(configured, 'r');
+    stat = guardFstatSync(fd);
+    if (!stat.isFile() || stat.size > PI_RULES_MAX_BYTES) return [];
+    const cacheKey = [configured, stat.mtimeMs, stat.size, stat.ino, stat.ctimeMs].join(':');
+    if (guardLocalRulesCache.key === cacheKey) return guardLocalRulesCache.rules;
+    let text;
+    try {
+      text = guardReadFileSync(fd, 'utf8');
+    } catch (e) {
+      // Do not cache a transient read failure under a still-valid cache key.
+      return [];
+    }
+    const parsed = JSON.parse(text);
+    const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.rules) ? parsed.rules : []);
+    const rules = [];
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object') continue;
+      const recipe = typeof entry.recipe === 'string' ? entry.recipe.trim() : '';
+      const pattern = typeof entry.pattern === 'string' ? entry.pattern : (typeof entry.source === 'string' ? entry.source : '');
+      if (!/^[a-z][a-z0-9-]*$/i.test(recipe) || !pattern || pattern.length > 1000) continue;
+      if (guardIsUnsafePattern(pattern)) continue;
+      let re;
+      try {
+        re = new RegExp(pattern, String(entry.flags || '').replace(/[gy]/g, ''));
+      } catch (e) {
+        continue;
+      }
+      rules.push({
+        recipe: recipe,
+        re: re,
+        suggestedCommand: typeof entry.suggestedCommand === 'string' && entry.suggestedCommand
+          ? entry.suggestedCommand
+          : 'mcp-code-mode ' + recipe,
+      });
+    }
+    guardLocalRulesCache = { key: cacheKey, rules: rules };
+    return rules;
+  } catch (e) {
+    return [];
+  } finally {
+    if (fd !== null) {
+      try { guardCloseSync(fd); } catch (e) {}
+    }
+  }
+}
 
 function guardTokenize(command) {
   const tokens = [];
@@ -133,7 +193,7 @@ function guardExtractRepo(segment) {
 }
 
 /** Classify a raw shell command. Returns null when it is not a noisy command. */
-export function classifyGuardCommand(rawCommand) {
+export function classifyGuardCommand(rawCommand, extraRules) {
   if (typeof rawCommand !== 'string') return null;
   const trimmed = rawCommand.trim();
   if (!trimmed) return null;
@@ -145,6 +205,7 @@ export function classifyGuardCommand(rawCommand) {
   const firstSegment = (compoundIdx === -1 ? trimmed : trimmed.slice(0, compoundIdx)).trim();
   if (!firstSegment) return null;
   if (VERSION_OR_HELP_RE.test(firstSegment)) return null;
+  const localRules = extraRules === undefined ? guardLoadLocalPiRules() : extraRules;
 
   if (guardMatchGhRunLog(firstSegment)) {
     const repo = guardExtractRepo(firstSegment);
@@ -159,6 +220,19 @@ export function classifyGuardCommand(rawCommand) {
         canRewrite: rule.canRewrite === false ? false : canRewrite,
       };
     }
+  }
+
+  for (const rule of localRules || []) {
+    if (!rule || !(rule.re instanceof RegExp)) continue;
+    const match = rule.re.exec(firstSegment);
+    if (!match) continue;
+    const template = String(rule.suggestedCommand || ('mcp-code-mode ' + rule.recipe));
+    const suggestion = template.replace(/\$(\$|[1-9])/g, function (whole, digit) {
+      if (digit === '$') return '$';
+      const captured = match[Number(digit)];
+      return captured === undefined ? '' : captured;
+    });
+    return { recipe: rule.recipe, suggestedCommand: suggestion, canRewrite: false };
   }
   return null;
 }
@@ -219,7 +293,8 @@ export function renderGuardExtensionSource({ enforce = true, enforceMode = 'rewr
 // Bypass: set CODEMODE_ENFORCE=0 in the environment.
 // codemode-guard-config ${JSON.stringify(config)}
 `;
-  const body = `\nconst CONFIG = ${JSON.stringify(config)};
+  // The generated extension is an ESM module: these node: imports feed guardLoadLocalPiRules.
+  const body = `\nimport { closeSync as guardCloseSync, fstatSync as guardFstatSync, openSync as guardOpenSync, readFileSync as guardReadFileSync } from 'node:fs';\nconst CONFIG = ${JSON.stringify(config)};
 const RULES = ${rulesJson()};
 const ALREADY_WRAPPED_RE = ${ALREADY_WRAPPED_RE.toString()};
 const VERSION_OR_HELP_RE = ${VERSION_OR_HELP_ONLY_RE.toString()};
@@ -227,6 +302,7 @@ const NO_FLAG_RE = ${'/(?:^|\\s)--no-[A-Za-z0-9-]/'};
 const GH_PRE_VALUE_FLAGS = ${JSON.stringify(GH_PRE_VALUE_FLAGS)};
 const GH_VIEW_VALUE_FLAGS = ${JSON.stringify(GH_VIEW_VALUE_FLAGS)};
 const REPO_RE = ${'/^(?:[A-Za-z0-9_.-]+\\/)?[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/'};
+const guardIsUnsafePattern = ${isUnsafeRegexSource.toString()};
 ${ENGINE_SOURCE}`;
   // The hash covers the configuration marker AND the body, so neither can be edited unnoticed.
   const hash = createHash('sha256').update(head + body).digest('hex');

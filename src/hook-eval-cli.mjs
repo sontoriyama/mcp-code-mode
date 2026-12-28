@@ -3,6 +3,8 @@
 // so the module graph of the full CLI (MCP bridge, sandbox, plugins) is never evaluated.
 import { writeSync } from 'node:fs';
 import { ENFORCE_HOOK_TARGETS, VALID_ENFORCE_MODES, evaluatePreToolUseHook } from './hook-enforce.mjs';
+import { collectExtraRules, collectRequestedPluginDirs, loadExternalPlugins } from './plugin-loader.mjs';
+import { BUILTIN_PLUGIN_NAMES } from './builtin-plugins.mjs';
 
 const STDIN_CAP_BYTES = 256 * 1024;
 const EXIT_USAGE = 2;
@@ -90,7 +92,8 @@ function writeStdout(text) {
   }
 }
 
-export async function runHookEvalCli(argv = process.argv.slice(2)) {
+export async function runHookEvalCli(argv = process.argv.slice(2), options = {}) {
+  const env = options && options.env ? options.env : process.env;
   let parsed;
   try {
     parsed = parseHookEvalArgs(argv);
@@ -103,9 +106,22 @@ export async function runHookEvalCli(argv = process.argv.slice(2)) {
   }
 
   const rawInput = await readStdinCapped();
+  let extraRules = [];
+  try {
+    const externalPlugins = await loadExternalPlugins({
+      pluginDirs: collectRequestedPluginDirs(argv, env),
+      builtinNames: BUILTIN_PLUGIN_NAMES,
+    });
+    extraRules = collectExtraRules(externalPlugins);
+  } catch (e) {
+    // Hooks fail open, but surface the broken optional plugin configuration.
+    console.error(`[codemode] external plugin rules unavailable: ${e instanceof Error ? e.message : String(e)}`);
+    extraRules = [];
+  }
   const evaluated = evaluatePreToolUseHook(parsed.target, rawInput, {
     mode: parsed.mode,
-    env: process.env,
+    env,
+    extraRules,
   });
   if (evaluated.output !== null) {
     writeStdout(`${JSON.stringify(evaluated.output)}\n`);

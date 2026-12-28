@@ -41,7 +41,8 @@ import { createMcpBridge, loadMcpConfig, validateMcpAlias } from './mcp-client.m
 import { parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
-import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
+import { BUILTIN_PLUGIN_NAMES, CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
+import { collectRequestedPluginDirs, loadExternalPlugins } from './plugin-loader.mjs';
 import { createCallTrace } from './call-trace.mjs';
 import {
   createPolicyState,
@@ -145,11 +146,27 @@ export async function runProgram(options = {}) {
   const isPermitted = (name) => !isDenied(name) && isAllowed(name);
   const sandbox = parseSandboxMode(cfg.sandbox, 'config.sandbox');
   const plugins = Array.isArray(cfg.plugins) ? cfg.plugins : [];
+  let configPluginDirs = [];
+  if (cfg.pluginDirs !== undefined && cfg.pluginDirs !== null) {
+    if (!Array.isArray(cfg.pluginDirs) || cfg.pluginDirs.some((entry) => typeof entry !== 'string' || entry.trim() === '')) {
+      throw new TypeError('config.pluginDirs must be an array of explicit existing plugin paths');
+    }
+    configPluginDirs = cfg.pluginDirs;
+  }
+  const externalPluginDirs = [...collectRequestedPluginDirs([], process.env), ...configPluginDirs];
   if (sandbox === 'quickjs' && plugins.length > 0 && cfg.allowCliPlugins !== true) {
     throw new SandboxConfigError(
       `config.sandbox = "quickjs" disables host CLI plugins (${plugins.join(', ')}) by default; pass config.allowCliPlugins: true to opt in explicitly`,
     );
   }
+  if (sandbox === 'quickjs' && externalPluginDirs.length > 0 && cfg.allowCliPlugins !== true) {
+    throw new SandboxConfigError(
+      `config.sandbox = "quickjs" disables external host plugins (${externalPluginDirs.join(', ')}) by default; pass config.allowCliPlugins: true to opt in explicitly`,
+    );
+  }
+  const externalPlugins = externalPluginDirs.length > 0
+    ? await loadExternalPlugins({ pluginDirs: externalPluginDirs, builtinNames: BUILTIN_PLUGIN_NAMES })
+    : [];
 
   const maxChars = Number.isInteger(cfg.maxChars) ? cfg.maxChars : parseMaxChars();
   const timeoutMs = Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs > 0
@@ -213,6 +230,7 @@ export async function runProgram(options = {}) {
     : null;
   const registry = createRegistry({
     plugins,
+    externalPlugins,
     manifestPath: cfg.manifestPath || undefined,
     mcpBridge: mcpBridge || undefined,
     callCache: callCacheHook || undefined,

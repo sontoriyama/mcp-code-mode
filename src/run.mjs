@@ -27,11 +27,13 @@ import {
   evaluatePreToolUseHook,
   renderHookConfig,
 } from './hook-enforce.mjs';
+import { collectExtraRules, collectRequestedPluginDirs, loadExternalPlugins, parsePluginDirList } from './plugin-loader.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } from './mcp-client.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, parseExecPolicyList, parsePolicyMode, parseReadOnlyToolSpecs, validatePolicyConfig } from './policy.mjs';
 import { sortToolsForFilter } from './tool-search.mjs';
 import {
+  RECIPE_NAMES,
   RECIPE_DEFAULT_MAX_ITEMS,
   WRAP_DEFAULT_GREP,
   WRAP_DEFAULT_THRESHOLD_BYTES,
@@ -56,7 +58,7 @@ import {
   recordLocalSavings,
 } from './telemetry.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
-import { CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
+import { BUILTIN_PLUGIN_NAMES, CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import {
   DEFAULT_SANDBOX_MEMORY_MB,
   DEFAULT_SANDBOX_STACK_KB,
@@ -127,7 +129,7 @@ const SUPPORTED_CLI_FLAGS = [
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--json', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
   '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--path',
-  '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
+  '--plugin-dir', '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--since', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
   '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
@@ -253,7 +255,7 @@ export function parseCacheTtlSeconds(raw) {
   return Number(text) * 1000;
 }
 
-export function parseCliArgs(argv, env = process.env) {
+export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } = {}) {
   const hasEnvPlugins = env.CODEMODE_PLUGINS !== undefined && env.CODEMODE_PLUGINS !== null;
   const rawEnvCatalogLimit = env.CODEMODE_CATALOG_LIMIT;
   const hasEnvCatalogLimit = rawEnvCatalogLimit !== undefined && rawEnvCatalogLimit !== null && String(rawEnvCatalogLimit) !== '';
@@ -268,6 +270,8 @@ export function parseCliArgs(argv, env = process.env) {
     mcpConfigPath: env.CODEMODE_MCP_CONFIG || null,
     mcpSpecs: [],
     plugins: hasEnvPlugins ? parsePluginList(env.CODEMODE_PLUGINS) : [],
+    pluginDirs: parsePluginDirList(env.MCP_CODE_MODE_PLUGIN_DIRS ?? ''),
+    externalPlugins: Array.isArray(externalPlugins) ? externalPlugins : [],
     deprecatedNoDefaultPlugins: false,
     alwaysSpill: false,
     noSpill: parseNoSpillEnv(env.CODEMODE_NO_SPILL),
@@ -462,6 +466,17 @@ export function parseCliArgs(argv, env = process.env) {
       opts.mcpSpecs.push(argv[++i]);
     } else if (arg.startsWith('--mcp=')) {
       opts.mcpSpecs.push(arg.slice('--mcp='.length));
+    } else if (arg === '--plugin-dir') {
+      if (i + 1 >= argv.length || String(argv[i + 1]).trim() === '' || String(argv[i + 1]).startsWith('-')) {
+        throw new Error('--plugin-dir requires a directory path');
+      }
+      opts.pluginDirs.push(String(argv[++i]).trim());
+    } else if (arg.startsWith('--plugin-dir=')) {
+      const dirValue = arg.slice('--plugin-dir='.length);
+      if (dirValue.trim() === '') {
+        throw new Error('--plugin-dir requires a directory path');
+      }
+      opts.pluginDirs.push(dirValue.trim());
     } else if (arg === '--plugins') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--plugins requires a comma-separated list');
@@ -1066,7 +1081,7 @@ export function parseCliArgs(argv, env = process.env) {
       throw unknownErr;
     } else if (arg === 'init' && opts.mode === null && positional.length === 0 && opts.recipeName === null) {
       opts.mode = 'init';
-    } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg)) {
+    } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg, opts.externalPlugins)) {
       opts.recipeName = arg;
       opts.mode = 'recipe';
     } else if (arg === 'spill.search' && opts.mode === null && positional.length === 0 && opts.recipeName === null) {
@@ -1535,6 +1550,17 @@ export function parseCliArgs(argv, env = process.env) {
       `--sandbox quickjs disables host CLI plugins (${opts.plugins.join(', ')}) by default; pass --allow-cli-plugins to opt in explicitly`,
     );
   }
+  const externalNames = Array.isArray(opts.externalPlugins)
+    ? opts.externalPlugins.map((p) => p?.name).filter(Boolean)
+    : [];
+  const externalPluginLabels = externalNames.length > 0
+    ? externalNames
+    : (Array.isArray(opts.pluginDirs) ? opts.pluginDirs : []);
+  if (opts.sandbox === 'quickjs' && externalPluginLabels.length > 0 && !opts.allowCliPlugins) {
+    throw new Error(
+      `--sandbox quickjs disables external host plugins (${externalPluginLabels.join(', ')}) by default; pass --allow-cli-plugins to opt in explicitly`,
+    );
+  }
   if (opts.mode === 'serve-mcp') {
     if (!opts.http && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
       throw new Error('--host / --port / --allow-remote require --http');
@@ -1803,9 +1829,9 @@ function usageShortText() {
     '',
     'key options:',
     '  --mcp-config <file> | --mcp "alias=cmd|url"  Connect stdio or HTTP/SSE MCP servers',
-    '  --plugins <csv> | --manifest <file>  Enable CLI plugins (gh,engram,moli,obscura) or manifest',
+    '  --plugins <csv>|--manifest <file>|--plugin-dir <dir>  Plugins (gh,engram,moli,obscura), manifest, dir',
     '  --always-spill | --spill-dir <dir>  Spill output to 0600 for spill.grep()/read()',
-    '  --compact / --full / --preset read  Compact 1-line JSON, full envelope, or read preset',
+    '  --compact / --full / --preset read  Compact JSON, full envelope, read preset',
     '  --cache <dir> [--cache-ttl <s>] | --no-cache  Reuse readOnlyHint results',
     '  --policy <default|readonly> | --deny-tools|--deny-servers <csv>  Block destructive tools (default) or readonly',
     '  --sandbox <none|quickjs>  Optional QuickJS-WASM sandbox (fail-closed)',
@@ -1862,6 +1888,7 @@ function usageText() {
     '',
     'exit codes: 0 ok | 1 program/runtime error | 2 CLI/config error | 3 process.exit() blocked | 124 timeout',
     'plugins: opt-in since 0.5.0 via --plugins gh,engram,moli,obscura or CODEMODE_PLUGINS=gh,engram,moli,obscura (--no-default-plugins is a deprecated alias for --plugins=).',
+    'external plugins: --plugin-dir <dir> (repeatable) or MCP_CODE_MODE_PLUGIN_DIRS=<dir list>; each explicit existing dir loads index.mjs exporting { name, tools, recipes, rules, piRules } (built-in plugins unchanged).',
     'sandbox: --sandbox none (default) runs in host Node.js/Bun with full OS access (NOT a sandbox). --sandbox quickjs (or CODEMODE_SANDBOX=quickjs) is the recommended default for hosts letting the model write code without review: QuickJS-WASM with no fs/network/imports (escape attempts fail with SANDBOX_ESCAPE_BLOCKED; execTool/execJson are blocked by default and opt-in only via host-enforced --allow-exec; missing peers fail closed with SANDBOX_UNAVAILABLE), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
     'cache: --cache <dir> reuses read-only tool results across runs (built-in gh/engram plugins with 60s default TTL, and MCP tools declaring readOnlyHint: true); --cache-ttl <s> overrides TTL; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
     'audit: --audit-log <file> appends one NDJSON receipt per tool sub-call (0600, host-side only: HMAC of canonical args + per-receipt receiptMac, no payloads); --audit-actor <id> tags receipts; key from MCP_AUDIT_HMAC_KEY (hex/base64, >=32 bytes) or ephemeral. Verify offline with "mcp-code-mode verify-audit <file>" (supports MCP_AUDIT_HMAC_KEYS for key rotation). --no-cache also bypasses the cache per run.',
@@ -1948,6 +1975,7 @@ export function buildRuntime(opts, { callCache } = {}) {
   const mcpBridge = Object.keys(mcpServers).length > 0 ? createMcpBridge(mcpServers, bridgeOpts) : null;
   const registry = createRegistry({
     plugins: opts.plugins,
+    externalPlugins: opts.externalPlugins ?? [],
     manifestPath: opts.manifestPath || undefined,
     mcpBridge: mcpBridge || undefined,
     callCache: callCache || undefined,
@@ -1984,10 +2012,120 @@ function writeAndFlush(stream, writer, text) {
   });
 }
 
+// Options that consume the following argument. Used only to locate the first positional token
+// (the recipe name) when deciding whether --help needs external plugins loaded.
+const VALUE_TAKING_OPTIONS = new Set([
+  '--plugin-dir', '--plugins', '--manifest', '--mcp', '--mcp-config', '--sandbox', '--preset',
+  '--cache', '--cache-ttl', '--max-items', '--spill-dir',
+  '--allow-exec', '--deny-exec', '-R', '--repo', '--hostname', '-e', '--code',
+  '--agents', '--allow-tools', '--deny-tools', '--deny-servers', '--args-file', '--audit-actor',
+  '--audit-log', '--body-file', '--call-trace-limit', '--catalog-limit', '--dir', '--enforce-mode',
+  '--execute-plan', '--filter', '--grep', '--head', '--hook-eval', '--host', '--install-skill',
+  '--limit', '--list-tools', '--max-inflight', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes',
+  '--name', '--offset', '--path', '--policy', '--port', '--print-hook', '--print-skill', '--readonly-tools', '--redact-pattern', '--replay-store',
+  '--sandbox-memory-mb', '--sandbox-stack-kb', '--since', '--skill-path', '--skills', '--spill-index',
+  '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms', '--verify-audit',
+  '--verify-plan',
+]);
+
+function argvHasFlag(argv, option) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i]);
+    if (arg === '--') break;
+    if (arg === option) return true;
+  }
+  return false;
+}
+
+function argvHasAnyFlag(argv, options) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i]);
+    if (arg === '--') break;
+    if (options.includes(arg)) return true;
+    if (arg.startsWith('--') && arg.includes('=') && options.includes(arg.slice(0, arg.indexOf('=')))) return true;
+  }
+  return false;
+}
+
+const OPTIONAL_VALUE_OPTIONS = new Set(['--list-tools']);
+
+function argvFirstPositional(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i]);
+    if (arg === '--') break;
+    if (arg.startsWith('-')) {
+      if (!arg.includes('=') && VALUE_TAKING_OPTIONS.has(arg) && i + 1 < argv.length) {
+        const next = String(argv[i + 1]);
+        if (next !== '--' && (!OPTIONAL_VALUE_OPTIONS.has(arg) || !next.startsWith('-'))) i += 1;
+      }
+      continue;
+    }
+    return arg;
+  }
+  return null;
+}
+
+function argvRequestsQuickjsSandbox(argv, env) {
+  // Reuse parseSandboxMode so pre-load sandbox checks stay aligned with parseCliArgs,
+  // failing closed on invalid/missing --sandbox values before importing external plugins.
+  let raw = env?.CODEMODE_SANDBOX;
+  let source = 'CODEMODE_SANDBOX';
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i]);
+    if (arg === '--') break;
+    if (arg === '--sandbox') {
+      raw = argv[i + 1];
+      source = '--sandbox';
+      if (raw === undefined) return true;
+      i += 1;
+    } else if (arg.startsWith('--sandbox=')) {
+      raw = arg.slice('--sandbox='.length);
+      source = '--sandbox';
+    }
+  }
+  try {
+    return parseSandboxMode(raw, source) === 'quickjs';
+  } catch {
+    return true;
+  }
+}
+
 async function main() {
   let opts;
+  let externalPlugins = [];
+  const argv = process.argv.slice(2);
+  let requestedPluginDirs = [];
   try {
-    opts = parseCliArgs(process.argv.slice(2));
+    requestedPluginDirs = collectRequestedPluginDirs(argv, process.env);
+  } catch (e) {
+    console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+    console.error('[codemode] Run "mcp-code-mode --help" for usage.');
+    process.exit(EXIT_CODES.USAGE_ERROR);
+  }
+  if (requestedPluginDirs.length > 0) {
+    const wantsHelp = argvHasAnyFlag(argv, ['--help', '-h', '--help-all']);
+    const wantsVersion = argvHasAnyFlag(argv, ['--version', '-v']);
+    const builtinLeading = new Set([...RECIPE_NAMES, 'init', 'stats', 'gain', 'spill.search', 'verify-audit']);
+    const leadingPositional = argvFirstPositional(argv);
+    const externalRecipeHelp = wantsHelp && typeof leadingPositional === 'string' && !builtinLeading.has(leadingPositional);
+    const skipForHelpOrVersion = wantsVersion || (wantsHelp && !externalRecipeHelp);
+    const quickjsWithoutOptIn = argvRequestsQuickjsSandbox(argv, process.env) && !argvHasFlag(argv, '--allow-cli-plugins');
+    if (!skipForHelpOrVersion && !quickjsWithoutOptIn) {
+      try {
+        externalPlugins = await loadExternalPlugins({
+          pluginDirs: requestedPluginDirs,
+          builtinNames: BUILTIN_PLUGIN_NAMES,
+          reservedRecipeNames: RECIPE_NAMES,
+        });
+      } catch (e) {
+        console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+        console.error('[codemode] Run "mcp-code-mode --help" for usage.');
+        process.exit(EXIT_CODES.USAGE_ERROR);
+      }
+    }
+  }
+  try {
+    opts = parseCliArgs(argv, process.env, { externalPlugins });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (e?.code === 'ERR_UNKNOWN_FLAG') {
@@ -2011,7 +2149,7 @@ async function main() {
   }
 
   if (opts.mode === 'help') {
-    console.log(opts.recipeName ? recipeHelpText(opts.recipeName) : opts.statsRequested ? statsHelpText() : usageShortText());
+    console.log(opts.recipeName ? recipeHelpText(opts.recipeName, opts.externalPlugins) : opts.statsRequested ? statsHelpText() : usageShortText());
     return;
   }
 
@@ -2056,6 +2194,7 @@ async function main() {
         maxLineChars: opts.recipeMaxLineChars ?? WRAP_MAX_LINE_CHARS,
         diff: opts.recipeDiff,
         rerunFailed: opts.recipeRerunFailed,
+        externalPlugins: opts.externalPlugins ?? [],
       });
       if (result.passthrough) {
         // Unredacted passthrough writes the original captured bytes so binary output survives.
@@ -2231,6 +2370,7 @@ async function main() {
     const evaluated = evaluatePreToolUseHook(opts.hookTarget, rawInput, {
       mode: opts.hookEnforceMode ?? 'deny',
       env: process.env,
+      extraRules: collectExtraRules(opts.externalPlugins ?? []),
     });
     if (evaluated.output !== null) {
       process.stdout.write(`${JSON.stringify(evaluated.output)}\n`);
