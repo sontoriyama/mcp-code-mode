@@ -244,12 +244,12 @@ test('setup + doctor: a script outside the mcp-code-mode package is not treated 
     writeFileSync(foreign, '// another tool\n');
     const original = JSON.stringify({
       mcpServers: {
-        foreign: { command: process.execPath, args: [foreign, '--serve-mcp'] },
+        foreign: { command: 'node', args: [foreign, '--serve-mcp'] },
       },
     }, null, 2) + '\n';
     const filePath = writeHomeFile(home, ['.claude.json'], original);
 
-    const desc = describeMcpEntry({ targetId: 'claude', homeDir: home, command: process.execPath });
+    const desc = describeMcpEntry({ targetId: 'claude', homeDir: home, command: 'node' });
     assert.equal(desc.duplicateEntries, undefined);
     assert.equal(desc.noUpstreams, undefined);
 
@@ -257,12 +257,12 @@ test('setup + doctor: a script outside the mcp-code-mode package is not treated 
     assert.equal((report.warnings ?? []).some((w) => w.code === 'AGENT_DUPLICATE_MCP_ENTRY'), false);
     assert.equal((report.warnings ?? []).some((w) => w.code === 'AGENT_NO_UPSTREAMS'), false);
 
-    const out = setupMcpEntries({ command: process.execPath, agents: ['claude'], homeDir: home, force: true });
+    const out = setupMcpEntries({ command: 'node', agents: ['claude'], homeDir: home, force: true });
     assert.equal(out.ok, true);
     assert.equal(out.results[0].removedDuplicates, undefined);
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
-    assert.deepEqual(parsed.mcpServers.foreign, { command: process.execPath, args: [foreign, '--serve-mcp'] });
-    assert.deepEqual(parsed.mcpServers.codemode, { command: process.execPath, args: ['--serve-mcp'] });
+    assert.deepEqual(parsed.mcpServers.foreign, { command: 'node', args: [foreign, '--serve-mcp'] });
+    assert.deepEqual(parsed.mcpServers.codemode, { command: 'node', args: ['--serve-mcp'] });
 
     // A relocated install of this same package is ours: its own package.json names it.
     const installed = join(home, 'relocated', 'node_modules', '@sontoriyama', 'mcp-code-mode');
@@ -271,9 +271,9 @@ test('setup + doctor: a script outside the mcp-code-mode package is not treated 
     const installedCli = join(installed, 'src', 'cli.mjs');
     writeFileSync(installedCli, '// our package\n');
     writeHomeFile(home, ['.claude.json'], JSON.stringify({
-      mcpServers: { legacy: { command: process.execPath, args: [installedCli, '--serve-mcp'] } },
+      mcpServers: { legacy: { command: 'node', args: [installedCli, '--serve-mcp'] } },
     }, null, 2) + '\n');
-    const relocated = describeMcpEntry({ targetId: 'claude', homeDir: home, command: process.execPath });
+    const relocated = describeMcpEntry({ targetId: 'claude', homeDir: home, command: 'node' });
     assert.deepEqual(relocated.duplicateEntries, ['legacy']);
 
     // A tool nested inside a directory whose package.json happens to be named mcp-code-mode is
@@ -284,17 +284,17 @@ test('setup + doctor: a script outside the mcp-code-mode package is not treated 
     writeFileSync(join(repoRoot, 'package.json'), JSON.stringify({ name: 'mcp-code-mode' }));
     writeFileSync(nested, '// nested tool, not our src/cli.mjs\n');
     writeHomeFile(home, ['.claude.json'], JSON.stringify({
-      mcpServers: { nestedTool: { command: process.execPath, args: [nested, '--serve-mcp'] } },
+      mcpServers: { nestedTool: { command: 'node', args: [nested, '--serve-mcp'] } },
     }, null, 2) + '\n');
-    const nestedDesc = describeMcpEntry({ targetId: 'claude', homeDir: home, command: process.execPath });
+    const nestedDesc = describeMcpEntry({ targetId: 'claude', homeDir: home, command: 'node' });
     assert.equal(nestedDesc.duplicateEntries, undefined);
     assert.equal(nestedDesc.noUpstreams, undefined);
 
     // A relative script path cannot prove ownership (it resolves against this process's cwd).
     writeHomeFile(home, ['.claude.json'], JSON.stringify({
-      mcpServers: { relative: { command: process.execPath, args: ['src/cli.mjs', '--serve-mcp'] } },
+      mcpServers: { relative: { command: 'node', args: ['src/cli.mjs', '--serve-mcp'] } },
     }, null, 2) + '\n');
-    const relativeDesc = describeMcpEntry({ targetId: 'claude', homeDir: home, command: process.execPath });
+    const relativeDesc = describeMcpEntry({ targetId: 'claude', homeDir: home, command: 'node' });
     assert.equal(relativeDesc.duplicateEntries, undefined);
     assert.equal(relativeDesc.noUpstreams, undefined);
   } finally {

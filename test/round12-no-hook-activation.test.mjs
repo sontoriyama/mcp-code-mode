@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -228,7 +228,9 @@ test('CLI --agents-rule works end-to-end with default AGENTS.md and explicit pat
     const parsed = JSON.parse(raw);
     assert.equal(parsed.ok, true);
     assert.equal(parsed.status, 'would-create');
-    assert.equal(parsed.path, join(dir, 'AGENTS.md'));
+    // macOS reports the canonical cwd (/private/var/...), so compare the real directory.
+    assert.equal(basename(parsed.path), 'AGENTS.md');
+    assert.equal(realpathSync(dirname(parsed.path)), realpathSync(dir));
 
     const custom = join(dir, 'RULES.md');
     writeFileSync(custom, '# Existing\n', 'utf8');
