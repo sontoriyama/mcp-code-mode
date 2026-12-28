@@ -40,10 +40,14 @@ export const WRAP_PRESETS = Object.freeze({
   kiri: Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|panic|FATAL' }),
   // Linters and typecheckers: keep only diagnostics, drop the compile/scan progress chatter.
   lint: Object.freeze({ thresholdBytes: 8192, headLines: 15, tailLines: 15, grep: 'error|warning|warn|✖|TS[0-9]{2,5}|E[0-9]{4}|CS[0-9]{4}|panic|fatal' }),
-  // Text search: matches only, no summary or context padding.
-  rg: Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, maxLineChars: 300, grep: '\\.[A-Za-z0-9]+:[0-9]+:' }),
-  // git status / branch listing: porcelain summary lines, never the whole untracked dump.
-  'git-status': Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, grep: '^(?:On branch|HEAD detached|Changes|Untracked|modified:|new file:|deleted:|renamed:|\\t)|error|fail' }),
+  // Text search: matches only, no summary or context padding. Covers `path:line:match`,
+  // `path:match` (piped ripgrep has no line numbers) and extension-less paths like
+  // `LICENSE:1:needle`, while dropping timestamp-prefixed log lines; `rg:`/error lines are
+  // diagnostics and stay visible.
+  rg: Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, maxLineChars: 300, grep: '^(?!\\d+:)(?!\\d{4}-\\d{2}-\\d{2}[T ])[^\\s:]+:|^rg:|error|fail' }),
+  // git status / branch listing: porcelain summary lines (XY prefix + space) plus the
+  // human-readable headers, never the whole untracked dump.
+  'git-status': Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, grep: '^(?:On branch|HEAD detached|Changes|Untracked|modified:|new file:|deleted:|renamed:|\\t|(?:[MADRCUT?!][ MADRCUT?!]| [MADRCUT?!]) )|error|fail' }),
 });
 
 export function resolveWrapPreset(name) {

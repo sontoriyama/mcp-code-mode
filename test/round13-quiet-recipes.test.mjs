@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { WRAP_PRESETS, resolveWrapPreset } from '../src/recipes.mjs';
+import { WRAP_PRESETS, resolveWrapPreset, summarizeWrapOutput } from '../src/recipes.mjs';
 import { NOISY_RULES } from '../src/recipe-rules.mjs';
 
 test('round13: lint, rg, git-status and kiri wrap presets exist and resolve', () => {
@@ -30,6 +30,16 @@ test('round13: git-status preset keeps the porcelain summary lines', () => {
   const re = new RegExp(grep);
   assert.match('On branch release/v2.33.0', re);
   assert.match('\tmodified:   src/run.mjs', re);
+  assert.match('Changes to be committed:', re);
+  assert.match('Untracked files:', re);
+  // Porcelain records (XY prefix + space) must survive the filter.
+  assert.match(' M src/app.mjs', re);
+  assert.match('?? LICENSE', re);
+  assert.match('M  src/staged.mjs', re);
+  assert.match('A  src/added.mjs', re);
+  assert.match('R  old.mjs -> new.mjs', re);
+  assert.match(' D src/deleted.mjs', re);
+  assert.match('MM src/both.mjs', re);
   assert.doesNotMatch('nothing to commit, working tree clean', re);
 });
 
@@ -38,7 +48,32 @@ test('round13: rg preset keeps file:line matches and ignores timestamp-only line
   const re = new RegExp(grep, 'i');
   assert.match('src/run.mjs:412:  const preset = resolveWrapPreset(name);', re);
   assert.match('test/round13-quiet-recipes.test.mjs:12:import test from', re);
+  // Piped ripgrep output: path:match without line numbers, and extension-less paths.
+  assert.match('src/run.mjs:  const preset = resolveWrapPreset(name);', re);
+  assert.match('LICENSE:1:needle', re);
+  // Ripgrep diagnostics stay visible.
+  assert.match('rg: ./secret: Permission denied (os error 13)', re);
+  assert.match('error: unrecognized flag --bogus', re);
   assert.doesNotMatch('12:30:45 INFO server listening on :8080', re);
+  assert.doesNotMatch('2026-12-28T10:00:00Z INFO started', re);
+});
+
+test('round13: rg preset keeps piped and extension-less matches through summarizeWrapOutput', () => {
+  const { grep, maxLineChars } = resolveWrapPreset('rg');
+  const lines = [
+    'LICENSE:1:needle',
+    'src/run.mjs:42:needle',
+    'src/run.mjs:needle',
+    'rg: ./secret: Permission denied (os error 13)',
+    '12:30:45 INFO server listening',
+  ];
+  const summary = summarizeWrapOutput(lines.join('\n'), '', { grep, maxLineChars });
+  assert.deepEqual(summary.matches, [
+    'LICENSE:1:needle',
+    'src/run.mjs:42:needle',
+    'src/run.mjs:needle',
+    'rg: ./secret: Permission denied (os error 13)',
+  ]);
 });
 
 test('round13: the synced SKILL.md copies carry the new preset list', () => {

@@ -48,7 +48,7 @@ export function parseCatalogTimeoutMs(raw = process.env.CODEMODE_CATALOG_TIMEOUT
 const SERVER_NAME = 'mcp-code-mode';
 const SERVER_INSTRUCTIONS = [
   'Code-mode runner: call run_code with { code, args? } to execute plain JavaScript (no TypeScript annotations) in a local Node process',
-  '(not a sandbox). Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in shell; route noisy tests, builds, diffs, and logs through mcp-code-mode test -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep().',
+  '(not a sandbox). Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in shell; route noisy tests, builds, diffs, and logs through mcp-code-mode test -- <cmd>, mcp-code-mode wrap --preset <p> -- <cmd>, or run_code + spill.grep().',
   'Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } to return per-item { ok, value|error } without aborting siblings),',
   'state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never persisted to disk), await execTool, await execJson, await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep()/spill.search() on a spill.path.',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
