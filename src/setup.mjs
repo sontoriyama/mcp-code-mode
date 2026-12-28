@@ -520,7 +520,9 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   target('cursor', 'Cursor', ['.cursor', 'mcp.json'], 'json', { detect: ['.cursor'] }),
   target('gemini', 'Gemini CLI', ['.gemini', 'settings.json'], 'json', { detect: ['.gemini'] }),
   target('antigravity', 'Antigravity', ['.gemini', 'antigravity', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity')] }),
-  target('antigravity-cli', 'Antigravity CLI', ['.gemini', 'antigravity-cli', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity-cli')] }),
+  // `antigravity-cli` / `agy` reads its MCP servers from `~/.gemini/config/mcp_config.json`, not
+  // from the `~/.gemini/antigravity-cli/mcp_config.json` path the IDE-style layout suggests.
+  target('antigravity-cli', 'Antigravity CLI', ['.gemini', 'config', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity-cli'), join('.gemini', 'config')] }),
   target('pi', 'Pi', ['.pi', 'agent', 'mcp.json'], 'json', { detect: ['.pi'] }),
   // Gentle Shell keeps its own isolated home (`~/.gentle-shell/agent/`), so it does not read `~/.pi/agent/mcp.json`.
   target('gentle-shell', 'Gentle Shell', ['.gentle-shell', 'agent', 'mcp.json'], 'json', { detect: ['.gentle-shell'] }),

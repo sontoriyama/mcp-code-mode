@@ -189,11 +189,12 @@ test('serve-mcp exposes dual-era discovery and rejects era-less or version-less 
     assert.equal(discoverBadVersion.error.code, -32022);
     assert.deepEqual(discoverBadVersion.error.data, { supported: ['2026-07-28'], requested: '1999-01-01' });
 
+    // Partial/foreign _meta (a client that attaches unrelated metadata instead of the
+    // modern era markers) is tolerated, not rejected: Kilo and qwen-code send it.
     const discoverPartialMeta = await srv.call('server/discover', {
       _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
     }).promise;
-    assert.equal(discoverPartialMeta.error.code, -32602);
-    assert.match(discoverPartialMeta.error.message, /params\._meta requires/);
+    assert.deepEqual(discoverPartialMeta.result, discover.result);
 
     const listed = await srv.call('tools/list', { _meta: meta() }).promise;
     assert.deepEqual(listed.result.tools.map((t) => t.name), ['run_code', 'read_spill']);
@@ -205,8 +206,7 @@ test('serve-mcp exposes dual-era discovery and rejects era-less or version-less 
     assert.match(noMeta.error.message, /params\._meta/);
 
     const partialMeta = await srv.call('tools/list', { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } }).promise;
-    assert.equal(partialMeta.error.code, -32602);
-    assert.match(partialMeta.error.message, /params\._meta requires/);
+    assert.deepEqual(partialMeta.result.tools.map((t) => t.name), ['run_code', 'read_spill']);
 
     const badVersion = await srv.call('tools/list', { _meta: meta('1999-01-01') }).promise;
     assert.equal(badVersion.error.code, -32022);
@@ -214,6 +214,24 @@ test('serve-mcp exposes dual-era discovery and rejects era-less or version-less 
 
     const unknown = await srv.call('tools/call', { _meta: meta(), name: 'nope', arguments: {} }).promise;
     assert.equal(unknown.error.code, -32602);
+
+    // A tools/call carrying an incomplete or unrelated _meta must still run
+    // (Kilo sends only extra keys; qwen-code sends no modern markers).
+    const partialCall = await srv.call('tools/call', {
+      _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', progressToken: 'p1' },
+      name: 'run_code',
+      arguments: { code: 'return 2;' },
+    }).promise;
+    assert.equal(partialCall.error, undefined);
+    assert.match(partialCall.result.content[0].text, /2/);
+
+    const foreignMetaCall = await srv.call('tools/call', {
+      _meta: { progressToken: 'p2', custom: true },
+      name: 'run_code',
+      arguments: { code: 'return 3;' },
+    }).promise;
+    assert.equal(foreignMetaCall.error, undefined);
+    assert.match(foreignMetaCall.result.content[0].text, /3/);
   } finally {
     await srv.close();
   }

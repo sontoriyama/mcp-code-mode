@@ -34,6 +34,10 @@ export const NOISY_RULES = Object.freeze([
   Object.freeze({ recipe: 'wrap', re: /^docker\s+logs(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', re: /^kubectl\s+logs(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', re: /^journalctl(?:\s|$)/ }),
+  // Large diffs and patch-form history (git log -p / --patch) are the same noise class.
+  // Already-quiet diff forms (--stat, --name-only, ...) shrink the output in place and stay untouched.
+  Object.freeze({ recipe: 'wrap', re: /^git\s+(?:diff|show)(?:\s|$)(?![^\n]*(?:--(?:stat|numstat|shortstat|dirstat|name-only|name-status|quiet|exit-code|check|no-index|output)|-q)(?:=|\s|$))/ }),
+  Object.freeze({ recipe: 'wrap', re: /^git\s+log\b(?=[^\n]*\s(?:-p|--patch)(?:\s|$))/ }),
 
 ]);
 
@@ -211,56 +215,48 @@ export function classifyNoisyCommand(rawCommand, options = {}) {
     };
   }
 
-  for (const rule of NOISY_RULES) {
-    if (rule.re.test(firstSegment)) {
-      return {
-        recipe: rule.recipe,
-        suggestedCommand: buildWrapperCommand(rule.recipe, trimmed),
-        canRewrite: rule.canRewrite === false ? false : canRewrite,
-      };
-    }
-  }
-
   const extraRules = Array.isArray(options?.extraRules) ? options.extraRules : [];
-  for (const rule of extraRules) {
-    if (!rule || typeof rule !== 'object') continue;
+  // Plugins that model a command with a match() function own it: they run before the built-in
+  // defaults, while plain regex extra rules stay additive fallbacks after them.
+  const evalExtraRule = (rule) => {
+    if (!rule || typeof rule !== 'object') return null;
     const ruleRecipe = typeof rule.recipe === 'string' ? rule.recipe.trim() : '';
     if (typeof rule.match === 'function') {
       let outcome;
       try {
         outcome = rule.match(firstSegment, { rawCommand: trimmed, canRewrite });
       } catch {
-        continue;
+        return null;
       }
-      if (!outcome) continue;
+      if (!outcome) return null;
       if (typeof outcome === 'string') {
-        if (!ruleRecipe || outcome.trim() === '') continue;
+        if (!ruleRecipe || outcome.trim() === '') return null;
         return { recipe: ruleRecipe, suggestedCommand: outcome, canRewrite: false };
       }
       if (typeof outcome === 'object' && typeof outcome.suggestedCommand === 'string' && outcome.suggestedCommand.trim() !== '') {
         const matchedRecipe = typeof outcome.recipe === 'string' && outcome.recipe.trim() !== ''
           ? outcome.recipe.trim()
           : ruleRecipe;
-        if (!matchedRecipe) continue;
+        if (!matchedRecipe) return null;
         return {
           recipe: matchedRecipe,
           suggestedCommand: outcome.suggestedCommand,
           canRewrite: outcome.canRewrite === undefined ? false : Boolean(outcome.canRewrite),
         };
       }
-      continue;
+      return null;
     }
-    if (!ruleRecipe || !(rule.re instanceof RegExp)) continue;
-    if (rule.re.source.length > 1000 || isUnsafeRegexSource(rule.re.source)) continue;
+    if (!ruleRecipe || !(rule.re instanceof RegExp)) return null;
+    if (rule.re.source.length > 1000 || isUnsafeRegexSource(rule.re.source)) return null;
     const testRe = (rule.re.global || rule.re.sticky)
       ? new RegExp(rule.re.source, rule.re.flags.replace(/[gy]/g, ''))
       : rule.re;
-    if (!testRe.test(firstSegment)) continue;
+    if (!testRe.test(firstSegment)) return null;
     let suggestedCommand;
     try {
       if (typeof rule.suggest === 'function') {
         const suggested = rule.suggest({ rawCommand: trimmed, firstSegment, canRewrite });
-        if (typeof suggested !== 'string' || suggested.trim() === '') continue;
+        if (typeof suggested !== 'string' || suggested.trim() === '') return null;
         suggestedCommand = suggested;
       } else {
         suggestedCommand = rule.canRewrite === false
@@ -268,7 +264,7 @@ export function classifyNoisyCommand(rawCommand, options = {}) {
           : buildWrapperCommand(ruleRecipe, trimmed);
       }
     } catch {
-      continue;
+      return null;
     }
     const ruleCanRewrite = rule.canRewrite === undefined
       ? (typeof rule.suggest === 'function' ? false : canRewrite)
@@ -278,6 +274,26 @@ export function classifyNoisyCommand(rawCommand, options = {}) {
       suggestedCommand,
       canRewrite: ruleCanRewrite,
     };
+    return null;
+  };
+  for (const rule of extraRules) {
+    if (!rule || typeof rule !== "object" || typeof rule.match !== "function") continue;
+    const hit = evalExtraRule(rule);
+    if (hit) return hit;
+  }
+  for (const rule of NOISY_RULES) {
+    if (rule.re.test(firstSegment)) {
+      return {
+        recipe: rule.recipe,
+        suggestedCommand: buildWrapperCommand(rule.recipe, trimmed),
+        canRewrite: rule.canRewrite === false ? false : canRewrite,
+      };
+    }
+  }
+  for (const rule of extraRules) {
+    if (!rule || typeof rule !== "object" || typeof rule.match === "function") continue;
+    const hit = evalExtraRule(rule);
+    if (hit) return hit;
   }
   return null;
 }

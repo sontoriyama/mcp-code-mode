@@ -19,6 +19,28 @@ export const WRAP_HEAD_LINES = 10;
 export const WRAP_TAIL_LINES = 10;
 export const WRAP_MAX_EXCERPT_LINES = 200;
 export const WRAP_MAX_LINE_CHARS = 300;
+
+// Named wrap presets: each fixes a threshold, excerpt size and line filter for one noisy command
+// family, so a caller writes `wrap --preset git-diff -- git diff` instead of guessing flags.
+// Explicit flags always win over the preset.
+export const WRAP_PRESETS = Object.freeze({
+  'git-diff': Object.freeze({ thresholdBytes: 4096, headLines: 20, tailLines: 5, grep: '^(?:diff --git|@@|\\+\\+\\+|\\-\\-\\-)|error|fail|warn' }),
+  'git-log': Object.freeze({ thresholdBytes: 4096, headLines: 20, tailLines: 5, grep: '^(?:commit |Author:|Date:)|error|fail|warn' }),
+  'gh-log': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|error:|FAIL|passed|failed' }),
+  'npm-build': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 10, grep: 'error|ERR!|fail|warn' }),
+  'docker-logs': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|exception|panic' }),
+  'kubectl': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 10, grep: 'error|fail|warn|Error|Warning' }),
+  terraform: Object.freeze({ thresholdBytes: 8192, headLines: 20, tailLines: 10, grep: 'Error|error|warning|Plan:|Apply complete|must be replaced' }),
+  'cloud-json': Object.freeze({ thresholdBytes: 4096, headLines: 5, tailLines: 5, maxLineChars: 300, grep: 'error|Error|fail|denied|Exception' }),
+  'curl-v': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 10, grep: '< HTTP|> GET|> POST|error|refused|timeout' }),
+  sql: Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 10, grep: 'ERROR|error|FATAL|rows? in set|row\(s\) affected' }),
+  journal: Object.freeze({ thresholdBytes: 8192, headLines: 5, tailLines: 20, grep: 'error|fail|warn|panic|FATAL' }),
+});
+
+export function resolveWrapPreset(name) {
+  if (typeof name !== 'string' || name === '') return null;
+  return Object.prototype.hasOwnProperty.call(WRAP_PRESETS, name) ? WRAP_PRESETS[name] : null;
+}
 export const WRAP_MAX_LINE_CHARS_LIMIT = 4000;
 export const WRAP_MAX_GREP_PATTERN_CHARS = 200;
 // Bounds so a verbose command cannot exhaust the host heap or the spill budget.
@@ -100,6 +122,8 @@ const HELP = Object.freeze({
     'The exit code of the command is preserved in both cases.',
     '',
     'options:',
+    '  --preset <name>       Named defaults for one noisy command family (explicit flags win):',
+    `                        ${Object.keys(WRAP_PRESETS).join(', ')}`,
     '  --threshold <bytes>   Passthrough byte limit (default: 8192)',
     '  --grep <regex>        Case-insensitive line filter (default: error|fail|warn|\\bnot ok\\b)',
     '  --head <n>            Leading lines in the summary (default: 10, max: 200)',
@@ -111,6 +135,7 @@ const HELP = Object.freeze({
     'example:',
     '  mcp-code-mode wrap -- npm test',
     '  mcp-code-mode wrap --threshold 4096 --grep "timeout|retry" -- node script.mjs',
+    '  mcp-code-mode wrap --preset git-diff -- git diff',
   ].join('\n'),
 });
 

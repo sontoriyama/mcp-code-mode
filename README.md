@@ -269,7 +269,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.31.0",
+  "version": "2.32.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -470,7 +470,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.31.0",
+  "version": "2.32.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -509,6 +509,33 @@ node src/run.mjs --manifest examples/codemode.tools.json --list-tools
 ```
 
 </details>
+
+---
+
+## Quiet flags for noisy commands
+
+Shrink output at the source before a wrapper exists. The usage shares below are rough estimates, not measurements — measure your own with `--stats`.
+
+| Command | Quiet form | Share of noise (est.) |
+| --- | --- | --- |
+| `git diff` / `git log -p` | `--stat`, `--numstat`, `git log --oneline -n 20`, `git grep -n -l` | ~95% |
+| `gh run view --log` / `gh pr checks` | `gh ... --json` (or `mcp-code-mode gh-ci`) | ~80% |
+| `npm` / `pnpm` install or build | `--silent`, `--loglevel=error` | ~90% |
+| test runs | `mcp-code-mode test -- <cmd>` (or `--reporter=dot`) | ~90% |
+| `docker logs` / `inspect` | `--tail 100`, `--format` | ~70% |
+| `kubectl get/describe/logs` | `-o name`, `--tail=100` | ~60% |
+| `terraform plan` | `-no-color` | ~40% |
+| `aws`/`gcloud`/`az` JSON | `--query`, `--format=value`, `--output=json | jq -c` | ~50% |
+| `curl -v` | `-s -w '%{http_code}'`, `--trace-ascii` | ~40% |
+| `psql`/`mysql` | `-t`, `--tuples-only`, `-Y` | ~40% |
+| `journalctl` / `systemctl` | `-q`, `--no-pager`, `-n 200` | ~30% |
+
+When the quiet flags are not enough, `mcp-code-mode wrap --preset <name>` fixes a threshold, head/tail size and line filter per command family. Presets: `git-diff`, `git-log`, `gh-log`, `npm-build`, `docker-logs`, `kubectl`, `terraform`, `cloud-json`, `curl-v`, `sql`, `journal` (explicit flags such as `--threshold` or `--grep` always win). The PreToolUse guard rewrites `git diff`, `git log -p`, `docker logs`, `kubectl logs`, `journalctl` and the noisy test/build commands to the matching recipe; `git diff --stat` and other already-quiet forms stay untouched.
+
+```bash
+mcp-code-mode wrap --preset git-diff -- git diff HEAD~1
+mcp-code-mode wrap --preset docker-logs -- docker logs --tail 50 web
+```
 
 ---
 

@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.32.0] - 2026-12-28
+
+### Added
+
+- **`wrap --preset <name>` (round 12):** named defaults for one noisy command family — `git-diff`, `git-log`, `gh-log`, `npm-build`, `docker-logs`, `kubectl`, `terraform`, `cloud-json`, `curl-v`, `sql`, `journal`. Each fixes threshold, head/tail size and line filter; explicit `--threshold`/`--grep`/`--head`/`--tail`/`--max-line-chars` flags always win, an unknown preset fails with exit code 2, and `--preset` outside `wrap` keeps its existing `read` meaning.
+- **Guard coverage for large git output:** the shared classifier now rewrites `git diff`, `git show` and `git log -p`/`--patch` to `wrap` alongside `docker logs`, `kubectl logs` and `journalctl`, while already-quiet forms (`--stat`, `--numstat`, `--shortstat`, `--name-only`, `--name-status`, `--check`, `--no-index`, `--output`, `-q`) stay untouched. A plugin rule declared with `match()` now takes precedence over the built-in defaults, so the `git-diff` plugin keeps owning `git diff`.
+- **Quiet-flag table** in `SKILL.md` (all targets, skill version 23) and `README.md`: the noise-reducing flags per command family, with the usage shares explicitly labelled as estimates.
+
+### Fixed
+
+- **Incomplete or foreign `params._meta` is tolerated:** a `tools/call` or `tools/list` whose `_meta` lacks `io.modelcontextprotocol/protocolVersion`/`clientCapabilities` (or carries unrelated keys such as `progressToken`) now falls back to the legacy path instead of answering `-32602`, which broke Kilo and qwen-code. An explicitly declared, unsupported `protocolVersion` still returns `-32022`.
+- **Antigravity CLI MCP config path:** the `antigravity-cli` setup/doctor target writes and verifies `~/.gemini/config/mcp_config.json` (the file `agy` actually reads) instead of `~/.gemini/antigravity-cli/mcp_config.json`.
+
 ## [2.31.0] - 2026-12-28
 
 ### Added

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -80,7 +80,9 @@ test('D6 setup: gemini, antigravity, and antigravity-cli have independent paths 
 
     const geminiPath = join(home, '.gemini', 'settings.json');
     const agPath = join(home, '.gemini', 'antigravity', 'mcp_config.json');
-    const agCliPath = join(home, '.gemini', 'antigravity-cli', 'mcp_config.json');
+    // `agy` reads `~/.gemini/config/mcp_config.json`; the older
+    // `~/.gemini/antigravity-cli/mcp_config.json` path is no longer written.
+    const agCliPath = join(home, '.gemini', 'config', 'mcp_config.json');
     assert.equal(JSON.parse(readFileSync(geminiPath, 'utf8')).mcpServers.codemode.command, 'mcp-code-mode');
     assert.equal(JSON.parse(readFileSync(agPath, 'utf8')).mcpServers.codemode.command, 'mcp-code-mode');
     assert.equal(JSON.parse(readFileSync(agCliPath, 'utf8')).mcpServers.codemode.command, 'mcp-code-mode');
@@ -89,6 +91,8 @@ test('D6 setup: gemini, antigravity, and antigravity-cli have independent paths 
       const desc = describeMcpEntry({ targetId, homeDir: home });
       assert.equal(desc.status, 'ok', `${targetId} should be ok`);
     }
+    assert.equal(describeMcpEntry({ targetId: 'antigravity-cli', homeDir: home }).path, agCliPath);
+    assert.equal(existsSync(join(home, '.gemini', 'antigravity-cli', 'mcp_config.json')), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
