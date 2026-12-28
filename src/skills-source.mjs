@@ -406,7 +406,7 @@ export function renderSlimSkill(_target = 'default') {
     '',
     '## Run',
     '- Inline: `mcp-code-mode --plugins gh,engram -e \'return await mapBounded(args.ids, 4, (id, _i, signal) => tools.gh.prStatus({ repo: args.repo, number: id }, { signal }));\' \'{"repo":"o/r","ids":[1,2]}\'`',
-    '- Multiline / file: pipe via stdin (`-`) or `--body-file <file.mjs>`.',
+    '- Multiline: stdin (`-`) or `--body-file <file.mjs>` (`.cmd` newline).',
     '- Cache reads: `--cache <dir>` (60s TTL for `gh`/`engram`; `--cache-ttl <s>` overrides).',
     '- Guardrails: `QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, `QUOTA_INFLIGHT`, `SUBCALL_TIMEOUT` reject pre-dispatch (report code, lower fan-out). Destructive tools fail with `DESTRUCTIVE_TOOL_BLOCKED` (`--allow-destructive` opts in); spills redact secrets (`--redact=off` disables); `--sandbox quickjs` escapes fail with `SANDBOX_ESCAPE_BLOCKED`.',
     '',

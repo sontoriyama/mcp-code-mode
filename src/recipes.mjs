@@ -39,7 +39,7 @@ export const WRAP_PRESETS = Object.freeze({
   // so only the kiri-prefixed subcommands (diag logs, doctor, engine status) need a filter.
   kiri: Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|panic|FATAL' }),
   // Linters and typecheckers: keep only diagnostics, drop the compile/scan progress chatter.
-  lint: Object.freeze({ thresholdBytes: 8192, headLines: 15, tailLines: 15, grep: 'error|warning|warn|✖|×|TS[0-9]{2,5}' }),
+  lint: Object.freeze({ thresholdBytes: 8192, headLines: 15, tailLines: 15, grep: 'error|warning|warn|✖|TS[0-9]{2,5}|E[0-9]{4}|CS[0-9]{4}|panic|fatal' }),
   // Text search: matches only, no summary or context padding.
   rg: Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, maxLineChars: 300, grep: '\\.[A-Za-z0-9]+:[0-9]+:' }),
   // git status / branch listing: porcelain summary lines, never the whole untracked dump.
