@@ -27,7 +27,14 @@ export {
 };
 import { createCallCache } from './cache.mjs';
 import { mergeSignals } from './core.mjs';
-import { parseRedactPatterns } from './redact.mjs';
+import { parseRedactPatterns, redactDeep } from './redact.mjs';
+export {
+  isAriaSnapshot,
+  projectAriaSnapshot,
+  projectEnvelopeResult,
+  projectPayload,
+  projectResponse,
+} from './project.mjs';
 import {
   createSpillHelper,
   executeProgram,
@@ -205,8 +212,15 @@ export async function runProgram(options = {}) {
   const callCacheHook = cache
     ? {
       key: (alias, tool, callArgs) => cache.key(alias, tool, callArgs),
-      get: (key, getOpts) => cache.get(key, getOpts),
-      set: (key, value) => cache.set(key, value),
+      get: (key, getOpts) => {
+        const hit = cache.get(key, getOpts);
+        if (!hit.hit || cfg.redact === false) return hit;
+        return { ...hit, value: redactDeep(hit.value, { patterns: redactPatterns }).value };
+      },
+      set: (key, value) => cache.set(
+        key,
+        cfg.redact === false ? value : redactDeep(value, { patterns: redactPatterns }).value,
+      ),
       isCacheable: (fullName) => {
         if (staticCacheableTools.has(fullName)) return true;
         if (!mcpBridge || typeof mcpBridge.annotationsFor !== 'function') return false;
@@ -381,6 +395,7 @@ export async function runProgram(options = {}) {
       compact: effectiveCompact,
       redact: cfg.redact !== false,
       redactPatterns,
+      project: cfg.project === true,
       includeStack: Boolean(cfg.includeStack),
       label,
       spillStem,

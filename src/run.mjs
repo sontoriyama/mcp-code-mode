@@ -2708,8 +2708,13 @@ async function main() {
   const callCacheHook = cache
     ? {
       key: cacheKey,
-      get: (key, getOpts) => cache.get(key, getOpts),
-      set: (key, value) => cache.set(key, value),
+      get: (key, getOpts) => {
+        const hit = cache.get(key, getOpts);
+        if (!hit.hit || !opts.redact) return hit;
+        // Raw-redacted cache contract: legacy unredacted entries are scrubbed on read too.
+        return { ...hit, value: redactDeep(hit.value, { patterns: opts.redactPatterns }).value };
+      },
+      set: (key, value) => cache.set(key, opts.redact ? redactDeep(value, { patterns: opts.redactPatterns }).value : value),
       isCacheable: (fullName) => {
         if (staticCacheableTools.has(fullName)) return true;
         if (!mcpBridge || typeof mcpBridge.annotationsFor !== 'function') return false;
@@ -3180,6 +3185,7 @@ async function main() {
         compact: opts.compact,
         redact: opts.redact,
         redactPatterns: opts.redactPatterns,
+        project: true,
         includeStack: opts.includeStack,
         label: programLabel,
         spillStem,

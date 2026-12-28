@@ -52,6 +52,7 @@
     "./mcp": "./src/mcp-client.mjs",
     "./sandbox": "./src/sandbox/index.mjs",
     "./write-plan": "./src/write-plan.mjs",
+    "./project": "./src/project.mjs",
     "./schemas/*": "./schemas/*",
     "./plugins/gh": "./src/plugins/gh.mjs",
     "./plugins/engram": "./src/plugins/engram.mjs",

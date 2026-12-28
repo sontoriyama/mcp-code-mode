@@ -95,6 +95,7 @@ function schemaRunCode() {
       includeStack: { type: 'boolean', description: 'Include error.stack in error envelopes.' },
       noCache: { type: 'boolean', description: 'Bypass read-only call cache for this run.' },
       compact: { type: 'boolean', description: 'Compact output (default true).' },
+      project: { type: 'boolean', description: 'Project ARIA/Playwright snapshots in the returned envelope (default true); the raw redacted payload stays in the spill.' },
       verbose: { type: 'boolean', description: 'Full debug envelope with stats.' },
     },
     required: ['code'],
@@ -202,6 +203,7 @@ function schemaRunCodeOutput() {
         properties: { path: { type: 'string' } },
       },
       stats: { type: 'object' },
+      projection: { type: 'object' },
       truncated: { type: 'boolean' },
     },
     additionalProperties: true,
@@ -884,6 +886,9 @@ export function createDispatcher({
     if (args?.verbose !== undefined && typeof args.verbose !== 'boolean') {
       return toolError(id, 'run_code: verbose must be a boolean');
     }
+    if (args?.project !== undefined && typeof args.project !== 'boolean') {
+      return toolError(id, 'run_code: project must be a boolean');
+    }
     if (args?.compact === true && args?.verbose === true) {
       return toolError(id, 'run_code: cannot combine compact: true with verbose: true');
     }
@@ -1005,6 +1010,7 @@ export function createDispatcher({
             compact: runCompact,
             redact,
             redactPatterns: compiledRedactPatterns,
+            project: typeof args?.project === 'boolean' ? args.project : true,
             includeStack: runIncludeStack,
             label: 'run_code',
             spillStem: 'run_code',
