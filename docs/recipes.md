@@ -185,7 +185,7 @@ cmd /c "mcp-code-mode --print-skill antigravity > %USERPROFILE%\.gemini\skills\m
 
 `--serve-mcp` is dual-era: it supports both legacy stateful handshakes (`initialize` with `2025-11-25` or `2024-11-05`) and the stateless `2026-07-28` protocol (`server/discover`).
 
-In stateless `2026-07-28` mode, `server/discover` accepts calls with or without `params._meta` (if supplied, `_meta` is validated normally); **every** subsequent request (`tools/list`, `tools/call`, `ping`, etc.) must include `params._meta` with both `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`. Omitting `params._meta` on those requests without a prior legacy `initialize` handshake returns JSON-RPC error `-32602`:
+In stateless `2026-07-28` mode, `server/discover` accepts calls with or without `params._meta`; the full modern envelope carries both `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`. A **partial or foreign `_meta`** — the keys missing, or unrelated keys such as `progressToken` — is tolerated as a legacy request rather than rejected, because clients like Kilo and qwen-code attach one and a `-32602` there breaks them. Only an explicitly declared, unsupported modern `protocolVersion` returns `-32022`. Omitting `params._meta` entirely on `tools/list`, `tools/call` or `ping` without a prior legacy `initialize` handshake returns JSON-RPC error `-32602`:
 
 ```json
 {

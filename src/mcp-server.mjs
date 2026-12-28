@@ -496,13 +496,26 @@ export function createDispatcher({
     const hasMeta = params && typeof params === 'object' && params._meta !== undefined;
     if (hasMeta) {
       const meta = parseModernMeta(params);
-      if (!meta) {
-        return fail(id, -32602, 'Invalid params: params._meta requires io.modelcontextprotocol/protocolVersion and io.modelcontextprotocol/clientCapabilities');
+      if (meta) {
+        if (meta.protocolVersion !== MODERN_VERSION) {
+          return fail(id, -32022, 'Unsupported protocol version', {
+            supported: [MODERN_VERSION],
+            requested: meta.protocolVersion,
+          });
+        }
+        return null;
       }
-      if (meta.protocolVersion !== MODERN_VERSION) {
+      // Incomplete or foreign _meta is tolerated as a legacy-era request instead of
+      // being rejected: Kilo sends extra keys and qwen-code sends no modern markers,
+      // and a -32602 there broke both clients. Only an explicitly declared, unsupported
+      // modern protocolVersion is still refused.
+      const declared = params._meta && typeof params._meta === 'object'
+        ? params._meta['io.modelcontextprotocol/protocolVersion']
+        : undefined;
+      if (typeof declared === 'string' && declared !== MODERN_VERSION) {
         return fail(id, -32022, 'Unsupported protocol version', {
           supported: [MODERN_VERSION],
-          requested: meta.protocolVersion,
+          requested: declared,
         });
       }
       return null;
