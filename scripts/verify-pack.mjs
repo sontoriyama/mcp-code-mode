@@ -226,12 +226,14 @@ function execNpmPackDryRunJson(cwd = ROOT) {
     throw new Error(`npm pack --dry-run --json failed (exit ${res.status}): ${res.stderr || res.stdout}`);
   }
   const stdout = String(res.stdout ?? '').trim();
-  const start = stdout.indexOf('[');
+  // npm <=10 prints an array of pack entries; npm 11 prints an object keyed by package name.
+  const start = stdout.search(/[[{]/);
   if (start === -1) {
     throw new Error(`unexpected npm pack --dry-run --json output: ${stdout.slice(0, 200)}`);
   }
-  const parsed = JSON.parse(stdout.slice(start));
-  if (!Array.isArray(parsed) || parsed.length === 0) {
+  const decoded = JSON.parse(stdout.slice(start));
+  const parsed = Array.isArray(decoded) ? decoded : Object.values(decoded ?? {});
+  if (parsed.length === 0) {
     throw new Error('npm pack --dry-run --json returned an empty array');
   }
   return parsed[0];

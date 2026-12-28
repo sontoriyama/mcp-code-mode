@@ -402,11 +402,11 @@ export function renderSlimSkill(_target = 'default') {
   return [
     '# mcp-code-mode (slim)',
     '',
-    'Never run `npm test`, `node --test`, `pnpm test`, `pytest`, `cargo test`, `git diff`, `git log`, `gh`, or `kubectl` raw in shell: route them through `mcp-code-mode test -- <cmd>`, `mcp-code-mode wrap --preset <p> -- <cmd>`, or `run_code` + `spill.grep()` (`O(N²)` context-bloat defense; keep local file edits native). Also use for 1-turn MCP fan-outs or catalog collapse (`--serve-mcp --catalog-limit 0`).',
+    'Never run `npm test`, `node --test`, `pnpm test`, `pytest`, `cargo test`, `git diff`, `git log`, `gh`, or `kubectl` raw in shell: route them through `mcp-code-mode test -- <cmd>`, `mcp-code-mode wrap --preset <p> -- <cmd>`, or `run_code` + `spill.grep()` (`O(N²)` context-bloat defense; keep local file edits native).',
     '',
     '## Run',
     '- Inline: `mcp-code-mode --plugins gh,engram -e \'return await mapBounded(args.ids, 4, (id, _i, signal) => tools.gh.prStatus({ repo: args.repo, number: id }, { signal }));\' \'{"repo":"o/r","ids":[1,2]}\'`',
-    '- Multiline / file: pipe via stdin (`-`) or `--body-file <file.mjs>` (avoids Windows `.cmd` newline issues).',
+    '- Multiline / file: pipe via stdin (`-`) or `--body-file <file.mjs>`.',
     '- Cache reads: `--cache <dir>` (60s TTL for `gh`/`engram`; `--cache-ttl <s>` overrides).',
     '- Guardrails: `QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, `QUOTA_INFLIGHT`, `SUBCALL_TIMEOUT` reject pre-dispatch (report code, lower fan-out). Destructive tools fail with `DESTRUCTIVE_TOOL_BLOCKED` (`--allow-destructive` opts in); spills redact secrets (`--redact=off` disables); `--sandbox quickjs` escapes fail with `SANDBOX_ESCAPE_BLOCKED`.',
     '',
