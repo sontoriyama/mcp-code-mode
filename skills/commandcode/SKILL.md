@@ -131,7 +131,7 @@ Shrink output at the source before any wrapper exists. Usage shares below are ro
 | `psql`/`mysql` | `-t`, `--tuples-only`, `-Y` | ~40% |
 | `journalctl` / `systemctl` | `-q`, `--no-pager`, `-n 200` | ~30% |
 
-When the quiet flags are not enough, wrap the command instead of reading it raw: `mcp-code-mode wrap --preset <name> -- <command>` with presets `git-diff`, `git-log`, `gh-log`, `npm-build`, `docker-logs`, `kubectl`, `terraform`, `cloud-json`, `curl-v`, `sql`, `journal` (each fixes a threshold, head/tail and line filter; explicit flags win). The PreToolUse guard rewrites `git diff`, `git log -p`, `docker logs`, `kubectl logs`, `journalctl` and noisy test/build commands to the matching recipe.
+When the quiet flags are not enough, wrap the command instead of reading it raw: `mcp-code-mode wrap --preset <name> -- <command>` with presets `git-diff`, `git-log`, `git-status`, `gh-log`, `npm-build`, `lint`, `rg`, `docker-logs`, `kiri`, `kubectl`, `terraform`, `cloud-json`, `curl-v`, `sql`, `journal` (each fixes a threshold, head/tail and line filter; explicit flags win). The PreToolUse guard rewrites `git diff`, `git log -p`, `docker logs`, `kubectl logs`, `journalctl`, `kiri diag logs` and noisy test/build commands to the matching recipe. Kiri is a drop-in Docker engine: `docker` keeps working through its context, so the docker presets and guard rules apply unchanged.
 
 ## Rules
 

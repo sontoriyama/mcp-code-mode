@@ -34,6 +34,9 @@ export const NOISY_RULES = Object.freeze([
   Object.freeze({ recipe: 'wrap', re: /^docker\s+logs(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', re: /^kubectl\s+logs(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', re: /^journalctl(?:\s|$)/ }),
+  // Kiri is a drop-in Docker engine: docker commands keep working through its context,
+  // so only Kiri's own log dumper is a new noise class.
+  Object.freeze({ recipe: 'wrap', re: /^kiri\s+diag\s+logs(?:\s|$)/ }),
   // Large diffs and patch-form history (git log -p / --patch) are the same noise class.
   // Already-quiet diff forms (--stat, --name-only, ...) shrink the output in place and stay untouched.
   Object.freeze({ recipe: 'wrap', re: /^git\s+(?:diff|show)(?:\s|$)(?![^\n]*(?:--(?:stat|numstat|shortstat|dirstat|name-only|name-status|quiet|exit-code|check|no-index|output)|-q)(?:=|\s|$))/ }),

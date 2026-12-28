@@ -35,6 +35,15 @@ export const WRAP_PRESETS = Object.freeze({
   'curl-v': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 10, grep: '< HTTP|> GET|> POST|error|refused|timeout' }),
   sql: Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 10, grep: 'ERROR|error|FATAL|rows? in set|row\(s\) affected' }),
   journal: Object.freeze({ thresholdBytes: 8192, headLines: 5, tailLines: 20, grep: 'error|fail|warn|panic|FATAL' }),
+  // Kiri's own management CLI. Its `docker` shim keeps the docker commands identical,
+  // so only the kiri-prefixed subcommands (diag logs, doctor, engine status) need a filter.
+  kiri: Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|panic|FATAL' }),
+  // Linters and typecheckers: keep only diagnostics, drop the compile/scan progress chatter.
+  lint: Object.freeze({ thresholdBytes: 8192, headLines: 15, tailLines: 15, grep: 'error|warning|warn|✖|×|TS[0-9]{2,5}' }),
+  // Text search: matches only, no summary or context padding.
+  rg: Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, maxLineChars: 300, grep: ':[0-9]+:' }),
+  // git status / branch listing: porcelain summary lines, never the whole untracked dump.
+  'git-status': Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, grep: '^(?:On branch|HEAD detached|Changes|Untracked|modified:|new file:|deleted:|renamed:|\\t)|error|fail' }),
 });
 
 export function resolveWrapPreset(name) {
