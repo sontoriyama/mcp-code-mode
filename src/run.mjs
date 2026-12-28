@@ -41,12 +41,14 @@ import {
   WRAP_MAX_EXCERPT_LINES,
   WRAP_MAX_LINE_CHARS,
   WRAP_MAX_LINE_CHARS_LIMIT,
+  WRAP_PRESETS,
   WRAP_TAIL_LINES,
   compileWrapGrep,
   executeRecipe,
   isRecipeName,
   recipeHelpText,
   recipeUsageLines,
+  resolveWrapPreset,
 } from './recipes.mjs';
 import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
 import {
@@ -354,6 +356,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     spillSearchName: null,
     spillSearchPath: null,
     recipeGrep: null,
+    recipePreset: null,
     recipeThresholdBytes: null,
     recipeHeadLines: null,
     recipeTailLines: null,
@@ -508,19 +511,23 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     } else if (arg === '--no-telemetry' || arg === '--no-savings') {
       opts.noTelemetry = true;
       opts.showSavings = false;
-    } else if (arg === '--preset') {
-      if (i + 1 >= argv.length) throw new Error('--preset requires a preset name (supported: read)');
-      const rawPreset = argv[++i].trim();
-      const preset = rawPreset.toLowerCase();
-      if (preset !== 'read') throw new Error(`unknown --preset: ${rawPreset} (supported: read)`);
-      opts.preset = 'read';
-      opts.policy = 'readonly';
-    } else if (arg.startsWith('--preset=')) {
-      const rawPreset = arg.slice('--preset='.length).trim();
-      const preset = rawPreset.toLowerCase();
-      if (preset !== 'read') throw new Error(`unknown --preset: ${rawPreset} (supported: read)`);
-      opts.preset = 'read';
-      opts.policy = 'readonly';
+    } else if (arg === '--preset' || arg.startsWith('--preset=')) {
+      let rawPreset;
+      if (arg === '--preset') {
+        if (i + 1 >= argv.length) throw new Error('--preset requires a preset name');
+        rawPreset = argv[++i].trim();
+      } else {
+        rawPreset = arg.slice('--preset='.length).trim();
+      }
+      if (opts.mode === 'recipe') {
+        // On a recipe this names a wrap preset (validated once the recipe is known).
+        opts.recipePreset = rawPreset;
+      } else {
+        const preset = rawPreset.toLowerCase();
+        if (preset !== 'read') throw new Error(`unknown --preset: ${rawPreset} (supported: read)`);
+        opts.preset = 'read';
+        opts.policy = 'readonly';
+      }
     } else if (arg === '--redact') {
       opts.redact = true;
     } else if (arg.startsWith('--redact=')) {
@@ -1020,6 +1027,13 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
       opts.recipeGrep = argv[++i];
     } else if (arg.startsWith('--grep=')) {
       opts.recipeGrep = arg.slice('--grep='.length);
+    } else if (arg === '--preset') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--preset requires a preset name');
+      }
+      opts.recipePreset = argv[++i];
+    } else if (arg.startsWith('--preset=')) {
+      opts.recipePreset = arg.slice('--preset='.length);
     } else if (arg === '--threshold') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--threshold requires a positive integer');
@@ -1140,6 +1154,12 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
   }
   if (opts.recipeThresholdBytes !== null && opts.recipeName !== 'wrap') {
     throw new Error('--threshold requires the wrap subcommand');
+  }
+  if (opts.recipePreset !== null) {
+    if (opts.recipeName !== 'wrap') throw new Error('--preset requires the wrap subcommand');
+    if (!resolveWrapPreset(opts.recipePreset)) {
+      throw new Error(`unknown wrap preset: ${opts.recipePreset} (known: ${Object.keys(WRAP_PRESETS).join(', ')})`);
+    }
   }
   if (opts.recipeHeadLines !== null && opts.recipeName !== 'wrap') {
     throw new Error('--head requires the wrap subcommand');
@@ -2171,6 +2191,7 @@ async function main() {
         subcallTimeoutMs: opts.subcallTimeoutMs,
       });
       const dispatch = createRunDispatch({ quotas: quotaLimits });
+      const preset = resolveWrapPreset(opts.recipePreset);
       runtime = opts.recipeName === 'mcp-batch' ? buildRuntime(opts) : null;
       const authorize = opts.recipeName === 'mcp-batch' ? createRecipeBatchAuthorizer(opts, runtime) : null;
       const result = await executeRecipe({
@@ -2187,11 +2208,11 @@ async function main() {
         timeoutMs: opts.timeoutMsExplicit ? opts.timeoutMs : null,
         authorize,
         dispatch,
-        grep: opts.recipeGrep ?? WRAP_DEFAULT_GREP,
-        thresholdBytes: opts.recipeThresholdBytes ?? WRAP_DEFAULT_THRESHOLD_BYTES,
-        headLines: opts.recipeHeadLines ?? WRAP_HEAD_LINES,
-        tailLines: opts.recipeTailLines ?? WRAP_TAIL_LINES,
-        maxLineChars: opts.recipeMaxLineChars ?? WRAP_MAX_LINE_CHARS,
+        grep: opts.recipeGrep ?? preset?.grep ?? WRAP_DEFAULT_GREP,
+        thresholdBytes: opts.recipeThresholdBytes ?? preset?.thresholdBytes ?? WRAP_DEFAULT_THRESHOLD_BYTES,
+        headLines: opts.recipeHeadLines ?? preset?.headLines ?? WRAP_HEAD_LINES,
+        tailLines: opts.recipeTailLines ?? preset?.tailLines ?? WRAP_TAIL_LINES,
+        maxLineChars: opts.recipeMaxLineChars ?? preset?.maxLineChars ?? WRAP_MAX_LINE_CHARS,
         diff: opts.recipeDiff,
         rerunFailed: opts.recipeRerunFailed,
         externalPlugins: opts.externalPlugins ?? [],

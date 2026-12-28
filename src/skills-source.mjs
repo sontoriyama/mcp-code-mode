@@ -2,7 +2,7 @@
 // Generates SKILL.md, skills/commandcode/SKILL.md, skills/antigravity/SKILL.md, and skills/pig/SKILL.md.
 // Zero external dependencies.
 
-export const CANONICAL_SKILL_VERSION = '22';
+export const CANONICAL_SKILL_VERSION = '23';
 
 export const SKILL_TARGETS = Object.freeze(['default', 'commandcode', 'antigravity', 'pig']);
 
@@ -102,6 +102,26 @@ Program modes & scope:
 
 ${RECIPES_MARKDOWN}`;
 
+export const CANONICAL_QUIET_FLAGS = `## Quiet flags for noisy commands
+
+Shrink output at the source before any wrapper exists. Usage shares below are rough estimates, not measurements; measure yours with \`--stats\`.
+
+| Command | Quiet form | Share of noise (est.) |
+| --- | --- | --- |
+| \`git diff\` / \`git log -p\` | \`--stat\`, \`--numstat\`, \`git log --oneline -n 20\`, \`git grep -n -l\` | ~95% |
+| \`gh run view --log\` / \`gh pr checks\` | \`gh ... --json\` (and \`mcp-code-mode gh-ci\`) | ~80% |
+| \`npm\`/\`pnpm\` install or build | \`--silent\`, \`--loglevel=error\` | ~90% |
+| tests | \`mcp-code-mode test -- <cmd>\` (or \`--reporter=dot\`) | ~90% |
+| \`docker logs\` / \`inspect\` | \`--tail 100\`, \`--format\` | ~70% |
+| \`kubectl get/describe/logs\` | \`-o name\`, \`--tail=100\` | ~60% |
+| \`terraform plan\` | \`-no-color\` | ~40% |
+| \`aws\`/\`gcloud\`/\`az\` JSON | \`--query\`, \`--format=value\`, \`--output=json | jq -c\` | ~50% |
+| \`curl -v\` | \`-s -o - -w '%{http_code}'\`, \`--trace-ascii\` | ~40% |
+| \`psql\`/\`mysql\` | \`-t\`, \`--tuples-only\`, \`-Y\` | ~40% |
+| \`journalctl\` / \`systemctl\` | \`-q\`, \`--no-pager\`, \`-n 200\` | ~30% |
+
+When the quiet flags are not enough, wrap the command instead of reading it raw: \`mcp-code-mode wrap --preset <name> -- <command>\` with presets \`git-diff\`, \`git-log\`, \`gh-log\`, \`npm-build\`, \`docker-logs\`, \`kubectl\`, \`terraform\`, \`cloud-json\`, \`curl-v\`, \`sql\`, \`journal\` (each fixes a threshold, head/tail and line filter; explicit flags win). The PreToolUse guard rewrites \`git diff\`, \`git log -p\`, \`docker logs\`, \`kubectl logs\`, \`journalctl\` and noisy test/build commands to the matching recipe.`;
+
 export const CANONICAL_RULES = `## Rules
 
 1. Prefer one batched \`mcp-code-mode\` call over spawning N subagents (avoids cold-cache startup overhead), and prefer \`-e\` or \`stdin\` (\`-\`) for one-off batches so you do not leave throwaway \`.mjs\` files on disk. On Windows \`cmd.exe\` and PowerShell 5.1, npm's \`.cmd\` shim truncates multiline \`-e\` at the first newline and mangles complex quoting (PowerShell 7 uses the \`.ps1\` shim where multiline \`-e\` works) — in \`cmd.exe\`/PS 5.1, pipe via \`stdin\` (\`-\`, using \`node -e "process.stdout.write('...')" | mcp-code-mode -\` in \`cmd.exe\` where \`echo\` breaks on \`()\`/\`=>\`), or pass \`--body-file <file>\` / \`<program.mjs>\` instead.
@@ -185,6 +205,8 @@ export function buildSkillContent(target = 'default') {
       '',
       'Declare upstream servers **inside** the wrapper (`--mcp-config`), never twice, and use `--allow-tools` when you want an enforceable allowlist. Concurrent `run_code` calls execute sequentially in a FIFO queue; use `mapBounded` inside a single `run_code` call for parallelism.',
       '',
+      CANONICAL_QUIET_FLAGS,
+      '',
       CANONICAL_RULES,
       '',
     ].join('\n');
@@ -223,6 +245,8 @@ export function buildSkillContent(target = 'default') {
       'Exit codes: `0` ok, `1` program/syntax error (or `--doctor --skills strict` drift / `--skills error` outdated / `--list-tools` total upstream failure), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.',
       'Env: `CODEMODE_MAX_OUTPUT_CHARS` (8000 CLI / 32000 `--serve-mcp`), `CODEMODE_MAX_STDIN_BYTES` (1048576), `CODEMODE_INPROCESS` (`1` to run user code in-process instead of the killable worker thread under default policy; ignored under `--policy readonly`, where unavailable worker / non-cloneable `args` fail closed with `READONLY_POLICY_BLOCKED`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (50, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (604800000 / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (15000 ms; in `--serve-mcp`, failed upstreams enter a 10 s backoff responding in ~1 ms), `CODEMODE_INCLUDE_STACK` (`1` to opt into `error.stack`), `CODEMODE_QUIET` (`1` to silence the per-run stderr summary line).',
       'Maintenance: run `mcp-code-mode --doctor` (defaults to `--skills warn`; also prints `entrypoint.directCommand` for direct `node` execution on Windows without npm shim overhead), and `mcp-code-mode --install-skill commandcode --force` (or `--install-skill all --force`) to update installed skills when `skill_version` advances.',
+      '',
+      CANONICAL_QUIET_FLAGS,
       '',
       CANONICAL_RULES,
       '',
@@ -287,6 +311,8 @@ export function buildSkillContent(target = 'default') {
       'Catalog timeout: `CODEMODE_CATALOG_TIMEOUT_MS` defaults to `15000` ms for cold-start upstreams (in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms).',
       'Windows direct run: use `entrypoint.directCommand` from `mcp-code-mode --doctor` (`node <pkg>/src/run.mjs`) to skip npm shim overhead (~100 ms) and `.cmd` multiline `-e` truncation in `cmd.exe`/PowerShell 5.1.',
       'Reusing an existing `mcp_config.json`: pass `--deny-servers <csv>` (or `--deny-tools "mcp.<alias>.*"`) to exclude stateful or already-connected servers (such as `chrome-devtools`) so `mcp-code-mode` never spawns duplicate upstreams.',
+      '',
+      CANONICAL_QUIET_FLAGS,
       '',
       CANONICAL_RULES,
       '',

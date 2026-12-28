@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode
-skill_version: "22"
+skill_version: "23"
 description: "Use in Antigravity on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB: gh, engram, git, kubectl, external MCPs), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits, targeted single-file reads, and writes/side effects on native parallel tools."
 ---
 
@@ -120,6 +120,26 @@ Exit codes: `0` ok (`ok: true`), `1` program/syntax error (`ok: false`), `2` bad
 Catalog timeout: `CODEMODE_CATALOG_TIMEOUT_MS` defaults to `15000` ms for cold-start upstreams (in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms).
 Windows direct run: use `entrypoint.directCommand` from `mcp-code-mode --doctor` (`node <pkg>/src/run.mjs`) to skip npm shim overhead (~100 ms) and `.cmd` multiline `-e` truncation in `cmd.exe`/PowerShell 5.1.
 Reusing an existing `mcp_config.json`: pass `--deny-servers <csv>` (or `--deny-tools "mcp.<alias>.*"`) to exclude stateful or already-connected servers (such as `chrome-devtools`) so `mcp-code-mode` never spawns duplicate upstreams.
+
+## Quiet flags for noisy commands
+
+Shrink output at the source before any wrapper exists. Usage shares below are rough estimates, not measurements; measure yours with `--stats`.
+
+| Command | Quiet form | Share of noise (est.) |
+| --- | --- | --- |
+| `git diff` / `git log -p` | `--stat`, `--numstat`, `git log --oneline -n 20`, `git grep -n -l` | ~95% |
+| `gh run view --log` / `gh pr checks` | `gh ... --json` (and `mcp-code-mode gh-ci`) | ~80% |
+| `npm`/`pnpm` install or build | `--silent`, `--loglevel=error` | ~90% |
+| tests | `mcp-code-mode test -- <cmd>` (or `--reporter=dot`) | ~90% |
+| `docker logs` / `inspect` | `--tail 100`, `--format` | ~70% |
+| `kubectl get/describe/logs` | `-o name`, `--tail=100` | ~60% |
+| `terraform plan` | `-no-color` | ~40% |
+| `aws`/`gcloud`/`az` JSON | `--query`, `--format=value`, `--output=json | jq -c` | ~50% |
+| `curl -v` | `-s -o - -w '%{http_code}'`, `--trace-ascii` | ~40% |
+| `psql`/`mysql` | `-t`, `--tuples-only`, `-Y` | ~40% |
+| `journalctl` / `systemctl` | `-q`, `--no-pager`, `-n 200` | ~30% |
+
+When the quiet flags are not enough, wrap the command instead of reading it raw: `mcp-code-mode wrap --preset <name> -- <command>` with presets `git-diff`, `git-log`, `gh-log`, `npm-build`, `docker-logs`, `kubectl`, `terraform`, `cloud-json`, `curl-v`, `sql`, `journal` (each fixes a threshold, head/tail and line filter; explicit flags win). The PreToolUse guard rewrites `git diff`, `git log -p`, `docker logs`, `kubectl logs`, `journalctl` and noisy test/build commands to the matching recipe.
 
 ## Rules
 
