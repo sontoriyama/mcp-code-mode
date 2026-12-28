@@ -1,7 +1,7 @@
 // Official opt-in external plugin: himalaya (read-only email triage via himalaya v3 --json).
 // Load explicitly with: --plugin-dir examples/plugins/himalaya (or MCP_CODE_MODE_PLUGIN_DIRS).
 // Zero external dependencies; Node.js >=20 ESM. Importing this module stays side-effect free.
-import { execFile } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 export const name = 'himalaya';
 
@@ -343,16 +343,49 @@ function decodeHtmlEntities(text) {
     });
 }
 
+// Single-pass HTML-to-text conversion: each indexOf only moves forward, so the whole conversion
+// is linear in the input size (the previous /<[^>]+>/g regex backtracked over the tail at every
+// '<', turning repeated delimiters into quadratic work). Malformed input without a closing '>'
+// is preserved literally instead of being scanned again.
 function stripHtmlToText(html) {
-  return decodeHtmlEntities(
-    String(html ?? '')
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, ' ')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/(p|div|li|tr|h[1-6]|section|article|blockquote)>/gi, '\n')
-      .replace(/<[^>]+>/g, ' '),
-  );
+  const source = String(html ?? '');
+  const lower = source.toLowerCase();
+  let out = '';
+  let i = 0;
+  while (i < source.length) {
+    const lt = source.indexOf('<', i);
+    if (lt === -1) {
+      out += source.slice(i);
+      break;
+    }
+    out += source.slice(i, lt);
+    const gt = source.indexOf('>', lt + 1);
+    if (gt === -1) {
+      out += source.slice(lt);
+      break;
+    }
+    const tag = lower.slice(lt + 1, gt).trim();
+    const nameMatch = /^([a-z][a-z0-9]*)/.exec(tag);
+    const name = nameMatch ? nameMatch[1] : '';
+    if (name === 'style' || name === 'script' || name === 'head') {
+      const close = lower.indexOf(`</${name}`, gt + 1);
+      const closeGt = close === -1 ? -1 : source.indexOf('>', close + 1);
+      if (closeGt !== -1) {
+        out += ' ';
+        i = closeGt + 1;
+        continue;
+      }
+    }
+    if (name === 'br') {
+      out += '\n';
+    } else if (tag.startsWith('/') && /^(?:p|div|li|tr|h[1-6]|section|article|blockquote)$/.test(name)) {
+      out += '\n';
+    } else {
+      out += ' ';
+    }
+    i = gt + 1;
+  }
+  return decodeHtmlEntities(out);
 }
 
 // Strips quoted reply history, mailing/LinkedIn/ATS boilerplate footers, and giant tracking URLs
@@ -380,17 +413,16 @@ export function cleanEmailBody(rawText, rawHtml = '', maxChars = DEFAULT_MAX_BOD
   for (const rawLine of lines) {
     const line = rawLine.replace(/[ \t]+/g, ' ').trim();
 
-    // Stop at standard reply dividers or mailing footers (English & Spanish).
-    // Decorative dash/underscore lines only cut once real body text has been collected.
+    // Decorative dash/underscore separators are ordinary section dividers: drop them and keep
+    // reading. Only an explicit quoted-history or footer marker ends the message.
     const isDecorativeDivider = /^_{10,}$/.test(line) || /^-{20,}$/.test(line);
-    if (isDecorativeDivider && kept.length === 0) {
+    if (isDecorativeDivider) {
       continue;
     }
     if (
       /^On .+ wrote:$/i.test(line)
       || /^El .+ escribi[oó]:$/i.test(line)
       || /^-{2,}\s*Original Message\s*-{2,}$/i.test(line)
-      || isDecorativeDivider
       || /^This email was intended for /i.test(line)
       || /^Este correo estaba destinado a /i.test(line)
       || /^Este email est[aá] dirigido a /i.test(line)
@@ -432,6 +464,7 @@ export function cleanEmailBody(rawText, rawHtml = '', maxChars = DEFAULT_MAX_BOD
 
   return {
     text,
+    fullText: collapsed,
     originalChars,
     cleanedChars: collapsed.length,
     truncated,
@@ -481,38 +514,135 @@ function extractMessageBodies(payload) {
   return { text, html, attachments };
 }
 
-function defaultSpawnHimalaya(cmd, args, { cwd = process.cwd(), signal = null, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+const TREE_KILL_GRACE_MS = 500;
+
+// Kill the whole process tree: a lone child.kill() leaves grandchildren holding the pipes open.
+// Matches the repository teardown (taskkill /T /F on Windows, process-group signalling on POSIX).
+function killHimalayaProcessTree(child, sig) {
+  if (!child || !Number.isInteger(child.pid) || child.pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    } catch {
+      /* taskkill unavailable: fall back to the direct child */
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      /* already gone */
+    }
+    return;
+  }
+  try {
+    process.kill(-child.pid, sig);
+  } catch {
+    try {
+      child.kill(sig);
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+export function defaultSpawnHimalaya(cmd, args, { cwd = process.cwd(), signal = null, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
-    execFile(
-      cmd,
-      args,
-      {
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let bytes = 0;
+    let truncated = false;
+    let timedOut = false;
+    let terminated = false;
+    let settled = false;
+    let timer = null;
+    let forceTimer = null;
+
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (forceTimer) clearTimeout(forceTimer);
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve(outcome);
+    };
+
+    let child;
+    try {
+      child = spawn(cmd, args, {
         cwd,
-        encoding: 'utf8',
-        maxBuffer: MAX_OUTPUT_BYTES,
-        timeout: timeoutMs,
         windowsHide: true,
-        ...(signal ? { signal } : {}),
-      },
-      (err, stdout, stderr) => {
-        if (!err) {
-          resolve({ exitCode: 0, stdout: stdout ?? '', stderr: stderr ?? '', truncated: false });
-          return;
+        // Own process group on POSIX so cancellation can tear down the whole tree.
+        detached: process.platform !== 'win32',
+      });
+    } catch (err) {
+      finish({ exitCode: 1, stdout: '', stderr: err instanceof Error ? err.message : String(err), truncated: false });
+      return;
+    }
+
+    const terminate = () => {
+      if (terminated) return;
+      terminated = true;
+      killHimalayaProcessTree(child, 'SIGTERM');
+      if (process.platform === 'win32' || forceTimer) return;
+      forceTimer = setTimeout(() => {
+        forceTimer = null;
+        if (child.exitCode === null && child.signalCode === null) {
+          killHimalayaProcessTree(child, 'SIGKILL');
         }
-        const truncated = err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-        const exitCode = err.code === 'ENOENT'
-          ? 127
-          : (Number.isInteger(err.status)
-            ? err.status
-            : (typeof err.code === 'number' ? err.code : 1));
-        resolve({
-          exitCode,
-          stdout: stdout ?? '',
-          stderr: stderr || err.message || String(err),
-          truncated,
-        });
-      },
-    );
+      }, TREE_KILL_GRACE_MS);
+      forceTimer.unref?.();
+    };
+
+    function onAbort() {
+      terminate();
+    }
+
+    const onData = (bucket) => (chunk) => {
+      if (truncated) return;
+      bytes += chunk.length;
+      if (bytes > MAX_OUTPUT_BYTES) {
+        truncated = true;
+        terminate();
+        return;
+      }
+      bucket.push(chunk);
+    };
+    child.stdout?.on('data', onData(stdoutChunks));
+    child.stderr?.on('data', onData(stderrChunks));
+
+    if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        terminate();
+      }, timeoutMs);
+      timer.unref?.();
+    }
+    if (signal) {
+      if (signal.aborted) terminate();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    child.on('error', (err) => {
+      const stderrText = Buffer.concat(stderrChunks).toString('utf8');
+      finish({
+        exitCode: err?.code === 'ENOENT' ? 127 : 1,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: stderrText || err?.message || String(err),
+        truncated,
+      });
+    });
+    child.on('close', (code, closeSignal) => {
+      const stdoutText = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderrText = Buffer.concat(stderrChunks).toString('utf8');
+      const fallback = timedOut
+        ? `himalaya timed out after ${timeoutMs} ms`
+        : (closeSignal ? `himalaya terminated by ${closeSignal}` : '');
+      finish({
+        exitCode: Number.isInteger(code) ? code : 1,
+        stdout: stdoutText,
+        stderr: stderrText || fallback,
+        truncated,
+      });
+    });
   });
 }
 
@@ -544,15 +674,17 @@ function createHimalayaExec(spawnFn = defaultSpawnHimalaya, { cwd = process.cwd(
   };
 }
 
-async function mapPool(items, concurrency, worker, signal = null) {
+async function mapPool(items, concurrency, worker, signal = null, hostInterrupt = null) {
   const results = new Array(items.length);
   let nextIdx = 0;
 
   async function runOne() {
     while (nextIdx < items.length) {
-      if (signal?.aborted) {
-        const abortErr = new Error('himalaya scan aborted');
+      const interrupted = Boolean(hostInterrupt?.signal);
+      if (signal?.aborted || interrupted) {
+        const abortErr = new Error(interrupted ? 'himalaya scan interrupted' : 'himalaya scan aborted');
         abortErr.name = 'AbortError';
+        abortErr.hostInterrupted = interrupted;
         throw abortErr;
       }
       const idx = nextIdx;
@@ -686,7 +818,7 @@ export async function searchEnvelopesCore(input = {}, { signal = null, execFn = 
   };
 }
 
-export async function readMessageCore(input = {}, { signal = null, execFn = createHimalayaExec(), env = process.env } = {}) {
+export async function readMessageCore(input = {}, { signal = null, execFn = createHimalayaExec(), env = process.env, withFullBody = false } = {}) {
   assertObjectInput(input, 'read');
   const id = validateMessageId(input?.id);
   const mailbox = validateMailbox(input?.mailbox, env);
@@ -717,6 +849,7 @@ export async function readMessageCore(input = {}, { signal = null, execFn = crea
     lang,
     needsTranslation: lang === 'en',
     body: cleaned.text,
+    ...(withFullBody ? { bodyFull: cleaned.fullText } : {}),
     bodyStats: {
       originalChars: cleaned.originalChars,
       cleanedChars: cleaned.cleanedChars,
@@ -727,7 +860,10 @@ export async function readMessageCore(input = {}, { signal = null, execFn = crea
   };
 }
 
-export async function scanMailboxCore(input = {}, { signal = null, execFn = createHimalayaExec(), env = process.env } = {}) {
+export async function scanMailboxCore(
+  input = {},
+  { signal = null, execFn = createHimalayaExec(), env = process.env, hostInterrupt = null, includeFullBody = false } = {},
+) {
   assertObjectInput(input, 'scan');
   const readTop = validatePositiveInt(input?.readTop, DEFAULT_READ_TOP, 0, MAX_READ_TOP, 'readTop');
   const maxBodyChars = validatePositiveInt(input?.maxBodyChars, DEFAULT_MAX_BODY_CHARS, 100, MAX_BODY_CHARS_LIMIT, 'maxBodyChars');
@@ -749,13 +885,14 @@ export async function scanMailboxCore(input = {}, { signal = null, execFn = crea
             preset: listed.preset,
             maxChars: maxBodyChars,
           },
-          { signal, execFn, env },
+          { signal, execFn, env, withFullBody: includeFullBody },
         );
         return {
           ...envItem,
           lang: full.lang,
           needsTranslation: full.needsTranslation,
           body: full.body,
+          ...(includeFullBody ? { bodyFull: full.bodyFull } : {}),
           bodyStats: full.bodyStats,
           ...(full.attachments ? { attachments: full.attachments } : {}),
         };
@@ -768,6 +905,7 @@ export async function scanMailboxCore(input = {}, { signal = null, execFn = crea
       }
     },
     signal,
+    hostInterrupt,
   );
 
   const remainingActionable = listed.actionable.slice(readTop);
@@ -816,7 +954,8 @@ export async function scanMailboxCore(input = {}, { signal = null, execFn = crea
 export function parseHimalayaRecipeArgs(tokens = [], env = process.env) {
   const input = Array.isArray(tokens) ? tokens.map((item) => String(item)) : [];
   const opts = {
-    mailbox: resolveDefaultMailbox(env),
+    // Resolved after parsing so an explicit --mailbox wins over an invalid env default.
+    mailbox: null,
     account: null,
     preset: DEFAULT_PRESET,
     pageSize: DEFAULT_PAGE_SIZE,
@@ -878,6 +1017,9 @@ export function parseHimalayaRecipeArgs(tokens = [], env = process.env) {
     } else {
       throw new Error(`himalaya-triage: unsupported or disallowed option "${tok}"`);
     }
+  }
+  if (opts.mailbox === null) {
+    opts.mailbox = resolveDefaultMailbox(env);
   }
   return opts;
 }
@@ -1007,11 +1149,17 @@ export const recipes = {
         'recipe:himalaya-triage',
         opts,
         async () => {
+          const hostInterrupt = ctx.hostInterrupt ?? null;
           let result;
           try {
-            result = await scanMailboxCore(opts, { signal: ctx.signal ?? null, execFn });
+            result = await scanMailboxCore(opts, {
+              signal: ctx.signal ?? null,
+              execFn,
+              hostInterrupt,
+              includeFullBody: true,
+            });
           } catch (err) {
-            if (err?.name === 'AbortError') throw err;
+            if (err?.name === 'AbortError' && !err.hostInterrupted) throw err;
             return {
               exitCode: 1,
               payload: {
@@ -1032,7 +1180,7 @@ export const recipes = {
                 `From: ${m.from}`,
                 `Date: ${m.date ?? 'unknown'} | Priority: ${m.priority} | Lang: ${m.lang}`,
                 '',
-                m.body ?? m.readError ?? '(empty)',
+                m.bodyFull ?? m.body ?? m.readError ?? '(empty)',
               ].join('\n'))
               .join('\n\n'));
             try {

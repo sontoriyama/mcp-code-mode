@@ -16,6 +16,7 @@ import { classifyNoisyCommand } from '../src/recipe-rules.mjs';
 import {
   classifyEnvelope,
   cleanEmailBody,
+  defaultSpawnHimalaya,
   detectLanguage,
   listEnvelopesCore,
   listMailboxesCore,
@@ -38,6 +39,39 @@ function tempDir(prefix = 'cmc-himalaya-plugin-') {
 
 function cleanup(root) {
   rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+}
+
+function waitFor(predicate, timeoutMs = 5000) {
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const tick = () => {
+      let ok = false;
+      try {
+        ok = predicate();
+      } catch {
+        ok = false;
+      }
+      if (ok) {
+        resolve(true);
+        return;
+      }
+      if (Date.now() - started > timeoutMs) {
+        resolve(false);
+        return;
+      }
+      setTimeout(tick, 50);
+    };
+    tick();
+  });
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function cleanEnv() {
@@ -193,6 +227,40 @@ test('himalaya plugin: classifyEnvelope supports himalaya v3 array from, object 
   assert.equal(classifyEnvelope(networkPost, { preset: 'jobs' }).category, 'noise');
 });
 
+test('himalaya plugin: HTML stripping is linear on malformed repeated delimiters and still removes tags', () => {
+  const repeated = '<'.repeat(120_000);
+  const started = Date.now();
+  const cleaned = cleanEmailBody('', repeated, 1000);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, `repeated '<' input took ${elapsed}ms (expected linear)`);
+  assert.equal(cleaned.truncated, true);
+  assert.ok(cleaned.text.startsWith('<<<'), 'malformed delimiters must be preserved literally');
+
+  const malformed = cleanEmailBody('', '<p>Hello <b world', 1000);
+  assert.match(malformed.text, /Hello/);
+  const wellFormed = cleanEmailBody('', '<p>Hello <b>world</b></p>', 1000);
+  assert.match(wellFormed.text, /Hello\s+world/);
+});
+
+test('himalaya plugin: decorative dividers keep actionable content unless a quoted-history or footer marker follows', () => {
+  const dividerOnly = 'Hello,\n------------------------\nPlease attend the interview at 10 AM tomorrow.';
+  const kept = cleanEmailBody(dividerOnly, '', 1000);
+  assert.equal(kept.stoppedAtFooter, false);
+  assert.match(kept.text, /Hello,/);
+  assert.match(kept.text, /Please attend the interview at 10 AM tomorrow\./);
+
+  const withHistory = 'Hello,\n------------------------\nOn Mon, Dec 28, 2026 Someone wrote:\n> old text';
+  const stopped = cleanEmailBody(withHistory, '', 1000);
+  assert.equal(stopped.stoppedAtFooter, true);
+  assert.match(stopped.text, /Hello,/);
+  assert.doesNotMatch(stopped.text, /old text/);
+
+  const withFooter = 'Hello,\n------------------------\nEste email est\u00e1 dirigido a Ejemplo.';
+  const footer = cleanEmailBody(withFooter, '', 1000);
+  assert.equal(footer.stoppedAtFooter, true);
+  assert.doesNotMatch(footer.text, /Este email est\u00e1 dirigido/);
+});
+
 test('himalaya plugin: cleanEmailBody strips HTML, quoted replies, EN/ES footers, and compacts tracking URLs', () => {
   const rawHtml = `
     <html><head><style>.x{color:red}</style></head>
@@ -242,6 +310,101 @@ test('himalaya plugin: cleanEmailBody strips HTML, quoted replies, EN/ES footers
   assert.equal(detectLanguage('Thank you for your application. We would like to schedule an interview with our team.'), 'en');
   assert.equal(detectLanguage('Gracias por tu candidatura. Queremos agendar una entrevista con el equipo.'), 'es');
   assert.equal(detectLanguage('12345'), 'unknown');
+});
+
+test('himalaya plugin: default mailbox resolves only when no explicit --mailbox is supplied', () => {
+  const badEnv = { HIMALAYA_DEFAULT_MAILBOX: '--bad' };
+  assert.equal(parseHimalayaRecipeArgs(['--mailbox', 'INBOX'], badEnv).mailbox, 'INBOX');
+  assert.equal(parseHimalayaRecipeArgs(['--mailbox=Recruiting'], badEnv).mailbox, 'Recruiting');
+  assert.throws(() => parseHimalayaRecipeArgs([], badEnv), /HIMALAYA_DEFAULT_MAILBOX/);
+  assert.throws(() => parseHimalayaRecipeArgs(['--unread'], badEnv), /HIMALAYA_DEFAULT_MAILBOX/);
+});
+
+test('himalaya plugin: cancelled spawn terminates the whole process tree', async () => {
+  const scratch = tempDir('cmc-himalaya-tree-');
+  const pidFile = join(scratch, 'grandchild.pid');
+  const script = [
+    'const { spawn } = require(\'node:child_process\');',
+    'const fs = require(\'node:fs\');',
+    'const grand = spawn(process.execPath, [\'-e\', \'setInterval(() => {}, 1000)\'], { stdio: \'ignore\' });',
+    `fs.writeFileSync(${JSON.stringify(pidFile)}, String(grand.pid));`,
+    'setInterval(() => {}, 1000);',
+  ].join('\n');
+  let grandPid = null;
+  const controller = new AbortController();
+  try {
+    const outcomePromise = defaultSpawnHimalaya(process.execPath, ['-e', script], {
+      cwd: scratch,
+      signal: controller.signal,
+      timeoutMs: 30_000,
+    });
+    const wrote = await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '');
+    assert.equal(wrote, true, 'grandchild pid file should be written');
+    grandPid = Number(readFileSync(pidFile, 'utf8').trim());
+    assert.ok(isPidAlive(grandPid), 'grandchild should be running before cancellation');
+    controller.abort();
+    const outcome = await outcomePromise;
+    assert.notEqual(outcome.exitCode, 0);
+    const gone = await waitFor(() => !isPidAlive(grandPid), 4000);
+    assert.equal(gone, true, 'grandchild must be terminated with the process tree');
+  } finally {
+    if (grandPid && isPidAlive(grandPid)) {
+      try {
+        process.kill(grandPid, 'SIGKILL');
+      } catch {
+        /* already gone */
+      }
+    }
+    cleanup(scratch);
+  }
+});
+
+test('himalaya plugin: host interrupt stops queued reads and returns non-success', async () => {
+  const reads = [];
+  const hostInterrupt = { signal: null };
+  const fakeSpawn = async (_cmd, args) => {
+    if (args.includes('envelope') && args.includes('list')) {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          envelopes: [
+            { id: '1', date: '2026-12-28', from: [{ name: 'A', email: 'a@example.com' }], subject: 'First interview', flags: [] },
+            { id: '2', date: '2026-12-28', from: [{ name: 'B', email: 'b@example.com' }], subject: 'Second interview', flags: [] },
+            { id: '3', date: '2026-12-28', from: [{ name: 'C', email: 'c@example.com' }], subject: 'Third interview', flags: [] },
+          ],
+        }),
+        stderr: '',
+        truncated: false,
+      };
+    }
+    if (args.includes('message') && args.includes('read')) {
+      const id = args[args.length - 1];
+      reads.push(id);
+      hostInterrupt.signal = 'SIGINT';
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ envelope: { id, subject: id, flags: [] }, text: `body ${id}` }),
+        stderr: '',
+        truncated: false,
+      };
+    }
+    throw new Error(`unexpected spawn: ${args.join(' ')}`);
+  };
+  const ctx = {
+    operands: [],
+    command: ['--read', '3', '--concurrency', '1', '--mailbox', 'INBOX'],
+    signal: null,
+    hostInterrupt,
+    spawnFn: fakeSpawn,
+    scrubFn: (t) => String(t ?? ''),
+    noSpill: true,
+    runAudited: async (_label, _input, invoke) => invoke(),
+    spillFullOutput: async () => ({ path: null }),
+  };
+  const { exitCode, payload } = await recipes['himalaya-triage'].run(ctx);
+  assert.notEqual(exitCode, 0);
+  assert.equal(payload.ok, false);
+  assert.deepEqual(reads, ['1'], 'queued reads must stop after the host interrupt');
 });
 
 test('himalaya plugin: core operations validate inputs, never pass --seen, and compute skippedBytes', async () => {
@@ -405,6 +568,67 @@ test('himalaya plugin: himalaya-triage recipe scrubs secrets, spills cleaned bod
     assert.doesNotMatch(spillCalls[0].text, /SECRET123/, 'fullDump must be pre-scrubbed before spillFullOutput');
     assert.ok(payload.spill?.path && existsSync(payload.spill.path));
     assert.doesNotMatch(readFileSync(payload.spill.path, 'utf8'), /SECRET123/);
+  } finally {
+    cleanup(spillDir);
+  }
+});
+
+test('himalaya plugin: himalaya-triage spills the full cleaned body while inline preview stays capped', async () => {
+  const spillDir = tempDir('cmc-himalaya-spill-full-');
+  const spillCalls = [];
+  try {
+    const longBody = `${'A'.repeat(400)}TAIL_MARKER_XYZ${'B'.repeat(200)}`;
+    const fakeSpawn = async (_cmd, args) => {
+      if (args.includes('envelope') && args.includes('list')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            envelopes: [
+              { id: '7', date: '2026-12-28', from: [{ name: 'Recruiter', email: 'r@example.com' }], subject: 'Long interview email', flags: [] },
+            ],
+          }),
+          stderr: '',
+          truncated: false,
+        };
+      }
+      if (args.includes('message') && args.includes('read')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            envelope: { id: '7', subject: 'Long interview email', flags: [] },
+            text: longBody,
+          }),
+          stderr: '',
+          truncated: false,
+        };
+      }
+      throw new Error(`unexpected spawn: ${args.join(' ')}`);
+    };
+    const ctx = {
+      operands: [],
+      command: ['--max-body-chars', '100', '--mailbox', 'INBOX'],
+      cwd: spillDir,
+      signal: null,
+      spawnFn: fakeSpawn,
+      scrubFn: (t) => String(t ?? ''),
+      spillDir,
+      redact: false,
+      patterns: [],
+      noSpill: false,
+      runAudited: async (_label, _input, invoke) => invoke(),
+      spillFullOutput: async (opts) => {
+        spillCalls.push(opts);
+        return { path: null, bytes: opts.text.length };
+      },
+    };
+    const { exitCode, payload } = await recipes['himalaya-triage'].run(ctx);
+    assert.equal(exitCode, 0);
+    const inlineBody = payload.actionable[0].body;
+    assert.ok(inlineBody.length <= 104, `inline preview should stay capped, got ${inlineBody.length} chars`);
+    assert.doesNotMatch(inlineBody, /TAIL_MARKER_XYZ/);
+    assert.equal(payload.actionable[0].bodyStats.cleanedChars, longBody.length);
+    assert.equal(spillCalls.length, 1);
+    assert.match(spillCalls[0].text, /TAIL_MARKER_XYZ/, 'spill must carry the full cleaned body');
   } finally {
     cleanup(spillDir);
   }
