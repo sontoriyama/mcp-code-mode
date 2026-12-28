@@ -678,6 +678,18 @@ export function runDoctor({
       fix: `add --mcp-config <file> to the mcp-code-mode args in: ${ids}`,
     });
   }
+  const entriesWithDuplicates = mcpEntries.filter((e) => Array.isArray(e.duplicateEntries) && e.duplicateEntries.length > 0 && typeof e.id === 'string' && e.id.length > 0);
+  if (entriesWithDuplicates.length > 0) {
+    const ids = [...new Set(entriesWithDuplicates.map((e) => e.id))];
+    const details = entriesWithDuplicates.map((e) => `${e.id} (${e.duplicateEntries.join(', ')})`).join('; ');
+    const single = ids.length === 1;
+    warnings.push({
+      code: 'AGENT_DUPLICATE_MCP_ENTRY',
+      ...(single ? { target: ids[0] } : {}),
+      message: `${single ? '1 agent config has' : `${ids.length} agent configs have`} duplicate/alternate mcp-code-mode server key(s): ${details}`,
+      fix: `mcp-code-mode --setup --agents ${ids.join(',')} --force`,
+    });
+  }
 
   return {
     ok,
