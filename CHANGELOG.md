@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.34.0] - 2026-12-28
+
+### Added
+
+- **Streaming output normalizer for `wrap` (`src/wrap-normalize.mjs`, zero deps):** before clipping, the summary strips ANSI SGR/OSC and 2-char escapes, collapses carriage-return progress bars to their final state, dedupes consecutive identical lines with an explicit `×N` counter, and folds repetitive `node_modules`/`site-packages`/`dist-packages` stack frames while keeping the root error, app frames and the first vendor frame of each run. The spill keeps the full redacted raw output, `--diff` history compares normalized lines, passthrough mode is untouched, and the summary reports a `normalized` stats block when it changed something. Skill version 25 documents the behavior.
+- **Core ARIA/Playwright projector (`src/project.mjs`, zero deps, exported as `@sontoriyama/mcp-code-mode/project` and from `/lib`):** folds static non-interactive ARIA branches into `… (N static nodes folded)` markers while keeping `role`/`name`/`ref`, interactive states and error nodes. `run_code` projects the LLM-facing envelope by default (`project: false` opts out) and adds a `projection: { kind, beforeChars, afterChars, foldedNodes }` block; `tools.mcp.*` inside the program still returns the raw payload. Redaction runs before the spill write and before projection, a projected run always keeps the raw redacted envelope in the `0600` spill, and `--cache` stores the raw redacted payload (redacted on write and read), never the projected view.
+- **Reproducible E2E workflow benchmark (`npm run bench:e2e` / `bench/e2e-workflow.mjs`):** one offline command drives a realistic multi-tool workflow (mock Playwright ARIA snapshot, GitHub-like noisy JSON, noisy `node --test` run normalized by `wrap-normalize`, ARIA projection, redacted `0600` spill + BM25 `read_spill` search, controlled `destructiveHint` block) and prints JSON or Markdown with measured (`--provider anthropic|gemini` count_tokens) and estimated (`est. (chars/4)`) figures in clearly separated sections.
+- **Feature obsolescence registry (`docs/feature-registry.md`) and 45-second demo script (`scripts/demo-45s.mjs`):** every key piece records the model limitation it compensates, how to re-test it and its last review, with a two-review removal rule; the demo script runs the README above-the-fold beats live offline (or with `--no-run`). README adds the explicit install threshold (~15 real tools) above the Quick Start.
+
 ## [2.33.0] - 2026-12-28
 
 ### Added
