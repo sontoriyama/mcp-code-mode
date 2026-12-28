@@ -82,7 +82,8 @@
     "demo": "node examples/serve-mcp-demo.mjs",
     "prepublishOnly": "npm test",
     "release:verify": "node scripts/release-verify.mjs",
-    "bench:search": "node bench/spill-search-bench.mjs"
+    "bench:search": "node bench/spill-search-bench.mjs",
+    "bench:e2e": "node bench/e2e-workflow.mjs"
   },
   "publishConfig": {
     "access": "public",
