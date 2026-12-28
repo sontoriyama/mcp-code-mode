@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   collectExtraRules,
   collectPiRules,
@@ -21,7 +21,7 @@ import { evaluatePreToolUseHook } from '../src/hook-enforce.mjs';
 import { renderGuardExtensionSource } from '../src/pi-extension.mjs';
 import { runProgram } from '../src/lib.mjs';
 
-const CLI = resolve('src/cli.mjs');
+const CLI = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
 
 const DEMO_PLUGIN = `export const name = 'demo';
 export const tools = {
@@ -81,6 +81,8 @@ test('R11n loader: built-in names stay in sync between the leaf list and the reg
 
 test('R11n loader: rejects nested greedy quantifier patterns', () => {
   assert.equal(isUnsafeRegexSource('^(a+)+$'), true);
+  assert.equal(isUnsafeRegexSource('^(a+?)+$'), true);
+  assert.equal(isUnsafeRegexSource('^(a*?)+$'), true);
   assert.equal(isUnsafeRegexSource('^(\\w+)*$'), true);
   assert.equal(isUnsafeRegexSource('a++'), true);
   assert.equal(isUnsafeRegexSource('^(?:\\S+\\s+)*?repos\\/'), false);
@@ -174,6 +176,16 @@ test('R11n loader: quickjs sandbox refuses external plugins without importing th
     const afterDashDash = runCli(['--sandbox', 'quickjs', '--plugin-dir', dir, 'demo-echo', '--', '--allow-cli-plugins']);
     assert.equal(afterDashDash.status, 2, afterDashDash.stderr);
     assert.equal(existsSync(marker), false, 'a --allow-cli-plugins token after -- must not opt into plugin imports');
+
+    // --allow-cli-plugins=false is not an opt-in and must never import plugin code.
+    const falseOptIn = runCli(['--sandbox', 'quickjs', '--plugin-dir', dir, '--allow-cli-plugins=false', '-e', 'return 1;']);
+    assert.equal(falseOptIn.status, 2, falseOptIn.stderr);
+    assert.equal(existsSync(marker), false, '--allow-cli-plugins=false must not opt into plugin imports');
+
+    // An invalid --sandbox value must fail closed and never import plugin code before parseCliArgs rejects it.
+    const invalidSandbox = runCli(['--sandbox=bogus', '--plugin-dir', dir, '-e', 'return 1;'], { CODEMODE_SANDBOX: 'quickjs' });
+    assert.equal(invalidSandbox.status, 2, invalidSandbox.stderr);
+    assert.equal(existsSync(marker), false, 'an invalid --sandbox value must not import plugin code');
   } finally {
     cleanup(root);
   }
@@ -198,6 +210,11 @@ export const recipes = { 'norun-run': { help: 'usage: x' } };
 
     const reservedNamespace = writePlugin(root, 'describe-ns', "export const name = 'describe';\nexport const tools = {};\n");
     await assert.rejects(() => loadExternalPlugins({ pluginDirs: [reservedNamespace] }), /reserved/i);
+
+    const reservedRecipe = writePlugin(root, 'reserved-recipe', `export const name = 'resrec';
+export const recipes = { test: { help: 'usage: x', run: async () => ({ payload: {}, exitCode: 0 }) } };
+`);
+    await assert.rejects(() => loadExternalPlugins({ pluginDirs: [reservedRecipe] }), /collides with a built-in recipe/i);
 
     // Direct registry callers cannot register a dotted plugin namespace.
     assert.throws(
@@ -290,8 +307,8 @@ export const recipes = {
 `);
     // The synthetic SIGINT is emitted in an isolated child process so it cannot reach other listeners.
     const script = join(root, 'run-wait.mjs');
-    const loaderUrl = pathToFileURL(resolve('src/plugin-loader.mjs')).href;
-    const recipesUrl = pathToFileURL(resolve('src/recipes.mjs')).href;
+    const loaderUrl = new URL('../src/plugin-loader.mjs', import.meta.url).href;
+    const recipesUrl = new URL('../src/recipes.mjs', import.meta.url).href;
     writeFileSync(script, `import { loadExternalPlugins } from ${JSON.stringify(loaderUrl)};
 import { executeRecipe } from ${JSON.stringify(recipesUrl)};
 const [plugin] = await loadExternalPlugins({ pluginDirs: [${JSON.stringify(dir)}] });
@@ -324,6 +341,11 @@ test('R11n rules: classifyNoisyCommand and the hook evaluator accept extraRules'
   // A suggest() function that returns a non-string must not produce "null"/"undefined" commands.
   const nullSuggest = [{ recipe: 'demo-echo', re: /^demo\s+echo/, suggest: () => null }];
   assert.equal(classifyNoisyCommand('demo echo hi', { extraRules: nullSuggest }), null);
+  // Missing recipe names, empty suggested commands, or unsafe regexes in raw extraRules are ignored.
+  assert.equal(classifyNoisyCommand('demo echo hi', { extraRules: [{ recipe: '', re: /^demo\s+echo/ }] }), null);
+  assert.equal(classifyNoisyCommand('demo echo hi', { extraRules: [{ recipe: 'demo-echo', match: () => '' }] }), null);
+  assert.equal(classifyNoisyCommand('demo echo hi', { extraRules: [{ recipe: 'demo-echo', match: () => ({ suggestedCommand: '   ' }) }] }), null);
+  assert.equal(classifyNoisyCommand('aaaaaaaaaa', { extraRules: [{ recipe: 'demo-echo', re: /^(a+)+$/ }] }), null);
 
   const blocked = evaluatePreToolUseHook('claude', { tool_name: 'Bash', tool_input: { command: 'demo echo hi' } }, { mode: 'rewrite', env: {}, extraRules });
   assert.equal(blocked.exitCode, 0);

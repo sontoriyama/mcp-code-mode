@@ -214,7 +214,11 @@ export function createRegistry({ plugins = [], externalPlugins = [], manifestPat
       flat.set(fullName, wrapped);
     }
     registry[namespace] = apiCopy;
-    catalog.push(...extCatalog);
+    catalog.push(...extCatalog.map((entry) => ({
+      ...entry,
+      params: entry.params && typeof entry.params === 'object' && !Array.isArray(entry.params) ? { ...entry.params } : {},
+      annotations: entry.annotations && typeof entry.annotations === 'object' && !Array.isArray(entry.annotations) ? { ...entry.annotations } : {},
+    })));
   }
 
   const loadedManifest = manifest

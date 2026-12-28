@@ -10,7 +10,8 @@ import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeH
 import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput } from './recipe-runners.mjs';
 import { findPluginRecipe } from './plugin-loader.mjs';
 
-export const RECIPE_NAMES = Object.freeze(['test', 'build', 'gh-prs', 'gh-ci', 'mcp-batch', 'wrap']);
+import { BUILTIN_RECIPE_NAMES as RECIPE_NAMES } from './builtin-plugins.mjs';
+export { RECIPE_NAMES };
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
 export const WRAP_DEFAULT_THRESHOLD_BYTES = 8 * 1024;
 export const WRAP_DEFAULT_GREP = 'error|fail|warn|\\bnot ok\\b';
@@ -137,9 +138,13 @@ const scrub = (text, redact = true, patterns = []) => (redact
 // of them, so sequential calls (gh-ci views, mcp-batch) are all covered, not just the first.
 const activeChildren = new Set();
 const hostInterrupt = { signal: null };
+const readOnlyHostInterrupt = Object.freeze({
+  get signal() {
+    return hostInterrupt.signal;
+  },
+});
 let signalHandler = null;
 let activeRecipeExecutions = 0;
-let outermostPreviousSignal = null;
 
 // Kill the whole process tree: a lone child.kill() leaves grandchildren holding the pipes open.
 function killProcessTree(child, sig) {
@@ -228,7 +233,7 @@ function bridgeHostSignals() {
   process.on('SIGTERM', signalHandler.SIGTERM);
 }
 function releaseHostSignals() {
-  if (!signalHandler || activeChildren.size > 0) return;
+  if (!signalHandler || activeChildren.size > 0 || activeRecipeExecutions > 0) return;
   process.removeListener('SIGINT', signalHandler.SIGINT);
   process.removeListener('SIGTERM', signalHandler.SIGTERM);
   signalHandler = null;
@@ -667,7 +672,6 @@ export async function executeRecipe(options = {}) {
     state.timer.unref?.();
   }
   if (activeRecipeExecutions === 0) {
-    outermostPreviousSignal = hostInterrupt.signal;
     hostInterrupt.signal = null;
   }
   activeRecipeExecutions += 1;
@@ -676,9 +680,9 @@ export async function executeRecipe(options = {}) {
   } finally {
     if (state.timer) clearTimeout(state.timer);
     activeRecipeExecutions -= 1;
-    // Only the outermost start clears the signal and the outer-most finish restores it, so
-    // overlapping executeRecipe calls cannot erase each other's observed interrupt.
-    if (activeRecipeExecutions === 0) hostInterrupt.signal = outermostPreviousSignal;
+    if (activeRecipeExecutions === 0) {
+      releaseHostSignals();
+    }
   }
 }
 
@@ -752,7 +756,7 @@ async function executeRecipeInner({
       spillFailed,
       runAudited,
       audit,
-      hostInterrupt,
+      hostInterrupt: readOnlyHostInterrupt,
       normalizeText,
       normRepo,
     });

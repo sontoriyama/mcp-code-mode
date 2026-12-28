@@ -129,7 +129,7 @@ const SUPPORTED_CLI_FLAGS = [
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--json', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
   '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--path',
-  '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
+  '--plugin-dir', '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--since', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
   '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
@@ -2032,7 +2032,7 @@ function argvHasFlag(argv, option) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = String(argv[i]);
     if (arg === '--') break;
-    if (arg === option || arg.startsWith(`${option}=`)) return true;
+    if (arg === option) return true;
   }
   return false;
 }
@@ -2047,13 +2047,17 @@ function argvHasAnyFlag(argv, options) {
   return false;
 }
 
+const OPTIONAL_VALUE_OPTIONS = new Set(['--list-tools']);
+
 function argvFirstPositional(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = String(argv[i]);
     if (arg === '--') break;
     if (arg.startsWith('-')) {
-      if (!arg.includes('=') && VALUE_TAKING_OPTIONS.has(arg)
-        && i + 1 < argv.length && !String(argv[i + 1]).startsWith('-')) i += 1;
+      if (!arg.includes('=') && VALUE_TAKING_OPTIONS.has(arg) && i + 1 < argv.length) {
+        const next = String(argv[i + 1]);
+        if (next !== '--' && (!OPTIONAL_VALUE_OPTIONS.has(arg) || !next.startsWith('-'))) i += 1;
+      }
       continue;
     }
     return arg;
@@ -2061,28 +2065,29 @@ function argvFirstPositional(argv) {
   return null;
 }
 
-function isQuickjsSandboxValue(value) {
-  return String(value ?? '').trim().toLowerCase() === 'quickjs';
-}
-
 function argvRequestsQuickjsSandbox(argv, env) {
-  // Mirror parseCliArgs: an explicit --sandbox flag overrides CODEMODE_SANDBOX, and the last
-  // flag wins, so the env value is only consulted when no flag appears before "--".
-  let sandbox = null;
-  let explicit = false;
+  // Reuse parseSandboxMode so pre-load sandbox checks stay aligned with parseCliArgs,
+  // failing closed on invalid/missing --sandbox values before importing external plugins.
+  let raw = env?.CODEMODE_SANDBOX;
+  let source = 'CODEMODE_SANDBOX';
   for (let i = 0; i < argv.length; i += 1) {
     const arg = String(argv[i]);
     if (arg === '--') break;
     if (arg === '--sandbox') {
-      sandbox = argv[i + 1] ?? null;
-      explicit = true;
+      raw = argv[i + 1];
+      source = '--sandbox';
+      if (raw === undefined) return true;
       i += 1;
     } else if (arg.startsWith('--sandbox=')) {
-      sandbox = arg.slice('--sandbox='.length);
-      explicit = true;
+      raw = arg.slice('--sandbox='.length);
+      source = '--sandbox';
     }
   }
-  return explicit ? isQuickjsSandboxValue(sandbox) : isQuickjsSandboxValue(env?.CODEMODE_SANDBOX);
+  try {
+    return parseSandboxMode(raw, source) === 'quickjs';
+  } catch {
+    return true;
+  }
 }
 
 async function main() {

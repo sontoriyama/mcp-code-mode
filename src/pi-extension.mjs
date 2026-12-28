@@ -65,7 +65,10 @@ let guardLocalRulesCache = { key: null, rules: [] };
 function guardLoadLocalPiRules() {
   const env = typeof process !== 'undefined' ? process.env : null;
   const configured = env && typeof env[PI_RULES_ENV] === 'string' ? env[PI_RULES_ENV].trim() : '';
-  if (!configured) return [];
+  if (!configured) {
+    guardLocalRulesCache = { key: null, rules: [] };
+    return [];
+  }
   let fd = null;
   let stat;
   try {

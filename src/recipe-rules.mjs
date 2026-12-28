@@ -3,6 +3,8 @@
 // extensions/setup generators. Zero external dependencies; Node.js >=20 ESM.
 // Importing this module must stay side-effect free.
 
+import { isUnsafeRegexSource } from './plugin-loader.mjs';
+
 export const VALID_ENFORCE_MODES = Object.freeze(['deny', 'rewrite']);
 
 export const COMPOUND_SHELL_RE = /&&|\|\||[;|<>`&]|\$\(|[\r\n]/;
@@ -222,6 +224,7 @@ export function classifyNoisyCommand(rawCommand, options = {}) {
   const extraRules = Array.isArray(options?.extraRules) ? options.extraRules : [];
   for (const rule of extraRules) {
     if (!rule || typeof rule !== 'object') continue;
+    const ruleRecipe = typeof rule.recipe === 'string' ? rule.recipe.trim() : '';
     if (typeof rule.match === 'function') {
       let outcome;
       try {
@@ -231,18 +234,24 @@ export function classifyNoisyCommand(rawCommand, options = {}) {
       }
       if (!outcome) continue;
       if (typeof outcome === 'string') {
-        return { recipe: rule.recipe, suggestedCommand: outcome, canRewrite: false };
+        if (!ruleRecipe || outcome.trim() === '') continue;
+        return { recipe: ruleRecipe, suggestedCommand: outcome, canRewrite: false };
       }
-      if (typeof outcome === 'object' && typeof outcome.suggestedCommand === 'string') {
+      if (typeof outcome === 'object' && typeof outcome.suggestedCommand === 'string' && outcome.suggestedCommand.trim() !== '') {
+        const matchedRecipe = typeof outcome.recipe === 'string' && outcome.recipe.trim() !== ''
+          ? outcome.recipe.trim()
+          : ruleRecipe;
+        if (!matchedRecipe) continue;
         return {
-          recipe: typeof outcome.recipe === 'string' ? outcome.recipe : rule.recipe,
+          recipe: matchedRecipe,
           suggestedCommand: outcome.suggestedCommand,
           canRewrite: outcome.canRewrite === undefined ? false : Boolean(outcome.canRewrite),
         };
       }
       continue;
     }
-    if (!(rule.re instanceof RegExp)) continue;
+    if (!ruleRecipe || !(rule.re instanceof RegExp)) continue;
+    if (rule.re.source.length > 1000 || isUnsafeRegexSource(rule.re.source)) continue;
     const testRe = (rule.re.global || rule.re.sticky)
       ? new RegExp(rule.re.source, rule.re.flags.replace(/[gy]/g, ''))
       : rule.re;
@@ -251,12 +260,12 @@ export function classifyNoisyCommand(rawCommand, options = {}) {
     try {
       if (typeof rule.suggest === 'function') {
         const suggested = rule.suggest({ rawCommand: trimmed, firstSegment, canRewrite });
-        if (typeof suggested !== 'string' || suggested === '') continue;
+        if (typeof suggested !== 'string' || suggested.trim() === '') continue;
         suggestedCommand = suggested;
       } else {
         suggestedCommand = rule.canRewrite === false
-          ? `mcp-code-mode ${rule.recipe}`
-          : buildWrapperCommand(rule.recipe, trimmed);
+          ? `mcp-code-mode ${ruleRecipe}`
+          : buildWrapperCommand(ruleRecipe, trimmed);
       }
     } catch {
       continue;
@@ -265,7 +274,7 @@ export function classifyNoisyCommand(rawCommand, options = {}) {
       ? (typeof rule.suggest === 'function' ? false : canRewrite)
       : Boolean(rule.canRewrite);
     return {
-      recipe: rule.recipe,
+      recipe: ruleRecipe,
       suggestedCommand,
       canRewrite: ruleCanRewrite,
     };

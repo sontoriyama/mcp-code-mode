@@ -5,6 +5,7 @@
 import { realpathSync, statSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { BUILTIN_PLUGIN_NAMES, BUILTIN_RECIPE_NAMES } from './builtin-plugins.mjs';
 
 export const PLUGIN_DIRS_ENV = 'MCP_CODE_MODE_PLUGIN_DIRS';
 export const PI_RULES_FILE_ENV = 'MCP_CODE_MODE_PI_RULES_FILE';
@@ -71,7 +72,7 @@ export function isUnsafeRegexSource(source) {
     if (ch === '*' || ch === '+') {
       if (lastQuant) return true;
       const lazy = source[i + 1] === '?';
-      if (!lazy) stack[stack.length - 1].unbounded = true;
+      stack[stack.length - 1].unbounded = true;
       i += 1 + (lazy ? 1 : 0);
       lastQuant = true;
       continue;
@@ -81,7 +82,7 @@ export function isUnsafeRegexSource(source) {
       if (brace) {
         if (lastQuant) return true;
         const lazy = source[i + brace.len] === '?';
-        if (brace.unbounded && !lazy) stack[stack.length - 1].unbounded = true;
+        if (brace.unbounded) stack[stack.length - 1].unbounded = true;
         i += brace.len + (lazy ? 1 : 0);
         lastQuant = true;
         continue;
@@ -317,7 +318,11 @@ function resolveContract(mod) {
   return mod ?? {};
 }
 
-export function normalizeExternalPlugin(mod, { sourcePath = '<plugin>', builtinNames = [], reservedRecipeNames = [] } = {}) {
+export function normalizeExternalPlugin(mod, {
+  sourcePath = '<plugin>',
+  builtinNames = BUILTIN_PLUGIN_NAMES,
+  reservedRecipeNames = BUILTIN_RECIPE_NAMES,
+} = {}) {
   const contract = resolveContract(mod);
   const name = typeof contract.name === 'string' ? contract.name.trim() : '';
   if (!PLUGIN_NAME_RE.test(name)) {
@@ -340,8 +345,8 @@ export async function loadExternalPlugins({
   pluginDirs = [],
   env = null,
   cwd = process.cwd(),
-  builtinNames = [],
-  reservedRecipeNames = [],
+  builtinNames = BUILTIN_PLUGIN_NAMES,
+  reservedRecipeNames = BUILTIN_RECIPE_NAMES,
 } = {}) {
   const entries = resolvePluginEntries({ pluginDirs, env, cwd });
   const plugins = [];
