@@ -1,7 +1,7 @@
 ---
 name: mcp-code-mode
-skill_version: "23"
-description: "Use on turn 1 whenever reading verbose CLI/MCP outputs (> 8-16 KB), triaging noisy test/build runs or broad cross-file sweeps with --compact --always-spill (O(N²) context-bloat defense), mixing CLI + MCP in one script, filtering spilled output with spill.grep(), or enforcing host guardrails (redaction, --policy readonly, quotas, HMAC audit). Keep local file edits and targeted single-file reads on native tools."
+skill_version: "24"
+description: "Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in shell: route them through mcp-code-mode test -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native tools."
 ---
 
 # mcp-code-mode
@@ -146,7 +146,7 @@ Shrink output at the source before any wrapper exists. Usage shares below are ro
 | `psql`/`mysql` | `-t`, `--tuples-only`, `-Y` | ~40% |
 | `journalctl` / `systemctl` | `-q`, `--no-pager`, `-n 200` | ~30% |
 
-When the quiet flags are not enough, wrap the command instead of reading it raw: `mcp-code-mode wrap --preset <name> -- <command>` with presets `git-diff`, `git-log`, `gh-log`, `npm-build`, `docker-logs`, `kubectl`, `terraform`, `cloud-json`, `curl-v`, `sql`, `journal` (each fixes a threshold, head/tail and line filter; explicit flags win). The PreToolUse guard rewrites `git diff`, `git log -p`, `docker logs`, `kubectl logs`, `journalctl` and noisy test/build commands to the matching recipe.
+When the quiet flags are not enough, wrap the command instead of reading it raw: `mcp-code-mode wrap --preset <name> -- <command>` with presets `git-diff`, `git-log`, `git-status`, `gh-log`, `npm-build`, `lint`, `rg`, `docker-logs`, `kiri`, `kubectl`, `terraform`, `cloud-json`, `curl-v`, `sql`, `journal` (each fixes a threshold, head/tail and line filter; explicit flags win). The PreToolUse guard rewrites `git diff`, `git log -p`, `docker logs`, `kubectl logs`, `journalctl`, `kiri diag logs` and noisy test/build commands to the matching recipe. Kiri is a drop-in Docker engine: `docker` keeps working through its context, so the docker presets and guard rules apply unchanged.
 
 ## Rules
 

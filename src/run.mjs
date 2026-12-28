@@ -124,10 +124,10 @@ export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 export const DEFAULT_CLI_LIST_TOOLS_LIMIT = 50;
 const SUPPORTED_CLI_FLAGS = [
-  '--agents', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
+  '--agents', '--agents-rule', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
   '--always-spill', '--args-file', '--audit-actor', '--audit-log', '--body-file', '--cache', '--cache-ttl',
   '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
-  '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--grep', '--head', '--help',
+  '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--global', '--grep', '--head', '--help',
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--json', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
   '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--path',
@@ -305,6 +305,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     hookEnforceMode: null,
     hookNoEnforce: false,
     skillPath: null,
+    agentsRulePath: null,
+    agentsRuleGlobal: false,
     dir: null,
     json: false,
     skillsPolicy: 'warn',
@@ -981,6 +983,20 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
       }
       opts.skillsPolicy = policy;
       opts.skillsPolicyExplicit = true;
+    } else if (arg === '--agents-rule') {
+      opts.mode = 'agents-rule';
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('-') && argv[i + 1].trim() !== '') {
+        opts.agentsRulePath = argv[++i];
+      }
+    } else if (arg.startsWith('--agents-rule=')) {
+      opts.mode = 'agents-rule';
+      const rulePath = arg.slice('--agents-rule='.length).trim();
+      if (!rulePath) {
+        throw new Error('--agents-rule= requires a non-empty file path');
+      }
+      opts.agentsRulePath = rulePath;
+    } else if (arg === '--global') {
+      opts.agentsRuleGlobal = true;
     } else if (arg === '--setup') {
       opts.mode = 'setup';
     } else if (arg === '--agents') {
@@ -1171,7 +1187,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     throw new Error('--max-line-chars requires the wrap subcommand');
   }
 
-  if (opts.setupAgents !== null && opts.mode !== 'setup' && opts.mode !== 'init') {
+  if (opts.setupAgents !== null && opts.mode !== 'setup' && opts.mode !== 'init' && opts.mode !== 'agents-rule') {
     throw new Error('--agents requires --setup');
   }
   if (opts.setupTarget !== null && opts.mode !== 'setup' && opts.mode !== 'init') {
@@ -1610,6 +1626,20 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     return opts;
   }
 
+  if (opts.mode === 'agents-rule') {
+    if (opts.agentsRuleGlobal && opts.agentsRulePath !== null) {
+      throw new Error('--global cannot be combined with an explicit --agents-rule <path>');
+    }
+    if (!opts.agentsRuleGlobal && opts.setupAgents !== null) {
+      throw new Error('--agents with --agents-rule requires --global');
+    }
+    return opts;
+  }
+
+  if (opts.agentsRuleGlobal) {
+    throw new Error('--global is only supported with --agents-rule');
+  }
+
   if (opts.validate && opts.mode !== 'recipe' && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode) && positional.length === 0) {
     throw new Error('--validate / --dry-run requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
   }
@@ -1888,6 +1918,8 @@ function usageText() {
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>] [--compact]',
     `  mcp-code-mode --install-skill <all|generic|${Object.keys(SKILL_FILES).join('|')}> [--dir <dir> | --skill-path <file>] [--force]`,
     '      With "all", installs/updates only detected harnesses (commandcode, antigravity, pig, muse) without creating folders for uninstalled agents; pass an explicit target (or "generic --dir <dir>" for Claude Code, Codex, etc.) to install into a new location.',
+    '  mcp-code-mode --agents-rule [path | --global [--agents <csv|all>]] [--dry-run]',
+    '      Non-destructively inserts or updates the short shell-output rule block (<!-- mcp-code-mode:start --> ... <!-- mcp-code-mode:end -->) in AGENTS.md, a custom file, or detected global harness instruction files (claude, codex, gemini, antigravity, opencode), preserving all existing user/meta-harness content verbatim with atomic write + backup.',
     '  mcp-code-mode stats|gain [--json] [--since <epochMs|ISO>]',
     '      Prints the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 tokens at $3/1M input tokens). --json prints the same report without decoration; --since <epochMs|ISO> windows it to runs recorded at or after that instant (bounded per-run ledger, last 500 runs; older runs predate per-run timestamps and are not attributable, so an empty window reports samples 0 with a note); --no-telemetry or CODEMODE_NO_TELEMETRY=1 shows the disabled notice.',
     '  mcp-code-mode spill.search <query> [--limit <n>] [--offset <n>] [--name <file> | --path <file>] [--json]',
@@ -2560,6 +2592,23 @@ async function main() {
       dir: opts.dir,
       force: opts.force,
     });
+    console.log(safeJsonStringify(outcome, 2));
+    process.exitCode = outcome.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
+    return;
+  }
+
+  if (opts.mode === 'agents-rule') {
+    const { installAgentsRule, installGlobalAgentsRules } = await import('./agents-rule.mjs');
+    const outcome = opts.agentsRuleGlobal
+      ? installGlobalAgentsRules({
+          agents: opts.setupAgents,
+          dryRun: opts.validate,
+        })
+      : installAgentsRule({
+          filePath: opts.agentsRulePath,
+          cwd: process.cwd(),
+          dryRun: opts.validate,
+        });
     console.log(safeJsonStringify(outcome, 2));
     process.exitCode = outcome.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
     return;

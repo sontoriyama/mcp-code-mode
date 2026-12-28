@@ -226,15 +226,36 @@ function execNpmPackDryRunJson(cwd = ROOT) {
     throw new Error(`npm pack --dry-run --json failed (exit ${res.status}): ${res.stderr || res.stdout}`);
   }
   const stdout = String(res.stdout ?? '').trim();
-  const start = stdout.indexOf('[');
-  if (start === -1) {
+  // npm <=10 prints an array of pack entries; npm 11 prints an object keyed by package name.
+  // CLI chatter before the JSON (an '[warn]' line, for instance) can shift the start, so try
+  // every candidate opening bracket and keep the first value that really looks like a pack entry.
+  // Only line-initial brackets are candidates (bounded: at most 32 attempts, so a noisy
+  // prefix cannot turn this into quadratic work), and a real pack entry must carry the
+  // identity fields npm emits next to its file list.
+  const starts = [];
+  for (let i = 0; i < stdout.length && starts.length < 32; i += 1) {
+    if (i !== 0 && stdout[i - 1] !== '\n') continue;
+    const ch = stdout[i];
+    if (ch === '[' || ch === '{') starts.push(i);
+  }
+  let entry = null;
+  for (const start of starts) {
+    if (entry !== null) break;
+    try {
+      const decoded = JSON.parse(stdout.slice(start));
+      const entries = Array.isArray(decoded) ? decoded : Object.values(decoded ?? {});
+      const found = entries.find(
+        (c) => c && Array.isArray(c.files) && typeof c.name === 'string' && typeof c.entryCount === 'number'
+      );
+      if (found) entry = found;
+    } catch {
+      // not the JSON payload; keep scanning
+    }
+  }
+  if (entry === null) {
     throw new Error(`unexpected npm pack --dry-run --json output: ${stdout.slice(0, 200)}`);
   }
-  const parsed = JSON.parse(stdout.slice(start));
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error('npm pack --dry-run --json returned an empty array');
-  }
-  return parsed[0];
+  return entry;
 }
 
 export function runPackVerification({ cwd = ROOT } = {}) {

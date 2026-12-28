@@ -5,7 +5,7 @@
 // foreign servers, foreign keys and (for JSON) the file's own indentation and line endings are
 // preserved, and an existing entry that differs is a conflict unless --force is passed.
 import { randomBytes, randomUUID } from 'node:crypto';
-import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,7 @@ export const DEFAULT_COMMAND = 'mcp-code-mode';
 export const DEFAULT_ARGS = Object.freeze(['--serve-mcp']);
 export const SANDBOX_QUICKJS_ARGS = Object.freeze(['--serve-mcp', '--sandbox', 'quickjs']);
 export const DEFAULT_RUN_SCRIPT = resolve(fileURLToPath(new URL('./run.mjs', import.meta.url)));
+const OWN_SRC_DIR = realPathOr(dirname(fileURLToPath(import.meta.url)));
 
 const SETUP_PASSTHROUGH_FLAGS = new Set([
   '--sandbox',
@@ -185,16 +186,167 @@ function matchPackagedCommandAndArgs({ storedCommand, storedArgs, defaultCommand
 
 const UPSTREAM_FLAGS = ['--mcp-config', '--mcp', '--plugins', '--manifest'];
 
-// Only an entry that really launches mcp-code-mode can be missing upstreams. A different server or
-// a user wrapper that happens to use --serve-mcp is none of this diagnostic's business.
+const NPX_BOOL_FLAGS = new Set(['-y', '--yes', '-q', '--quiet', '--no', '--no-install', '--prefer-offline']);
+
+// A `node <script>` entry is only ours when the script really belongs to this package: another
+// tool may also ship a `cli.mjs` that happens to take `--serve-mcp`, and deleting its entry would
+// be destroying a config we never wrote.
+function realPathOr(filePath) {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return filePath;
+  }
+}
+
+function isOwnServerScript(script) {
+  if (typeof script !== 'string' || !script.trim()) return false;
+  const raw = script.trim();
+  // A relative script path would be resolved against this process's cwd, not the host's, so it
+  // cannot prove ownership: never claim (and never delete) an entry on a guess.
+  if (!isAbsolute(raw)) return false;
+  const base = raw.split(/[\\/]/).pop().toLowerCase();
+  if (base !== 'cli.mjs' && base !== 'run.mjs') return false;
+  // Follow symlinks so a package installed through a link (pnpm, npm link) still matches.
+  const resolved = realPathOr(resolve(raw));
+  const dir = dirname(resolved);
+  const sameDir = process.platform === 'win32' ? dir.toLowerCase() === OWN_SRC_DIR.toLowerCase() : dir === OWN_SRC_DIR;
+  if (sameDir) return true;
+  // Another copy of the same package: its package.json must name mcp-code-mode AND the script
+  // must sit in that package's own src/ directory (a tool nested under a directory whose
+  // package.json happens to carry our name is not our cli.mjs/run.mjs).
+  let current = dir;
+  for (;;) {
+    let raw = null;
+    try {
+      raw = readFileSync(join(current, 'package.json'), 'utf8');
+    } catch {
+      // ENOENT means "no package here"; EACCES/ENOTDIR on a parent must not hide a real package
+      // further up, so keep climbing either way.
+    }
+    if (raw !== null) {
+      let name = null;
+      try {
+        name = JSON.parse(raw)?.name;
+      } catch {
+        return false;
+      }
+      if (name !== 'mcp-code-mode' && name !== '@sontoriyama/mcp-code-mode') return false;
+      const expected = resolve(realPathOr(current), 'src', base);
+      return process.platform === 'win32' ? resolved.toLowerCase() === expected.toLowerCase() : resolved === expected;
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return false;
+}
+
+// Only an entry that really launches mcp-code-mode can be missing upstreams or duplicate our
+// canonical server key. A different server or a user wrapper is none of this diagnostic's business.
 function selfServerArgs(command, args) {
   if (!Array.isArray(args)) return null;
   const strings = args.filter((a) => typeof a === 'string');
   const base = typeof command === 'string' ? (command.trim().split(/[\\/]/).pop() ?? '').toLowerCase() : '';
   if (/^mcp-code-mode(\.(cmd|exe|bat|ps1|mjs))?$/.test(base)) return strings;
   const first = strings[0] ? (strings[0].split(/[\\/]/).pop() ?? '').toLowerCase() : '';
-  if (/^node(\.exe)?$/.test(base) && first === 'run.mjs') return strings.slice(1);
+  if (/^node(\.exe)?$/.test(base) && (first === 'run.mjs' || first === 'cli.mjs') && isOwnServerScript(strings[0])) {
+    return strings.slice(1);
+  }
+  if (/^(npx|bunx)(\.(cmd|exe|bat|ps1))?$/.test(base)) {
+    let idx = 0;
+    while (idx < strings.length && NPX_BOOL_FLAGS.has(strings[idx])) idx++;
+    if (idx < strings.length && /^(@sontoriyama\/)?mcp-code-mode(@[^\s]+)?$/i.test(strings[idx])) {
+      return strings.slice(idx + 1);
+    }
+  }
   return null;
+}
+
+function isSelfServeMcpEntry(command, args) {
+  const strings = selfServerArgs(command, args);
+  return Boolean(strings && strings[0] === '--serve-mcp');
+}
+
+function isDisabledMcpEntry(spec, record) {
+  if (!isPlainObject(record)) return false;
+  if (record.disabled === true || record.enabled === false) return true;
+  // Jan runs every entry unless it says `active: false`; its file has no `disabled` switch.
+  return spec?.id === 'jan' && record.active === false;
+}
+
+// Duplicate discovery reads the argument vector independently of optional settings (Kilo stores it
+// in `command` as an argv array and may carry `environment`, `enabled`, ... next to it).
+function duplicateEntryCommandAndArgs(spec, stored) {
+  if (isPlainObject(stored) && spec?.argv && Array.isArray(stored.command)) {
+    return { command: typeof stored.command[0] === 'string' ? stored.command[0] : null, args: stored.command.slice(1) };
+  }
+  return { command: entryCommandOf(stored, null), args: storedArgsOf(spec, stored) };
+}
+
+function findDuplicateJsonEntries(spec, servers, serverName) {
+  const duplicates = [];
+  for (const [key, value] of Object.entries(servers)) {
+    if (key === serverName || isDisabledMcpEntry(spec, value)) continue;
+    const { command: cmd, args } = duplicateEntryCommandAndArgs(spec, value);
+    if (isSelfServeMcpEntry(cmd, args)) {
+      duplicates.push({ key, command: cmd, args });
+    }
+  }
+  return duplicates;
+}
+
+function findDuplicateChatboxEntries(spec, servers, serverName) {
+  const duplicates = [];
+  for (let i = 0; i < servers.length; i++) {
+    const s = servers[i];
+    if (!isPlainObject(s) || s.name === serverName || isDisabledMcpEntry(spec, s)) continue;
+    const { command: cmd, args } = duplicateEntryCommandAndArgs(spec, s);
+    if (isSelfServeMcpEntry(cmd, args)) {
+      duplicates.push({ index: i, key: typeof s.name === 'string' && s.name ? s.name : `#${i}`, command: cmd, args });
+    }
+  }
+  return duplicates;
+}
+
+function findDuplicateTomlEntries(text, serverName) {
+  const src = String(text ?? '');
+  const tables = scanTomlTables(src);
+  const duplicates = [];
+  const duplicateKeys = new Set();
+  for (const table of tables) {
+    if (!Array.isArray(table.path) || table.path.length !== 2 || table.path[0] !== 'mcp_servers') continue;
+    const name = table.path[1];
+    if (!name || name === serverName) continue;
+    const parsed = parseTomlTableCommandAndArgs(src.slice(table.start, table.end), { allowExtraKeys: true });
+    if (!parsed || !isSelfServeMcpEntry(parsed.command, parsed.args)) continue;
+    duplicateKeys.add(name);
+    duplicates.push({ key: name, start: table.start, end: table.end, command: parsed.command, args: parsed.args });
+  }
+  if (duplicateKeys.size > 0) {
+    // A duplicate server's subtables (`[mcp_servers.old.env]`) belong to it: leaving them behind
+    // would keep a table for a server that no longer exists.
+    for (const table of tables) {
+      if (!Array.isArray(table.path) || table.path.length < 3 || table.path[0] !== 'mcp_servers') continue;
+      if (!duplicateKeys.has(table.path[1])) continue;
+      duplicates.push({ key: table.path[1], start: table.start, end: table.end });
+    }
+  }
+  return duplicates;
+}
+
+function removeExactSpans(text, spans) {
+  if (spans.length === 0) return text;
+  const ordered = [...spans].sort((a, b) => b.start - a.start);
+  let out = text;
+  for (const { start, end } of ordered) {
+    out = out.slice(0, start) + out.slice(end);
+  }
+  return out;
+}
+
+function duplicateUpstreamGap(duplicates) {
+  return duplicates.some((d) => upstreamGap(d.command, d.args).noUpstreams === true) ? { noUpstreams: true } : {};
 }
 
 // Entries that start --serve-mcp with no upstream flag expose an empty tools.* inside run_code.
@@ -219,7 +371,7 @@ function storedArgsOf(spec, stored) {
 
 function extractEntryCommandAndArgs(spec, stored) {
   if (!isPlainObject(stored)) return null;
-  if (spec.argv) {
+  if (spec?.argv) {
     const keys = Object.keys(stored);
     if (keys.some((k) => k !== 'type' && k !== 'command')) return null;
     if (stored.type !== (spec.entryType ?? 'local')) return null;
@@ -238,64 +390,348 @@ function extractEntryCommandAndArgs(spec, stored) {
   return { command: stored.command, args: stored.args };
 }
 
-function parseTomlStringArray(raw) {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return null;
-  const inner = trimmed.slice(1, -1).trim();
-  if (inner === '') return [];
-  const items = [];
-  let i = 0;
-  while (i < inner.length) {
-    while (i < inner.length && /[\s,]/.test(inner[i])) i++;
-    if (i >= inner.length) break;
-    const quote = inner[i];
-    if (quote !== '"' && quote !== "'") return null;
-    i++;
-    let value = '';
-    let closed = false;
-    while (i < inner.length) {
-      const ch = inner[i++];
-      if (quote === '"' && ch === '\\') {
-        if (i >= inner.length) return null;
-        value += inner[i++];
-        continue;
-      }
-      if (ch === quote) {
-        closed = true;
-        break;
-      }
-      value += ch;
+// --- Minimal TOML scanning ----------------------------------------------------------------
+// Multiline strings (basic `"""` or literal `'''`) can contain text that looks like TOML: a
+// `[mcp_servers.fake]` inside `developer_instructions = '''…'''` is not a table and must never be
+// discovered, selected or removed. The helpers below track string/comment boundaries.
+
+function skipTomlString(src, start) {
+  const quote = src[start];
+  if (quote !== '"' && quote !== "'") return start + 1;
+  const triple = src.startsWith(quote.repeat(3), start);
+  let i = start + (triple ? 3 : 1);
+  while (i < src.length) {
+    if (triple && src.startsWith(quote.repeat(3), i)) return i + 3;
+    const ch = src[i];
+    if (!triple && ch === '\n') return i;
+    if (quote === '"' && ch === '\\') {
+      i += 2;
+      continue;
     }
-    if (!closed) return null;
-    items.push(value);
-    while (i < inner.length && /\s/.test(inner[i])) i++;
-    if (i < inner.length && inner[i] !== ',') return null;
-    if (inner[i] === ',') i++;
+    if (!triple && ch === quote) return i + 1;
+    i++;
   }
-  return items;
+  return src.length;
 }
 
-function parseTomlTableCommandAndArgs(tableText) {
-  const lines = normalizeEol(tableText).split('\n').slice(1);
+const TOML_SIMPLE_ESCAPES = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', '"': '"', '\\': '\\' };
+
+function decodeTomlBasicEscape(src, index) {
+  const esc = src[index];
+  if (esc === undefined) return null;
+  if (Object.hasOwn(TOML_SIMPLE_ESCAPES, esc)) return { text: TOML_SIMPLE_ESCAPES[esc], next: index + 1 };
+  if (esc === 'u' || esc === 'U') {
+    const width = esc === 'u' ? 4 : 8;
+    const hex = src.slice(index + 1, index + 1 + width);
+    if (hex.length !== width || !/^[0-9A-Fa-f]+$/.test(hex)) return null;
+    const code = parseInt(hex, 16);
+    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return null;
+    return { text: String.fromCodePoint(code), next: index + 1 + width };
+  }
+  return null;
+}
+
+function parseTomlKeyPath(inner) {
+  const s = inner.trim();
+  const parts = [];
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length) break;
+    let part;
+    if (s[i] === '"' || s[i] === "'") {
+      const quote = s[i++];
+      let value = '';
+      let closed = false;
+      while (i < s.length) {
+        const ch = s[i++];
+        if (quote === '"' && ch === '\\') {
+          const decoded = decodeTomlBasicEscape(s, i);
+          if (!decoded) return null;
+          value += decoded.text;
+          i = decoded.next;
+          continue;
+        }
+        if (ch === quote) {
+          closed = true;
+          break;
+        }
+        value += ch;
+      }
+      if (!closed) return null;
+      part = value;
+    } else {
+      const m = /^[A-Za-z0-9_-]+/.exec(s.slice(i));
+      if (!m) return null;
+      part = m[0];
+      i += m[0].length;
+    }
+    parts.push(part);
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i < s.length) {
+      if (s[i] !== '.') return null;
+      i++;
+    }
+  }
+  return parts.length > 0 ? parts : null;
+}
+
+function parseTomlTableHeaderLine(src, bracketIndex, lineStart) {
+  const isArray = src[bracketIndex + 1] === '[';
+  let i = bracketIndex + (isArray ? 2 : 1);
+  const innerStart = i;
+  let closeAt = -1;
+  let afterClose = -1;
+  while (i < src.length && src[i] !== '\n') {
+    const ch = src[i];
+    if (ch === '"' || ch === "'") {
+      i = skipTomlString(src, i);
+      continue;
+    }
+    if (ch === ']') {
+      if (isArray) {
+        if (src[i + 1] !== ']') return null;
+        closeAt = i;
+        afterClose = i + 2;
+      } else {
+        closeAt = i;
+        afterClose = i + 1;
+      }
+      break;
+    }
+    if (ch === '[') return null;
+    i++;
+  }
+  if (closeAt < 0) return null;
+  let j = afterClose;
+  while (j < src.length && (src[j] === ' ' || src[j] === '\t' || src[j] === '\r')) j++;
+  if (j < src.length && src[j] === '#') {
+    while (j < src.length && src[j] !== '\n') j++;
+  }
+  if (j < src.length && src[j] !== '\n') return null;
+  const lineEnd = j < src.length ? j + 1 : j;
+  return {
+    lineStart,
+    lineEnd,
+    path: isArray ? null : parseTomlKeyPath(src.slice(innerStart, closeAt)),
+  };
+}
+
+function scanTomlTables(text) {
+  const src = String(text ?? '');
+  const found = [];
+  let i = 0;
+  let lineStart = 0;
+  let onlyWs = true;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '\n') {
+      i++;
+      lineStart = i;
+      onlyWs = true;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (onlyWs && ch === '[') {
+      const parsed = parseTomlTableHeaderLine(src, i, lineStart);
+      if (parsed) {
+        found.push(parsed);
+        i = parsed.lineEnd;
+        lineStart = i;
+        onlyWs = true;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      i = skipTomlString(src, i);
+      onlyWs = false;
+      continue;
+    }
+    onlyWs = false;
+    i++;
+  }
+  return found.map((table, idx) => ({
+    ...table,
+    start: table.lineStart,
+    end: idx + 1 < found.length ? found[idx + 1].lineStart : src.length,
+  }));
+}
+
+function findTomlTable(text, serverName) {
+  return scanTomlTables(text).find(
+    (table) => Array.isArray(table.path) && table.path.length === 2 && table.path[0] === 'mcp_servers' && table.path[1] === serverName,
+  ) ?? null;
+}
+
+function tomlReadString(src, start) {
+  const quote = src[start];
+  if (quote !== '"' && quote !== "'") return null;
+  const triple = src.startsWith(quote.repeat(3), start);
+  let i = start + (triple ? 3 : 1);
+  let value = '';
+  while (i < src.length) {
+    if (triple && src.startsWith(quote.repeat(3), i)) return { value, next: i + 3 };
+    const ch = src[i];
+    if (!triple && ch === '\n') return null;
+    if (quote === '"' && ch === '\\') {
+      if (i + 1 >= src.length) return null;
+      const esc = src[i + 1];
+      if (triple && (esc === '\n' || esc === '\r')) {
+        let j = i + 1;
+        while (j < src.length && /\s/.test(src[j])) j++;
+        i = j;
+        continue;
+      }
+      const decoded = decodeTomlBasicEscape(src, i + 1);
+      if (!decoded) return null;
+      value += decoded.text;
+      i = decoded.next;
+      continue;
+    }
+    if (!triple && ch === quote) return { value, next: i + 1 };
+    value += ch;
+    i++;
+  }
+  return null;
+}
+
+function skipTomlValueSpace(src, start) {
+  let i = start;
+  while (i < src.length) {
+    if (/\s/.test(src[i])) {
+      i++;
+      continue;
+    }
+    if (src[i] === '#') {
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function tomlReadArray(src, start) {
+  let i = start + 1;
+  const items = [];
+  for (;;) {
+    i = skipTomlValueSpace(src, i);
+    if (i >= src.length) return null;
+    if (src[i] === ']') return { value: items, next: i + 1 };
+    const item = tomlReadString(src, i);
+    if (!item) return null;
+    items.push(item.value);
+    i = skipTomlValueSpace(src, item.next);
+    if (i >= src.length) return null;
+    if (src[i] === ',') {
+      i++;
+      continue;
+    }
+    if (src[i] === ']') return { value: items, next: i + 1 };
+    return null;
+  }
+}
+
+function readTomlValue(src, start) {
+  let i = start;
+  while (i < src.length && (src[i] === ' ' || src[i] === '\t')) i++;
+  if (i >= src.length || src[i] === '\n') return null;
+  const ch = src[i];
+  let type;
+  let value = null;
+  let next;
+  if (ch === '"' || ch === "'") {
+    const s = tomlReadString(src, i);
+    if (!s) return null;
+    type = 'string';
+    value = s.value;
+    next = s.next;
+  } else if (ch === '[') {
+    const a = tomlReadArray(src, i);
+    if (!a) return null;
+    type = 'array';
+    value = a.value;
+    next = a.next;
+  } else if (ch === '{') {
+    let depth = 0;
+    let j = i;
+    let closed = false;
+    while (j < src.length) {
+      const c = src[j];
+      if (c === '"' || c === "'") {
+        const s = tomlReadString(src, j);
+        if (!s) return null;
+        j = s.next;
+        continue;
+      }
+      if (c === '\n') return null;
+      if (c === '{') depth++;
+      if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          j++;
+          closed = true;
+          break;
+        }
+      }
+      j++;
+    }
+    if (!closed) return null;
+    type = 'other';
+    next = j;
+  } else {
+    let j = i;
+    while (j < src.length && src[j] !== '\n' && src[j] !== '#') j++;
+    type = 'other';
+    value = src.slice(i, j).trim();
+    next = j;
+  }
+  let k = next;
+  while (k < src.length && (src[k] === ' ' || src[k] === '\t' || src[k] === '\r')) k++;
+  if (k < src.length && src[k] === '#') {
+    while (k < src.length && src[k] !== '\n') k++;
+  }
+  if (k < src.length && src[k] !== '\n') return null;
+  return { type, value, next: k < src.length ? k + 1 : k };
+}
+
+// Reads command/args out of a `[mcp_servers.<name>]` table body. `allowExtraKeys` is used only by
+// duplicate discovery (an entry with `env`/`timeout` is still ours); the packaged-entry comparison
+// keeps rejecting extra settings.
+function parseTomlTableCommandAndArgs(tableText, { allowExtraKeys = false } = {}) {
+  const src = normalizeEol(String(tableText ?? ''));
+  const firstNl = src.indexOf('\n');
+  if (firstNl === -1) return null;
+  let i = firstNl + 1;
   let command = null;
   let args = null;
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const cmdMatch = /^command\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:#.*)?$/.exec(line);
-    if (cmdMatch) {
-      if (command !== null) return null;
-      command = cmdMatch[1] === undefined ? cmdMatch[2] : cmdMatch[1].replace(/\\(["\\])/g, '$1');
-      continue;
+  while (i < src.length) {
+    i = skipTomlValueSpace(src, i);
+    if (i >= src.length) break;
+    const eq = src.indexOf('=', i);
+    const lineEnd = src.indexOf('\n', i);
+    if (eq === -1 || (lineEnd !== -1 && eq > lineEnd)) return null;
+    const key = src.slice(i, eq).trim();
+    if (!key || /[\n\r]/.test(key)) return null;
+    const value = readTomlValue(src, eq + 1);
+    if (!value) return null;
+    if (key === 'command') {
+      if (command !== null || value.type !== 'string') return null;
+      command = value.value;
+    } else if (key === 'args') {
+      if (args !== null || value.type !== 'array') return null;
+      args = value.value;
+    } else if (!allowExtraKeys) {
+      return null;
     }
-    const argsMatch = /^args\s*=\s*(\[.*\])\s*(?:#.*)?$/.exec(line);
-    if (argsMatch) {
-      if (args !== null) return null;
-      args = parseTomlStringArray(argsMatch[1]);
-      if (args === null) return null;
-      continue;
-    }
-    return null;
+    i = value.next;
   }
   if (command === null || args === null) return null;
   return { command, args };
@@ -998,14 +1434,36 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
 
   const servers = isPlainObject(root[container]) ? root[container] : {};
   const before = Object.hasOwn(servers, serverName) ? servers[serverName] : undefined;
+  const duplicateKeys = findDuplicateJsonEntries(spec, servers, serverName).map((d) => d.key);
+  const duplicateSet = new Set(duplicateKeys);
   const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
 
-  if (before !== undefined && sameEntry(spec, before, entry)) {
+  if (before !== undefined && sameEntry(spec, before, entry) && duplicateKeys.length === 0) {
     return { ok: true, status: 'up-to-date', written: false, ...base };
   }
 
-  const conflict = before !== undefined && !force;
-  const nextRoot = { ...root, [container]: { ...servers, [serverName]: entry } };
+  if ((before !== undefined || duplicateKeys.length > 0) && !force) {
+    const dupMessage = duplicateKeys.length > 0
+      ? `found duplicate mcp-code-mode entry under key(s) ${duplicateKeys.map((k) => `"${k}"`).join(', ')} in ${filePath}; re-run with --force to replace and deduplicate into "${serverName}"`
+      : `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`;
+    return {
+      ok: false,
+      status: 'conflict',
+      written: false,
+      ...base,
+      ...(duplicateKeys.length > 0 ? { duplicateEntries: duplicateKeys } : {}),
+      message: dupMessage,
+      fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
+    };
+  }
+
+  // Object.fromEntries defines own properties: plain assignment would route an own `__proto__`
+  // server key through the prototype setter and silently drop it from the file.
+  const nextServers = Object.fromEntries([
+    ...Object.entries(servers).filter(([key]) => !duplicateSet.has(key)),
+    [serverName, entry],
+  ]);
+  const nextRoot = { ...root, [container]: nextServers };
   const eol = text !== null && text.includes('\r\n') ? '\r\n' : '\n';
   let serialized = JSON.stringify(nextRoot, null, text === null ? '  ' : detectIndent(text));
   if (eol === '\r\n') serialized = serialized.replace(/\n/g, '\r\n');
@@ -1031,28 +1489,21 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
     if (!sameJson(verify[key], root[key])) return verifyFailed(`top-level key "${key}" would change`);
   }
   for (const key of Object.keys(servers)) {
-    if (key === serverName) continue;
+    if (key === serverName || duplicateSet.has(key)) continue;
     if (!sameJson(verify[container][key], servers[key])) return verifyFailed(`server "${key}" would change`);
   }
-
-  if (conflict) {
-    return {
-      ok: false,
-      status: 'conflict',
-      written: false,
-      ...base,
-      message: `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`,
-      fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
-    };
+  for (const dupKey of duplicateKeys) {
+    if (Object.hasOwn(verify[container], dupKey)) return verifyFailed(`duplicate server "${dupKey}" was not removed`);
   }
 
-  const status = before !== undefined ? 'updated' : (text === null ? 'created' : 'added');
+  const status = (before !== undefined || duplicateKeys.length > 0) ? 'updated' : (text === null ? 'created' : 'added');
   const preview = {
     bytesBefore: text === null ? 0 : Buffer.byteLength(text, 'utf8'),
     bytesAfter: Buffer.byteLength(serialized, 'utf8'),
   };
+  const removedMeta = duplicateKeys.length > 0 ? { removedDuplicates: duplicateKeys } : {};
   if (dryRun) {
-    return { ok: true, status, written: false, dryRun: true, preview, ...base };
+    return { ok: true, status, written: false, dryRun: true, preview, ...removedMeta, ...base };
   }
   let backup;
   try {
@@ -1066,7 +1517,7 @@ function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRu
       message: `could not write ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
     };
   }
-  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
+  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...removedMeta, ...base };
 }
 
 // Chatbox's writer: same guarantees as the map targets (atomic write, backup, idempotent, --force for a
@@ -1091,26 +1542,35 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
   const servers = read.servers;
   const index = servers.findIndex((s) => isPlainObject(s) && s.name === serverName);
   const existing = index === -1 ? undefined : servers[index];
+  const duplicates = findDuplicateChatboxEntries(spec, servers, serverName);
+  const duplicateKeys = duplicates.map((d) => d.key);
+  const duplicateIndices = new Set(duplicates.map((d) => d.index));
   const id = typeof existing?.id === 'string' && existing.id ? existing.id : randomUUID();
   const enabled = typeof existing?.enabled === 'boolean' ? existing.enabled : true;
   const entry = { id, name: serverName, enabled, transport: { type: 'stdio', command, args: [...args] } };
   const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
 
-  if (existing !== undefined && sameChatboxServer(existing, { name: serverName, command, args })) {
+  if (existing !== undefined && sameChatboxServer(existing, { name: serverName, command, args }) && duplicateKeys.length === 0) {
     return { ok: true, status: 'up-to-date', written: false, ...base, entry: existing };
   }
-  if (existing !== undefined && !force) {
+  if ((existing !== undefined || duplicateKeys.length > 0) && !force) {
+    const dupMessage = duplicateKeys.length > 0
+      ? `found duplicate mcp-code-mode entry under key(s) ${duplicateKeys.map((k) => `"${k}"`).join(', ')} in ${filePath}; re-run with --force to replace and deduplicate into "${serverName}"`
+      : `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`;
     return {
       ok: false,
       status: 'conflict',
       written: false,
       ...base,
-      message: `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`,
+      ...(duplicateKeys.length > 0 ? { duplicateEntries: duplicateKeys } : {}),
+      message: dupMessage,
       fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
     };
   }
 
-  const nextServers = index === -1 ? [...servers, entry] : servers.map((s, i) => (i === index ? entry : s));
+  const filtered = servers.filter((_, i) => !duplicateIndices.has(i));
+  const filteredIndex = filtered.findIndex((s) => isPlainObject(s) && s.name === serverName);
+  const nextServers = filteredIndex === -1 ? [...filtered, entry] : filtered.map((s, i) => (i === filteredIndex ? entry : s));
   const nextRoot = withChatboxServers(root, nextServers, arrayPath);
   const eol = text !== null && text.includes('\r\n') ? '\r\n' : '\n';
   let serialized = JSON.stringify(nextRoot, null, text === null ? '  ' : detectIndent(text));
@@ -1118,8 +1578,7 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
   serialized += eol;
 
   // Verify before writing: the output parses back to the intended object, and removing our own element
-  // from both sides leaves two identical documents (our containers are created on both sides, so an
-  // absent `settings.mcp.servers` and an empty one compare equal).
+  // (and any deduplicated entries) from both sides leaves two identical documents.
   const verifyFailed = (why) => ({ ok: false, status: 'verify-failed', written: false, ...base, message: `refusing to write ${filePath}: ${why}` });
   let verify;
   try {
@@ -1128,26 +1587,30 @@ function setupChatboxTarget({ spec, filePath, text, serverName, command, args, f
     return verifyFailed('the serialized config does not parse back as JSON');
   }
   if (!sameJson(verify, nextRoot)) return verifyFailed('the serialized config is not the object it should be');
-  const newIndex = index === -1 ? servers.length : index;
-  const beforeDoc = withChatboxServers(root, servers.filter((_, i) => i !== index), arrayPath);
+  const newIndex = filteredIndex === -1 ? filtered.length : filteredIndex;
+  const beforeDoc = withChatboxServers(root, servers.filter((_, i) => i !== index && !duplicateIndices.has(i)), arrayPath);
   const verified = readChatboxServers(verify, arrayPath);
   if (verified.error) return verifyFailed('the serialized config lost its server array');
   const afterDoc = withChatboxServers(verify, verified.servers.filter((_, i) => i !== newIndex), arrayPath);
   if (!sameJson(beforeDoc, afterDoc)) return verifyFailed('the edit would change another part of the configuration');
+  if (duplicateKeys.length > 0 && findDuplicateChatboxEntries(spec, verified.servers, serverName).length > 0) {
+    return verifyFailed('duplicate server entry was not removed');
+  }
 
-  const status = index !== -1 ? 'updated' : (text === null ? 'created' : 'added');
+  const status = (index !== -1 || duplicateKeys.length > 0) ? 'updated' : (text === null ? 'created' : 'added');
   const preview = {
     bytesBefore: text === null ? 0 : Buffer.byteLength(text, 'utf8'),
     bytesAfter: Buffer.byteLength(serialized, 'utf8'),
   };
-  if (dryRun) return { ok: true, status, written: false, dryRun: true, preview, ...base };
+  const removedMeta = duplicateKeys.length > 0 ? { removedDuplicates: duplicateKeys } : {};
+  if (dryRun) return { ok: true, status, written: false, dryRun: true, preview, ...removedMeta, ...base };
   let backup;
   try {
     backup = commit({ filePath, next: serialized, previous: text });
   } catch (e) {
     return { ok: false, status: 'error', written: false, ...base, message: `could not write ${filePath}: ${e instanceof Error ? e.message : String(e)}` };
   }
-  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
+  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...removedMeta, ...base };
 }
 
 function tomlString(value) {
@@ -1169,31 +1632,12 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// TOML allows an indented table header, so the search for the next table must accept that. Using a
-// bare `^\[` here once swallowed an indented foreign table into ours and deleted it on --force,
-// with the verification blind to it because it searched the same way.
-const NEXT_TABLE_LINE = /^[ \t]*\[/m;
-
-function findTableEnd(text, afterHeader) {
-  const rel = text.slice(afterHeader).search(NEXT_TABLE_LINE);
-  return rel === -1 ? text.length : afterHeader + rel;
-}
-
-// A trailing comment after the header (`[mcp_servers.codemode] # note`) is still the same table;
-// not recognising it would append a second, duplicate table and produce invalid TOML.
-function tableHeaderRegExp(serverName) {
-  return new RegExp(`^[ \\t]*\\[mcp_servers\\.${escapeRegExp(serverName)}\\][ \\t]*(?:#.*)?$`, 'm');
-}
-
 // Removes our own `[mcp_servers.<name>]` table, so the rest of a file can be compared before and
 // after an edit: if anything else moved, the write is refused.
 function removeOwnTable(text, serverName) {
-  const header = tableHeaderRegExp(serverName).exec(text);
-  if (!header) return text;
-  const start = header.index;
-  const afterHeader = start + header[0].length;
-  const end = findTableEnd(text, afterHeader);
-  return text.slice(0, start) + text.slice(end);
+  const table = findTomlTable(text, serverName);
+  if (!table) return text;
+  return text.slice(0, table.start) + text.slice(table.end);
 }
 
 function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRun, directNode = false, serverArgs = DEFAULT_ARGS }) {
@@ -1217,41 +1661,77 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
     };
   }
 
-  const header = tableHeaderRegExp(serverName).exec(src);
+  const duplicateTables = findDuplicateTomlEntries(src, serverName);
+  const duplicateKeys = [...new Set(duplicateTables.map((d) => d.key))];
+  const ownTable = findTomlTable(src, serverName);
   let next;
   let status;
-  if (!header) {
-    // Keep a blank line between the previous table and ours: TOML does not need it, readers do.
-    const lead = src === '' ? '' : (src.endsWith('\n') ? eol : eol + eol);
-    next = src + lead + block;
-    status = text === null ? 'created' : 'added';
-  } else {
-    const afterHeader = header.index + header[0].length;
-    const end = findTableEnd(src, afterHeader);
-    const current = src.slice(header.index, end);
-    if (withoutHeaderComment(current).trim() === withoutHeaderComment(block).trim()) {
-      return { ok: true, status: 'up-to-date', written: false, ...base };
-    }
-    if (!force) {
+  let ownSpan = null;
+  if (!ownTable) {
+    if (duplicateKeys.length > 0 && !force) {
       return {
         ok: false,
         status: 'conflict',
         written: false,
         ...base,
-        message: `an existing [mcp_servers.${serverName}] table in ${filePath} differs from the packaged one; re-run with --force to replace it`,
+        duplicateEntries: duplicateKeys,
+        message: `found duplicate mcp-code-mode table(s) ${duplicateKeys.map((k) => `[mcp_servers.${k}]`).join(', ')} in ${filePath}; re-run with --force to replace and deduplicate into [mcp_servers.${serverName}]`,
         fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
       };
     }
-    next = src.slice(0, header.index) + block + src.slice(end);
+    const cleaned = removeExactSpans(src, duplicateTables);
+    // Keep a blank line between the previous table and ours: TOML does not need it, readers do.
+    const lead = cleaned === '' ? '' : (cleaned.endsWith('\n') ? eol : eol + eol);
+    next = cleaned + lead + block;
+    status = duplicateKeys.length > 0 ? 'updated' : (text === null ? 'created' : 'added');
+  } else {
+    ownSpan = { start: ownTable.start, end: ownTable.end };
+    const current = src.slice(ownTable.start, ownTable.end);
+    if (withoutHeaderComment(current).trim() === withoutHeaderComment(block).trim() && duplicateKeys.length === 0) {
+      return { ok: true, status: 'up-to-date', written: false, ...base };
+    }
+    if (!force) {
+      const dupMessage = duplicateKeys.length > 0
+        ? `found duplicate mcp-code-mode table(s) ${duplicateKeys.map((k) => `[mcp_servers.${k}]`).join(', ')} in ${filePath}; re-run with --force to replace and deduplicate into [mcp_servers.${serverName}]`
+        : `an existing [mcp_servers.${serverName}] table in ${filePath} differs from the packaged one; re-run with --force to replace it`;
+      return {
+        ok: false,
+        status: 'conflict',
+        written: false,
+        ...base,
+        ...(duplicateKeys.length > 0 ? { duplicateEntries: duplicateKeys } : {}),
+        message: dupMessage,
+        fix: formatSetupFixCommand(spec.id, { directNode, serverArgs, force: true }),
+      };
+    }
+    // Apply exact span edits in reverse offset order so offsets never shift across tables.
+    const editsAsc = [
+      { start: ownTable.start, end: ownTable.end, replacement: block },
+      ...duplicateTables.map((d) => ({ start: d.start, end: d.end, replacement: '' })),
+    ].sort((a, b) => a.start - b.start);
+    for (let i = 1; i < editsAsc.length; i++) {
+      if (editsAsc[i].start < editsAsc[i - 1].end) {
+        return {
+          ok: false,
+          status: 'verify-failed',
+          ...base,
+          message: `refusing to write ${filePath}: overlapping TOML table spans detected`,
+        };
+      }
+    }
+    next = src;
+    for (let i = editsAsc.length - 1; i >= 0; i--) {
+      const edit = editsAsc[i];
+      next = next.slice(0, edit.start) + edit.replacement + next.slice(edit.end);
+    }
     status = 'updated';
   }
 
-  // Verify: outside our table, the file must be byte-identical to what it was. Appending at the
-  // end also adds one blank separator line, so trailing blank lines are the only normalisation.
-  // Strip, do not normalise to '\n': a config whose last line has no trailing newline must compare
-  // equal to itself, or every such file is rejected as verify-failed.
+  // Verify: outside our table (and the exact deduplicated spans in src), the file must be
+  // byte-identical, and no duplicate mcp-code-mode tables may remain in `next`.
+  const expectedOutside = removeExactSpans(src, ownSpan ? [ownSpan, ...duplicateTables] : duplicateTables);
   const squashEnd = (value) => value.replace(/(\r?\n[ \t]*)+$/, '');
-  if (squashEnd(removeOwnTable(next, serverName)) !== squashEnd(removeOwnTable(src, serverName))) {
+  if (squashEnd(removeOwnTable(next, serverName)) !== squashEnd(expectedOutside)) {
     return {
       ok: false,
       status: 'verify-failed',
@@ -1259,13 +1739,22 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
       message: `refusing to write ${filePath}: the edit would change lines outside the [mcp_servers.${serverName}] table`,
     };
   }
+  if (duplicateTables.length > 0 && findDuplicateTomlEntries(next, serverName).length > 0) {
+    return {
+      ok: false,
+      status: 'verify-failed',
+      ...base,
+      message: `refusing to write ${filePath}: duplicate mcp-code-mode table(s) were not removed`,
+    };
+  }
 
   const preview = {
     bytesBefore: text === null ? 0 : Buffer.byteLength(text, 'utf8'),
     bytesAfter: Buffer.byteLength(next, 'utf8'),
   };
+  const removedMeta = duplicateKeys.length > 0 ? { removedDuplicates: duplicateKeys } : {};
   if (dryRun) {
-    return { ok: true, status, written: false, dryRun: true, preview, ...base };
+    return { ok: true, status, written: false, dryRun: true, preview, ...removedMeta, ...base };
   }
   let backup;
   try {
@@ -1279,7 +1768,7 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
       message: `could not write ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
     };
   }
-  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
+  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...removedMeta, ...base };
 }
 
 // The folder a program recorded in a settings file of its own, rather than in an environment variable: a
@@ -1608,10 +2097,19 @@ function describeChatboxEntry({ spec, filePath, text, serverName, command, args,
   const read = readChatboxServers(root, spec.arrayContainer ?? CHATBOX_MCP_PATH);
   if (read.error) return { ...base, status: 'unparseable' };
   const existing = read.servers.find((s) => isPlainObject(s) && s.name === serverName);
+  const duplicates = findDuplicateChatboxEntries(spec, read.servers, serverName);
+  const dupMeta = duplicates.length > 0 ? { duplicateEntries: duplicates.map((d) => d.key) } : {};
   if (existing === undefined) {
-    return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+    return {
+      ...base,
+      ...dupMeta,
+      ...duplicateUpstreamGap(duplicates),
+      status: 'missing',
+      commandResolved: commandResolves(command),
+      fix: duplicates.length > 0 ? `mcp-code-mode --setup --agents ${spec.id} --force` : `mcp-code-mode --setup --agents ${spec.id}`,
+    };
   }
-  const present = warn(entryCommandOf(existing, command));
+  const present = { ...warn(entryCommandOf(existing, command)), ...dupMeta, ...upstreamGap(entryCommandOf(existing, command), storedArgsOf(spec, existing)), ...duplicateUpstreamGap(duplicates) };
   if (sameChatboxServer(existing, { name: serverName, command, args })) {
     return { ...base, ...present, status: 'ok', entry: existing, commandResolved: commandResolves(command) };
   }
@@ -1681,21 +2179,31 @@ export function describeMcpEntry({
   const text = readText(filePath);
   if (text === null) return { ...base, status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
   if (spec.form === 'toml') {
-    const header = tableHeaderRegExp(serverName).exec(text);
-    if (!header) {
+    const duplicates = findDuplicateTomlEntries(text, serverName);
+    // Subtables are extra removal spans for the same duplicate server, so the reported keys are
+    // unique: one entry per duplicated [mcp_servers.<key>] table.
+    const dupMeta = duplicates.length > 0 ? { duplicateEntries: [...new Set(duplicates.map((d) => d.key))] } : {};
+    const ownTable = findTomlTable(text, serverName);
+    if (!ownTable) {
       const dotted = new RegExp(`^\\s*mcp_servers\\.${escapeRegExp(serverName)}\\.`, 'm').test(text);
       if (dotted) {
         return {
           ...base,
+          ...dupMeta,
           status: 'differs',
           message: `"${serverName}" is defined with dotted keys in ${filePath}; --setup does not rewrite that form, edit it by hand`,
         };
       }
-      return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+      return {
+        ...base,
+        ...dupMeta,
+        ...duplicateUpstreamGap(duplicates),
+        status: 'missing',
+        commandResolved: commandResolves(command),
+        fix: duplicates.length > 0 ? `mcp-code-mode --setup --agents ${spec.id} --force` : `mcp-code-mode --setup --agents ${spec.id}`,
+      };
     }
-    const afterHeader = header.index + header[0].length;
-    const end = findTableEnd(text, afterHeader);
-    const current = text.slice(header.index, end);
+    const current = text.slice(ownTable.start, ownTable.end);
     const eol = text.includes('\r\n') ? '\r\n' : '\n';
     const expected = [
       `[mcp_servers.${serverName}]`,
@@ -1703,7 +2211,7 @@ export function describeMcpEntry({
       `args = [${entry.args.map(tomlString).join(', ')}]`,
     ].join(eol);
     const parsedTomlEntry = parseTomlTableCommandAndArgs(current);
-    const recorded = { ...warn(tomlEntryCommand(current, command)), ...upstreamGap(parsedTomlEntry?.command, parsedTomlEntry?.args) };
+    const recorded = { ...warn(tomlEntryCommand(current, command)), ...dupMeta, ...upstreamGap(parsedTomlEntry?.command, parsedTomlEntry?.args), ...duplicateUpstreamGap(duplicates) };
     if (withoutHeaderComment(current).trim() === withoutHeaderComment(expected).trim()) {
       return { ...base, ...recorded, status: 'ok', entry, commandResolved: commandResolves(command) };
     }
@@ -1776,15 +2284,24 @@ export function describeMcpEntry({
     return { ...base, status: 'unparseable' };
   }
   const servers = isPlainObject(root[container]) ? root[container] : {};
+  const duplicates = findDuplicateJsonEntries(spec, servers, serverName);
+  const dupMeta = duplicates.length > 0 ? { duplicateEntries: duplicates.map((d) => d.key) } : {};
   if (!Object.hasOwn(servers, serverName)) {
-    return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+    return {
+      ...base,
+      ...dupMeta,
+      ...duplicateUpstreamGap(duplicates),
+      status: 'missing',
+      commandResolved: commandResolves(command),
+      fix: duplicates.length > 0 ? `mcp-code-mode --setup --agents ${spec.id} --force` : `mcp-code-mode --setup --agents ${spec.id}`,
+    };
   }
   // Cline's own migration rewrites an entry as `{transport: {type: 'stdio', command, args}}`, and a
   // real installation ends up holding both shapes side by side. An entry that says the same thing in
   // either shape is not a conflict: calling it one would push the user to rewrite a config that
   // already works. `sameEntry` is a plain comparison for every target that does not wrap its entry.
   const storedCommand = entryCommandOf(servers[serverName], command);
-  const present = { ...warn(storedCommand), ...upstreamGap(storedCommand, storedArgsOf(spec, servers[serverName])) };
+  const present = { ...warn(storedCommand), ...dupMeta, ...upstreamGap(storedCommand, storedArgsOf(spec, servers[serverName])), ...duplicateUpstreamGap(duplicates) };
   if (sameEntry(spec, servers[serverName], entry)) {
     return { ...base, ...present, status: 'ok', entry, commandResolved: commandResolves(command) };
   }

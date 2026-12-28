@@ -48,7 +48,8 @@ export function parseCatalogTimeoutMs(raw = process.env.CODEMODE_CATALOG_TIMEOUT
 const SERVER_NAME = 'mcp-code-mode';
 const SERVER_INSTRUCTIONS = [
   'Code-mode runner: call run_code with { code, args? } to execute plain JavaScript (no TypeScript annotations) in a local Node process',
-  '(not a sandbox). Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } to return per-item { ok, value|error } without aborting siblings),',
+  '(not a sandbox). Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in shell; route noisy tests, builds, diffs, and logs through mcp-code-mode test -- <cmd>, mcp-code-mode wrap --preset <p> -- <cmd>, or run_code + spill.grep().',
+  'Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } to return per-item { ok, value|error } without aborting siblings),',
   'state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never persisted to disk), await execTool, await execJson, await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep()/spill.search() on a spill.path.',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
@@ -761,7 +762,7 @@ export function createDispatcher({
       ].join('\n')
       : [
         'Run a plain JavaScript program (no TypeScript annotations) in a local Node process (NOT a sandbox) and get one bounded envelope back.',
-        'Prefer one run_code batch over N sequential calls whenever a task lists, paginates, filters, or fans out across multiple items.',
+        'Batch lists/filters/fan-outs in 1 call; route noisy tests/builds/diffs/logs here or via mcp-code-mode test/wrap.',
         'Inside: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) ({ settle: true } collects per-item results), state.get/set/delete/keys/clear (RAM session scratchpad), await execTool, await execJson, spill.read()/grep(), await listTools(filter), await callTool(name, args, opts).',
         'Return a value; console.log is captured; oversized output spills to disk (page or regex-search it with read_spill).',
       ].join('\n');
