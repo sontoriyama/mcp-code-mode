@@ -21,6 +21,16 @@ Not just an MCP proxy: portable JS code mode (`Node.js >= 20` & `Bun`, `0` core 
 - **Skip it when:** you connect one tiny server (< 8 simple tools) or run a single 1-step call — direct calls are cheaper (see the honest break-even rows in [Measured Savings](#measured-savings-npm-run-bench)).
 - **How it differs from the other two token-savers:** `rtk` filters CLI stdout, `context-mode` keeps session memory in SQLite FTS5, and `mcp-code-mode` removes the MCP schema tax plus the multi-turn round trip. They compose instead of competing — see [Honest Comparison](#honest-comparison).
 
+**Technical review in 30 seconds (evidence, limits, and audit):**
+
+| Check | Verified Fact (`v2.33.0` runtime / `v2.33.1` docs) | Verify / Read |
+| :--- | :--- | :--- |
+| **Runtime & supply chain** | `0` runtime deps, `0` install scripts, Node `>=20.10` ESM + Bun, npm OIDC provenance | `npm run pack:check` · [`package.json`](./package.json) |
+| **Isolation & host policy** | Fail-closed `--sandbox quickjs` (QuickJS-ng WASM `-s FILESYSTEM=0`), `destructiveHint` deny-by-default, `--policy readonly`, anti-TOCTOU `--allow-exec` | [`docs/security-threat-model.md`](./docs/security-threat-model.md) · [`test/sandbox-quickjs.test.mjs`](./test/sandbox-quickjs.test.mjs) |
+| **Audit & CI verification** | Offline HMAC-SHA256 NDJSON `--audit-log` (`0600`, no payloads), 71 `npm test` files + binary smoke, **14 CI jobs** (Linux/Windows/macOS/Bun/QuickJS) | `npm test && npm run skills:check` · [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) |
+| **Known limits & negative probes** | Direct MCP wins below ~15 real / ~35 synthetic tools (+70% overhead at 20 synthetic); `pi` **probed negative** for MCP bridge; `--sandbox none` is host Node (not a sandbox); `pass@1` task eval not yet measured | `node bench/benchmark.mjs --markdown` · [`bench/results/README.md`](./bench/results/README.md) |
+| **Harness architecture audit** | 9-component runtime audit vs. Anthropic (Mar 2026) & LangChain (Feb 2026), deliberate rejections (no host-loop duplication), and explicit component obsolescence criteria | [`docs/harness-audit.md`](./docs/harness-audit.md) |
+
 **Proof in one command — real `mcp-code-mode stats` output from a local workspace** (3 sample runs; telemetry never leaves the machine):
 
 ```text
@@ -351,7 +361,7 @@ Only claims this repository can reproduce:
 - **`--setup` is atomic and reversible.** It backs the file up, writes the same bytes twice as a no-op, refuses a
   config it cannot parse, and never removes an entry it did not write (see [`docs/setup.md`](./docs/setup.md)).
 - **It works offline and quietly.** No network beyond the MCP servers and CLIs you configure; savings telemetry is local-only numeric counters (one local file, `0600`; see `mcp-code-mode stats`).
-- **The behaviour is pinned by tests.** The suite runs on every push and PR as 15 CI jobs: Ubuntu and Windows under Node 20, 22 and 24, macOS under Node 24 only (Node 20 and 22 are excluded), Bun on Ubuntu and Windows, a packed-tarball smoke on Ubuntu, standalone-binary smokes on Ubuntu, Windows and macOS, and dedicated QuickJS-WASM sandbox jobs on Ubuntu and Windows.
+- **The behaviour is pinned by tests.** The suite runs on every push and PR as **14 CI jobs** (`7 test` + `2 bun-test` + `1 pack-smoke` + `2 pack-binary` + `2 quickjs-sandbox`): `test` on Ubuntu and Windows under Node 20, 22 and 24 plus macOS under Node 24 only (Node 20 and 22 excluded; runs the macOS standalone-binary smoke as a step inside that job), `bun-test` on Ubuntu and Windows, `pack-smoke` on Ubuntu, `pack-binary` on Ubuntu and Windows, and `quickjs-sandbox` on Ubuntu and Windows.
 
 ## Trust & Security
 
@@ -677,7 +687,7 @@ You can still print any skill verbatim with `mcp-code-mode --print-skill [defaul
 
 - **Official MCP Registry:** `io.github.sontoriyama/mcp-code-mode` on [registry.modelcontextprotocol.io](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.sontoriyama/mcp-code-mode)
 - **Directories:** [Glama](https://glama.ai/mcp/servers/sontoriyama/mcp-code-mode) · [MCPRush](https://mcprush.com/sontoriyama/mcp-code-mode)
-- **Security & Sandbox:** [`SECURITY.md`](./SECURITY.md) · [`docs/sandbox.md`](./docs/sandbox.md)
+- **Security & Architecture:** [`SECURITY.md`](./SECURITY.md) · [`docs/sandbox.md`](./docs/sandbox.md) · [`docs/security-threat-model.md`](./docs/security-threat-model.md) · [`docs/harness-audit.md`](./docs/harness-audit.md)
 
 ## Credits
 
