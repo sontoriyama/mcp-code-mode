@@ -88,7 +88,7 @@ function schemaRunCode() {
     properties: {
       code: {
         type: 'string',
-        description: 'Plain JavaScript body (no TypeScript). May return a value.',
+        description: 'Plain JavaScript body (no TypeScript annotations). May return a value.',
       },
       args: { type: 'object', description: 'Value exposed as `args`.' },
       timeoutMs: { type: 'integer', minimum: 1, description: 'Execution timeout (ms).' },
