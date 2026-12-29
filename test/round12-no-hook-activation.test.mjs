@@ -295,7 +295,7 @@ test('installGlobalAgentsRules auto-detects installed harnesses, coexists with G
 });
 
 test('Packaged skills v24 and slim skill carry binary shell output rule without fuzzy > 8-16 KB frontmatter gate', () => {
-  assert.equal(CANONICAL_SKILL_VERSION, '24');
+  assert.equal(CANONICAL_SKILL_VERSION, '25');
   for (const target of ['default', 'commandcode', 'antigravity']) {
     const content = buildSkillContent(target);
     assert.match(content, /Never run npm test, node --test/);

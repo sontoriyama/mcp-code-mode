@@ -149,6 +149,8 @@ export interface RunProgramConfig {
   sandboxOptions?: SandboxOptions;
   /** Explicitly opt in to host CLI plugins when `sandbox` is `'quickjs'` (`--allow-cli-plugins`). */
   allowCliPlugins?: boolean;
+  /** Fold ARIA snapshots in the LLM-facing envelope result. Library default: `false` (opt-in). */
+  project?: boolean;
 }
 
 export interface CacheStats {
@@ -292,6 +294,8 @@ export interface CodeModeEnvelope {
   /** Upstream aliases that could not be reached during this run. */
   unavailable?: string[];
   stats: EnvelopeStats;
+  /** Present when the ARIA/Playwright projector folded part of `result`. */
+  projection?: EnvelopeProjection;
   /** Present only when at least one host-side quota was configured. */
   quota?: {
     limits: {
@@ -479,3 +483,40 @@ export declare function verifyAuditLog(filePath: string, options?: VerifyAuditOp
  * Throws a `TypeError` when neither or both of `code` and `file` are given.
  */
 export declare function runProgram(options: RunProgramOptions): Promise<{ envelope: CodeModeEnvelope }>;
+
+/** Projection metadata added to an envelope when an ARIA snapshot was folded. */
+export interface EnvelopeProjection {
+  kind: string;
+  beforeChars: number;
+  afterChars: number;
+  foldedNodes: number;
+}
+
+/** Result of projecting a Playwright ARIA snapshot (role/name/ref/states kept). */
+export declare function projectAriaSnapshot(text: string, options?: ProjectorOptions): ProjectedSnapshot;
+/** True when a string looks like a Playwright ARIA snapshot tree. */
+export declare function isAriaSnapshot(text: string): boolean;
+/** Projects every ARIA snapshot found in a JSON-serialisable value. */
+export declare function projectPayload(value: unknown, options?: ProjectorOptions): ProjectedPayload;
+/** Explicit opt-in alias of `projectPayload` for hosts and scripts. */
+export declare function projectResponse(value: unknown, options?: ProjectorOptions): ProjectedPayload;
+/** Applies projection to an envelope's `result`, returning the projected envelope plus its projection metadata. */
+export declare function projectEnvelopeResult(envelope: CodeModeEnvelope): { envelope: CodeModeEnvelope; changed: boolean; projection: EnvelopeProjection | null };
+
+/** Projector options (reserved for future profile selection). */
+export interface ProjectorOptions { [key: string]: unknown }
+
+/** Result of projecting one ARIA snapshot string. */
+export interface ProjectedSnapshot {
+  text: string;
+  changed: boolean;
+  stats: { inputChars: number; outputChars: number; inputLines: number; outputLines: number; foldedNodes: number };
+}
+
+/** Result of projecting a JSON value. */
+export interface ProjectedPayload {
+  value: unknown;
+  changed: boolean;
+  kind: string | null;
+  stats: { beforeChars: number; afterChars: number; foldedNodes: number };
+}

@@ -88,13 +88,14 @@ function schemaRunCode() {
     properties: {
       code: {
         type: 'string',
-        description: 'Plain JavaScript body (no TypeScript annotations). May return a value; `return` works at top level.',
+        description: 'Plain JavaScript body (no TypeScript annotations). May return a value.',
       },
-      args: { type: 'object', description: 'Value exposed as `args` inside the program.' },
-      timeoutMs: { type: 'integer', minimum: 1, description: 'Hard timeout for this execution.' },
+      args: { type: 'object', description: 'Value exposed as `args`.' },
+      timeoutMs: { type: 'integer', minimum: 1, description: 'Execution timeout (ms).' },
       includeStack: { type: 'boolean', description: 'Include error.stack in error envelopes.' },
-      noCache: { type: 'boolean', description: 'Bypass read-only call cache for this run.' },
+      noCache: { type: 'boolean', description: 'Bypass the call cache.' },
       compact: { type: 'boolean', description: 'Compact output (default true).' },
+      project: { type: 'boolean', description: 'Project ARIA snapshots (default true).' },
       verbose: { type: 'boolean', description: 'Full debug envelope with stats.' },
     },
     required: ['code'],
@@ -884,6 +885,9 @@ export function createDispatcher({
     if (args?.verbose !== undefined && typeof args.verbose !== 'boolean') {
       return toolError(id, 'run_code: verbose must be a boolean');
     }
+    if (args?.project !== undefined && typeof args.project !== 'boolean') {
+      return toolError(id, 'run_code: project must be a boolean');
+    }
     if (args?.compact === true && args?.verbose === true) {
       return toolError(id, 'run_code: cannot combine compact: true with verbose: true');
     }
@@ -1005,6 +1009,7 @@ export function createDispatcher({
             compact: runCompact,
             redact,
             redactPatterns: compiledRedactPatterns,
+            project: typeof args?.project === 'boolean' ? args.project : true,
             includeStack: runIncludeStack,
             label: 'run_code',
             spillStem: 'run_code',

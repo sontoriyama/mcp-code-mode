@@ -2708,8 +2708,23 @@ async function main() {
   const callCacheHook = cache
     ? {
       key: cacheKey,
-      get: (key, getOpts) => cache.get(key, getOpts),
-      set: (key, value) => cache.set(key, value),
+      get: (key, getOpts) => {
+        const hit = cache.get(key, getOpts);
+        if (!hit.hit || !opts.redact) return hit;
+        // A cache hit only stands in for the upstream value when redaction leaves it
+        // unchanged: a miss hands the program the raw upstream value, so serving a redacted
+        // entry on a warm cache would change what the program sees. Entries redaction would
+        // alter (including legacy unredacted files) are treated as a miss and refetched.
+        if (redactDeep(hit.value, { patterns: opts.redactPatterns }).count > 0) return { hit: false };
+        return hit;
+      },
+      set: (key, value) => {
+        if (!opts.redact) return cache.set(key, value);
+        // Never persist secrets: a value redaction would alter is simply not cached, so the
+        // next call misses and refetches the same raw value the program just saw.
+        if (redactDeep(value, { patterns: opts.redactPatterns }).count > 0) return undefined;
+        return cache.set(key, value);
+      },
       isCacheable: (fullName) => {
         if (staticCacheableTools.has(fullName)) return true;
         if (!mcpBridge || typeof mcpBridge.annotationsFor !== 'function') return false;
@@ -3180,6 +3195,7 @@ async function main() {
         compact: opts.compact,
         redact: opts.redact,
         redactPatterns: opts.redactPatterns,
+        project: true,
         includeStack: opts.includeStack,
         label: programLabel,
         spillStem,

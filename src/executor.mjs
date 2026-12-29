@@ -17,6 +17,7 @@ import { QUOTA_BUDGET, isQuotaErrorCode } from './quota.mjs';
 import { createSessionState, isStateLimitErrorCode } from './session-state.mjs';
 import { EXEC_POLICY_DENIED, READONLY_POLICY_BLOCKED } from './policy.mjs';
 import { parseRedactPatterns, redactDeep } from './redact.mjs';
+import { projectEnvelopeResult } from './project.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import {
   buildSyntaxProbeProgram,
@@ -778,6 +779,7 @@ export function projectCompactEnvelope(envelope) {
       ? { unavailable: envelope.unavailable }
       : {}),
     ...(envelope.quota && typeof envelope.quota === 'object' ? { quota: envelope.quota } : {}),
+    ...(envelope.projection && typeof envelope.projection === 'object' ? { projection: envelope.projection } : {}),
     ...(redactionCount > 0 ? { redacted: redactionCount } : {}),
     ...(envelope.truncated ? { truncated: true } : {}),
   };
@@ -2708,6 +2710,7 @@ export async function executeProgram({
   noSpill = false,
   redact = true,
   redactPatterns = [],
+  project = false,
   timeoutMs,
   signal,
   listTools,
@@ -3122,7 +3125,7 @@ export async function executeProgram({
 
   const finalizeEnvelope = (envelope) => applyEnvelopeRedaction(envelope, redact, compiledRedactPatterns, preRedactionCount);
 
-  const serialize = (spillPath) => {
+  const serialize = (spillPath, { raw = false } = {}) => {
     const envelope = {
       ...(spillPath ? { spill: { path: spillPath } } : {}),
       ok: !failed,
@@ -3140,7 +3143,12 @@ export async function executeProgram({
       stats,
     };
     try {
-      const finalEnvelope = finalizeEnvelope(envelope);
+      const redactedEnvelope = finalizeEnvelope(envelope);
+      // Projection runs at the LLM-facing boundary, after redaction. The raw redacted
+      // envelope is what the spill receives (serialize(outPath, { raw: true })).
+      const finalEnvelope = !raw && project
+        ? projectEnvelopeResult(redactedEnvelope).envelope
+        : redactedEnvelope;
       return { envelope: finalEnvelope, text: safeJsonStringify(finalEnvelope, 2) };
     } catch (e) {
       failed = true;
@@ -3247,7 +3255,14 @@ export async function executeProgram({
     && normalizedSpillThresholdBytes !== null
     && measuredText !== null
     && Buffer.byteLength(measuredText, 'utf8') > normalizedSpillThresholdBytes;
-  const shouldSpill = !isNoSpill && (forceSpill || truncated || exceedsSpillThreshold);
+  // A projected result always keeps its raw redacted payload on disk so the LLM-facing
+  // view is reversible through read_spill, even when the projected envelope fits.
+  // Reuse the envelope already serialized above instead of re-running redaction + projection
+  // only to read `projection`. When forceSpill already forces the spill there is nothing to
+  // probe: serializeBoundary derives the returned view from the raw envelope it spills.
+  const projectionProbe = !forceSpill && project ? serialized : null;
+  const projectionApplied = Boolean(projectionProbe && projectionProbe.envelope.projection);
+  const shouldSpill = !isNoSpill && (forceSpill || truncated || exceedsSpillThreshold || projectionApplied);
 
   let outPath = null;
   let spillError = null;
@@ -3256,16 +3271,32 @@ export async function executeProgram({
     try {
       const realOutDir = ensureOutDir(outConfig);
       outPath = resolve(realOutDir, `${spillStem}-${stamp}-${suffix}.json`);
-      serialized = serialize(outPath);
+      // One redaction pass per spill attempt: serialize the raw redacted envelope once and
+      // derive the projected returned copy from it, instead of redacting the same content
+      // twice (returned + spill).
+      const serializeBoundary = (spillPath) => {
+        const raw = serialize(spillPath, { raw: true });
+        if (!project || !raw.envelope || !Object.hasOwn(raw.envelope, 'result')) {
+          return { raw, returned: raw };
+        }
+        const projected = projectEnvelopeResult(raw.envelope);
+        return projected.changed
+          ? { raw, returned: { envelope: projected.envelope, text: safeJsonStringify(projected.envelope, 2) } }
+          : { raw, returned: raw };
+      };
+      let boundary = serializeBoundary(outPath);
       // El sobre entregado lleva `spill.path`: medir sin él dejaba `returnedChars` corto por la
       // longitud del path y `avoidedChars` pasado. Segunda pasada, ahora contra lo que se entrega.
       if (refineAgainst) {
-        refineAgainst(() => serialize(outPath).text);
-        serialized = serialize(outPath);
+        refineAgainst(() => serializeBoundary(outPath).returned.text);
+        boundary = serializeBoundary(outPath);
       }
+      serialized = boundary.returned;
       truncated = exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes);
       tmpPath = resolve(realOutDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
-      writeFileSync(tmpPath, serialized.text, { mode: 0o600, flag: 'wx' });
+      // Spill the raw redacted envelope: the returned view may be projected, the file never is.
+      const spillSerialized = boundary.raw;
+      writeFileSync(tmpPath, spillSerialized.text, { mode: 0o600, flag: 'wx' });
       await renameWithRetry(tmpPath, outPath);
       tmpPath = null;
       try {

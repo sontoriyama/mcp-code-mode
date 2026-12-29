@@ -105,6 +105,14 @@ Runs any command and passes stdout/stderr through directly when combined output 
 captured bytes, including non-UTF-8 output). Above the threshold, writes the captured redacted
 output to the spill file and prints a compact JSON summary with `head`, `tail`, line count, matching
 lines for `--grep` (case-insensitive, default `error|fail|warn|\bnot ok\b`), and the spill path.
+Before clipping, the summary is normalized by `src/wrap-normalize.mjs`: ANSI SGR/OSC sequences
+are stripped, carriage-return progress bars collapse to their final state, consecutive
+identical lines are deduplicated with an explicit `×N` counter, and repetitive vendor stack
+frames (`node_modules`, `site-packages`, `dist-packages`) are folded while keeping the root
+error line, application frames and the first vendor frame of each run. The spill keeps the
+full redacted raw output, so `spill.grep` still matches every original line; normalization
+never changes the exit code or the `--diff` history (failing items are compared after
+normalization, so a duplicated failure line still counts once).
 Use `--head <n>` (default `10`, max `200`), `--tail <n>` (default `10`, max `200`), and
 `--max-line-chars <n>` (default `300`, max `4000`) to tune the summary budget per call. The
 command's exit code is preserved in both cases.

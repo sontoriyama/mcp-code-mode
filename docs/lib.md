@@ -40,7 +40,9 @@ const { envelope } = await runProgram({
   never include payloads or the key; verify offline via exported `verifyAuditLog` /
   `verifyAuditContent`, see [`docs/security-threat-model.md`](./security-threat-model.md)),
   and `maxToolCalls`/`maxUpstreamBytes`/`maxInflight`/`subcallTimeoutMs` for
-  host-side per-run quotas (opt-in; see below).
+  host-side per-run quotas (opt-in; see below), plus `project` (default `false`;
+  `true` applies the ARIA/Playwright projector to the returned envelope's `result`,
+  exactly as the MCP `run_code` tool does by default).
 - **Opt-in host-side quotas (default off):** each of `maxToolCalls`,
   `maxUpstreamBytes`, `maxInflight` and `subcallTimeoutMs` must be a positive
   integer (`>= 1`); with none configured the run behaves exactly as before quotas existed. They
@@ -74,12 +76,41 @@ const { envelope } = await runProgram({
   `{ spill, ok, truncated }` envelope, the bounded output keeps valid JSON and the intact
   `spill.path` and may exceed `maxBytes`. Nothing is printed for you.
 
+## Payload projection (ARIA / Playwright)
+
+The zero-dependency projector (`@sontoriyama/mcp-code-mode/project`, also re-exported
+from `/lib`) collapses Playwright ARIA snapshots before they reach the model: static
+non-interactive branches become a single `… (N static nodes folded)` marker while
+`role`/`name`/`ref`, interactive states and error nodes stay. It is pure, idempotent
+and never touches redaction.
+
+```js
+import { projectAriaSnapshot, projectPayload, projectResponse } from '@sontoriyama/mcp-code-mode/lib';
+
+const { text, stats } = projectAriaSnapshot(await tools.mcp.browser.snapshot({}));
+```
+
+Inviolable contracts:
+
+1. **Raw inside `run_code`.** `tools.mcp.*` always returns the raw payload so filters,
+   `mapBounded` and assertions never see a mutated schema. Projection applies only at
+   the LLM-facing envelope (`run_code` projects by default, opt out with
+   `project: false`) or by explicit opt-in (`projectResponse(...)`, `config.project`).
+2. **Redaction before spill and before projection.** `[redacted]` runs first; no
+   projector can copy an unredacted secret into a summary or a spill.
+3. **`--cache` stores the raw redacted payload**, never the projected view. Cache
+   entries are redacted on write and on read (legacy entries included), so changing a
+   projector or a token budget can never poison the cache.
+4. **Reversible.** When a projection changes the envelope, the raw redacted payload is
+   written to the `0600` spill and the envelope carries
+   `projection: { kind, beforeChars, afterChars, foldedNodes }`.
+
 ## Stability (semver)
 
 | Surface | Promise |
 | --- | --- |
 | `runProgram(options)` — the function name, its two required inputs (`code`/`file`), and the `{ envelope }` shape | **Stable.** Breaking changes ship only in a major version. |
-| The envelope fields documented in `types.d.ts` (`ok`, `version`, `program`, `startedAt`, `finishedAt`, `logs`, `result`, `error`, `stats`, `spill`, `truncated`, `truncation`, `hint`) | **Stable.** New optional fields may appear in a minor version; none are removed in a minor. |
+| The envelope fields documented in `types.d.ts` (`ok`, `version`, `program`, `startedAt`, `finishedAt`, `logs`, `result`, `error`, `stats`, `spill`, `truncated`, `truncation`, `hint`, `projection`) | **Stable.** New optional fields may appear in a minor version; none are removed in a minor. |
 | `config` keys listed above | **Stable** names; a key may gain behaviour, never lose it, outside a major. |
 | Anything not exported from `src/lib.mjs`, the exact wording of error messages, `stats.durationMs`, and the spill file naming | **Experimental.** Do not depend on it. |
 

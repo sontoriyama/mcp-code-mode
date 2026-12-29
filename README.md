@@ -21,16 +21,6 @@ Not just an MCP proxy: portable JS code mode (`Node.js >= 20` & `Bun`, `0` core 
 - **Skip it when:** you connect one tiny server (< 8 simple tools) or run a single 1-step call — direct calls are cheaper (see the honest break-even rows in [Measured Savings](#measured-savings-npm-run-bench)).
 - **How it differs from the other two token-savers:** `rtk` filters CLI stdout, `context-mode` keeps session memory in SQLite FTS5, and `mcp-code-mode` removes the MCP schema tax plus the multi-turn round trip. They compose instead of competing — see [Honest Comparison](#honest-comparison).
 
-**Technical review in 30 seconds (evidence, limits, and audit):**
-
-| Check | Verified Fact (`v2.33.0` runtime / `v2.33.1` docs) | Verify / Read |
-| :--- | :--- | :--- |
-| **Runtime & supply chain** | `0` runtime deps, `0` install scripts, Node `>=20.10` ESM + Bun, npm OIDC provenance | `npm run pack:check` · [`package.json`](./package.json) |
-| **Isolation & host policy** | Fail-closed `--sandbox quickjs` (QuickJS-ng WASM `-s FILESYSTEM=0`), `destructiveHint` deny-by-default, `--policy readonly`, anti-TOCTOU `--allow-exec` | [`docs/security-threat-model.md`](./docs/security-threat-model.md) · [`test/sandbox-quickjs.test.mjs`](./test/sandbox-quickjs.test.mjs) |
-| **Audit & CI verification** | Offline HMAC-SHA256 NDJSON `--audit-log` (`0600`, no payloads), 71 `npm test` files + binary smoke, **14 CI jobs** (Linux/Windows/macOS/Bun/QuickJS) | `npm test && npm run skills:check` · [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) |
-| **Known limits & negative probes** | Direct MCP wins below ~15 real / ~35 synthetic tools (+73% overhead at 20 synthetic); `pi` **probed negative** for MCP bridge; `--sandbox none` is host Node (not a sandbox); `pass@1` task eval not yet measured | `node bench/benchmark.mjs --markdown` · [`bench/results/README.md`](./bench/results/README.md) |
-| **Harness architecture audit** | 9-component runtime audit vs. Anthropic (Mar 2026) & LangChain (Feb 2026), deliberate rejections (no host-loop duplication), and explicit component obsolescence criteria | [`docs/harness-audit.md`](./docs/harness-audit.md) |
-
 **Proof in one command — real `mcp-code-mode stats` output from a local workspace** (3 sample runs; telemetry never leaves the machine):
 
 ```text
@@ -56,6 +46,7 @@ Tracked savings (upper bound)  110.1 KB (~28,176 tokens, ~$0.08 est. at $3.00/1M
 **Session delta:** `mcp-code-mode stats --since <epochMs|ISO>` (same for `gain`) windows the report to runs recorded at or after that moment, so a new install can ask "what did this session save?" instead of only seeing the lifetime total. It sums a bounded per-run ledger (the last 500 runs, each stamped with epoch milliseconds). Honest limitation: only runs recorded from this release onward carry a timestamp — runs recorded before per-run timestamps existed remain in the cumulative aggregate but cannot be attributed to a window, so `--since` reports `samples: 0` with a `note` (and `Since`/`Samples`/`Note` lines in the text output) rather than guessing or returning `NaN`.
 
 - **Mix MCP + local CLIs in 1 turn:** Collapse upstream stdio/HTTP/SSE MCP catalogs into 5 static tools (`run_code`, `read_spill`, `list_tools`, `search_tools`, `describe_tool`) at ~1.9k tokens (`--catalog-limit 0`, 0 upstream spawns until first use), and combine them with `execTool`/`execJson`, built-in plugins (`gh`, `engram`), or declarative CLI manifests (`--manifest`) in the same script.
+- **Less noise at both ends of the turn (v2.34.0):** the `wrap` recipe runs a zero-dep streaming normalizer (ANSI, `\r` progress bars, dedup with `×N`, folded vendor frames) before clipping, while the ARIA/Playwright projector folds static branches only at the LLM boundary — `tools.mcp.*` inside `run_code` still returns the raw redacted payload, and spills/cache keep the raw redacted snapshot.
 - **Searchable disk spill:** Oversized program outputs spill to `0600` disk files outside the repo — a **searchable spill — the envelope is always parseable JSON, and truncation is never blind** — so the agent pages (`spill.read()`), regex-searches (`spill.grep()`), or BM25-ranks (`spill.search()`) exact offsets without re-running tools.
 - **Cross-run caching & shared HTTP gateway:** Cache `readOnlyHint: true` calls across runs (`--cache`, ~12x faster warm hits with 1 upstream call) or run one shared `--serve-mcp --http --cache` gateway for all local agents.
 - **Safe by default + host-side guardrails:** Automatic secret redaction (`[redacted]`) that scrubs real credentials (`Bearer <token>`) without false-positiving normal prose (`"Bearer token is required"`), `destructiveHint` blocking on by default, opt-in `--policy readonly`, `--deny-tools`/`--deny-servers`, HMAC-hashed NDJSON `--audit-log` receipts (no payloads), pre-dispatch `QUOTA_*` limits (`--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`), and fail-closed QuickJS-ng WASM isolation (`--sandbox quickjs`).
@@ -232,6 +223,10 @@ Three deliberate architectural choices shape this repository:
 2. **Searchable redacted `0600` disk spill + `readOnlyHint` cache over blind truncation:** Truncating stdout silently forces agents to re-run expensive tools and lose offsets. Spilling oversized outputs outside the repo lets agents grep exact lines without mutating the working tree or repeating upstream calls.
 3. **Defense in depth (opt-in isolation + host guardrails):** `--policy readonly`, default `destructiveHint` blocking, `[redacted]` secret scrubbing, HMAC-hashed NDJSON `--audit-log` receipts, and optional fail-closed QuickJS-ng WASM (`--sandbox quickjs`) protect host state even when the model writes unexpected code.
 
+> **Install threshold:** If your catalog has fewer than **~15 real tools** (~35 synthetic), do **not** install `mcp-code-mode` — direct MCP spends less context (measured break-even in [Measured Savings](#measured-savings-npm-run-bench)).
+>
+> **Keep it honest:** Each piece must justify itself against a real model limitation; see [`docs/feature-registry.md`](./docs/feature-registry.md) for what each piece compensates and how to re-test or retire it.
+
 ## 3-Step Quick Start
 
 Requires Node.js >= 20.10 or Bun. Zero core npm dependencies (optional QuickJS peer deps), zero install scripts.
@@ -279,7 +274,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.33.1",
+  "version": "2.34.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -480,7 +475,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.33.1",
+  "version": "2.34.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -592,7 +587,7 @@ Six positional subcommands cover the daily jobs without writing a program. Each 
 | `mcp-code-mode gh-prs [repo]` | Open PRs: number, title, checks, review decision, last activity |
 | `mcp-code-mode gh-ci [repo]` | Recent CI runs with status and the failed jobs of failing runs |
 | `mcp-code-mode mcp-batch <server> <tool> <args.jsonl>` | Batch MCP calls: ok/error counts, bounded preview and spill of every response |
-| `mcp-code-mode wrap [--diff] [--threshold <bytes>] [--grep <regex>] -- <cmd>` | Passthrough when output <= threshold (default 8 KB); otherwise summary (head, tail, counts, `--grep` matches) + spill path; `--diff` always returns a JSON summary (even below the threshold) and compares against the last `--diff` run, or the initial qualifying plain-wrap baseline (`new`/`fixed`/`stillFailing`/`notRun`/`flaky`/`identical`; a first run with no history reports `baseline: true` instead of calling every failure `new`); keeps exit code |
+| `mcp-code-mode wrap [--diff] [--threshold <bytes>] [--grep <regex>] -- <cmd>` | Passthrough when output <= threshold (default 8 KB); otherwise runs the streaming normalizer (ANSI/CR/dedup/folded vendor frames), then prints a summary (head, tail, counts, `--grep` matches) + spill path; `--diff` always returns a JSON summary (even below the threshold) and compares against the last `--diff` run, or the initial qualifying plain-wrap baseline (`new`/`fixed`/`stillFailing`/`notRun`/`flaky`/`identical`; a first run with no history reports `baseline: true` instead of calling every failure `new`); keeps exit code |
 
 Each recipe takes `--help` and `--max-items <n>`, honours `--no-spill` and an explicit `--timeout-ms` (with `--validate`/`--dry-run` rejected), and enforces the same allow/deny policy and quotas as a program; full examples live in [`docs/cli-recipes.md`](./docs/cli-recipes.md).
 
@@ -687,7 +682,7 @@ You can still print any skill verbatim with `mcp-code-mode --print-skill [defaul
 
 - **Official MCP Registry:** `io.github.sontoriyama/mcp-code-mode` on [registry.modelcontextprotocol.io](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.sontoriyama/mcp-code-mode)
 - **Directories:** [Glama](https://glama.ai/mcp/servers/sontoriyama/mcp-code-mode) · [MCPRush](https://mcprush.com/sontoriyama/mcp-code-mode)
-- **Security & Architecture:** [`SECURITY.md`](./SECURITY.md) · [`docs/sandbox.md`](./docs/sandbox.md) · [`docs/security-threat-model.md`](./docs/security-threat-model.md) · [`docs/harness-audit.md`](./docs/harness-audit.md)
+- **Security & Sandbox:** [`SECURITY.md`](./SECURITY.md) · [`docs/sandbox.md`](./docs/sandbox.md)
 
 ## Credits
 

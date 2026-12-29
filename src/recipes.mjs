@@ -9,6 +9,7 @@ import { createSpillStreamWriter, writeSpillArtifact } from './spill.mjs';
 import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory, withRecipeHistoryLock } from './recipe-history.mjs';
 import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput } from './recipe-runners.mjs';
 import { findPluginRecipe } from './plugin-loader.mjs';
+import { normalizeOutput } from './wrap-normalize.mjs';
 
 import { BUILTIN_RECIPE_NAMES as RECIPE_NAMES } from './builtin-plugins.mjs';
 export { RECIPE_NAMES };
@@ -131,7 +132,10 @@ const HELP = Object.freeze({
     'fits under --threshold (default: 8192 bytes), redacting secrets unless --redact=off.',
     'Above the threshold, saves the full redacted output to the spill directory and prints',
     'a JSON summary with head, tail, line count, matching lines (--grep, default:',
-    'error|fail|warn|\\bnot ok\\b), and the spill path.',
+    'error|fail|warn|\\bnot ok\\b), and the spill path. The summary is normalized first:',
+    'ANSI SGR/OSC stripped, carriage-return progress collapsed, consecutive duplicate lines',
+    'counted (xN), and repetitive node_modules/site-packages stack frames folded (the spill',
+    'keeps the full redacted raw output).',
     'The exit code of the command is preserved in both cases.',
     '',
     'options:',
@@ -1279,7 +1283,16 @@ async function executeRecipeInner({
     // Redact the whole combined output before splitting it into excerpts: multiline contexts
     // (quoted values, PEM blocks) are only recognized on the complete text, not per line.
     const summaryText = redact ? scrub(combined, true, patterns) : normalizeText(combined);
-    const summary = summarizeWrapOutput(summaryText, '', {
+    // Normalize (ANSI, carriage-return progress, consecutive duplicates, vendor stack
+    // frames) BEFORE clipping: the summary is signal, the spill keeps the full redacted raw.
+    const normalized = normalizeOutput(summaryText);
+    // Normalization can CREATE a secret match by joining fragments the first redaction pass
+    // saw separately (an ANSI escape inside a token), so scrub the normalized text again
+    // before it feeds the summary and the --diff history. `redact: false` stays byte-faithful.
+    const summarySource = redact && normalized.changed
+      ? redactText(normalized.text, { patterns }).text
+      : normalized.text;
+    const summary = summarizeWrapOutput(summarySource, '', {
       grep,
       headLines,
       tailLines,
@@ -1291,7 +1304,7 @@ async function executeRecipeInner({
     let historySaveFailed = false;
     const computeHistory = (prev, historyExisted, { persist = true } = {}) => {
       const re = compileWrapGrep(grep);
-      const splitLines = summaryText === '' ? [] : summaryText.split('\n').filter((l) => l.trim() !== '');
+      const splitLines = summarySource === '' ? [] : summarySource.split('\n').filter((l) => l.trim() !== '');
       const failingItems = [...new Set(splitLines.filter((line) => re.test(line)))];
       const seenItems = [...new Set(splitLines.filter((line) => /^\s*(?:ok|pass)\b/i.test(line)))];
       const result = computeWrapDiff(prev, { exitCode, failingItems, seenItems });
@@ -1346,6 +1359,7 @@ async function executeRecipeInner({
         onLockFailed: () => { historySaveFailed = true; },
       });
     }
+    const normalizationField = normalized.changed ? { normalized: normalized.stats } : {};
     if (diff) {
       const clipDiffLine = (line) => (line.length > maxLineChars ? `${line.slice(0, maxLineChars)}...` : line);
       const boundList = (list, mapFn) => ({
@@ -1391,6 +1405,7 @@ async function executeRecipeInner({
           ...(noSpill ? { historyUnavailable: true } : {}),
           ...(historySaveFailed ? { historySaveFailed: true } : {}),
           identical: computed.identical,
+          ...normalizationField,
           ...(computed.summary ? { summary: computed.summary } : {}),
           diff: diffPayload,
           counts: summary.counts,
@@ -1412,6 +1427,7 @@ async function executeRecipeInner({
         ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
         thresholdBytes,
         bytes: totalBytes,
+        ...normalizationField,
         counts: summary.counts,
         head: summary.head,
         tail: summary.tail,
