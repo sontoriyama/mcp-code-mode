@@ -125,17 +125,17 @@ export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 export const DEFAULT_CLI_LIST_TOOLS_LIMIT = 50;
 const SUPPORTED_CLI_FLAGS = [
-  '--agents', '--agents-rule', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
-  '--always-spill', '--args-file', '--audit-actor', '--audit-log', '--body-file', '--cache', '--cache-ttl',
+  '--absorb-mcps', '--agents', '--agents-rule', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
+  '--always-spill', '--apply', '--args-file', '--audit-actor', '--audit-log', '--backup', '--backup-dir', '--body-file', '--cache', '--cache-ttl',
   '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
-  '--direct-node', '--doctor', '--dry-run', '--execute-plan', '--filter', '--force', '--full', '--global', '--grep', '--head', '--help',
-  '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--json', '--limit', '--list-tools', '--manifest',
+  '--direct-node', '--doctor', '--dry-run', '--estimate-cost', '--execute-plan', '--filter', '--force', '--full', '--global', '--grep', '--head', '--help',
+  '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--json', '--keep-direct', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
   '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--path',
   '--plugin-dir', '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
-  '--replay-store', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
+  '--replay-store', '--restore', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--since', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
-  '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms', '--validate', '--verify-audit', '--verify-plan', '--version',
+  '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms', '--upstreams-file', '--validate', '--verify-audit', '--verify-plan', '--version',
   '-e', '-h', '-v',
 ];
 
@@ -370,6 +370,13 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     statsSinceRaw: null,
     statsSinceExplicit: false,
     statsSinceMs: null,
+    migrateAction: null,
+    migrateApply: false,
+    migrateBackupId: null,
+    migrateBackupDir: null,
+    migrateKeepDirect: [],
+    migrateUpstreamsFile: null,
+    estimateCostFile: null,
   };
   let hasCliCatalogLimit = false;
   let hasCliPlugins = false;
@@ -1000,6 +1007,60 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
       opts.agentsRuleGlobal = true;
     } else if (arg === '--setup') {
       opts.mode = 'setup';
+    } else if (arg === '--absorb-mcps') {
+      opts.migrateAction = 'absorb';
+    } else if (arg === '--restore') {
+      opts.migrateAction = 'restore';
+    } else if (arg === '--apply') {
+      opts.migrateApply = true;
+    } else if (arg === '--backup') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--backup requires a non-empty backup id');
+      }
+      opts.migrateBackupId = argv[++i].trim();
+    } else if (arg.startsWith('--backup=')) {
+      const value = arg.slice('--backup='.length).trim();
+      if (!value) throw new Error('--backup requires a non-empty backup id');
+      opts.migrateBackupId = value;
+    } else if (arg === '--backup-dir') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--backup-dir requires a non-empty directory path');
+      }
+      opts.migrateBackupDir = argv[++i].trim();
+    } else if (arg.startsWith('--backup-dir=')) {
+      const value = arg.slice('--backup-dir='.length).trim();
+      if (!value) throw new Error('--backup-dir requires a non-empty directory path');
+      opts.migrateBackupDir = value;
+    } else if (arg === '--keep-direct') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--keep-direct requires a comma-separated list of server aliases');
+      }
+      opts.migrateKeepDirect.push(...argv[++i].split(',').map((s) => s.trim()).filter(Boolean));
+    } else if (arg.startsWith('--keep-direct=')) {
+      const value = arg.slice('--keep-direct='.length);
+      const list = value.split(',').map((s) => s.trim()).filter(Boolean);
+      if (list.length === 0) throw new Error('--keep-direct requires a comma-separated list of server aliases');
+      opts.migrateKeepDirect.push(...list);
+    } else if (arg === '--upstreams-file') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--upstreams-file requires a non-empty file path');
+      }
+      opts.migrateUpstreamsFile = argv[++i].trim();
+    } else if (arg.startsWith('--upstreams-file=')) {
+      const value = arg.slice('--upstreams-file='.length).trim();
+      if (!value) throw new Error('--upstreams-file requires a non-empty file path');
+      opts.migrateUpstreamsFile = value;
+    } else if (arg === '--estimate-cost') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--estimate-cost requires a config file path');
+      }
+      opts.mode = 'estimate-cost';
+      opts.estimateCostFile = argv[++i].trim();
+    } else if (arg.startsWith('--estimate-cost=')) {
+      const value = arg.slice('--estimate-cost='.length).trim();
+      if (!value) throw new Error('--estimate-cost requires a config file path');
+      opts.mode = 'estimate-cost';
+      opts.estimateCostFile = value;
     } else if (arg === '--agents') {
       if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
         throw new Error('--agents requires a non-empty comma-separated list (all, or agent ids)');
@@ -1112,6 +1173,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
       throw unknownErr;
     } else if (arg === 'init' && opts.mode === null && positional.length === 0 && opts.recipeName === null) {
       opts.mode = 'init';
+    } else if (arg === 'migrate' && opts.mode === null && positional.length === 0 && opts.recipeName === null) {
+      opts.mode = 'migrate';
     } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg, opts.externalPlugins)) {
       opts.recipeName = arg;
       opts.mode = 'recipe';
@@ -1200,8 +1263,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
   if (opts.dir !== null && opts.mode !== 'setup' && opts.mode !== 'init' && opts.mode !== 'install-skill') {
     throw new Error('--dir requires --setup or --install-skill');
   }
-  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats' && opts.mode !== 'spill-search') {
-    throw new Error('--json is only supported with init, stats, and spill.search');
+  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats' && opts.mode !== 'spill-search' && opts.mode !== 'migrate' && opts.mode !== 'estimate-cost') {
+    throw new Error('--json is only supported with init, stats, spill.search, migrate, and --estimate-cost');
   }
   if ((opts.spillSearchName !== null || opts.spillSearchPath !== null) && opts.mode !== 'spill-search') {
     throw new Error('--name / --path require spill.search');
@@ -1498,6 +1561,26 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
       throw new Error('--validate / --dry-run cannot be combined with spill.search');
     }
     opts.spillSearchQuery = positional[0];
+    return opts;
+  }
+
+  if (opts.mode === 'migrate') {
+    if (positional.length > 0) {
+      throw new Error('migrate does not take positional arguments');
+    }
+    if (!opts.migrateAction) {
+      throw new Error('migrate requires --absorb-mcps or --restore');
+    }
+    if (opts.migrateApply && opts.validate) {
+      throw new Error('--apply cannot be combined with --dry-run');
+    }
+    return opts;
+  }
+
+  if (opts.mode === 'estimate-cost') {
+    if (positional.length > 0) {
+      throw new Error('--estimate-cost does not take extra positional arguments');
+    }
     return opts;
   }
 
@@ -2518,6 +2601,52 @@ async function main() {
         }
         console.log(lines.join('\n'));
       }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error(`[codemode] ${msg}`);
+      process.exitCode = EXIT_CODES.PROGRAM_ERROR;
+      return;
+    }
+    process.exitCode = EXIT_CODES.OK;
+    return;
+  }
+
+  if (opts.mode === 'migrate') {
+    try {
+      const { absorbMcps, formatMigrateSummary, restoreBackup } = await import('./migrate.mjs');
+      const harnesses = opts.setupAgents
+        ? opts.setupAgents.split(',').map((s) => s.trim()).filter(Boolean)
+        : null;
+      const report = opts.migrateAction === 'restore'
+        ? restoreBackup({
+            backupId: opts.migrateBackupId,
+            harness: harnesses && harnesses.length === 1 ? harnesses[0] : null,
+            apply: opts.migrateApply,
+            backupDir: opts.migrateBackupDir,
+          })
+        : absorbMcps({
+            harnesses,
+            apply: opts.migrateApply,
+            keepDirect: opts.migrateKeepDirect,
+            backupDir: opts.migrateBackupDir,
+            upstreamsPath: opts.migrateUpstreamsFile,
+          });
+      console.log(opts.json ? JSON.stringify(report, null, 2) : formatMigrateSummary(report));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error(`[codemode] ${msg}`);
+      process.exitCode = e?.code === 'MIGRATE_USAGE' ? EXIT_CODES.USAGE_ERROR : EXIT_CODES.PROGRAM_ERROR;
+      return;
+    }
+    process.exitCode = EXIT_CODES.OK;
+    return;
+  }
+
+  if (opts.mode === 'estimate-cost') {
+    try {
+      const { estimateConfigCost, formatEstimateCostReport } = await import('./estimate-cost.mjs');
+      const report = estimateConfigCost(opts.estimateCostFile);
+      console.log(opts.json ? JSON.stringify(report, null, 2) : formatEstimateCostReport(report));
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.error(`[codemode] ${msg}`);

@@ -407,10 +407,22 @@ export class McpStdioClient {
     if (this.closed) {
       throw new ToolCallError(`mcp.${this.alias}`, 'MCP client is closed');
     }
+    const rawHop = process.env.MCP_CODE_MODE_HOP_COUNT;
+    const hopCount = rawHop === undefined || String(rawHop).trim() === '' ? 0 : Number(rawHop);
+    if (!Number.isFinite(hopCount) || hopCount < 0 || hopCount > 0) {
+      const err = new ToolCallError(
+        `mcp.${this.alias}`,
+        `MCP_LOOP_DETECTED: refusing to spawn upstream MCP server when MCP_CODE_MODE_HOP_COUNT=${rawHop}`,
+      );
+      err.code = 'MCP_LOOP_DETECTED';
+      throw err;
+    }
     const baseEnv = this.config.inheritEnv === false ? {} : { ...process.env };
     // The host audit HMAC key must never leak into an upstream MCP server process (any casing).
     stripInheritedAuditKey(baseEnv);
     const env = this.config.env ? { ...baseEnv, ...this.config.env } : baseEnv;
+    // Propagate hop count so a recursively configured mcp-code-mode upstream aborts immediately.
+    env.MCP_CODE_MODE_HOP_COUNT = String((Number.isFinite(hopCount) && hopCount >= 0 ? hopCount : 0) + 1);
     const spec = buildSpawnSpec(this.config.command, this.config.args ?? [], env, this.config.cwd);
 
     const child = spawn(spec.cmd, spec.args, {
@@ -891,6 +903,15 @@ export class McpStdioClient {
 }
 
 export function createMcpBridge(servers = {}, opts) {
+  const rawHop = process.env.MCP_CODE_MODE_HOP_COUNT;
+  const hopCount = rawHop === undefined || String(rawHop).trim() === '' ? 0 : Number(rawHop);
+  if ((!Number.isFinite(hopCount) || hopCount < 0 || hopCount > 0) && servers && Object.keys(servers).length > 0) {
+    const err = new Error(
+      `MCP_LOOP_DETECTED: refusing to register upstream MCP servers when MCP_CODE_MODE_HOP_COUNT=${rawHop}`,
+    );
+    err.code = 'MCP_LOOP_DETECTED';
+    throw err;
+  }
   const clients = new Map();
   const configs = Object.create(null);
   for (const [alias, cfg] of Object.entries(servers)) {
