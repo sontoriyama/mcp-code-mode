@@ -356,7 +356,7 @@ Only claims this repository can reproduce:
 - **`--setup` is atomic and reversible.** It backs the file up, writes the same bytes twice as a no-op, refuses a
   config it cannot parse, and never removes an entry it did not write (see [`docs/setup.md`](./docs/setup.md)).
 - **It works offline and quietly.** No network beyond the MCP servers and CLIs you configure; savings telemetry is local-only numeric counters (one local file, `0600`; see `mcp-code-mode stats`).
-- **The behaviour is pinned by tests.** The suite runs on every push and PR as 15 CI jobs: Ubuntu and Windows under Node 20, 22 and 24, macOS under Node 24 only (Node 20 and 22 are excluded), Bun on Ubuntu and Windows, a packed-tarball smoke on Ubuntu, standalone-binary smokes on Ubuntu, Windows and macOS, and dedicated QuickJS-WASM sandbox jobs on Ubuntu and Windows.
+- **The behaviour is pinned by tests.** The suite runs on every push and PR as **14 CI jobs** (`7 test` + `2 bun-test` + `1 pack-smoke` + `2 pack-binary` + `2 quickjs-sandbox`): `test` on Ubuntu and Windows under Node 20, 22 and 24 plus macOS under Node 24 only (Node 20 and 22 excluded; runs the macOS standalone-binary smoke as a step inside that job), `bun-test` on Ubuntu and Windows, `pack-smoke` on Ubuntu, `pack-binary` on Ubuntu and Windows, and `quickjs-sandbox` on Ubuntu and Windows.
 
 ## Trust & Security
 
