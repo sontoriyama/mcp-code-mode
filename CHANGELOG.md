@@ -14,6 +14,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Reproducible E2E workflow benchmark (`npm run bench:e2e` / `bench/e2e-workflow.mjs`):** one offline command drives a realistic multi-tool workflow (mock Playwright ARIA snapshot, GitHub-like noisy JSON, noisy `node --test` run normalized by `wrap-normalize`, ARIA projection, redacted `0600` spill + BM25 `read_spill` search, controlled `destructiveHint` block) and prints JSON or Markdown with measured (`--provider anthropic|gemini` count_tokens) and estimated (`est. (chars/4)`) figures in clearly separated sections.
 - **Feature obsolescence registry (`docs/feature-registry.md`) and 45-second demo script (`scripts/demo-45s.mjs`):** every key piece records the model limitation it compensates, how to re-test it and its last review, with a two-review removal rule; the demo script runs the README above-the-fold beats live offline (or with `--no-run`). README adds the explicit install threshold (~15 real tools) above the Quick Start.
 
+## [2.33.1] - 2026-12-29
+
+### Documentation
+
+- **Runtime invariant audit (`docs/harness-audit.md`):** maps `v2.33.0` against 9 agent-harness components (Tools, Loop, Environment, Context, Memory, Verification, Permissions, Observability, Evals) with verified code/test links, published break-even limits and negative probes, deliberate control-plane rejections, an explicit component obsolescence registry (I2), honest framing of unmeasured `pass@1` task evals (I1), and self-contained local reproduction commands.
+- **`README.md` 30-second review block and CI breakdown fix:** adds a 5-row "Technical review in 30 seconds" summary table, aligns the CI matrix wording with `.github/workflows/ci.yml` (`14 CI jobs`: `7 test` + `2 bun-test` + `1 pack-smoke` + `2 pack-binary` + `2 quickjs-sandbox`), and links `docs/harness-audit.md` and `docs/security-threat-model.md` under Security & Architecture.
+
 ## [2.33.0] - 2026-12-28
 
 ### Added
