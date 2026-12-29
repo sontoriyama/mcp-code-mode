@@ -75,6 +75,8 @@ function cleanEnv(extra = {}) {
   const env = { ...process.env };
   for (const key of [
     'CODEMODE_MCP_CONFIG',
+    'CODEMODE_MANIFEST',
+    'CODEMODE_SANDBOX',
     'MCP_CODE_MODE_PLUGIN_DIRS',
     'CODEMODE_NO_TELEMETRY',
     'CODEMODE_TELEMETRY',

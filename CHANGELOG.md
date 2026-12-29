@@ -14,6 +14,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Reproducible E2E workflow benchmark (`npm run bench:e2e` / `bench/e2e-workflow.mjs`):** one offline command drives a realistic multi-tool workflow (mock Playwright ARIA snapshot, GitHub-like noisy JSON, noisy `node --test` run normalized by `wrap-normalize`, ARIA projection, redacted `0600` spill + BM25 `read_spill` search, controlled `destructiveHint` block) and prints JSON or Markdown with measured (`--provider anthropic|gemini` count_tokens) and estimated (`est. (chars/4)`) figures in clearly separated sections.
 - **Feature obsolescence registry (`docs/feature-registry.md`) and 45-second demo script (`scripts/demo-45s.mjs`):** every key piece records the model limitation it compensates, how to re-test it and its last review, with a two-review removal rule; the demo script runs the README above-the-fold beats live offline (or with `--no-run`). README adds the explicit install threshold (~15 real tools) above the Quick Start.
 
+### Fixed
+
+- **`wrap` re-redacts the normalized output:** ANSI stripping can join fragments into a secret match, so the normalized text is scrubbed again before it feeds the summary and the `--diff` history (the spill keeps the full redacted raw). Python traceback continuations are only folded when they are deeper than their vendor frame, so an indented traceback keeps its final exception line.
+- **A warm cache no longer changes what a program sees:** a cached entry that redaction would alter is treated as a miss and refetched, and a value redaction would alter is never written to the disk cache, so a cold and a warm cache return the same raw value.
+- **ARIA projector keeps cycles projected:** circular references resolve to the projected copy instead of the raw snapshot, and shared objects stay projected at every occurrence.
+- **E2E benchmark is deterministic on Node 20/22:** the noisy fixture runs with `--test-reporter=spec` and records its progress bar verbatim, so the carriage-return collapse is measured on every Node version; the test-runner output is reported in its own section and no longer counted in the direct-payload comparison.
+- **Declarations, docs and demo:** `types.d.ts` declares `projectEnvelopeResult` and `RunProgramConfig.project`, the `./project` export carries a `types` condition, the feature registry names a valid deferred-catalog re-test command, and the demo clears `CODEMODE_MANIFEST`/`CODEMODE_SANDBOX`.
+
 ## [2.33.1] - 2026-12-29
 
 ### Documentation

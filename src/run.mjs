@@ -2711,12 +2711,20 @@ async function main() {
       get: (key, getOpts) => {
         const hit = cache.get(key, getOpts);
         if (!hit.hit || !opts.redact) return hit;
-        // Raw-redacted cache contract: legacy unredacted entries are scrubbed on read too.
-        // Redaction is irreversible and idempotent, so re-redacting a hit never loses data the
-        // program was meant to see and keeps entries written with other patterns scrub-safe.
-        return { ...hit, value: redactDeep(hit.value, { patterns: opts.redactPatterns }).value };
+        // A cache hit only stands in for the upstream value when redaction leaves it
+        // unchanged: a miss hands the program the raw upstream value, so serving a redacted
+        // entry on a warm cache would change what the program sees. Entries redaction would
+        // alter (including legacy unredacted files) are treated as a miss and refetched.
+        if (redactDeep(hit.value, { patterns: opts.redactPatterns }).count > 0) return { hit: false };
+        return hit;
       },
-      set: (key, value) => cache.set(key, opts.redact ? redactDeep(value, { patterns: opts.redactPatterns }).value : value),
+      set: (key, value) => {
+        if (!opts.redact) return cache.set(key, value);
+        // Never persist secrets: a value redaction would alter is simply not cached, so the
+        // next call misses and refetches the same raw value the program just saw.
+        if (redactDeep(value, { patterns: opts.redactPatterns }).count > 0) return undefined;
+        return cache.set(key, value);
+      },
       isCacheable: (fullName) => {
         if (staticCacheableTools.has(fullName)) return true;
         if (!mcpBridge || typeof mcpBridge.annotationsFor !== 'function') return false;

@@ -209,52 +209,48 @@ export function projectPayload(value, options = {}) {
   // every later occurrence receives the projected copy, never the raw original.
   const memo = new WeakMap();
 
+  // Every visit returns { value, changed } so a back-reference can hand out the projected
+  // copy without counting as a change by itself.
   const visit = (node) => {
     if (typeof node === 'string') {
-      if (!isAriaSnapshot(node)) return node;
+      if (!isAriaSnapshot(node)) return { value: node, changed: false };
       const res = projectAriaSnapshot(node, options);
-      if (!res.changed) return node;
+      if (!res.changed) return { value: node, changed: false };
       changed = true;
       kind = kind ?? 'aria';
       stats.beforeChars += res.stats.inputChars;
       stats.afterChars += res.stats.outputChars;
       stats.foldedNodes += res.stats.foldedNodes;
-      return res.text;
+      return { value: res.text, changed: true };
     }
-    if (Array.isArray(node)) {
-      if (memo.has(node)) return memo.get(node);
-      memo.set(node, node);
-      let out = null;
-      for (let i = 0; i < node.length; i += 1) {
-        const next = visit(node[i]);
-        if (next !== node[i]) {
-          if (!out) out = node.slice();
-          out[i] = next;
-        }
+    if (Array.isArray(node) || (node && typeof node === 'object')) {
+      const seen = memo.get(node);
+      if (seen) {
+        // Back-reference into a node still being traversed: point at its projected copy so
+        // the cycle never resolves to the raw original. Finished nodes report whether they
+        // actually changed, so a shared object keeps being projected at every occurrence.
+        if (!seen.done) return { value: seen.copy, changed: false };
+        return { value: seen.changed ? seen.copy : node, changed: seen.changed };
       }
-      const result = out ?? node;
-      memo.set(node, result);
-      return result;
-    }
-    if (node && typeof node === 'object') {
-      if (memo.has(node)) return memo.get(node);
-      memo.set(node, node);
-      let out = null;
-      for (const [key, child] of Object.entries(node)) {
+      const isArray = Array.isArray(node);
+      const rec = { copy: isArray ? node.slice() : { ...node }, changed: false, done: false };
+      // Memoize the projected copy BEFORE visiting children (cycle-safe).
+      memo.set(node, rec);
+      const entries = isArray ? node.map((child, i) => [i, child]) : Object.entries(node);
+      for (const [key, child] of entries) {
         const next = visit(child);
-        if (next !== child) {
-          if (!out) out = { ...node };
-          out[key] = next;
-        }
+        if (next.changed) rec.changed = true;
+        // Back-references point at the projected copy, so assigning them keeps the cycle
+        // inside the projected graph without counting as a change by itself.
+        if (next.value !== child) rec.copy[key] = next.value;
       }
-      const result = out ?? node;
-      memo.set(node, result);
-      return result;
+      rec.done = true;
+      return { value: rec.changed ? rec.copy : node, changed: rec.changed };
     }
-    return node;
+    return { value: node, changed: false };
   };
 
-  const projected = visit(value);
+  const projected = visit(value).value;
   return { value: projected, changed, kind, stats };
 }
 

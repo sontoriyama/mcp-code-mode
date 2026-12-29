@@ -149,6 +149,8 @@ export interface RunProgramConfig {
   sandboxOptions?: SandboxOptions;
   /** Explicitly opt in to host CLI plugins when `sandbox` is `'quickjs'` (`--allow-cli-plugins`). */
   allowCliPlugins?: boolean;
+  /** Fold ARIA snapshots in the LLM-facing envelope result. Library default: `false` (opt-in). */
+  project?: boolean;
 }
 
 export interface CacheStats {
@@ -498,6 +500,8 @@ export declare function isAriaSnapshot(text: string): boolean;
 export declare function projectPayload(value: unknown, options?: ProjectorOptions): ProjectedPayload;
 /** Explicit opt-in alias of `projectPayload` for hosts and scripts. */
 export declare function projectResponse(value: unknown, options?: ProjectorOptions): ProjectedPayload;
+/** Applies projection to an envelope's `result`, returning the projected envelope plus its projection metadata. */
+export declare function projectEnvelopeResult(envelope: CodeModeEnvelope): { envelope: CodeModeEnvelope; changed: boolean; projection: EnvelopeProjection | null };
 
 /** Projector options (reserved for future profile selection). */
 export interface ProjectorOptions { [key: string]: unknown }

@@ -1286,7 +1286,12 @@ async function executeRecipeInner({
     // Normalize (ANSI, carriage-return progress, consecutive duplicates, vendor stack
     // frames) BEFORE clipping: the summary is signal, the spill keeps the full redacted raw.
     const normalized = normalizeOutput(summaryText);
-    const summarySource = normalized.text;
+    // Normalization can CREATE a secret match by joining fragments the first redaction pass
+    // saw separately (an ANSI escape inside a token), so scrub the normalized text again
+    // before it feeds the summary and the --diff history. `redact: false` stays byte-faithful.
+    const summarySource = redact && normalized.changed
+      ? redactText(normalized.text, { patterns }).text
+      : normalized.text;
     const summary = summarizeWrapOutput(summarySource, '', {
       grep,
       headLines,

@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -223,7 +223,7 @@ test('contract: run_code project:false returns the raw redacted view, and invali
   }
 });
 
-test('contract: --cache stores the raw redacted payload, never the projected view', async () => {
+test('contract: --cache never persists a secret-bearing payload and never serves a redacted view', async () => {
   const dir = tempDir();
   const counter = join(dir, 'calls.log');
   const cacheDir = join(dir, 'cache');
@@ -239,24 +239,42 @@ test('contract: --cache stores the raw redacted payload, never the projected vie
       },
       cacheDir,
       spillDir,
+      // Projection on: the cache contract must still hold the raw (redacted) payload.
+      project: true,
     };
     const program = 'return await tools.mcp.browser.read_item({ id: 1 });';
     const first = await runProgram({ code: program, config });
     assert.equal(first.envelope.ok, true);
     const second = await runProgram({ code: program, config });
     assert.equal(second.envelope.ok, true);
-    // One real upstream call: the second run was a cache hit.
+    // A cold cache and a warm cache must show the program the SAME value. This payload carries
+    // a secret, so the cached copy is redacted and cannot reproduce the raw upstream value the
+    // miss returned: the second run therefore refetches instead of serving the redacted entry.
+    // The fixture's per-call `# seq N` line is the only legitimate difference.
+    const stripSeq = (text) => String(text).replace(/# seq \d+/g, '# seq N');
+    assert.equal(stripSeq(second.envelope.result), stripSeq(first.envelope.result));
     const calls = readFileSync(counter, 'utf8').split('\n').filter(Boolean);
-    assert.equal(calls.filter((c) => c === 'read_item').length, 1);
+    assert.equal(calls.filter((c) => c === 'read_item').length, 2);
 
-    const cacheFiles = readdirSync(cacheDir).filter((f) => f.endsWith('.json'));
-    assert.equal(cacheFiles.length, 1);
-    const cacheText = readFileSync(join(cacheDir, cacheFiles[0]), 'utf8');
-    assert.ok(!cacheText.includes(ARIA_SECRET), 'cache entry holds no unredacted secret');
-    assert.ok(cacheText.includes('[redacted]'), 'cache entry is the redacted payload');
-    assert.ok(cacheText.includes('All rights reserved'), 'cache holds the RAW payload, not the projected view');
-    assert.ok(!cacheText.includes('static nodes folded'), 'projection never reaches the cache');
+    // Redaction changes this payload, so nothing is persisted: the disk cache never holds a
+    // secret, and a warm cache can never hand the program a redacted stand-in for the raw
+    // upstream value (which is why the second run refetched above).
+    for (const file of existsSync(cacheDir) ? readdirSync(cacheDir) : []) {
+      const text = readFileSync(join(cacheDir, file), 'utf8');
+      assert.ok(!text.includes(ARIA_SECRET), 'no secret may ever reach the disk cache');
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('projectPayload: circular references resolve to the projected copy, never the raw snapshot', () => {
+  const x = { snapshot: ARIA_SNAPSHOT };
+  x.self = x;
+  const res = projectPayload(x);
+  assert.equal(res.changed, true);
+  assert.match(res.value.snapshot, /static nodes folded/);
+  assert.match(res.value.self.snapshot, /static nodes folded/);
+  assert.ok(!String(res.value.self.snapshot).includes('All rights reserved'));
+  assert.equal(res.value.self.self, res.value.self, 'the cycle points at the projected copy');
 });

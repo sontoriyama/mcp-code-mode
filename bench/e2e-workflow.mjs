@@ -18,7 +18,7 @@
 //   - redaction before spill (src/redact.mjs) + 0600 spill write (src/spill.mjs)
 //   - BM25 read_spill search (src/spill-search.mjs searchSpillText)
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -164,9 +164,12 @@ function cleanEnv(extra = {}) {
 // 1. Noisy `node --test` fixture (ANSI + CR progress + duplicate lines + vendor frames).
 const NOISY_TEST_FIXTURE = [
   '// Generated noisy test fixture for the E2E benchmark (deterministic).',
+  'import { writeFileSync } from "node:fs";',
   'let n = 0;',
   'console.log("\\u001b[32mPASS\\u001b[0m billing-worker readiness probe");',
-  'process.stdout.write("deploy progress 10%\\rdeploy progress 50%\\rdeploy progress 100%\\n");',
+  'const PROGRESS = "deploy progress 10%\\rdeploy progress 50%\\rdeploy progress 100%\\n";',
+  'process.stdout.write(PROGRESS);',
+  'if (process.env.E2E_PROGRESS_FILE) writeFileSync(process.env.E2E_PROGRESS_FILE, PROGRESS);',
   'for (let i = 0; i < 6; i += 1) console.log("noise: waiting for rollouts to settle");',
   'console.error("Error: readiness probe timeout for billing-worker");',
   'console.error("    at run (/app/src/deploy.mjs:12:7)");',
@@ -191,16 +194,23 @@ function assertChildCompleted(label, res) {
 
 function runNoisyTestFixture(dir) {
   const fixturePath = join(dir, 'noisy.test.mjs');
+  const progressPath = join(dir, 'noisy-progress.log');
   writeFileSync(fixturePath, NOISY_TEST_FIXTURE, 'utf8');
-  const res = spawnSync(process.execPath, ['--test', fixturePath], {
+  // `--test-reporter=spec` on every Node version: Node 20/22 default to TAP, whose reporter
+  // escapes `\r` as `\\r` and would drop the carriage-return progress bar from the capture.
+  const res = spawnSync(process.execPath, ['--test', '--test-reporter=spec', fixturePath], {
     cwd: dir,
     encoding: 'utf8',
-    env: cleanEnv({ NODE_OPTIONS: '' }),
+    env: cleanEnv({ NODE_OPTIONS: '', E2E_PROGRESS_FILE: progressPath }),
     timeout: 30000,
     maxBuffer: 16 * 1024 * 1024,
   });
   assertChildCompleted('noisy test fixture', res);
-  const raw = `${res.stdout ?? ''}${res.stderr ?? ''}`;
+  const runnerOutput = `${res.stdout ?? ''}${res.stderr ?? ''}`;
+  // The fixture also records its progress bar verbatim, so the carriage-return collapse is
+  // measured identically even when a reporter mangles control characters.
+  const progress = existsSync(progressPath) ? readFileSync(progressPath, 'utf8') : '';
+  const raw = runnerOutput.includes('\r') ? runnerOutput : `${runnerOutput}${progress}`;
   const normalized = normalizeOutput(raw);
   return {
     exitCode: res.status,
@@ -332,7 +342,10 @@ async function main() {
     const destructiveUpstreamCalls = calls.filter((c) => c === 'delete_issue').length;
 
     const codemodeViewText = runnerStdout;
-    const directPayloadText = `${String(ariaSnapshot)}\n${issuesJson}\n${configJson}\n${testRun.raw}`;
+    // The noisy test run is reported in its own `workflow.testRunner` section and is NOT part
+    // of the prompt-payload comparison: the codemode program does not run that test, so
+    // counting its output on the direct side only would credit omitted work as saved context.
+    const directPayloadText = `${String(ariaSnapshot)}\n${issuesJson}\n${configJson}`;
 
     // --- Projection step (raw ARIA inside run_code vs projected LLM view) ---
     const projectionResult = projectAriaSnapshot(String(ariaSnapshot));

@@ -215,15 +215,20 @@ export async function runProgram(options = {}) {
       get: (key, getOpts) => {
         const hit = cache.get(key, getOpts);
         if (!hit.hit || cfg.redact === false) return hit;
-        // Raw-redacted cache contract: entries are scrubbed on read as well as on write, so a
-        // cache file written by an older version (or with other patterns) never reaches the
-        // program unredacted. Safe because redaction is irreversible and idempotent.
-        return { ...hit, value: redactDeep(hit.value, { patterns: redactPatterns }).value };
+        // A cache hit only stands in for the upstream value when redaction leaves it
+        // unchanged: a miss hands the program the raw upstream value, so serving a redacted
+        // entry on a warm cache would change what the program sees. Entries redaction would
+        // alter (including legacy unredacted files) are treated as a miss and refetched.
+        if (redactDeep(hit.value, { patterns: redactPatterns }).count > 0) return { hit: false };
+        return hit;
       },
-      set: (key, value) => cache.set(
-        key,
-        cfg.redact === false ? value : redactDeep(value, { patterns: redactPatterns }).value,
-      ),
+      set: (key, value) => {
+        if (cfg.redact === false) return cache.set(key, value);
+        // Never persist secrets: a value redaction would alter is simply not cached, so the
+        // next call misses and refetches the same raw value the program just saw.
+        if (redactDeep(value, { patterns: redactPatterns }).count > 0) return undefined;
+        return cache.set(key, value);
+      },
       isCacheable: (fullName) => {
         if (staticCacheableTools.has(fullName)) return true;
         if (!mcpBridge || typeof mcpBridge.annotationsFor !== 'function') return false;

@@ -47,11 +47,18 @@ function isVendorFrame(line) {
   return null;
 }
 
-function isPythonContinuation(line, kind) {
+function indentOf(line) {
+  return line.length - line.trimStart().length;
+}
+
+function isPythonContinuation(line, kind, frameIndent = 0) {
   if (kind !== 'python') return false;
   if (line.trim() === '') return false;
   if (PYTHON_FRAME.test(line) || NODE_FRAME.test(line)) return false;
-  return /^\s+\S/.test(line);
+  // Only lines deeper than the vendor frame are its continuation: in an indented
+  // traceback the final `ValueError: ...` line sits at the frame's own level and must
+  // survive so the exception message reaches the summary.
+  return /^\s+\S/.test(line) && indentOf(line) > frameIndent;
 }
 
 /**
@@ -148,11 +155,11 @@ export function createNormalizer(options = {}) {
         state.vendor.folded += 1;
         state.vendor.kind = vendorKind;
       } else {
-        state.vendor = { first: line, folded: 0, kind: vendorKind };
+        state.vendor = { first: line, folded: 0, kind: vendorKind, frameIndent: indentOf(line) };
       }
       return;
     }
-    if (state.vendor && isPythonContinuation(line, state.vendor.kind)) {
+    if (state.vendor && isPythonContinuation(line, state.vendor.kind, state.vendor.frameIndent)) {
       state.vendor.folded += 1;
       return;
     }

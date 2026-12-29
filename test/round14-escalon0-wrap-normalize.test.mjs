@@ -251,3 +251,41 @@ test('normalize: streaming in many small chunks stays equal to the one-shot resu
     assert.deepEqual(normalizer.stats, whole.stats, `stats for chunk size ${chunkSize}`);
   }
 });
+
+test('wrap recipe: redacts a secret that normalization joins together', async () => {
+  const spillDir = tempDir('cmc-r14-wrap-redact-');
+  const cwd = tempDir('cmc-r14-cwd-');
+  // The ANSI escape splits the token, so the first redaction pass sees two fragments;
+  // only after ANSI stripping does it match the default patterns. S1.
+  const joined = 'ghp_FAKEsecret012345678901234567890123456';
+  const split = `${joined.slice(0, -1)}\u001b[0m${joined.slice(-1)}`;
+  try {
+    const run = await executeRecipe({
+      name: 'wrap',
+      command: ['node', 'leak.mjs'],
+      cwd,
+      spillDir,
+      thresholdBytes: 1,
+      spawnFn: fakeSpawn([{ exitCode: 0, stdout: `ERROR token ${split}\n` }]).spawnFn,
+    });
+    assert.equal(run.passthrough, false);
+    const headText = run.payload.head.join('\n');
+    assert.ok(headText.includes('[redacted]'), `summary must redact the joined token: ${headText}`);
+    assert.ok(!headText.includes(joined), 'the joined token must never reach the summary');
+  } finally {
+    rmSync(spillDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('normalize: an indented python traceback keeps its exception line', () => {
+  const input = [
+    'Traceback (most recent call last):',
+    '    File "/x/site-packages/p.py", line 1, in run',
+    '        raise ValueError("bad")',
+    '  ValueError: bad',
+  ].join('\n');
+  const res = normalizeOutput(input);
+  assert.match(res.text, /more vendor frames folded/);
+  assert.match(res.text, /ValueError: bad/);
+});
