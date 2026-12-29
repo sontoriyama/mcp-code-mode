@@ -69,25 +69,36 @@ export function createNormalizer(options = {}) {
   };
   const state = {
     pending: '',
-    lines: [],
+    lines: [], // normalized lines not yet rendered (released on every delta)
     terminated: true,
-    renderedLength: 0,
+    open: false, // the last rendered delta ended mid-line (no trailing newline)
     lastLine: null,
     repeat: 0,
     vendor: null, // { first, folded, kind }
   };
 
-  const render = () => {
-    if (state.lines.length === 0) return '';
-    const joined = state.lines.join('\n');
-    return state.terminated ? `${joined}\n` : joined;
-  };
-
+  // Renders only what became available since the previous call: the lines already
+  // delivered are dropped, so long outputs stay linear in time and flat in memory
+  // (join-whole-history was quadratic; the concatenation still equals `normalizeOutput`).
   const delta = () => {
-    const next = render();
-    const chunk = next.slice(state.renderedLength);
-    state.renderedLength = next.length;
-    return chunk;
+    const lines = state.lines;
+    if (lines.length === 0) {
+      if (state.terminated && state.open) {
+        state.open = false;
+        return '\n';
+      }
+      return '';
+    }
+    state.lines = [];
+    let text = state.open ? '\n' : '';
+    state.open = false;
+    text += lines.join('\n');
+    if (state.terminated) {
+      text += '\n';
+    } else {
+      state.open = true;
+    }
+    return text;
   };
 
   function flushDedup() {
@@ -150,14 +161,19 @@ export function createNormalizer(options = {}) {
   }
 
   function consumeTerminatedLines() {
-    let newlineIndex = state.pending.indexOf('\n');
+    // Scan with an offset and slice the buffered remainder once per chunk: slicing the
+    // whole remaining buffer per line copied the same bytes over and over (quadratic).
+    const buffered = state.pending;
+    let start = 0;
+    let newlineIndex = buffered.indexOf('\n');
     while (newlineIndex !== -1) {
-      const rawLine = state.pending.slice(0, newlineIndex);
-      state.pending = state.pending.slice(newlineIndex + 1);
+      const rawLine = buffered.slice(start, newlineIndex);
+      start = newlineIndex + 1;
       state.terminated = true;
       processLine(rawLine);
-      newlineIndex = state.pending.indexOf('\n');
+      newlineIndex = buffered.indexOf('\n', start);
     }
+    if (start > 0) state.pending = buffered.slice(start);
   }
 
   return {

@@ -232,3 +232,22 @@ test('wrap --diff keeps baselines exact when the input contains ANSI and duplica
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test('normalize: streaming in many small chunks stays equal to the one-shot result and keeps stats', () => {
+  const lines = [];
+  for (let i = 0; i < 200; i += 1) {
+    if (i % 7 === 0) lines.push('\u001b[31mERROR\u001b[0m same failure');
+    else if (i % 5 === 0) lines.push(`    at v (/app/node_modules/pkg/i.js:${i}:1)`);
+    else lines.push(`step ${i} progress 10%\rstep ${i} progress 100%`);
+  }
+  const input = `${lines.join('\n')}\n`;
+  const whole = normalizeOutput(input);
+  for (const chunkSize of [1, 7, 64, 1024]) {
+    const normalizer = createNormalizer();
+    let streamed = '';
+    for (let i = 0; i < input.length; i += chunkSize) streamed += normalizer.push(input.slice(i, i + chunkSize));
+    streamed += normalizer.flush();
+    assert.equal(streamed, whole.text, `chunk size ${chunkSize}`);
+    assert.deepEqual(normalizer.stats, whole.stats, `stats for chunk size ${chunkSize}`);
+  }
+});
