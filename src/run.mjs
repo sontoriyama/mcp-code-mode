@@ -2712,6 +2712,8 @@ async function main() {
         const hit = cache.get(key, getOpts);
         if (!hit.hit || !opts.redact) return hit;
         // Raw-redacted cache contract: legacy unredacted entries are scrubbed on read too.
+        // Redaction is irreversible and idempotent, so re-redacting a hit never loses data the
+        // program was meant to see and keeps entries written with other patterns scrub-safe.
         return { ...hit, value: redactDeep(hit.value, { patterns: opts.redactPatterns }).value };
       },
       set: (key, value) => cache.set(key, opts.redact ? redactDeep(value, { patterns: opts.redactPatterns }).value : value),

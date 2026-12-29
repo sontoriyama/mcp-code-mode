@@ -3257,7 +3257,10 @@ export async function executeProgram({
     && Buffer.byteLength(measuredText, 'utf8') > normalizedSpillThresholdBytes;
   // A projected result always keeps its raw redacted payload on disk so the LLM-facing
   // view is reversible through read_spill, even when the projected envelope fits.
-  const projectionApplied = Boolean(project && serialize(null).envelope.projection);
+  // Reuse the envelope serialized just above: re-running redaction + projection only to
+  // read `projection` duplicated the whole envelope work on the critical path.
+  const projectionProbe = project ? (serialized ?? serialize(null)) : null;
+  const projectionApplied = Boolean(projectionProbe && projectionProbe.envelope.projection);
   const shouldSpill = !isNoSpill && (forceSpill || truncated || exceedsSpillThreshold || projectionApplied);
 
   let outPath = null;
@@ -3267,17 +3270,31 @@ export async function executeProgram({
     try {
       const realOutDir = ensureOutDir(outConfig);
       outPath = resolve(realOutDir, `${spillStem}-${stamp}-${suffix}.json`);
-      serialized = serialize(outPath);
+      // One redaction pass per spill attempt: serialize the raw redacted envelope once and
+      // derive the projected returned copy from it, instead of redacting the same content
+      // twice (returned + spill).
+      const serializeBoundary = (spillPath) => {
+        const raw = serialize(spillPath, { raw: true });
+        if (!project || !raw.envelope || !Object.hasOwn(raw.envelope, 'result')) {
+          return { raw, returned: raw };
+        }
+        const projected = projectEnvelopeResult(raw.envelope);
+        return projected.changed
+          ? { raw, returned: { envelope: projected.envelope, text: safeJsonStringify(projected.envelope, 2) } }
+          : { raw, returned: raw };
+      };
+      let boundary = serializeBoundary(outPath);
       // El sobre entregado lleva `spill.path`: medir sin él dejaba `returnedChars` corto por la
       // longitud del path y `avoidedChars` pasado. Segunda pasada, ahora contra lo que se entrega.
       if (refineAgainst) {
-        refineAgainst(() => serialize(outPath).text);
-        serialized = serialize(outPath);
+        refineAgainst(() => serializeBoundary(outPath).returned.text);
+        boundary = serializeBoundary(outPath);
       }
+      serialized = boundary.returned;
       truncated = exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes);
       tmpPath = resolve(realOutDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
       // Spill the raw redacted envelope: the returned view may be projected, the file never is.
-      const spillSerialized = projectionApplied && project ? serialize(outPath, { raw: true }) : serialized;
+      const spillSerialized = boundary.raw;
       writeFileSync(tmpPath, spillSerialized.text, { mode: 0o600, flag: 'wx' });
       await renameWithRetry(tmpPath, outPath);
       tmpPath = null;

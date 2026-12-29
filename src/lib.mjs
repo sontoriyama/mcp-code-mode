@@ -215,6 +215,9 @@ export async function runProgram(options = {}) {
       get: (key, getOpts) => {
         const hit = cache.get(key, getOpts);
         if (!hit.hit || cfg.redact === false) return hit;
+        // Raw-redacted cache contract: entries are scrubbed on read as well as on write, so a
+        // cache file written by an older version (or with other patterns) never reaches the
+        // program unredacted. Safe because redaction is irreversible and idempotent.
         return { ...hit, value: redactDeep(hit.value, { patterns: redactPatterns }).value };
       },
       set: (key, value) => cache.set(
