@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.33.1] - 2026-12-29
+
+### Documentation
+
+- **Runtime invariant audit (`docs/harness-audit.md`):** maps `v2.33.0` against 9 agent-harness components (Tools, Loop, Environment, Context, Memory, Verification, Permissions, Observability, Evals) with verified code/test links, published break-even limits and negative probes, deliberate control-plane rejections, an explicit component obsolescence registry (I2), honest framing of unmeasured `pass@1` task evals (I1), and self-contained local reproduction commands.
+- **`README.md` 30-second review block and CI breakdown fix:** adds a 5-row "Technical review in 30 seconds" summary table, aligns the CI matrix wording with `.github/workflows/ci.yml` (`14 CI jobs`: `7 test` + `2 bun-test` + `1 pack-smoke` + `2 pack-binary` + `2 quickjs-sandbox`), and links `docs/harness-audit.md` and `docs/security-threat-model.md` under Security & Architecture.
+
 ## [2.33.0] - 2026-12-28
 
 ### Added
