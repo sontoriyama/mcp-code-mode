@@ -96,6 +96,18 @@ test('projector: is idempotent and does not misfire on prose or markdown', () =>
   assert.equal(payload.value.meta.page, 1);
 });
 
+test('projector: projects every occurrence of a shared object (no raw branch on reuse)', () => {
+  const shared = { snapshot: ARIA_SNAPSHOT, meta: { page: 2 } };
+  const result = projectPayload({ a: shared, b: shared });
+  assert.equal(result.changed, true);
+  assert.equal(result.kind, 'aria');
+  for (const branch of [result.value.a, result.value.b]) {
+    assert.ok(branch.snapshot.includes('static nodes folded'), 'branch got the projected snapshot');
+    assert.ok(!branch.snapshot.includes('All rights reserved'), 'no raw snapshot escapes through a reused object');
+    assert.equal(branch.meta.page, 2);
+  }
+});
+
 test('contract: run_code sees the raw payload, the LLM envelope gets the projected view, and the spill keeps the raw redacted payload', () => {
   const dir = tempDir();
   try {

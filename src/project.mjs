@@ -205,7 +205,9 @@ export function projectPayload(value, options = {}) {
   const stats = { beforeChars: 0, afterChars: 0, foldedNodes: 0 };
   let changed = false;
   let kind = null;
-  const seen = new WeakSet();
+  // Memoizes node -> projected copy: a shared object or array is projected once and
+  // every later occurrence receives the projected copy, never the raw original.
+  const memo = new WeakMap();
 
   const visit = (node) => {
     if (typeof node === 'string') {
@@ -220,8 +222,8 @@ export function projectPayload(value, options = {}) {
       return res.text;
     }
     if (Array.isArray(node)) {
-      if (seen.has(node)) return node;
-      seen.add(node);
+      if (memo.has(node)) return memo.get(node);
+      memo.set(node, node);
       let out = null;
       for (let i = 0; i < node.length; i += 1) {
         const next = visit(node[i]);
@@ -230,11 +232,13 @@ export function projectPayload(value, options = {}) {
           out[i] = next;
         }
       }
-      return out ?? node;
+      const result = out ?? node;
+      memo.set(node, result);
+      return result;
     }
     if (node && typeof node === 'object') {
-      if (seen.has(node)) return node;
-      seen.add(node);
+      if (memo.has(node)) return memo.get(node);
+      memo.set(node, node);
       let out = null;
       for (const [key, child] of Object.entries(node)) {
         const next = visit(child);
@@ -243,7 +247,9 @@ export function projectPayload(value, options = {}) {
           out[key] = next;
         }
       }
-      return out ?? node;
+      const result = out ?? node;
+      memo.set(node, result);
+      return result;
     }
     return node;
   };
