@@ -48,6 +48,7 @@ import {
   isRecipeName,
   recipeHelpText,
   recipeUsageLines,
+  resolveAutoWrapPreset,
   resolveWrapPreset,
 } from './recipes.mjs';
 import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
@@ -1173,8 +1174,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
   }
   if (opts.recipePreset !== null) {
     if (opts.recipeName !== 'wrap') throw new Error('--preset requires the wrap subcommand');
-    if (!resolveWrapPreset(opts.recipePreset)) {
-      throw new Error(`unknown wrap preset: ${opts.recipePreset} (known: ${Object.keys(WRAP_PRESETS).join(', ')})`);
+    if (opts.recipePreset !== 'auto' && !resolveWrapPreset(opts.recipePreset)) {
+      throw new Error(`unknown wrap preset: ${opts.recipePreset} (known: auto, ${Object.keys(WRAP_PRESETS).join(', ')})`);
     }
   }
   if (opts.recipeHeadLines !== null && opts.recipeName !== 'wrap') {
@@ -2223,7 +2224,11 @@ async function main() {
         subcallTimeoutMs: opts.subcallTimeoutMs,
       });
       const dispatch = createRunDispatch({ quotas: quotaLimits });
-      const preset = resolveWrapPreset(opts.recipePreset);
+      const autoResolved = opts.recipePreset === 'auto'
+        ? resolveAutoWrapPreset(opts.recipeCommand)
+        : { name: opts.recipePreset, preset: resolveWrapPreset(opts.recipePreset) };
+      const preset = autoResolved.preset;
+      const resolvedPreset = autoResolved.name;
       runtime = opts.recipeName === 'mcp-batch' ? buildRuntime(opts) : null;
       const authorize = opts.recipeName === 'mcp-batch' ? createRecipeBatchAuthorizer(opts, runtime) : null;
       const result = await executeRecipe({
@@ -2245,6 +2250,7 @@ async function main() {
         headLines: opts.recipeHeadLines ?? preset?.headLines ?? WRAP_HEAD_LINES,
         tailLines: opts.recipeTailLines ?? preset?.tailLines ?? WRAP_TAIL_LINES,
         maxLineChars: opts.recipeMaxLineChars ?? preset?.maxLineChars ?? WRAP_MAX_LINE_CHARS,
+        resolvedPreset,
         diff: opts.recipeDiff,
         rerunFailed: opts.recipeRerunFailed,
         externalPlugins: opts.externalPlugins ?? [],

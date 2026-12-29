@@ -7,7 +7,7 @@ import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import { createSpillStreamWriter, writeSpillArtifact } from './spill.mjs';
 import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory, withRecipeHistoryLock } from './recipe-history.mjs';
-import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput } from './recipe-runners.mjs';
+import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput, unwrapPackageRunner } from './recipe-runners.mjs';
 import { findPluginRecipe } from './plugin-loader.mjs';
 import { normalizeOutput } from './wrap-normalize.mjs';
 
@@ -29,6 +29,7 @@ export const WRAP_PRESETS = Object.freeze({
   'git-log': Object.freeze({ thresholdBytes: 4096, headLines: 20, tailLines: 5, grep: '^(?:commit |Author:|Date:)|error|fail|warn' }),
   'gh-log': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|error:|FAIL|passed|failed' }),
   'npm-build': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 10, grep: 'error|ERR!|fail|warn' }),
+  'docker-build': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'ERROR|CANCELED|error|failed to solve|exit code:|#[0-9]+\\s+ERROR' }),
   'docker-logs': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|exception|panic' }),
   'kubectl': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 10, grep: 'error|fail|warn|Error|Warning' }),
   terraform: Object.freeze({ thresholdBytes: 8192, headLines: 20, tailLines: 10, grep: 'Error|error|warning|Plan:|Apply complete|must be replaced' }),
@@ -39,8 +40,8 @@ export const WRAP_PRESETS = Object.freeze({
   // Kiri's own management CLI. Its `docker` shim keeps the docker commands identical,
   // so only the kiri-prefixed subcommands (diag logs, doctor, engine status) need a filter.
   kiri: Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|panic|FATAL' }),
-  // Linters and typecheckers: keep only diagnostics, drop the compile/scan progress chatter.
-  lint: Object.freeze({ thresholdBytes: 8192, headLines: 15, tailLines: 15, grep: 'error|warning|warn|✖|TS[0-9]{2,5}|E[0-9]{4}|CS[0-9]{4}|panic|fatal' }),
+  // Linters and typecheckers (eslint, biome, ruff, mypy, tsc, rustc, csc): keep only diagnostics.
+  lint: Object.freeze({ thresholdBytes: 8192, headLines: 15, tailLines: 15, grep: 'error|warning|warn|✖|TS[0-9]{2,5}|[EFW][0-9]{3,4}|CS[0-9]{4}|lint/|note:|panic|fatal' }),
   // Text search: matches only, no summary or context padding. Covers `path:line:match`,
   // `path:match` (piped ripgrep has no line numbers) and extension-less paths like
   // `LICENSE:1:needle`, while dropping timestamp-prefixed log lines; `rg:`/error lines are
@@ -54,6 +55,72 @@ export const WRAP_PRESETS = Object.freeze({
 export function resolveWrapPreset(name) {
   if (typeof name !== 'string' || name === '') return null;
   return Object.prototype.hasOwnProperty.call(WRAP_PRESETS, name) ? WRAP_PRESETS[name] : null;
+}
+
+// Deterministic command -> wrap preset rules for `wrap --preset auto`.
+// Resolution is strictly command-based (never stdout heuristics) so output stays reproducible.
+export const WRAP_AUTO_RULES = Object.freeze([
+  Object.freeze({ preset: 'git-diff', tokens: ['git', 'diff'] }),
+  Object.freeze({ preset: 'git-diff', tokens: ['git', 'show'] }),
+  Object.freeze({ preset: 'git-log', tokens: ['git', 'log'] }),
+  Object.freeze({ preset: 'git-status', tokens: ['git', 'status'] }),
+  Object.freeze({ preset: 'git-status', tokens: ['git', 'branch'] }),
+  Object.freeze({ preset: 'gh-log', tokens: ['gh', 'run', 'view'] }),
+  Object.freeze({ preset: 'docker-build', tokens: ['docker', 'build'] }),
+  Object.freeze({ preset: 'docker-build', tokens: ['docker', 'buildx', 'build'] }),
+  Object.freeze({ preset: 'docker-build', tokens: ['docker', 'compose', 'build'] }),
+  Object.freeze({ preset: 'docker-build', tokens: ['docker-compose', 'build'] }),
+  Object.freeze({ preset: 'docker-logs', tokens: ['docker', 'logs'] }),
+  Object.freeze({ preset: 'kiri', tokens: ['kiri', 'logs'] }),
+  Object.freeze({ preset: 'kiri', tokens: ['kiri', 'diag'] }),
+  Object.freeze({ preset: 'kubectl', tokens: ['kubectl'] }),
+  Object.freeze({ preset: 'terraform', tokens: ['terraform'] }),
+  Object.freeze({ preset: 'journal', tokens: ['journalctl'] }),
+  Object.freeze({ preset: 'sql', tokens: ['psql'] }),
+  Object.freeze({ preset: 'sql', tokens: ['sqlite3'] }),
+  Object.freeze({ preset: 'sql', tokens: ['mysql'] }),
+  Object.freeze({ preset: 'rg', tokens: ['rg'] }),
+  Object.freeze({ preset: 'lint', tokens: ['eslint'] }),
+  Object.freeze({ preset: 'lint', tokens: ['biome'] }),
+  Object.freeze({ preset: 'lint', tokens: ['ruff'] }),
+  Object.freeze({ preset: 'lint', tokens: ['mypy'] }),
+  Object.freeze({ preset: 'lint', tokens: ['tsc'] }),
+  Object.freeze({ preset: 'npm-build', tokens: ['npm', 'run', 'build'] }),
+  Object.freeze({ preset: 'npm-build', tokens: ['pnpm', 'run', 'build'] }),
+  Object.freeze({ preset: 'npm-build', tokens: ['pnpm', 'build'] }),
+  Object.freeze({ preset: 'npm-build', tokens: ['yarn', 'build'] }),
+  Object.freeze({ preset: 'npm-build', tokens: ['bun', 'run', 'build'] }),
+]);
+
+const LEADING_VALUE_FLAGS = Object.freeze({
+  git: new Set(['-C', '--git-dir', '--work-tree', '-c']),
+  docker: new Set(['-H', '--host', '--context', '--config']),
+});
+
+export function resolveAutoWrapPreset(command) {
+  if (!Array.isArray(command) || command.length === 0) return { name: null, preset: null };
+  const unwrapped = unwrapPackageRunner(command);
+  const bin = unwrapped.bin;
+  const rawArgs = unwrapped.args;
+  // Skip leading global flags (e.g. `git -C repo diff`, `docker -H host build .`) before matching subcommands.
+  const valueFlags = LEADING_VALUE_FLAGS[bin];
+  let startIdx = 0;
+  if (valueFlags) {
+    while (startIdx < rawArgs.length && rawArgs[startIdx].startsWith('-')) {
+      if (valueFlags.has(rawArgs[startIdx]) && startIdx + 1 < rawArgs.length) startIdx += 2;
+      else startIdx += 1;
+    }
+  }
+  const tokens = [bin, ...rawArgs.slice(startIdx)];
+  if (tokens[0] === 'curl' && rawArgs.some((t) => t === '-v' || t === '--verbose')) {
+    return { name: 'curl-v', preset: WRAP_PRESETS['curl-v'] };
+  }
+  for (const rule of WRAP_AUTO_RULES) {
+    if (rule.tokens.length <= tokens.length && rule.tokens.every((tok, idx) => tokens[idx] === tok)) {
+      return { name: rule.preset, preset: WRAP_PRESETS[rule.preset] };
+    }
+  }
+  return { name: null, preset: null };
 }
 export const WRAP_MAX_LINE_CHARS_LIMIT = 4000;
 export const WRAP_MAX_GREP_PATTERN_CHARS = 200;
@@ -76,8 +143,9 @@ const HELP = Object.freeze({
     'usage: mcp-code-mode test [options] -- <command> [args...]',
     '',
     'Runs a test command and prints only failures, counts, and the spill path.',
-    'Recognizes node --test, go test -json, pytest (--junitxml), and cargo test',
-    'to report native counts and failingTests with file:line when available.',
+    'Recognizes node --test, go test -json, pytest (--junitxml), cargo test,',
+    'vitest, jest, playwright test, and bun test to report native counts and',
+    'failingTests with file:line when available.',
     'The exit code of the command is preserved (0 pass, non-zero fail).',
     '',
     'options:',
@@ -139,8 +207,8 @@ const HELP = Object.freeze({
     'The exit code of the command is preserved in both cases.',
     '',
     'options:',
-    '  --preset <name>       Named defaults for one noisy command family (explicit flags win):',
-    `                        ${Object.keys(WRAP_PRESETS).join(', ')}`,
+    '  --preset <name>       Named defaults for one noisy command family, or "auto" (explicit flags win):',
+    `                        auto, ${Object.keys(WRAP_PRESETS).join(', ')}`,
     '  --threshold <bytes>   Passthrough byte limit (default: 8192)',
     '  --grep <regex>        Case-insensitive line filter (default: error|fail|warn|\\bnot ok\\b)',
     '  --head <n>            Leading lines in the summary (default: 10, max: 200)',
@@ -748,6 +816,7 @@ async function executeRecipeInner({
   headLines = WRAP_HEAD_LINES,
   tailLines = WRAP_TAIL_LINES,
   maxLineChars = WRAP_MAX_LINE_CHARS,
+  resolvedPreset = null,
   diff = false,
   rerunFailed = false,
   maxResultChars = RECIPE_MAX_RESULT_CHARS,
@@ -1397,6 +1466,7 @@ async function executeRecipeInner({
         payload: {
           ok: exitCode === 0,
           recipe: 'wrap',
+          ...(resolvedPreset ? { preset: resolvedPreset } : {}),
           command: label,
           exitCode,
           ...(outcome.signal ? { signal: outcome.signal } : {}),
@@ -1420,6 +1490,7 @@ async function executeRecipeInner({
       payload: {
         ok: exitCode === 0,
         recipe: 'wrap',
+        ...(resolvedPreset ? { preset: resolvedPreset } : {}),
         command: label,
         exitCode,
         ...(outcome.signal ? { signal: outcome.signal } : {}),

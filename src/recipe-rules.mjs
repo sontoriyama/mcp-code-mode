@@ -21,7 +21,8 @@ export const NOISY_RULES = Object.freeze([
   Object.freeze({ recipe: 'test', re: /^pytest(?:\s|$)/ }),
   Object.freeze({ recipe: 'test', re: /^python[0-9.]*\s+-m\s+pytest(?:\s|$)/ }),
   Object.freeze({ recipe: 'test', re: /^cargo\s+test(?:\s|$)/ }),
-  Object.freeze({ recipe: 'test', re: /^(?:npx|pnpm\s+exec|bunx)\s+(?:vitest|jest|mocha|ava|playwright\s+test)(?:\s|$)/ }),
+  Object.freeze({ recipe: 'test', re: /^(?:npx|pnpm\s+exec|bunx)\s+(?:vitest|jest|mocha|ava)(?:\s|$)/ }),
+  Object.freeze({ recipe: 'test', re: /^(?:(?:npx|pnpm\s+exec|bunx)\s+)?playwright\s+test(?![^\n]*\s--(?:headed|ui|debug)(?:=|\s|$))(?:\s|$)/ }),
   Object.freeze({ recipe: 'test', re: /^(?:vitest|jest|mocha|ava)(?:\s|$)/ }),
 
   // Build tools -> mcp-code-mode build -- <cmd>
