@@ -3257,9 +3257,10 @@ export async function executeProgram({
     && Buffer.byteLength(measuredText, 'utf8') > normalizedSpillThresholdBytes;
   // A projected result always keeps its raw redacted payload on disk so the LLM-facing
   // view is reversible through read_spill, even when the projected envelope fits.
-  // Reuse the envelope serialized just above: re-running redaction + projection only to
-  // read `projection` duplicated the whole envelope work on the critical path.
-  const projectionProbe = project ? (serialized ?? serialize(null)) : null;
+  // Reuse the envelope already serialized above instead of re-running redaction + projection
+  // only to read `projection`. When forceSpill already forces the spill there is nothing to
+  // probe: serializeBoundary derives the returned view from the raw envelope it spills.
+  const projectionProbe = !forceSpill && project ? serialized : null;
   const projectionApplied = Boolean(projectionProbe && projectionProbe.envelope.projection);
   const shouldSpill = !isNoSpill && (forceSpill || truncated || exceedsSpillThreshold || projectionApplied);
 
