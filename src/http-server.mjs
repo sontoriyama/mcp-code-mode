@@ -91,6 +91,7 @@ export async function startHttpServer({
   compact = true,
   redact = true,
   redactPatterns = [],
+  projectionProfiles = [],
   includeStack,
   allowTools = null,
   denyTools = null,
@@ -140,7 +141,7 @@ export async function startHttpServer({
     effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
   }
   const dispatcherOptions = {
-    version, registry, mcpBridge, alwaysSpill, noSpill, compact, redact, redactPatterns: compiledRedactPatterns, allowTools, denyTools, readOnlyTools: compiledReadOnlyTools, allowExec: compiledAllowExec, denyExec: compiledDenyExec, policy: policyMode, allowDestructive, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
+    version, registry, mcpBridge, alwaysSpill, noSpill, compact, redact, redactPatterns: compiledRedactPatterns, projectionProfiles, allowTools, denyTools, readOnlyTools: compiledReadOnlyTools, allowExec: compiledAllowExec, denyExec: compiledDenyExec, policy: policyMode, allowDestructive, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
     ...(callTraceLimit !== undefined ? { callTraceLimit } : {}),
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),

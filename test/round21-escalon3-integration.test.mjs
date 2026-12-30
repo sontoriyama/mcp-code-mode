@@ -177,7 +177,7 @@ test('runProgram supports config.packs for declarative projections', async () =>
   const root = makeTmpDir('mcm-lib-pack-');
   try {
     const { envelope } = await runProgram({
-      code: 'return { number: 12, title: "Hello", state: "open", html_url: "https://example.com/12", body: "drop me" };',
+      code: 'return { number: 12, title: "Hello", state: "open", html_url: "https://example.com/12", body: "drop me ".repeat(20) };',
       config: {
         packs: [EXAMPLE_PACK],
         project: true,

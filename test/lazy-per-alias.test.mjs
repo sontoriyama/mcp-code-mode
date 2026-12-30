@@ -424,8 +424,7 @@ test('Session 1: policy (default & readonly) fails closed on unknown alias and d
       });
       const ghostEnv = JSON.parse(ghostRes.result.content[0].text);
       assert.equal(ghostEnv.ok, false);
-      const expectedCode = policyMode === 'readonly' ? READONLY_POLICY_BLOCKED : DESTRUCTIVE_POLICY_UNVERIFIED;
-      assert.equal(ghostEnv.error.code, expectedCode, `unknown alias must fail closed in ${policyMode}`);
+      assert.equal(ghostEnv.error.code, 'UNKNOWN_MCP_ALIAS', `unknown alias must fail closed in ${policyMode}`);
       assert.equal(listCounts.a, 0, `unknown alias must not trigger global listing of a (${policyMode})`);
       assert.equal(listCounts.b, 0, `unknown alias must not trigger global listing of b (${policyMode})`);
     } finally {

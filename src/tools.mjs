@@ -1,7 +1,7 @@
 // Tool registry and public exports for mcp-code-mode.
 // Built-in plugins (gh, engram) are decoupled into src/plugins/ and can be
 // selectively enabled or replaced via declarative CLI manifests.
-import { gateUpstreamTool } from './policy.mjs';
+import { gateUpstreamTool, mcpAliasOf } from './policy.mjs';
 import { BUILTIN_PLUGIN_NAMES } from './builtin-plugins.mjs';
 import { RESERVED_PLUGIN_NAMES } from './plugin-loader.mjs';
 import {
@@ -339,6 +339,7 @@ export function createRegistry({ plugins = [], externalPlugins = [], manifestPat
 }
 
 export const TOOL_DENIED = 'TOOL_DENIED';
+export const UNKNOWN_MCP_ALIAS = 'UNKNOWN_MCP_ALIAS';
 
 export class ToolDeniedError extends ToolCallError {
   constructor(toolName, message = `tool denied by --deny-tools: ${toolName}`) {
@@ -346,6 +347,26 @@ export class ToolDeniedError extends ToolCallError {
     this.name = 'ToolDeniedError';
     this.code = TOOL_DENIED;
   }
+}
+
+export function assertKnownMcpAlias(toolName, mcpBridge, denyTools = null, isStaticTool = null) {
+  if (typeof isStaticTool === 'function' && isStaticTool(toolName)) return;
+  const alias = mcpAliasOf(toolName);
+  if (alias === null) return;
+  const allAliases = Array.isArray(mcpBridge?.aliases) ? mcpBridge.aliases : [];
+  if (allAliases.includes(alias)) return;
+  const visibleAliases = allAliases.filter((a) => !isAliasFullyDenied(a, denyTools));
+  const closest = findClosestMatch(alias, visibleAliases);
+  const didYouMean = closest ? ` (did you mean "${closest}"?)` : '';
+  const available = visibleAliases.length > 0
+    ? ` (available: ${visibleAliases.join(', ')})`
+    : ' (no MCP servers configured)';
+  const err = new ToolCallError(
+    toolName,
+    `unknown MCP alias "${alias}" in "${toolName}"${didYouMean}${available}`,
+  );
+  err.code = UNKNOWN_MCP_ALIAS;
+  throw err;
 }
 
 export function makeAllowMatcher(allowTools) {
@@ -458,7 +479,7 @@ export function createScopedTools(registry, {
     }
     if (!isAllowed(name)) {
       if (countable && dispatch) dispatch.denied(name, input);
-      throw new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
+      throw new ToolDeniedError(name, `tool not allowed by --allow-tools: ${name}`);
     }
   };
   // B6: the destructive policy gates every call before it reaches dispatch, so a

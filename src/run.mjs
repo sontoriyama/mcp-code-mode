@@ -66,7 +66,7 @@ import {
   trackCallSources,
 } from './telemetry.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
-import { BUILTIN_PLUGIN_NAMES, CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
+import { assertKnownMcpAlias, BUILTIN_PLUGIN_NAMES, CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import {
   DEFAULT_SANDBOX_MEMORY_MB,
   DEFAULT_SANDBOX_STACK_KB,
@@ -2133,7 +2133,8 @@ function createRecipeBatchAuthorizer(opts, runtime) {
   };
   return async (toolName) => {
     if (isDenied(toolName)) throw new ToolDeniedError(toolName);
-    if (!isAllowed(toolName)) throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
+    if (!isAllowed(toolName)) throw new ToolDeniedError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
+    assertKnownMcpAlias(toolName, runtime?.mcpBridge, opts.denyTools, (name) => staticAnnotations.has(name));
     await gateUpstreamTool({ policy, name: toolName, annotationsFor, ensureAnnotations });
   };
 }
@@ -3146,6 +3147,7 @@ async function main() {
         compact: !opts.fullExplicit,
         redact: opts.redact,
         redactPatterns: opts.redactPatterns,
+        projectionProfiles: opts.externalPacks?.projections ?? [],
         includeStack: opts.includeStack,
         allowTools: opts.allowTools,
         denyTools: opts.denyTools,
@@ -3514,8 +3516,9 @@ async function main() {
     }
     if (!isAllowed(toolName)) {
       dispatch?.denied(toolName, input);
-      throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
+      throw new ToolDeniedError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
     }
+    assertKnownMcpAlias(toolName, mcpBridge, opts.denyTools, (name) => staticAnnotations.has(name));
     // callTool dispatches on the unscoped registry, so this is the only policy check on this path.
     await gateUpstreamTool({ policy: cliPolicy, name: toolName, annotationsFor: cliAnnotationsFor, ensureAnnotations });
     const callSignal = mergeSignals(cliController.signal, callOpts?.signal);

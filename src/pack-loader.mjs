@@ -465,11 +465,12 @@ export function loadDeclarativePacks({
       const trimmed = item.trim();
       if (trimmed) requests.push({ path: trimmed, allowManifest, confinedRoot: null, allowRewrite: true });
     } else if (isPlainObject(item) && typeof item.path === 'string' && item.path.trim() !== '') {
+      const isRepoScope = item.scope === 'repo';
       requests.push({
         path: item.path.trim(),
-        allowManifest: item.allowManifest !== false && allowManifest !== false,
+        allowManifest: !isRepoScope && item.allowManifest !== false && allowManifest !== false,
         confinedRoot: item.confinedRoot ?? null,
-        allowRewrite: item.scope !== 'repo',
+        allowRewrite: !isRepoScope,
       });
     }
   }
@@ -490,7 +491,7 @@ export function loadDeclarativePacks({
 
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(canonical, 'utf8'));
+      parsed = JSON.parse(readFileSync(canonical, 'utf8').replace(/^\uFEFF/, ''));
     } catch (e) {
       throw createPackError(`pack JSON parse error in ${req.path}: ${e instanceof Error ? e.message : String(e)}`, 'PACK_INVALID');
     }

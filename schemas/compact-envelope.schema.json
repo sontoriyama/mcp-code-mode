@@ -128,7 +128,21 @@
     "totalChars": { "type": "integer", "minimum": 0 },
     "maxChars": { "type": "integer", "minimum": 1 },
     "totalBytes": { "type": "integer", "minimum": 0 },
-    "maxBytes": { "type": "integer", "minimum": 1 }
+    "maxBytes": { "type": "integer", "minimum": 1 },
+    "projection": {
+      "type": "object",
+      "required": ["kind", "beforeChars", "afterChars", "foldedNodes"],
+      "properties": {
+        "kind": { "type": "string" },
+        "kinds": { "type": "array", "items": { "type": "string" } },
+        "beforeChars": { "type": "integer", "minimum": 0 },
+        "afterChars": { "type": "integer", "minimum": 0 },
+        "foldedNodes": { "type": "integer", "minimum": 0 },
+        "foldedRows": { "type": "integer", "minimum": 0 },
+        "trimmedDocs": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    }
   },
   "additionalProperties": false
 }

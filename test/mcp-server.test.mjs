@@ -1928,12 +1928,13 @@ test('D3: every array in own inputSchema/outputSchema declares valid items and t
     assert.equal(byName.list_spills.outputSchema.properties.spills.items.type, 'object');
 
     // Baseline on 73557a4 before D3: 9056 B (5 tools) and 9727 B (6 tools).
-    // Even after adding annotations, array items, and MCP 2026-07-28 ttlMs/cacheScope (+40 B),
-    // compacting outputSchema descriptions saves >1 KB net.
+    // Even after adding annotations, array items, MCP 2026-07-28 ttlMs/cacheScope (+40 B),
+    // and degraded-visibility fields (deniedServers, filteredByPolicy, unavailableReasons),
+    // compacting outputSchema descriptions saves ~1 KB net.
     const bytes5 = Buffer.byteLength(JSON.stringify(listed5.result), 'utf8');
     const bytes6 = Buffer.byteLength(JSON.stringify(listed6.result), 'utf8');
-    assert.ok(bytes5 < 8050, `expected 5-tool tools/list < 8050 B (baseline 9056 B), got ${bytes5} B`);
-    assert.ok(bytes6 < 8650, `expected 6-tool tools/list < 8650 B (baseline 9727 B), got ${bytes6} B`);
+    assert.ok(bytes5 < 8150, `expected 5-tool tools/list < 8150 B (baseline 9056 B), got ${bytes5} B`);
+    assert.ok(bytes6 < 8900, `expected 6-tool tools/list < 8900 B (baseline 9727 B), got ${bytes6} B`);
   } finally {
     await Promise.allSettled([srv5.close(), srv6.close()]);
     rmSync(dir, { recursive: true, force: true });
