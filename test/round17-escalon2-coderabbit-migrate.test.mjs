@@ -317,23 +317,17 @@ test('S8: restore propagates upstream write failures and still recovers from mal
     current.mcpServers.otherowner = { command: 'node', args: ['other.mjs'] };
     writeFileSync(upstreamsPath, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
 
-    if (process.platform === 'win32') {
-      chmodSync(upstreamsPath, 0o444);
-    } else {
-      chmodSync(dirname(upstreamsPath), 0o500);
-    }
-    try {
-      assert.throws(
-        () => restoreBackup({ backupId, apply: true, homeDir: home }),
-        /EPERM|EACCES|permission/i,
-      );
-    } finally {
-      if (process.platform === 'win32') {
-        chmodSync(upstreamsPath, 0o600);
-      } else {
-        chmodSync(dirname(upstreamsPath), 0o700);
-      }
-    }
+    // Simulate the upstream write failure deterministically on every platform: a chmod-based
+    // failure is undone by ensureDir on POSIX and only blocks writes on Windows.
+    assert.throws(
+      () => restoreBackup({
+        backupId,
+        apply: true,
+        homeDir: home,
+        onBeforeUpstreamsWrite: () => { throw new Error('simulated EFBIG: write failure'); },
+      }),
+      /simulated EFBIG/,
+    );
     const afterFailedRestore = JSON.parse(readFileSync(upstreamsPath, 'utf8'));
     assert.ok(afterFailedRestore.mcpServers.claudeonly, 'failed write must not pretend the alias was removed');
   } finally {

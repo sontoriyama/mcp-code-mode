@@ -1055,6 +1055,7 @@ export function restoreBackup({
   apply = false,
   homeDir = homedir(),
   backupDir = null,
+  onBeforeUpstreamsWrite = null,
 } = {}) {
   const paths = resolveMigratePaths({ homeDir, backupDir });
   const backups = listBackups({ homeDir, backupDir, harness });
@@ -1098,6 +1099,11 @@ export function restoreBackup({
   }
 
   writeFileAtomic(chosen.configPath, originalConfigRaw, 0o600);
+  // Test seam (same pattern as absorbMcps's onAfterWriteBeforeValidate): lets a caller exercise
+  // the upstream write-failure path without relying on OS-specific permission semantics.
+  if (typeof onBeforeUpstreamsWrite === 'function') {
+    onBeforeUpstreamsWrite({ backupId: chosen.id, configPath: chosen.configPath, upstreamsPath: chosen.upstreamsPath });
+  }
   if (existsSync(chosen.upstreamsPath)) {
     const currentRaw = readFileSync(chosen.upstreamsPath, 'utf8');
     let currentUpstreams = null;
