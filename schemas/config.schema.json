@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/schemas/config.schema.json",
+  "title": "mcp-code-mode Configuration (codemode.config.json)",
+  "description": "User-level configuration (~/.config/mcp-code-mode/codemode.config.json) or restricted repo-level safe subset (<cwd>/codemode.config.json). Repo-level configs can only declare non-security keys and confined manifest-free packs.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "packs": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "catalogLimit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000
+    },
+    "compact": {
+      "type": "boolean"
+    },
+    "project": {
+      "type": "boolean"
+    },
+    "maxOutputChars": {
+      "type": "integer",
+      "minimum": 64
+    },
+    "wrapPreset": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "sandbox": {
+      "type": "string",
+      "enum": ["none", "quickjs"]
+    },
+    "sandboxMemoryMb": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "sandboxStackKb": {
+      "type": "integer",
+      "minimum": 64
+    },
+    "policy": {
+      "type": "string",
+      "enum": ["default", "readonly"]
+    },
+    "allowCliPlugins": {
+      "type": "boolean"
+    },
+    "allowDestructive": {
+      "type": "boolean"
+    },
+    "allowExec": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "allowRemote": {
+      "type": "boolean"
+    },
+    "allowTools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "denyTools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "denyServers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "denyExec": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "pluginDirs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "mcpConfig": {
+      "type": "string"
+    },
+    "upstreamsFile": {
+      "type": "string"
+    },
+    "auditLog": {
+      "type": "string"
+    },
+    "redact": {
+      "type": "boolean"
+    },
+    "redactPatterns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "quotas": {
+      "type": "object"
+    },
+    "manifest": {
+      "type": "string"
+    },
+    "readOnlyTools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}
