@@ -31,8 +31,10 @@ something needs to be done by hand.
 1. **Branch work is pushed, then a PR is opened.** CI (`ci.yml`) only triggers on `pull_request`
    and `push` to `main`; pushing a branch alone produces no CI run. The version bump for the release
    belongs to this branch, so the merge lands a `main` that is already releasable.
-2. **Wait for every PR check to be green.** Branch protection refuses the merge while any check
-   is not `pass`. Auto-merge is disabled in this repo (`enablePullRequestAutoMerge`), so the merge
+2. **Wait for every PR check to be green.** Pull requests run the reduced CI matrix (`unit`,
+   Linux + Windows on Node 24, and one OS per auxiliary job), so the full Node 20 / 22 / 24 and
+   macOS coverage comes from the `CI` run on `main` in step 6. Branch protection refuses the merge
+   while any check is not `pass`. Auto-merge is disabled in this repo (`enablePullRequestAutoMerge`), so the merge
    has to be issued after the checks finish.
    - Hosted macOS runners sometimes cancel a queued job without ever starting it
      (`conclusion: cancelled`, empty `steps`, 15-minute wall clock, `startedAt` = queue time).
@@ -60,5 +62,7 @@ something needs to be done by hand.
 - **Never tag before the merge** and never reuse a tag after a failed `Publish`: delete it
   (`git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`) and retag the merged commit.
 - **`gh run rerun --failed`** reruns only failed/cancelled jobs; a full rerun costs another
-  full matrix (14 jobs).
+  full matrix (14 jobs on `main`, 7 on a pull request).
+- **The fast group fails first.** `npm test` runs `npm run test:fast` before `npm run test:slow`;
+  when a PR's unit test fails, run `npm run test:fast` alone to iterate in under a minute.
 - **A release is not done** until step 7 prints `ok` for every check.
