@@ -1,0 +1,28 @@
+language: en-US
+
+reviews:
+  # Lighter review profile: fewer, more focused comments and faster turnaround.
+  profile: chill
+  high_level_summary: false
+  poem: false
+  review_status: false
+  collapse_walkthrough: true
+  changed_files_summary: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+  path_filters:
+    - '!test/fixtures/**'
+    - '!skills/**'
+    - '!CHANGELOG.md'
+  path_instructions:
+    - path: 'test/**'
+      instructions: |
+        Test-only changes: report only real behavioral regressions or flaky patterns.
+        Do not suggest style refactors here.
+    - path: '.github/workflows/**'
+      instructions: |
+        Flag only changes that weaken CI coverage, drop a matrix entry, remove a check,
+        or break the release/publish path.

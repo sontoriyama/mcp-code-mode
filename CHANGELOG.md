@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **CI turnaround and release pipeline (`.github/workflows/ci.yml`, `.github/workflows/publish.yml`, `package.json`, `.coderabbit.yaml`):** the macOS test job now runs on `macos-15-intel` instead of the arm64 `macos-latest` runner whose hosted queue repeatedly timed out jobs before they started; `prepublishOnly` is now `npm run pack:check` so `npm publish` no longer re-runs the full test suite a second time (the `Publish` workflow already runs it once explicitly); and a `.coderabbit.yaml` sets `profile: chill`, disables the summary/poem/walkthrough boilerplate, and filters `test/fixtures/**`, `skills/**` and `CHANGELOG.md` out of automated review.
+
 ## [2.36.1] - 2026-12-30
 
 ### Fixed
