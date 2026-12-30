@@ -224,6 +224,52 @@ function ensureOwnedPrivateDir(dirPath) {
   assertOwnedPrivateDir(dirPath);
 }
 
+// Validate the `raw/` subdirectory before writing or pruning through it: an existing
+// symlink (or a path resolving outside the spill directory) must never redirect raw
+// writes or raw sibling unlinks outside the spill dir.
+function ensureSafeRawDir(baseReal) {
+  const rawDir = resolve(baseReal, 'raw');
+  let exists = false;
+  try {
+    const st = lstatSync(rawDir);
+    exists = true;
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new SpillSecurityError(`Refusing to use non-directory or symlink spill raw path: ${rawDir}`);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (!exists) {
+    mkdirSync(rawDir, { recursive: true, mode: 0o700 });
+  }
+  const st = lstatSync(rawDir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new SpillSecurityError(`Refusing to use non-directory or symlink spill raw path: ${rawDir}`);
+  }
+  let rawReal;
+  try {
+    rawReal = safeRealpath(rawDir);
+  } catch {
+    throw new SpillSecurityError(`Refusing to use unresolvable spill raw path: ${rawDir}`);
+  }
+  if (!isInsideDir(baseReal, rawReal)) {
+    throw new SpillSecurityError(`Refusing to use spill raw path outside spill directory: ${rawDir}`);
+  }
+  return rawReal;
+}
+
+function existingSafeRawDir(baseReal) {
+  const rawDir = resolve(baseReal, 'raw');
+  try {
+    const st = lstatSync(rawDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    const rawReal = safeRealpath(rawDir);
+    return isInsideDir(baseReal, rawReal) ? rawReal : null;
+  } catch {
+    return null;
+  }
+}
+
 export function ensureOutDir(outDirOrConfig) {
   const config = normalizeOutConfig(outDirOrConfig);
   if (config.isManagedTemp) {
@@ -519,12 +565,17 @@ export function writeSpillArtifact(outDirOrConfig, { label, text, buildText, raw
   try {
     if (hasRaw) {
       const rawDir = resolve(realOutDir, 'raw');
+      let rawBase;
       if (config.isManagedTemp) {
         ensureOwnedPrivateDir(rawDir);
+        rawBase = safeRealpath(rawDir);
+        if (!isInsideDir(realOutDir, rawBase)) {
+          throw new SpillSecurityError(`Refusing to use spill raw path outside spill directory: ${rawDir}`);
+        }
       } else {
-        mkdirSync(rawDir, { recursive: true, mode: 0o700 });
+        rawBase = ensureSafeRawDir(realOutDir);
       }
-      rawPath = resolve(rawDir, `${stem}.${safeRawExt}`);
+      rawPath = resolve(rawBase, `${stem}.${safeRawExt}`);
       if (typeof buildText === 'function') {
         finalText = buildText(rawPath);
         bytes = Buffer.byteLength(finalText, 'utf8');
@@ -532,7 +583,7 @@ export function writeSpillArtifact(outDirOrConfig, { label, text, buildText, raw
           throw new RangeError(`spill.save: payload is ${bytes} bytes, over the ${maxBytes}-byte limit (CODEMODE_SPILL_SAVE_MAX_BYTES)`);
         }
       }
-      rawTmpPath = resolve(rawDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
+      rawTmpPath = resolve(rawBase, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
       writeFileSync(rawTmpPath, rawText, { mode: 0o600, flag: 'wx' });
       renameSync(rawTmpPath, rawPath);
       rawTmpPath = null;
@@ -677,6 +728,8 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardM
     return { removed: 0 };
   }
 
+  const rawBase = existingSafeRawDir(baseReal);
+
   const TMP_ORPHAN_AGE_MS = 60_000;
   // Hard bound: a live-looking owner pid (or a heartbeat that could not run) must not exempt a
   // leftover temp from retention forever.
@@ -730,10 +783,10 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardM
       try {
         unlinkSync(file.path);
         removed += 1;
-        if (file.name.startsWith('save-') && file.name.endsWith('.json')) {
+        if (rawBase && file.name.startsWith('save-') && file.name.endsWith('.json')) {
           const stem = file.name.slice(0, -5);
           for (const ext of ['txt', 'json']) {
-            try { unlinkSync(resolve(baseReal, 'raw', `${stem}.${ext}`)); } catch { /* ignore */ }
+            try { unlinkSync(resolve(rawBase, `${stem}.${ext}`)); } catch { /* ignore */ }
           }
         }
       } catch {

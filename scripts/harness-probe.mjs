@@ -125,6 +125,18 @@ export function connectVerdict(harness, { status, stdout, stderr }) {
   return status === 0 && text.includes(expect);
 }
 
+// The bundled distribution prompt ends with an explicit `DISPONIBLE: si|no` verdict, so a clean
+// exit 0 is not enough: an agent that says `DISPONIBLE: no` still exits 0 when `run_code` is
+// missing. Custom prompts without that line have no recognizable task outcome and are marked
+// inconclusive rather than silently promoted to pass.
+export function promptVerdict(record) {
+  if (record.exitCode !== 0 || record.timedOut || record.error) return 'negative';
+  const text = `${record.stdout ?? ''}${record.stderr ?? ''}`.replace(ANSI, '');
+  const match = text.match(/DISPONIBLE\s*:\s*(si|no)\b/i);
+  if (!match) return 'inconclusive';
+  return match[1].toLowerCase() === 'si' ? 'pass' : 'negative';
+}
+
 // cmd.exe treats | < > & as operators, so every argument is quoted and an embedded double quote
 // becomes an apostrophe: the probe prompt has no code in it, only prose.
 //
@@ -235,15 +247,29 @@ export function buildHarnessReport(manifest, bank) {
         version: null,
       };
     }
-    const connect = rec.probe === 'connection' || isConnectProbe(h);
-    const passed = connect
-      ? connectVerdict(h, { status: rec.exitCode, stdout: rec.stdout, stderr: rec.stderr })
-      : rec.exitCode === 0 && !rec.timedOut && !rec.error;
+    // Prefer the probe type and expectation the record was produced with: editing the manifest
+    // afterwards must not reclassify an old run's output. The manifest is a fallback for older
+    // records that predate those fields.
+    const probe = rec.probe === 'connection' || rec.probe === 'prompt'
+      ? rec.probe
+      : (isConnectProbe(h) ? 'connection' : 'prompt');
+    const connect = probe === 'connection';
+    const savedExpect = typeof rec.connectExpect === 'string' && rec.connectExpect.length > 0
+      ? rec.connectExpect
+      : null;
+    const outcome = connect
+      ? (connectVerdict(
+        { ...h, connectExpect: savedExpect ?? h.connectExpect },
+        { status: rec.exitCode, stdout: rec.stdout, stderr: rec.stderr },
+      ) ? 'pass' : 'negative')
+      : promptVerdict(rec);
     return {
       id: h.id,
       label: h.label ?? h.id,
-      status: passed ? 'Probed (pass)' : 'Probed (negative)',
-      probe: connect ? 'connection' : 'prompt',
+      status: outcome === 'pass'
+        ? 'Probed (pass)'
+        : (outcome === 'negative' ? 'Probed (negative)' : 'Probed (inconclusive)'),
+      probe,
       runId: rec.runId ?? null,
       finishedAt: rec.finishedAt ?? null,
       version: rec.version?.version ?? null,

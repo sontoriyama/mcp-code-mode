@@ -260,12 +260,16 @@ export function isTabularResult(value, options = {}) {
     ? options.maxRows
     : DEFAULT_TABULAR_MAX_ROWS;
   if (value.length <= maxRows) return false;
+  // Every row must be an eligible plain object, not just the sampled prefix, so
+  // isTabularResult and projectTabularResult agree on the same input.
+  for (let i = 0; i < value.length; i += 1) {
+    if (!isPlainRow(value[i])) return false;
+  }
   const sampleCount = Math.min(value.length, TABULAR_SAMPLE_LIMIT);
   const keyFreq = new Map();
   let totalKeys = 0;
   for (let i = 0; i < sampleCount; i += 1) {
     const row = value[i];
-    if (!isPlainRow(row)) return false;
     const keys = Object.keys(row);
     if (keys.length === 0) return false;
     totalKeys += keys.length;
@@ -600,6 +604,7 @@ function extractHtmlLinks(html, maxLinks) {
   const seen = new Set();
   const links = [];
   let pos = 0;
+  let closingsExhausted = false;
   while (pos < lower.length && links.length < maxLinks) {
     const start = lower.indexOf('<a', pos);
     if (start === -1) break;
@@ -611,10 +616,19 @@ function extractHtmlLinks(html, maxLinks) {
     const openEnd = html.indexOf('>', start + 2);
     if (openEnd === -1) break;
     const href = extractAttr(html.slice(start, openEnd + 1), 'href');
-    const close = lower.indexOf('</a>', openEnd + 1);
+    // Reject unusable or duplicate links before scanning for the closing tag: a
+    // document full of href-less `<a>` tags must stay linear, not O(n^2).
+    if (!href || !isSafeLinkUrl(href) || seen.has(href)) {
+      pos = openEnd + 1;
+      continue;
+    }
+    let close = -1;
+    if (!closingsExhausted) {
+      close = lower.indexOf('</a>', openEnd + 1);
+      if (close === -1) closingsExhausted = true;
+    }
     const labelRaw = close === -1 ? '' : html.slice(openEnd + 1, close);
     pos = close === -1 ? openEnd + 1 : close + 4;
-    if (!href || !isSafeLinkUrl(href) || seen.has(href)) continue;
     seen.add(href);
     const label = stripHtmlTagsLinear(labelRaw).replace(/\s+/g, ' ').trim().slice(0, 80);
     links.push(label ? `${label}: ${href}` : href);
@@ -787,22 +801,70 @@ export function projectFetchDocument(text, options = {}) {
   const headerParts = [];
   if (title) headerParts.push(`Title: ${title}`);
   if (url) headerParts.push(`URL: ${url}`);
-  const header = headerParts.length > 0 ? `${headerParts.join('\n')}\n\n` : '';
-  const linksSection = links.length > 0
-    ? `\n\nKey links:\n${links.map((l) => `- ${l}`).join('\n')}`
-    : '';
-  const placeholderFooter = `\n… (trimmed from ${inputChars} to ${maxOutputChars} chars; full document in spill)`;
-  const bodyBudget = Math.max(200, maxOutputChars - header.length - linksSection.length - placeholderFooter.length);
-  const body = content.length > bodyBudget ? `${content.slice(0, bodyBudget).trimEnd()}…` : content;
+  const headerRaw = headerParts.join('\n');
+  const footerFor = (len) => `\n… (trimmed from ${inputChars} to ${len} chars; full document in spill)`;
+  const maxFooterLen = footerFor(maxOutputChars).length;
+  const includeFooter = maxOutputChars > maxFooterLen + 1;
+  const coreBudget = Math.max(0, includeFooter ? maxOutputChars - maxFooterLen : maxOutputChars);
+  const clipWithEllipsis = (text, budget) => {
+    if (budget <= 0 || text.length === 0) return '';
+    if (text.length <= budget) return text;
+    if (budget === 1) return '…';
+    return `${text.slice(0, budget - 1).trimEnd()}…`;
+  };
+  // Every section shares maxOutputChars; optional sections are shortened or omitted
+  // so long URLs/titles/links can never push the projected document over budget.
+  const headerBudget = Math.min(headerRaw.length, Math.floor(coreBudget * 0.25));
+  const header = clipWithEllipsis(headerRaw, headerBudget).trimEnd();
+  const linksCapacity = Math.floor(coreBudget * 0.35);
+  const linksPrefix = 'Key links:\n';
+  const selectedLinkLines = [];
+  const linksBlockParts = [];
+  if (links.length > 0 && linksCapacity > 0) {
+    let used = 2 + linksPrefix.length;
+    if (used < linksCapacity) {
+      for (const link of links) {
+        const line = `- ${link}`;
+        const extra = (selectedLinkLines.length > 0 ? 1 : 0) + line.length;
+        if (used + extra > linksCapacity) break;
+        selectedLinkLines.push(line);
+        used += extra;
+      }
+    }
+    if (selectedLinkLines.length > 0) {
+      linksBlockParts.push(`${linksPrefix}${selectedLinkLines.join('\n')}`);
+    }
+  }
+  const linksBlock = linksBlockParts.join('');
+  const headerCost = header ? header.length + 2 : 0;
+  const linksCost = linksBlock ? linksBlock.length + 2 : 0;
+  const bodyBudget = Math.max(0, coreBudget - headerCost - linksCost);
+  let body = '';
+  if (bodyBudget > 0 && content.length > 0) {
+    if (content.length <= bodyBudget) {
+      body = content;
+    } else if (bodyBudget === 1) {
+      body = '…';
+    } else {
+      body = `${content.slice(0, bodyBudget - 1).trimEnd()}…`;
+    }
+  }
+  let base = '';
+  if (header) base += header;
+  if (body) base += `${base ? '\n\n' : ''}${body}`;
+  if (linksBlock) base += `${base ? '\n\n' : ''}${linksBlock}`;
+  base = base.trimEnd();
 
-  const base = `${header}${body}${linksSection}`.trimEnd();
-  // Fixed-point loop so the reported output length matches projected.length even across digit boundaries.
-  let reportedLen = base.length;
-  let projected = '';
-  for (let pass = 0; pass < 4; pass += 1) {
-    projected = `${base}\n… (trimmed from ${inputChars} to ${reportedLen} chars; full document in spill)`;
-    if (projected.length === reportedLen) break;
-    reportedLen = projected.length;
+  let projected = base;
+  if (includeFooter) {
+    // Fixed-point loop so the reported output length matches projected.length even across
+    // digit boundaries; the core was budgeted against the widest possible footer.
+    let reportedLen = maxOutputChars;
+    for (let pass = 0; pass < 8; pass += 1) {
+      projected = `${base}${footerFor(reportedLen)}`;
+      if (projected.length === reportedLen) break;
+      reportedLen = projected.length;
+    }
   }
 
   if (projected.length >= inputChars) {
@@ -820,7 +882,7 @@ export function projectFetchDocument(text, options = {}) {
       inputChars,
       outputChars: projected.length,
       kind: docKind,
-      linksKept: links.length,
+      linksKept: selectedLinkLines.length,
     },
   };
 }

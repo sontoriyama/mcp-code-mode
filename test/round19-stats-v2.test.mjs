@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -302,6 +302,218 @@ test('R19 stats v2 CLI: stats --failures, gain --failures, flag validation, and 
     assert.equal(formatStatsHuman(bare).includes('Sources'), false);
     assert.equal(formatStatsHuman(bare).includes('Failures'), false);
     assert.equal(formatStatsHuman(bare).includes('Recommendations'), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('R19 stats v2: call sources survive the call-trace row cap in CLI and MCP runs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cm-r19-sources-'));
+  let child = null;
+  try {
+    const ws = join(root, 'ws');
+    mkdirSync(ws, { recursive: true });
+    const prog = 'for (let i = 0; i < 21; i += 1) await execTool("echo", process.execPath, ["-e", "process.stdout.write(\\"ok\\")"]); return "done";';
+
+    const env = cliEnv({ CODEMODE_TELEMETRY_DIR: join(root, 'tel-cli'), HOME: root, USERPROFILE: root });
+    const traced = runCli(['-e', prog], { cwd: ws, env });
+    assert.equal(traced.status, 0, traced.stderr);
+    const tracedReport = JSON.parse(runCli(['stats', '--json'], { cwd: ws, env }).stdout);
+    assert.equal(tracedReport.toolCalls, 21);
+    assert.deepEqual(tracedReport.sources, [{ sourceKind: 'cli', sourceId: 'echo', calls: 21 }]);
+
+    // --call-trace-limit 0 drops trace rows but must keep the source attribution.
+    const envZero = cliEnv({ CODEMODE_TELEMETRY_DIR: join(root, 'tel-zero'), HOME: root, USERPROFILE: root });
+    const zero = runCli(['-e', prog, '--call-trace-limit', '0'], { cwd: ws, env: envZero });
+    assert.equal(zero.status, 0, zero.stderr);
+    const zeroEnvelope = JSON.parse(zero.stdout);
+    assert.equal(zeroEnvelope.ok, true);
+    assert.equal(Object.hasOwn(zeroEnvelope.stats, 'calls'), false);
+    assert.equal(Object.hasOwn(zeroEnvelope.stats, 'callsSummary'), false);
+    const zeroReport = JSON.parse(runCli(['stats', '--json'], { cwd: ws, env: envZero }).stdout);
+    assert.equal(zeroReport.toolCalls, 21);
+    assert.deepEqual(zeroReport.sources, [{ sourceKind: 'cli', sourceId: 'echo', calls: 21 }]);
+
+    // MCP --serve-mcp with the same limit 0 keeps the persisted source counters too.
+    const envMcp = cliEnv({ CODEMODE_TELEMETRY_DIR: join(root, 'tel-mcp'), HOME: root, USERPROFILE: root });
+    child = spawn(process.execPath, [RUN_MJS, '--serve-mcp', '--call-trace-limit', '0'], {
+      cwd: ws,
+      env: envMcp,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let buf = '';
+    let stderr = '';
+    const pending = new Map();
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('exit', (code, signal) => {
+      if (pending.size === 0) return;
+      const error = new Error(`serve-mcp exited early (code=${code}, signal=${signal}): ${stderr.trim()}`);
+      for (const entry of [...pending.values()]) entry.reject(error);
+      pending.clear();
+    });
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const entry = pending.get(msg.id);
+        if (entry) { pending.delete(msg.id); entry.resolve(msg); }
+      }
+    });
+    const rpc = (id, method, params) => new Promise((resolve, reject) => {
+      pending.set(id, { id, resolve, reject });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+    await rpc(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    const mcpRun = await rpc(2, 'tools/call', { name: 'run_code', arguments: { code: prog, verbose: true } });
+    assert.notEqual(mcpRun.result?.isError, true, stderr);
+    child.stdin.end();
+    if (child.exitCode === null) await new Promise((resolve) => child.once('exit', resolve));
+    const mcpReport = JSON.parse(runCli(['stats', '--json'], { cwd: ws, env: envMcp }).stdout);
+    assert.equal(mcpReport.toolCalls, 21);
+    assert.deepEqual(mcpReport.sources, [{ sourceKind: 'cli', sourceId: 'echo', calls: 21 }]);
+  } finally {
+    if (child && !child.killed) child.kill();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('R19 stats v2: one denied call is not double counted when the audit log is merged', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cm-r19-denied-dedupe-'));
+  try {
+    const ws = join(root, 'ws');
+    mkdirSync(ws, { recursive: true });
+    const auditFile = join(root, 'audit.ndjson');
+    const manifest = join(root, 'manifest.json');
+    writeFileSync(manifest, JSON.stringify({
+      tools: { 'git.log': { cmd: process.execPath, args: ['-e', 'process.stdout.write("ok")'], parse: 'text' } },
+    }), 'utf8');
+    const env = cliEnv({ CODEMODE_TELEMETRY_DIR: join(root, 'tel'), HOME: root, USERPROFILE: root });
+
+    const deniedRun = runCli([
+      '--manifest', manifest, '--deny-tools', 'git.log', '--audit-log', auditFile,
+      '-e', 'return await tools.git.log({});',
+    ], { cwd: ws, env });
+    assert.equal(deniedRun.status, 1, deniedRun.stderr);
+    assert.equal(JSON.parse(deniedRun.stdout).error.code, 'TOOL_DENIED');
+
+    const withoutAudit = runCli(['stats', '--failures', '--json'], { cwd: ws, env });
+    assert.equal(withoutAudit.status, 0, withoutAudit.stderr);
+    const telemetryReport = JSON.parse(withoutAudit.stdout);
+    assert.equal(telemetryReport.failures.total, 1);
+    assert.equal(telemetryReport.failures.byCode.TOOL_DENIED, 1);
+    assert.equal(telemetryReport.failures.bySource['cli:git'], 1);
+
+    const withAudit = runCli(['stats', '--failures', '--audit-log', auditFile, '--json'], { cwd: ws, env });
+    assert.equal(withAudit.status, 0, withAudit.stderr);
+    const merged = JSON.parse(withAudit.stdout);
+    assert.equal(merged.failures.total, 1);
+    assert.equal(merged.failures.byCode.TOOL_DENIED, 1);
+    assert.equal(merged.failures.bySource['cli:git'], 1);
+    assert.ok(merged.recommendations.some((r) => /1 call\(s\) denied/.test(r.message)));
+
+    // Audit failures that telemetry does not record are still kept.
+    writeFileSync(auditFile, `${JSON.stringify({
+      timestamp: '2026-12-28T03:00:00.000Z',
+      toolName: 'mcp.github.delete_branch',
+      decision: 'denied',
+      status: 'denied',
+      errorCode: 'DESTRUCTIVE_TOOL_BLOCKED',
+    })}\n`, { flag: 'a', encoding: 'utf8' });
+    const auditOnly = JSON.parse(runCli(['stats', '--failures', '--audit-log', auditFile, '--json'], { cwd: ws, env }).stdout);
+    assert.equal(auditOnly.failures.total, 2);
+    assert.equal(auditOnly.failures.byCode.TOOL_DENIED, 1);
+    assert.equal(auditOnly.failures.byCode.DESTRUCTIVE_TOOL_BLOCKED, 1);
+    assert.equal(auditOnly.failures.bySource['cli:git'], 1);
+    assert.equal(auditOnly.failures.bySource['mcp-upstream:github'], 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('R19 stats v2: credential-shaped exec labels are mapped to external before truncation', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cm-r19-cred-source-'));
+  try {
+    const ws = join(root, 'ws');
+    mkdirSync(ws, { recursive: true });
+    const env = cliEnv({ CODEMODE_TELEMETRY_DIR: join(root, 'tel'), HOME: root, USERPROFILE: root });
+    const token = 'glpat-abcdefghijklmnopqrstuvwx';
+    const prog = `await execTool(${JSON.stringify(token)}, process.execPath, ["-e", "process.stdout.write(\\"ok\\")"]); return "done";`;
+    const run = runCli(['-e', prog], { cwd: ws, env });
+    assert.equal(run.status, 0, run.stderr);
+    const statsRun = runCli(['stats', '--json'], { cwd: ws, env });
+    assert.equal(statsRun.status, 0, statsRun.stderr);
+    assert.equal(statsRun.stdout.includes('glpat-'), false);
+    const report = JSON.parse(statsRun.stdout);
+    assert.deepEqual(report.sources, [{ sourceKind: 'cli', sourceId: 'external', calls: 1 }]);
+
+    // Recognized credentials are detected on the full identifier, before truncation,
+    // and benign labels keep their previous sanitization.
+    assert.deepEqual(classifyCallSource(token), { sourceKind: 'cli', sourceId: 'external' });
+    assert.deepEqual(classifyCallSource(`glpat-${'a'.repeat(60)}`), { sourceKind: 'cli', sourceId: 'external' });
+    assert.deepEqual(classifyCallSource(`deploy-${token}`), { sourceKind: 'cli', sourceId: 'external' });
+    assert.deepEqual(classifyCallSource('my-service.run'), { sourceKind: 'cli', sourceId: 'my-service' });
+    assert.deepEqual(classifyCallSource('a'.repeat(60)), { sourceKind: 'cli', sourceId: 'a'.repeat(48) });
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('R19 stats v2: cumulative failure counters outlive the retained failure history', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cm-r19-failure-history-'));
+  try {
+    const ws = join(root, 'ws');
+    mkdirSync(ws, { recursive: true });
+    const env = { CODEMODE_TELEMETRY_DIR: join(root, 'tel') };
+    const base = Date.parse('2026-12-28T00:00:00.000Z');
+    for (let i = 0; i < 101; i += 1) {
+      recordLocalSavings(computeRunSavings({
+        toolCalls: 1,
+        failure: { code: 'TIMEOUT', sourceKind: 'cli', sourceId: 'git' },
+      }), { cwd: ws, env, now: () => new Date(base + i * 1000).toISOString() });
+    }
+
+    const unwindowed = buildStatsReport({ cwd: ws, env, failures: true });
+    assert.equal(unwindowed.failures.total, 101);
+    assert.equal(unwindowed.failures.byCode.TIMEOUT, 101);
+    assert.equal(unwindowed.failures.bySource['cli:git'], 101);
+
+    // The 0 window sees every ledger run (the 500-run cap is untouched), so both views agree.
+    const zero = buildStatsReport({ cwd: ws, env, failures: true, sinceMs: 0 });
+    assert.equal(zero.samples, 101);
+    assert.equal(zero.failures.total, 101);
+    assert.equal(zero.failures.byCode.TIMEOUT, 101);
+    assert.equal(zero.note, null);
+
+    // A pre-existing v3 store with only retained failure entries still loads honestly.
+    const legacyFile = join(root, 'legacy-v3.json');
+    writeFileSync(legacyFile, JSON.stringify({
+      schemaVersion: 3,
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      runs: 2,
+      toolCalls: 2,
+      collapsedCalls: 1,
+      compactRuns: 0,
+      compactBytesBefore: 0,
+      compactBytesAfter: 0,
+      cacheHits: 0,
+      cacheMisses: 0,
+      spillsWritten: 0,
+      spillBytesWritten: 0,
+      runsLogged: 2,
+      runsLog: [],
+      sources: [],
+      failures: [
+        { code: 'TIMEOUT', sourceKind: 'cli', sourceId: 'git' },
+        { code: 'TOOL_DENIED', sourceKind: 'cli', sourceId: 'git' },
+      ],
+    }), 'utf8');
+    const legacy = buildStatsReport({ cwd: ws, env: { CODEMODE_TELEMETRY_FILE: legacyFile }, failures: true });
+    assert.equal(legacy.failures.total, 2);
+    assert.equal(legacy.failures.byCode.TIMEOUT, 1);
+    assert.equal(legacy.failures.byCode.TOOL_DENIED, 1);
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }

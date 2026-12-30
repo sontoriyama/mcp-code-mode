@@ -203,9 +203,11 @@ function isBenignRelativePath(match, offset, fullText) {
   if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
   const segments = match.split('/');
   if (segments.length < 2 || segments.some((s) => s.length === 0)) return false;
-  const after = fullText ? fullText.slice(offset + match.length, offset + match.length + 14) : '';
-  const hasFileExt = /^\.[A-Za-z0-9]{1,10}(?=$|[\s"'`),;\]}])/.test(after);
-  if (segments.length < 3 && !hasFileExt) return false;
+  const after = fullText ? fullText.slice(offset + match.length, offset + match.length + 24) : '';
+  const hasFileExt = /^\.[A-Za-z][A-Za-z0-9]{0,9}(?:\.[A-Za-z0-9]{1,10})*(?=$|[\s"'`),;\]}])/.test(after);
+  // Require a real filename extension after the match: without one, a slash-separated
+  // high-entropy token is ambiguous and must be redacted as a whole.
+  if (!hasFileExt) return false;
   return segments.every(isBenignPathSegment);
 }
 

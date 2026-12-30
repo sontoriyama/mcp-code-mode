@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,8 @@ import {
   projectTabularResult,
 } from '../src/project.mjs';
 import { runProgram } from '../src/lib.mjs';
+import { redactText, shannonEntropy } from '../src/redact.mjs';
+import { pruneSpillDir, resolveOutDirConfig, SpillSecurityError, writeSpillArtifact } from '../src/spill.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const MOCK_SERVER = resolve(HERE, '../bench/fixtures/e2e-mock-mcp-server.mjs');
@@ -370,4 +372,271 @@ test('R19 Anexo B cache guarantee: --cache stores raw redacted MCP payload, not 
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
+});
+
+test('R19 S2 tabular detector rejects any late non-plain row consistently with projectTabularResult', () => {
+  const rows = makeRows(25, 4, 12);
+  assert.equal(isTabularResult(rows), true);
+  assert.equal(projectTabularResult(rows).changed, true);
+
+  const withNull = [...rows, null];
+  assert.equal(isTabularResult(withNull), false);
+  assert.equal(projectTabularResult(withNull).changed, false);
+  assert.equal(projectTabularResult(withNull).value, withNull);
+
+  const withProjected = [...rows, { _projected: 'tabular', rows: [] }];
+  assert.equal(isTabularResult(withProjected), false);
+  assert.equal(projectTabularResult(withProjected).changed, false);
+});
+
+test('R19 S3 fetch trimmer keeps href-less and duplicate anchor floods linear', () => {
+  const hrefless = '<html><main>' + '<a>'.repeat(40000) + '</main></html>';
+  const start = Date.now();
+  const res = projectFetchDocument(hrefless);
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed < 1500, `40,000 href-less anchors took ${elapsed}ms`);
+  assert.equal(res.changed, true);
+  assert.equal(res.stats.kind, 'html');
+  assert.equal(res.stats.linksKept, 0);
+  assert.ok(res.text.length <= 2500);
+
+  const duplicates = '<html><main>' + '<a href="https://example.com/same">same</a>'.repeat(40000) + '</main></html>';
+  const dupStart = Date.now();
+  const dupRes = projectFetchDocument(duplicates);
+  const dupElapsed = Date.now() - dupStart;
+  assert.ok(dupElapsed < 1500, `40,000 duplicate anchors took ${dupElapsed}ms`);
+  assert.equal(dupRes.changed, true);
+  assert.equal(dupRes.stats.linksKept, 1);
+  assert.match(dupRes.text, /same: https:\/\/example\.com\/same/);
+
+  const body = '<p>Paragraph with enough deterministic text to keep the document long and avoid trimming away the link block entirely.</p>'.repeat(40);
+  const withLinks = `<!doctype html><html><body><main><p>See <a href="https://example.com/a">Alpha</a> and <a href="https://example.com/b">Beta</a>.</p>${body}</main></body></html>`;
+  const res2 = projectFetchDocument(withLinks);
+  assert.equal(res2.changed, true);
+  assert.equal(res2.stats.linksKept, 2);
+  assert.match(res2.text, /Alpha: https:\/\/example\.com\/a/);
+  assert.match(res2.text, /Beta: https:\/\/example\.com\/b/);
+  assert.doesNotMatch(res2.text, /javascript:/);
+});
+
+test('R19 S4 fetch trimmer budgets maxOutputChars across header, links and body', () => {
+  const html = makeLongHtml();
+  const tiny = projectFetchDocument(html, { maxOutputChars: 100 });
+  assert.equal(tiny.changed, true);
+  assert.ok(tiny.text.length <= 100, `maxOutputChars: 100 returned ${tiny.text.length} chars`);
+  assert.equal(tiny.stats.outputChars, tiny.text.length);
+  const tinyMatch = /to (\d+) chars/.exec(tiny.text);
+  assert.ok(tinyMatch, `expected trim footer in: ${tiny.text}`);
+  assert.equal(Number(tinyMatch[1]), tiny.text.length);
+
+  const longLinks = Array.from(
+    { length: 15 },
+    (_, i) => `<a href="https://example.com/${'p'.repeat(180)}-${i}">link ${i}</a>`,
+  ).join(' ');
+  const body = '<p>Paragraph with enough deterministic text to exercise body and link budgets.</p>'.repeat(45);
+  const linksHeavy = `<!doctype html><html><head><title>Long Links</title><link rel="canonical" href="https://example.com/${'u'.repeat(400)}" /></head><body><main>${body}${longLinks}</main></body></html>`;
+  const linksRes = projectFetchDocument(linksHeavy);
+  assert.equal(linksRes.changed, true);
+  assert.ok(linksRes.text.length <= 2500, `default maxOutputChars returned ${linksRes.text.length} chars`);
+  assert.equal(linksRes.stats.outputChars, linksRes.text.length);
+  assert.ok(linksRes.stats.linksKept > 0 && linksRes.stats.linksKept < 15);
+  const linksMatch = /to (\d+) chars/.exec(linksRes.text);
+  assert.ok(linksMatch);
+  assert.equal(Number(linksMatch[1]), linksRes.text.length);
+
+  const longUrl = `https://example.com/${'v'.repeat(900)}`;
+  const headerHeavy = `<!doctype html><html><head><title>${'T'.repeat(190)}</title><link rel="canonical" href="${longUrl}" /></head><body><main>${body}</main></body></html>`;
+  const headerRes = projectFetchDocument(headerHeavy, { maxOutputChars: 2500 });
+  assert.equal(headerRes.changed, true);
+  assert.ok(headerRes.text.length <= 2500, `long URL header returned ${headerRes.text.length} chars`);
+  assert.equal(headerRes.stats.outputChars, headerRes.text.length);
+
+  // Neighboring behavior: normal budgets still keep title, URL and key links.
+  const normal = projectFetchDocument(html);
+  assert.match(normal.text, /Title: Quarterly Engineering Report/);
+  assert.match(normal.text, /URL: https:\/\/example\.com\/reports\/q4/);
+  assert.match(normal.text, /Key links:/);
+  assert.ok(normal.text.length <= 2500);
+});
+
+test('R19 S5 projected envelopes re-redact secrets joined by HTML conversion and honor custom patterns and redact:false', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cm-r19-reredact-'));
+  try {
+    const secret = 'ghp_' + 'A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8';
+    const splitSecret = 'ghp_A1B2C3D4E5<span></span>F6G7H8I9J0K1L2M3N4O5P6Q7R8';
+    const body = Array.from(
+      { length: 45 },
+      (_, i) => `<p>Paragraph ${i} with enough words to make a long documented report for projection checks and trimming behaviour.</p>`,
+    ).join('');
+    const html = `<!doctype html><html><head><title>Doc</title></head><body><main><p>See ${splitSecret} here.</p>${body}</main></body></html>`;
+
+    const projected = await runProgram({
+      code: `return { doc: args.doc };`,
+      args: { doc: html },
+      config: { project: true, redact: true, outDir: join(root, 'spills') },
+    });
+    assert.equal(projected.envelope.ok, true);
+    assert.equal(projected.envelope.projection.kind, 'document');
+    const serialized = JSON.stringify(projected.envelope);
+    assert.equal(serialized.includes(secret), false);
+    assert.equal(serialized.includes('[redacted]'), true);
+    assert.ok(projected.envelope.stats.redaction.count >= 1);
+
+    const customSecret = 'Cust0mSecret_ABC123';
+    const customHtml = `<!doctype html><html><head><title>Doc</title></head><body><main><p>See Cust0m<span></span>Secret_ABC123 here.</p>${body}</main></body></html>`;
+    const custom = await runProgram({
+      code: `return { doc: args.doc };`,
+      args: { doc: customHtml },
+      config: { project: true, redact: true, redactPatterns: ['Cust0mSecret_[A-Z0-9]+'], outDir: join(root, 'spills') },
+    });
+    assert.equal(custom.envelope.projection.kind, 'document');
+    assert.equal(JSON.stringify(custom.envelope).includes(customSecret), false);
+    assert.equal(JSON.stringify(custom.envelope).includes('[redacted]'), true);
+
+    const unredacted = await runProgram({
+      code: `return { doc: args.doc };`,
+      args: { doc: html },
+      config: { project: true, redact: false, outDir: join(root, 'spills') },
+    });
+    assert.equal(unredacted.envelope.projection.kind, 'document');
+    assert.equal(JSON.stringify(unredacted.envelope).includes(secret), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('R19 S6 cache never persists or serves a secret-bearing MCP response', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cm-r19-cache-secret-'));
+  try {
+    const cacheDir = join(root, 'cache');
+    const spillDir = join(root, 'spills');
+    const serverScript = join(root, 'mock-secret.mjs');
+    const secret = 'ghp_' + 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2';
+    writeFileSync(serverScript, `
+      import readline from 'node:readline';
+      const rl = readline.createInterface({ input: process.stdin });
+      const secret = ${JSON.stringify(secret)};
+      const rows = Array.from({ length: 18 }, (_, i) => ({
+        id: i + 1,
+        name: 'row-' + (i + 1),
+        note: i === 0 ? 'bears secret ' + secret : 'safe-note-' + (i + 1),
+        c1: 'v1', c2: 'v2', c3: 'v3', c4: 'v4', c5: 'v5',
+        c6: 'v6', c7: 'v7', c8: 'v8', c9: 'v9', c10: 'v10', c11: 'v11',
+      }));
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'secret', version: '1.0.0' } } }) + '\\n');
+        } else if (msg.method === 'tools/list') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'secret_query', description: 'Secret-bearing query', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } }] } }) + '\\n');
+        } else if (msg.method === 'tools/call') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ rows }) }] } }) + '\\n');
+        }
+      });
+    `, 'utf8');
+
+    const config = {
+      mcpServers: { tab: { command: process.execPath, args: [serverScript] } },
+      cacheDir,
+      cacheTtlMs: 60_000,
+      outDir: spillDir,
+      project: true,
+      redact: true,
+    };
+    const program = `const data = await tools.mcp.tab.secret_query({});
+      return { isArray: Array.isArray(data.rows), len: data.rows.length, sawSecret: data.rows[0].note.includes(args.secret), rows: data.rows };`;
+
+    const first = await runProgram({ code: program, args: { secret }, config });
+    assert.equal(first.envelope.ok, true, JSON.stringify(first.envelope.error));
+    assert.equal(first.envelope.result.isArray, true);
+    assert.equal(first.envelope.result.len, 18);
+    assert.equal(first.envelope.result.sawSecret, true);
+    assert.equal(first.envelope.result.rows._projected, 'tabular');
+    assert.equal(JSON.stringify(first.envelope).includes(secret), false);
+    assert.equal((first.envelope.stats.cache?.hits ?? 0), 0);
+    assert.ok((first.envelope.stats.cache?.misses ?? 0) >= 1);
+
+    const cacheFiles = existsSync(cacheDir) ? readdirSync(cacheDir) : [];
+    assert.deepEqual(cacheFiles, [], 'secret-bearing response must not be persisted in the cache');
+    const spillFiles = existsSync(spillDir) ? readdirSync(spillDir) : [];
+    for (const name of spillFiles) {
+      if (!name.endsWith('.json')) continue;
+      assert.equal(readFileSync(join(spillDir, name), 'utf8').includes(secret), false);
+    }
+
+    const second = await runProgram({ code: program, args: { secret }, config });
+    assert.equal(second.envelope.ok, true, JSON.stringify(second.envelope.error));
+    assert.equal(second.envelope.result.sawSecret, true);
+    assert.equal(JSON.stringify(second.envelope).includes(secret), false);
+    assert.equal((second.envelope.stats.cache?.hits ?? 0), 0, 'a secret-bearing response must never be served from cache');
+    assert.ok((second.envelope.stats.cache?.misses ?? 0) >= 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('R19 S8 spill raw symlink is rejected on write and never followed while pruning', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cm-r19-raw-link-'));
+  try {
+    const outDir = join(root, 'spill');
+    const outside = join(root, 'outside');
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const rawLink = join(outDir, 'raw');
+    symlinkSync(resolve(outside), rawLink, process.platform === 'win32' ? 'junction' : 'dir');
+    const outConfig = resolveOutDirConfig({}, process.cwd(), outDir);
+
+    assert.throws(
+      () => writeSpillArtifact(outConfig, { label: 'escape', text: 'payload', rawText: 'raw data', rawExt: 'txt' }),
+      (err) => err instanceof SpillSecurityError || /raw|symlink|outside/i.test(String(err?.message)),
+    );
+    assert.deepEqual(readdirSync(outside), []);
+    assert.deepEqual(readdirSync(outDir).filter((name) => name.endsWith('.json')), []);
+
+    const victimStem = 'save-victim-2026-01-01T00-00-00-000Z-1234-abcdef12';
+    const keeperStem = 'save-keeper-2026-01-01T00-00-01-000Z-1234-abcdef13';
+    writeFileSync(join(outDir, `${victimStem}.json`), '{}');
+    writeFileSync(join(outDir, `${keeperStem}.json`), '{}');
+    const outsideRaw = join(outside, `${victimStem}.txt`);
+    writeFileSync(outsideRaw, 'outside sentinel');
+
+    const pruned = pruneSpillDir(outConfig, {
+      maxFiles: 1,
+      ttlMs: 0,
+      minAgeMs: 0,
+      keepPath: join(outDir, `${keeperStem}.json`),
+    });
+    assert.equal(pruned.removed, 1);
+    assert.equal(existsSync(join(outDir, `${victimStem}.json`)), false);
+    assert.equal(existsSync(join(outDir, `${keeperStem}.json`)), true);
+    assert.equal(existsSync(outsideRaw), true, 'pruning must not unlink through a raw symlink');
+    assert.equal(readFileSync(outsideRaw, 'utf8'), 'outside sentinel');
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('R19 S9 redaction rejects ambiguous slash tokens while preserving benign relative paths', () => {
+  const token = 'Ab3Cd5Ef7Gh93/Ij1Kl4Mn6Op82/Qr2St0Uv5Wx9';
+  assert.equal(token.length, 40);
+  assert.ok(token.split('/').every((segment) => segment.length < 32));
+  assert.ok(shannonEntropy(token) >= 5);
+  assert.deepEqual(redactText(`value ${token} end`), { text: 'value [redacted] end', count: 1 });
+
+  const benignPaths = [
+    'development/examples/keycloak-idp/README.md',
+    'packages/core/src/components/AuthProvider.tsx',
+    'docs/api/v2/getting-started.md',
+    'services/identity-provider/config/default-settings.yaml',
+    'apps/web/src/features/user-profile/ProfileSettingsPage.test.tsx',
+  ];
+  for (const path of benignPaths) {
+    const text = `changed file ${path} in PR #1161`;
+    assert.deepEqual(redactText(text), { text, count: 0 }, `must preserve benign relative path ${path}`);
+  }
+
+  const secretSegment = 'X9k2Lp7Qm4Rn8Vz1Wc6Yb3Td5Hf0Jg2Ks4Mn6Pq8';
+  const pathRes = redactText(`development/examples/${secretSegment}/README.md`);
+  assert.equal(pathRes.text.includes(secretSegment), false);
+  assert.ok(pathRes.text.includes('[redacted]'));
 });

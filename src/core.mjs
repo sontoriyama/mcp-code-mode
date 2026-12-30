@@ -387,6 +387,33 @@ function sliceUtf8Safe(buf, maxBytes) {
   return buf.subarray(0, end);
 }
 
+// Drop an incomplete trailing UTF-8 sequence from a captured stream before decoding,
+// so a chunk boundary in the middle of a multibyte character never turns into U+FFFD
+// (which is wider than the bytes it replaced and could exceed maxBytes).
+function trimIncompleteUtf8Tail(buf) {
+  if (buf.length === 0) return buf;
+  let lead = buf.length - 1;
+  let continuations = 0;
+  while (lead >= 0 && (buf[lead] & 0xc0) === 0x80 && continuations < 3) {
+    lead -= 1;
+    continuations += 1;
+  }
+  if (lead < 0) return buf.subarray(0, 0);
+  const first = buf[lead];
+  let seqLen = 1;
+  if ((first & 0x80) === 0) seqLen = 1;
+  else if ((first & 0xe0) === 0xc0) seqLen = 2;
+  else if ((first & 0xf0) === 0xe0) seqLen = 3;
+  else if ((first & 0xf8) === 0xf0) seqLen = 4;
+  else return buf;
+  if (lead + seqLen > buf.length) return buf.subarray(0, lead);
+  return buf;
+}
+
+function decodeCapturedUtf8(chunks) {
+  return trimIncompleteUtf8Tail(Buffer.concat(chunks)).toString('utf8');
+}
+
 function parseExecMaxBytes(raw, callerName = 'execResult') {
   if (raw === undefined || raw === null) return DEFAULT_MAX_EXEC_BUFFER;
   if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw <= 0) {
@@ -457,8 +484,8 @@ async function runExecProcess(toolName, cmd, args, opts, { callerName = 'execToo
       let timeoutTimer = null;
       let child = null;
 
-      const collectOut = () => Buffer.concat(stdoutChunks).toString('utf8');
-      const collectErr = () => Buffer.concat(stderrChunks).toString('utf8');
+      const collectOut = () => decodeCapturedUtf8(stdoutChunks);
+      const collectErr = () => decodeCapturedUtf8(stderrChunks);
 
       const stopChild = () => {
         try { child?.kill('SIGTERM'); } catch {}

@@ -5,7 +5,9 @@ import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync } from 
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
+  FAILURE_EVENT_COUNTS,
   classifyCallSource,
+  failureEventKey,
   parseSinceEpochMs,
   readLocalSavingsSummary,
   sanitizeFailureEntry,
@@ -18,6 +20,7 @@ export const BYTES_PER_TOKEN = 4;
 export const USD_PER_MILLION_TOKENS = 3;
 export const MAX_AUDIT_FAILURES_BYTES = 16 * 1024 * 1024;
 const LARGE_SERVER_TOOLS_THRESHOLD = 15;
+const AUDIT_FAILURE_EVENT_COUNTS = Symbol.for('mcp-code-mode.auditFailureEventCounts');
 
 function roundPct(numerator, denominator) {
   if (!Number.isFinite(denominator) || denominator <= 0) return null;
@@ -197,6 +200,7 @@ export function readAuditFailures(auditLogPath, { sinceMs = null } = {}) {
 
   const byCode = {};
   const bySource = {};
+  const auditEvents = {};
   let total = 0;
   let malformedAuditLines = 0;
   const lines = raw.split(/\r?\n/);
@@ -233,22 +237,52 @@ export function readAuditFailures(auditLogPath, { sinceMs = null } = {}) {
       const sk = `${sanitized.sourceKind}:${sanitized.sourceId}`;
       bySource[sk] = (bySource[sk] ?? 0) + 1;
     }
+    const eventKey = failureEventKey(sanitized);
+    auditEvents[eventKey] = (auditEvents[eventKey] ?? 0) + 1;
   }
-  return { total, byCode, bySource, malformedAuditLines };
+  const summary = { total, byCode, bySource, malformedAuditLines };
+  Object.defineProperty(summary, AUDIT_FAILURE_EVENT_COUNTS, { value: auditEvents, enumerable: false });
+  return summary;
 }
 
-function mergeFailureSummaries(a, b) {
-  if (!a && !b) return null;
-  const byCode = { ...(a?.byCode ?? {}) };
-  for (const [k, v] of Object.entries(b?.byCode ?? {})) {
-    byCode[k] = (byCode[k] ?? 0) + v;
+function eventsFromFailureSummary(summary) {
+  const events = {};
+  for (const [code, rawCount] of Object.entries(summary?.byCode ?? {})) {
+    const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+    if (count > 0) events[`${code}\0`] = count;
   }
-  const bySource = { ...(a?.bySource ?? {}) };
-  for (const [k, v] of Object.entries(b?.bySource ?? {})) {
-    bySource[k] = (bySource[k] ?? 0) + v;
+  return events;
+}
+
+function mergeFailureSummaries(telemetry, telemetryEvents, audit, auditEvents) {
+  if (!telemetry && !audit) return null;
+  const byEvent = new Map();
+  const ingest = (events, summary) => {
+    const source = events && Object.keys(events).length > 0 ? events : eventsFromFailureSummary(summary);
+    for (const [key, rawCount] of Object.entries(source)) {
+      const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+      if (count <= 0) continue;
+      // Telemetry records one failure per run and the audit log one receipt per call:
+      // an overlapping (code, source) event seen by both is counted once (max), while
+      // audit failures that telemetry never recorded are still included.
+      const prev = byEvent.get(key) ?? 0;
+      if (count > prev) byEvent.set(key, count);
+    }
+  };
+  ingest(telemetryEvents, telemetry);
+  ingest(auditEvents, audit);
+  const byCode = {};
+  const bySource = {};
+  let total = 0;
+  for (const [key, count] of byEvent) {
+    const sep = key.indexOf('\0');
+    const code = sep === -1 ? key : key.slice(0, sep);
+    const sourceKey = sep === -1 ? '' : key.slice(sep + 1);
+    total += count;
+    byCode[code] = (byCode[code] ?? 0) + count;
+    if (sourceKey) bySource[sourceKey] = (bySource[sourceKey] ?? 0) + count;
   }
-  const total = (a?.total ?? 0) + (b?.total ?? 0);
-  const malformedAuditLines = (a?.malformedAuditLines ?? 0) + (b?.malformedAuditLines ?? 0);
+  const malformedAuditLines = audit?.malformedAuditLines ?? 0;
   return {
     total,
     byCode,
@@ -384,7 +418,12 @@ export function buildStatsReport({
     auditFailureSummary = readAuditFailures(auditLogPath, { sinceMs: sinceEpochMs });
   }
   const mergedFailures = failures
-    ? (mergeFailureSummaries(summary.failures ?? null, auditFailureSummary) ?? { total: 0, byCode: {}, bySource: {} })
+    ? (mergeFailureSummaries(
+      summary.failures ?? null,
+      summary[FAILURE_EVENT_COUNTS] ?? null,
+      auditFailureSummary,
+      auditFailureSummary?.[AUDIT_FAILURE_EVENT_COUNTS] ?? null,
+    ) ?? { total: 0, byCode: {}, bySource: {} })
     : summary.failures ?? null;
   const includeFailures = Boolean(failures || (mergedFailures && mergedFailures.total > 0));
 

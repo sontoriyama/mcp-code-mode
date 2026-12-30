@@ -29,24 +29,37 @@ export const TELEMETRY_MAX_FAILURES = 100;
 const BUILTIN_PLUGIN_SET = new Set(BUILTIN_PLUGIN_NAMES);
 const SAFE_SOURCE_ID_RE = /[^a-zA-Z0-9._-]/g;
 const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{1,64}$/;
+// Credential shapes kept out of telemetry identifiers: legacy leading prefixes plus the
+// glpat-/GitHub/Slack/package/cloud prefixes redacted by src/redact.mjs.
+const CREDENTIAL_LEADING_RE = /^(?:sk-|ghp_|gho_|tvly-|gsk_|hf_|token=)/i;
+const CREDENTIAL_EMBEDDED_RE = /(?:^|[^A-Za-z0-9])(?:github_pat_|gh[pousr]_|glpat-|xox[baprs]-|npm_|pypi-|(?:sk|rk)_(?:live|test)_|tvly-|gsk_|hf_|token=)/i;
+const CREDENTIAL_OPAQUE_RE = /(?:^|[^A-Za-z0-9])(?:AIza[0-9A-Za-z_-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{8,}|BSA[A-Za-z0-9_-]{8,})/;
+
+function isCredentialSource(text) {
+  return CREDENTIAL_LEADING_RE.test(text) || CREDENTIAL_EMBEDDED_RE.test(text) || CREDENTIAL_OPAQUE_RE.test(text);
+}
 
 export function sanitizeSourceId(raw) {
   let text = String(raw ?? '').trim();
   if (!text) return 'unknown';
   // Never store URL hostnames, paths, or query tokens in telemetry.
   if (/[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text) || text.includes('?')) return 'external';
+  // Check the whole identifier before truncation so a credential inside a long or
+  // composed label maps to `external` instead of persisting a truncated token.
+  if (isCredentialSource(text)) return 'external';
   const hIdx = text.indexOf('#');
   if (hIdx !== -1) text = text.slice(0, hIdx);
   if (text.includes('/') || text.includes('\\')) {
     const parts = text.split(/[\\/]+/).filter(Boolean);
     text = parts[parts.length - 1] ?? 'unknown';
-    if (/^(?:sk-|ghp_|gho_|tvly-|gsk_|hf_|token=)/i.test(text) || text.length > 32) {
+    if (isCredentialSource(text) || text.length > 32) {
       return 'external';
     }
   }
-  const clean = text.replace(SAFE_SOURCE_ID_RE, '').slice(0, 48);
-  if (!clean || /^(?:sk-|ghp_|gho_|tvly-|gsk_|hf_)/i.test(clean)) return 'external';
-  return clean;
+  const scrubbed = text.replace(SAFE_SOURCE_ID_RE, '');
+  // Re-check after scrubbing: removing separators can join a credential in the output.
+  if (!scrubbed || isCredentialSource(scrubbed)) return 'external';
+  return scrubbed.slice(0, 48);
 }
 
 export function classifyCallSource(name, { alias = '' } = {}) {
@@ -66,20 +79,47 @@ export function classifyCallSource(name, { alias = '' } = {}) {
   return { sourceKind: 'cli', sourceId: sanitizeSourceId(parts[0] || rawAlias || rawName || 'unknown') };
 }
 
+export function createCallSourceCounter() {
+  const counts = new Map();
+  return {
+    record(name, { alias = '' } = {}) {
+      const { sourceKind, sourceId } = classifyCallSource(name, { alias });
+      const key = `${sourceKind}\0${sourceId}`;
+      const prev = counts.get(key);
+      if (prev) prev.calls += 1;
+      else counts.set(key, { sourceKind, sourceId, calls: 1 });
+    },
+    entries() {
+      return [...counts.values()]
+        .sort((a, b) => b.calls - a.calls || (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0))
+        .slice(0, TELEMETRY_MAX_SOURCES);
+    },
+  };
+}
+
 export function summarizeCallSources(calls = []) {
   if (!Array.isArray(calls) || calls.length === 0) return [];
-  const counts = new Map();
+  const counter = createCallSourceCounter();
   for (const call of calls) {
     if (!call || typeof call !== 'object') continue;
-    const { sourceKind, sourceId } = classifyCallSource(call.tool ?? call.name ?? '', { alias: call.alias ?? '' });
-    const key = `${sourceKind}\0${sourceId}`;
-    const prev = counts.get(key);
-    if (prev) prev.calls += 1;
-    else counts.set(key, { sourceKind, sourceId, calls: 1 });
+    counter.record(call.tool ?? call.name ?? '', { alias: call.alias ?? '' });
   }
-  return [...counts.values()]
-    .sort((a, b) => b.calls - a.calls || (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0))
-    .slice(0, TELEMETRY_MAX_SOURCES);
+  return counter.entries();
+}
+
+// Wraps a call trace so completed calls are attributed to their source even when the
+// trace drops the row (--call-trace-limit 0 or a call outside the retained slowest set).
+export function trackCallSources(trace, counter = createCallSourceCounter()) {
+  return {
+    counter,
+    begin(name, input) { return trace.begin(name, input); },
+    end(name, ...rest) {
+      counter.record(name);
+      return trace.end(name, ...rest);
+    },
+    cancel(name, token) { return trace.cancel(name, token); },
+    snapshot() { return trace.snapshot(); },
+  };
 }
 
 function sanitizeSourceEntries(raw) {
@@ -266,6 +306,7 @@ function emptyStore() {
     runsLog: [],
     sources: [],
     failures: [],
+    failureEvents: {},
   };
 }
 
@@ -332,21 +373,68 @@ function mergeSources(existing = [], added = []) {
     .slice(0, TELEMETRY_MAX_SOURCES);
 }
 
-function aggregateFailures(entries = []) {
+const FAILURE_EVENT_SEP = '\0';
+// Non-enumerable hand-off so stats can correlate telemetry run failures with audit
+// call failures by (code, source) without changing the public summary JSON shape.
+export const FAILURE_EVENT_COUNTS = Symbol.for('mcp-code-mode.failureEventCounts');
+
+export function failureEventKey(failure) {
+  const sourceKey = failure?.sourceKind && failure?.sourceId ? `${failure.sourceKind}:${failure.sourceId}` : '';
+  return `${failure?.code ?? 'ERROR'}${FAILURE_EVENT_SEP}${sourceKey}`;
+}
+
+function addFailureEvent(events, failure) {
+  const key = failureEventKey(failure);
+  events[key] = (events[key] ?? 0) + 1;
+  return events;
+}
+
+export function summarizeFailureEvents(events = {}) {
   const byCode = {};
   const bySource = {};
   let total = 0;
+  for (const [key, rawCount] of Object.entries(events ?? {})) {
+    const count = nonNegInt(rawCount);
+    if (count <= 0) continue;
+    const sep = key.indexOf(FAILURE_EVENT_SEP);
+    const code = sep === -1 ? key : key.slice(0, sep);
+    const sourceKey = sep === -1 ? '' : key.slice(sep + 1);
+    total += count;
+    byCode[code] = (byCode[code] ?? 0) + count;
+    if (sourceKey) bySource[sourceKey] = (bySource[sourceKey] ?? 0) + count;
+  }
+  return { total, byCode, bySource };
+}
+
+function aggregateFailures(entries = []) {
+  const events = {};
   for (const raw of entries) {
     const f = sanitizeFailureEntry(raw);
     if (!f) continue;
-    total += 1;
-    byCode[f.code] = (byCode[f.code] ?? 0) + 1;
-    if (f.sourceKind && f.sourceId) {
-      const sk = `${f.sourceKind}:${f.sourceId}`;
-      bySource[sk] = (bySource[sk] ?? 0) + 1;
-    }
+    addFailureEvent(events, f);
   }
-  return { total, byCode, bySource };
+  return summarizeFailureEvents(events);
+}
+
+function sanitizeFailureEvents(raw) {
+  const events = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return events;
+  for (const [key, rawCount] of Object.entries(raw)) {
+    const count = nonNegInt(rawCount);
+    if (count <= 0) continue;
+    const sep = key.indexOf(FAILURE_EVENT_SEP);
+    const codePart = sep === -1 ? key : key.slice(0, sep);
+    const sourcePart = sep === -1 ? '' : key.slice(sep + 1);
+    const colon = sourcePart.indexOf(':');
+    const entry = sanitizeFailureEntry({
+      code: codePart,
+      ...(colon === -1 ? {} : { sourceKind: sourcePart.slice(0, colon), sourceId: sourcePart.slice(colon + 1) }),
+    });
+    if (!entry) continue;
+    const safeKey = failureEventKey(entry);
+    events[safeKey] = (events[safeKey] ?? 0) + count;
+  }
+  return events;
 }
 
 function sanitizeStore(raw) {
@@ -358,6 +446,12 @@ function sanitizeStore(raw) {
   const failures = Array.isArray(raw.failures)
     ? raw.failures.map(sanitizeFailureEntry).filter(Boolean).slice(-TELEMETRY_MAX_FAILURES)
     : [];
+  const failureEvents = sanitizeFailureEvents(raw.failureEvents);
+  // Older v3 stores only kept the retained failure entries; derive the cumulative
+  // counters from them until the next recorded run starts a full counter.
+  if (Object.keys(failureEvents).length === 0 && failures.length > 0) {
+    for (const failure of failures) addFailureEvent(failureEvents, failure);
+  }
   return {
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
@@ -377,6 +471,7 @@ function sanitizeStore(raw) {
     runsLog,
     sources,
     failures,
+    failureEvents,
   };
 }
 
@@ -591,6 +686,9 @@ export function recordLocalSavings(runSavings, {
     const nextFailures = runFailure
       ? [...prev.failures, runFailure].slice(-TELEMETRY_MAX_FAILURES)
       : prev.failures;
+    const nextFailureEvents = runFailure
+      ? addFailureEvent({ ...prev.failureEvents }, runFailure)
+      : prev.failureEvents;
     const next = {
       schemaVersion: TELEMETRY_SCHEMA_VERSION,
       updatedAt,
@@ -608,6 +706,7 @@ export function recordLocalSavings(runSavings, {
       runsLog,
       sources: nextSources,
       failures: nextFailures,
+      failureEvents: nextFailureEvents,
     };
 
     const ok = writeStoreFileAtomic(target, next);
@@ -658,7 +757,7 @@ export function readLocalSavingsSummary({
   let totals;
   let windowMeta = null;
   let resolvedSources = [];
-  let resolvedFailures = [];
+  let resolvedFailureEvents = {};
   if (sinceEpochMs === null) {
     totals = {
       runs: store.runs,
@@ -673,7 +772,7 @@ export function readLocalSavingsSummary({
       spillBytesWritten: store.spillBytesWritten,
     };
     resolvedSources = store.sources;
-    resolvedFailures = store.failures;
+    resolvedFailureEvents = store.failureEvents;
   } else {
     totals = {
       runs: 0,
@@ -702,7 +801,7 @@ export function readLocalSavingsSummary({
       totals.spillsWritten += entry.spillsWritten;
       totals.spillBytesWritten += entry.spillBytes;
       if (entry.sources) resolvedSources = mergeSources(resolvedSources, entry.sources);
-      if (entry.failure) resolvedFailures.push(entry.failure);
+      if (entry.failure) addFailureEvent(resolvedFailureEvents, entry.failure);
     }
     const sinceIso = new Date(sinceEpochMs).toISOString();
     // Runs recorded before the ledger existed and runs evicted past the 500-entry cap both stay
@@ -732,9 +831,10 @@ export function readLocalSavingsSummary({
 
   const compactSaved = Math.max(0, totals.compactBytesBefore - totals.compactBytesAfter);
   const cacheTotal = totals.cacheHits + totals.cacheMisses;
-  const failureSummary = resolvedFailures.length > 0 ? aggregateFailures(resolvedFailures) : null;
+  const failureSummaryRaw = summarizeFailureEvents(resolvedFailureEvents);
+  const failureSummary = failureSummaryRaw.total > 0 ? failureSummaryRaw : null;
 
-  return {
+  const summary = {
     enabled: true,
     scope: 'local',
     ...(target ? { file: target } : {}),
@@ -766,4 +866,8 @@ export function readLocalSavingsSummary({
     ...(resolvedSources.length > 0 ? { sources: resolvedSources } : {}),
     ...(failureSummary ? { failures: failureSummary } : {}),
   };
+  if (failureSummary) {
+    Object.defineProperty(summary, FAILURE_EVENT_COUNTS, { value: resolvedFailureEvents, enumerable: false });
+  }
+  return summary;
 }

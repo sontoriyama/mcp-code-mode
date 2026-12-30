@@ -331,10 +331,10 @@ export async function runProgram(options = {}) {
     policy,
     annotationsFor,
     ensureAnnotations,
-    onToolCall: (name, input) => { toolCalls += 1; callTrace.begin(name, input); },
-    onToolResult: (name, value) => {
+    onToolCall: (name, input) => { toolCalls += 1; return callTrace.begin(name, input); },
+    onToolResult: (name, value, token) => {
       upstreamChars += measurePayloadChars(value);
-      callTrace.end(name, value);
+      callTrace.end(name, value, token);
     },
   });
 
@@ -371,16 +371,17 @@ export async function runProgram(options = {}) {
     // callTool dispatches on the unscoped registry, so this is the only policy check on this path.
     await gateUpstreamTool({ policy, name: toolName, annotationsFor, ensureAnnotations });
     const callSignal = mergeSignals(signal, callOpts?.signal);
+    let traceToken;
     const invoke = (inp, extraSignal, budget) => {
       toolCalls += 1;
-      callTrace.begin(toolName, inp);
+      traceToken = callTrace.begin(toolName, inp);
       const opts = { ...(callOpts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
       if (budget !== null && budget !== undefined) opts[QUOTA_BUDGET] = budget;
       return registry.call(toolName, inp, opts);
     };
     const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, signal) : invoke(input ?? {}));
     upstreamChars += measurePayloadChars(res);
-    callTrace.end(toolName, res);
+    callTrace.end(toolName, res, traceToken);
     return res;
   };
 

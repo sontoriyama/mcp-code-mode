@@ -2867,7 +2867,7 @@ export async function executeProgram({
       callTrace?.cancel?.(name, traceToken);
       throw err;
     }
-    callTrace?.end?.(name, out);
+    callTrace?.end?.(name, out, traceToken);
     directExecChars += measurePayloadChars(out);
     return out;
   };
@@ -3165,6 +3165,21 @@ export async function executeProgram({
     : [];
 
   const finalizeEnvelope = (envelope) => applyEnvelopeRedaction(envelope, redact, compiledRedactPatterns, preRedactionCount);
+  // Projection can remove tags/decode entities and join text that the first redaction pass
+  // saw split apart, so the projected view gets the same redaction pass (with cumulative count).
+  // redact: false stays a no-op through applyEnvelopeRedaction.
+  const projectAndRedact = (envelope) => {
+    const projected = projectEnvelopeResult(envelope);
+    if (!projected.changed) return envelope;
+    if (redact === false) return projected.envelope;
+    const priorCount = projected.envelope.stats?.redaction?.count;
+    return applyEnvelopeRedaction(
+      projected.envelope,
+      true,
+      compiledRedactPatterns,
+      Number.isInteger(priorCount) && priorCount > 0 ? priorCount : 0,
+    );
+  };
 
   const serialize = (spillPath, { raw = false } = {}) => {
     const envelope = {
@@ -3189,7 +3204,7 @@ export async function executeProgram({
       // is enabled (otherwise the folded content would be lost). The raw redacted envelope is
       // what the spill receives (serialize(outPath, { raw: true })).
       const finalEnvelope = !raw && project && !isNoSpill
-        ? projectEnvelopeResult(redactedEnvelope).envelope
+        ? projectAndRedact(redactedEnvelope)
         : redactedEnvelope;
       return { envelope: finalEnvelope, text: safeJsonStringify(finalEnvelope, 2) };
     } catch (e) {
@@ -3321,9 +3336,9 @@ export async function executeProgram({
         if (!project || !raw.envelope || !Object.hasOwn(raw.envelope, 'result')) {
           return { raw, returned: raw };
         }
-        const projected = projectEnvelopeResult(raw.envelope);
-        return projected.changed
-          ? { raw, returned: { envelope: projected.envelope, text: safeJsonStringify(projected.envelope, 2) } }
+        const projectedEnvelope = projectAndRedact(raw.envelope);
+        return projectedEnvelope !== raw.envelope
+          ? { raw, returned: { envelope: projectedEnvelope, text: safeJsonStringify(projectedEnvelope, 2) } }
           : { raw, returned: raw };
       };
       let boundary = serializeBoundary(outPath);

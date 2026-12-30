@@ -65,6 +65,28 @@ test('execResult truncates combined stdout/stderr at opts.maxBytes without split
   assert.equal(utf8.stdout, '\u{1F680}\u{1F680}');
 });
 
+test('execResult S7: UTF-8 character split across budget chunks never emits U+FFFD', async () => {
+  const script = 'const write = (bytes, ms) => new Promise((resolve) => { process.stdout.write(Buffer.from(bytes)); setTimeout(resolve, ms); });'
+    + ' (async () => { await write([0xf0, 0x9f], 80); await write([0x9a, 0x80], 0); })();';
+
+  const two = await execResult('node.utf8split', process.execPath, ['-e', script], { maxBytes: 2 });
+  assert.equal(two.truncated, true);
+  assert.equal(two.stdout.includes('\uFFFD'), false);
+  assert.equal(two.stdout, '');
+  assert.ok(Buffer.byteLength(two.stdout, 'utf8') <= 2);
+
+  const three = await execResult('node.utf8split', process.execPath, ['-e', script], { maxBytes: 3 });
+  assert.equal(three.truncated, true);
+  assert.equal(three.stdout.includes('\uFFFD'), false);
+  assert.equal(three.stdout, '');
+  assert.ok(Buffer.byteLength(three.stdout, 'utf8') <= 3);
+
+  const four = await execResult('node.utf8split', process.execPath, ['-e', script], { maxBytes: 4 });
+  assert.equal(four.truncated, false);
+  assert.equal(four.stdout, '\u{1F680}');
+  assert.equal(Buffer.byteLength(four.stdout, 'utf8'), 4);
+});
+
 test('execResult rejects invalid opts.maxBytes', async () => {
   for (const bad of [0, -5, 1.5, NaN, Infinity, '100']) {
     await assert.rejects(
@@ -183,6 +205,70 @@ test('execResult records stats.calls in-process when callTrace is passed to exec
   assert.equal(outcome.ok, true, JSON.stringify(outcome.envelope.error));
   assert.equal(outcome.envelope.result.stdout, 'traced');
   assert.ok(outcome.envelope.stats.calls?.some((c) => c.alias === 'node' && c.tool === 'trace'));
+});
+
+test('execResult S14: trace completion pairs reverse-order same-name calls by token and does not inherit stale entries', async () => {
+  const callTrace = createCallTrace();
+  const slowScript = 'setTimeout(() => process.stdout.write("SLOW-OUTPUT-1234567890"), 150);';
+  const fastScript = 'process.stdout.write("fast");';
+  const outcome = await executeProgram({
+    mode: 'code',
+    source: `return await Promise.all([
+      execResult('node.same', args.node, ['-e', args.slowScript]),
+      execResult('node.same', args.node, ['-e', args.fastScript]),
+    ]);`,
+    args: { node: process.execPath, slowScript, fastScript },
+    inlineWorker: false,
+    callTrace,
+    getCallTrace: () => callTrace.snapshot(),
+    version: '0.0.0',
+  });
+  assert.equal(outcome.ok, true, JSON.stringify(outcome.envelope.error));
+  const calls = outcome.envelope.stats.calls;
+  assert.equal(calls.length, 2);
+  const bytesInFor = (script) => Buffer.byteLength(
+    JSON.stringify({ cmd: process.execPath, args: ['-e', script] }),
+    'utf8',
+  );
+  const slowIn = bytesInFor(slowScript);
+  const fastIn = bytesInFor(fastScript);
+  assert.notEqual(slowIn, fastIn);
+  const slowRow = calls.find((row) => row.bytesIn === slowIn);
+  const fastRow = calls.find((row) => row.bytesIn === fastIn);
+  assert.ok(slowRow && fastRow, JSON.stringify(calls));
+  assert.ok(slowRow.bytesOut > fastRow.bytesOut, `slow row must carry the slow call output: ${JSON.stringify(calls)}`);
+  assert.ok(slowRow.durationMs >= fastRow.durationMs);
+  assert.equal(outcome.envelope.stats.callsSummary.total, 2);
+  assert.equal(outcome.envelope.stats.callsSummary.bytesIn, slowIn + fastIn);
+
+  // A failing older same-name call must not leave a stale entry for a later call.
+  const trace2 = createCallTrace();
+  const slowFailScript = 'setTimeout(() => {}, 5000); /* slow-fail-unique-padding */';
+  const fast2Script = 'process.stdout.write("fast2");';
+  const thirdScript = 'process.stdout.write("third-ok"); /* third-unique-padding */';
+  const outcome2 = await executeProgram({
+    mode: 'code',
+    source: `const slow = execResult('node.two', args.node, ['-e', args.slowFailScript], { timeout: 120 }).catch(() => ({ failed: true }));
+      const fast = execResult('node.two', args.node, ['-e', args.fast2Script]);
+      await Promise.all([slow, fast]);
+      return await execResult('node.two', args.node, ['-e', args.thirdScript]);`,
+    args: { node: process.execPath, slowFailScript, fast2Script, thirdScript },
+    inlineWorker: false,
+    callTrace: trace2,
+    getCallTrace: () => trace2.snapshot(),
+    version: '0.0.0',
+  });
+  assert.equal(outcome2.ok, true, JSON.stringify(outcome2.envelope.error));
+  const calls2 = outcome2.envelope.stats.calls;
+  assert.equal(calls2.length, 2);
+  const fast2In = bytesInFor(fast2Script);
+  const thirdIn = bytesInFor(thirdScript);
+  const slowFailIn = bytesInFor(slowFailScript);
+  assert.notEqual(thirdIn, fast2In);
+  assert.ok(calls2.some((row) => row.bytesIn === thirdIn), `third call must keep its own bytesIn: ${JSON.stringify(calls2)}`);
+  assert.equal(calls2.some((row) => row.bytesIn === slowFailIn), false, 'failed call must not be traced');
+  assert.equal(outcome2.envelope.stats.callsSummary.total, 2);
+  assert.equal(outcome2.envelope.stats.callsSummary.bytesIn, fast2In + thirdIn);
 });
 
 test('execResult in QuickJS sandbox is blocked by default and works with allowExec', async (t) => {

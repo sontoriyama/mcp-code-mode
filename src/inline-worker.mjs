@@ -145,27 +145,69 @@ function finish(message) {
   }
 }
 
-// Strip real AbortSignals: the parent applies its own run signal to every call. Any other
-// `signal` value goes through unchanged so the host validates it exactly like in-process.
-function stripSignals(list) {
-  return list.map((item) => {
+// Detach real AbortSignals (they cannot cross postMessage) and keep them for local abort
+// handling. Any other `signal` value goes through unchanged so the host validates it exactly
+// like in-process.
+function splitSignals(list) {
+  const signals = [];
+  const args = list.map((item) => {
     if (item && typeof item === 'object' && !Array.isArray(item) && item.signal instanceof AbortSignal) {
-      const { signal: _ignored, ...rest } = item;
+      const { signal, ...rest } = item;
+      signals.push(signal);
       return rest;
     }
     return item;
   });
+  return { args, signals };
 }
 
-function asyncCall(op, payload) {
+function makeAbortError(op, payload, signal) {
+  const toolName = (op === 'execTool' || op === 'execJson' || op === 'execResult')
+    && typeof payload?.args?.[0] === 'string'
+    ? payload.args[0]
+    : op;
+  const cause = new Error('The operation was aborted');
+  cause.name = 'AbortError';
+  cause.code = 'ABORT_ERR';
+  if (signal?.reason !== undefined) cause.cause = signal.reason;
+  const err = new Error('The operation was aborted (code: ABORT_ERR)');
+  err.name = 'ToolCallError';
+  err.toolName = toolName;
+  err.isToolCallError = true;
+  err.cause = cause;
+  return err;
+}
+
+function asyncCall(op, payload, signals = []) {
+  const aborted = signals.find((signal) => signal.aborted);
+  if (aborted) return Promise.reject(makeAbortError(op, payload, aborted));
   return new Promise((resolveCall, rejectCall) => {
     const id = nextId++;
-    pending.set(id, { resolveCall, rejectCall });
+    const listeners = [];
+    const cleanup = () => {
+      for (const [signal, onAbort] of listeners) signal.removeEventListener('abort', onAbort);
+    };
+    const entry = {
+      resolveCall(value) { cleanup(); resolveCall(value); },
+      rejectCall(err) { cleanup(); rejectCall(err); },
+    };
+    pending.set(id, entry);
+    for (const signal of signals) {
+      const onAbort = () => {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        // The host cancels the in-flight capability; the local promise rejects immediately.
+        try { parentPort.postMessage({ type: 'rpcCancel', id }); } catch {}
+        entry.rejectCall(makeAbortError(op, payload, signal));
+      };
+      listeners.push([signal, onAbort]);
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     try {
       parentPort.postMessage({ type: 'rpc', id, op, ...payload });
     } catch (err) {
       pending.delete(id);
-      rejectCall(new TypeError(`${op}: arguments cannot be sent to the host (${err?.message ?? err})`));
+      entry.rejectCall(new TypeError(`${op}: arguments cannot be sent to the host (${err?.message ?? err})`));
     }
   });
 }
@@ -230,8 +272,13 @@ function toolNode(path, kind, sync = false) {
       return { configurable: true, enumerable: true, writable: false, value: this.get(_t, prop) };
     },
     apply(_t, _this, callArgs) {
-      if (sync) return syncCall('toolSync', { path, args: stripSignals(callArgs) });
-      return asyncCall('tool', { path, args: stripSignals(callArgs) });
+      const { args: preparedArgs, signals } = splitSignals(callArgs);
+      if (sync) {
+        const aborted = signals.find((signal) => signal.aborted);
+        if (aborted) throw makeAbortError('tool', { path, args: preparedArgs }, aborted);
+        return syncCall('toolSync', { path, args: preparedArgs });
+      }
+      return asyncCall('tool', { path, args: preparedArgs }, signals);
     },
     set() { return false; },
     defineProperty() { return false; },
@@ -247,11 +294,23 @@ function methodsBridge(target, names) {
 
 const spill = Object.freeze({ ...(spillDir !== undefined ? { dir: spillDir } : {}), ...methodsBridge('spill', spillMethods) });
 const state = Object.freeze(methodsBridge('state', stateMethods));
-const execTool = (toolName, cmd, cmdArgs, opts) => asyncCall('execTool', { args: stripSignals([toolName, cmd, cmdArgs, opts]) });
-const execJson = (toolName, cmd, cmdArgs, opts) => asyncCall('execJson', { args: stripSignals([toolName, cmd, cmdArgs, opts]) });
-const execResult = (toolName, cmd, cmdArgs, opts) => asyncCall('execResult', { args: stripSignals([toolName, cmd, cmdArgs, opts]) });
+const execTool = (toolName, cmd, cmdArgs, opts) => {
+  const { args, signals } = splitSignals([toolName, cmd, cmdArgs, opts]);
+  return asyncCall('execTool', { args }, signals);
+};
+const execJson = (toolName, cmd, cmdArgs, opts) => {
+  const { args, signals } = splitSignals([toolName, cmd, cmdArgs, opts]);
+  return asyncCall('execJson', { args }, signals);
+};
+const execResult = (toolName, cmd, cmdArgs, opts) => {
+  const { args, signals } = splitSignals([toolName, cmd, cmdArgs, opts]);
+  return asyncCall('execResult', { args }, signals);
+};
 const listTools = hasListTools ? (...callArgs) => syncCall('listTools', { args: callArgs }) : undefined;
-const callTool = hasCallTool ? (...callArgs) => asyncCall('callTool', { args: stripSignals(callArgs) }) : undefined;
+const callTool = hasCallTool ? (...callArgs) => {
+  const { args, signals } = splitSignals(callArgs);
+  return asyncCall('callTool', { args }, signals);
+} : undefined;
 const scopedMapBounded = (items, concurrency, fn, opts) => mapBounded(items, concurrency, fn, opts ?? { signal: controller.signal });
 
 // Console and process: logs go to the host buffer; process.exit is refused like in-process.

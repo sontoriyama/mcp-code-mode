@@ -55,12 +55,13 @@ import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODE
 import {
   classifyCallSource,
   computeRunSavings,
+  createCallSourceCounter,
   formatRunSavingsLine,
   isSavingsSummaryRequested,
   isTelemetryDisabled,
   parseSinceEpochMs,
   recordLocalSavings,
-  summarizeCallSources,
+  trackCallSources,
 } from './telemetry.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { BUILTIN_PLUGIN_NAMES, CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
@@ -3231,7 +3232,8 @@ async function main() {
   const cliController = new AbortController();
   let cliToolCalls = 0;
   let cliUpstreamChars = 0;
-  const cliTrace = createCallTrace({ limit: opts.callTraceLimit });
+  const cliSourceCounter = createCallSourceCounter();
+  const cliTrace = trackCallSources(createCallTrace({ limit: opts.callTraceLimit }), cliSourceCounter);
   const mergedReadOnlyTools = [
     ...(mcpBridge && typeof mcpBridge.getReadOnlyToolSpecs === 'function' ? mcpBridge.getReadOnlyToolSpecs() : []),
     ...(Array.isArray(opts.readOnlyTools) ? opts.readOnlyTools : []),
@@ -3279,10 +3281,10 @@ async function main() {
     policy: cliPolicy,
     annotationsFor: cliAnnotationsFor,
     ensureAnnotations,
-    onToolCall: (name, input) => { cliToolCalls += 1; cliTrace.begin(name, input); },
-    onToolResult: (name, val) => {
+    onToolCall: (name, input) => { cliToolCalls += 1; return cliTrace.begin(name, input); },
+    onToolResult: (name, val, token) => {
       cliUpstreamChars += measurePayloadChars(val);
-      cliTrace.end(name, val);
+      cliTrace.end(name, val, token);
     },
   });
   const runUnavailable = new Set();
@@ -3317,16 +3319,17 @@ async function main() {
     // callTool dispatches on the unscoped registry, so this is the only policy check on this path.
     await gateUpstreamTool({ policy: cliPolicy, name: toolName, annotationsFor: cliAnnotationsFor, ensureAnnotations });
     const callSignal = mergeSignals(cliController.signal, callOpts?.signal);
+    let traceToken;
     const invoke = (inp, extraSignal, budget) => {
       cliToolCalls += 1;
-      cliTrace.begin(toolName, inp);
+      traceToken = cliTrace.begin(toolName, inp);
       const merged = { ...(callOpts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
       if (budget !== null && budget !== undefined) merged[QUOTA_BUDGET] = budget;
       return registry.call(toolName, inp, merged);
     };
     const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, cliController.signal) : invoke(input ?? {}));
     cliUpstreamChars += measurePayloadChars(res);
-    cliTrace.end(toolName, res);
+    cliTrace.end(toolName, res, traceToken);
     return res;
   };
 
@@ -3408,7 +3411,7 @@ async function main() {
         : '';
     const outBytes = Buffer.byteLength(outcome.text, 'utf8');
     const shownBytes = Buffer.byteLength(shown, 'utf8');
-    const runSources = summarizeCallSources(outcome.envelope?.stats?.calls ?? []);
+    const runSources = cliSourceCounter.entries();
     const runFailure = !outcome.ok && outcome.envelope?.error
       ? (() => {
         const failedTool = typeof outcome.envelope.error.toolName === 'string' && outcome.envelope.error.toolName.trim() !== ''
