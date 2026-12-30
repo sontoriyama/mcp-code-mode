@@ -1,7 +1,7 @@
 // Read-only savings summary for `mcp-code-mode stats` (alias `gain`).
 // Reads the local telemetry store written by src/telemetry.mjs; never mutates anything
 // and never touches the network.
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -177,7 +177,20 @@ export function readAuditFailures(auditLogPath, { sinceMs = null } = {}) {
     if (fst.size > MAX_AUDIT_FAILURES_BYTES) {
       throw new Error(`audit log exceeds maximum size (${MAX_AUDIT_FAILURES_BYTES} bytes): ${fullPath}`);
     }
-    raw = readFileSync(fd, 'utf8');
+    // Bounded read so a concurrently growing log cannot exceed MAX_AUDIT_FAILURES_BYTES.
+    const chunks = [];
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let totalBytes = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      totalBytes += n;
+      if (totalBytes > MAX_AUDIT_FAILURES_BYTES) {
+        throw new Error(`audit log exceeds maximum size (${MAX_AUDIT_FAILURES_BYTES} bytes): ${fullPath}`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    raw = Buffer.concat(chunks, totalBytes).toString('utf8');
   } finally {
     closeSync(fd);
   }

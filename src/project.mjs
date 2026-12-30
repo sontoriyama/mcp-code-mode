@@ -327,6 +327,21 @@ export function projectTabularResult(rows, options = {}) {
   const allColumns = [];
   const seenCols = new Set();
   for (const row of rows) {
+    if (!isPlainRow(row)) {
+      return {
+        value: rows,
+        changed: false,
+        stats: {
+          inputChars,
+          outputChars: inputChars,
+          rowCount: rows.length,
+          shownRows: rows.length,
+          foldedRows: 0,
+          columns: 0,
+          omittedColumns: 0,
+        },
+      };
+    }
     for (const key of Object.keys(row)) {
       if (!seenCols.has(key)) {
         seenCols.add(key);
@@ -780,10 +795,15 @@ export function projectFetchDocument(text, options = {}) {
   const bodyBudget = Math.max(200, maxOutputChars - header.length - linksSection.length - placeholderFooter.length);
   const body = content.length > bodyBudget ? `${content.slice(0, bodyBudget).trimEnd()}…` : content;
 
-  let base = `${header}${body}${linksSection}`.trimEnd();
-  let projected = `${base}\n… (trimmed from ${inputChars} to ${base.length} chars; full document in spill)`;
-  // One refinement pass so the reported output length matches the emitted string.
-  projected = `${base}\n… (trimmed from ${inputChars} to ${projected.length} chars; full document in spill)`;
+  const base = `${header}${body}${linksSection}`.trimEnd();
+  // Fixed-point loop so the reported output length matches projected.length even across digit boundaries.
+  let reportedLen = base.length;
+  let projected = '';
+  for (let pass = 0; pass < 4; pass += 1) {
+    projected = `${base}\n… (trimmed from ${inputChars} to ${reportedLen} chars; full document in spill)`;
+    if (projected.length === reportedLen) break;
+    reportedLen = projected.length;
+  }
 
   if (projected.length >= inputChars) {
     return {

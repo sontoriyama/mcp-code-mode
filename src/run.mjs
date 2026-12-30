@@ -3411,10 +3411,10 @@ async function main() {
     const runSources = summarizeCallSources(outcome.envelope?.stats?.calls ?? []);
     const runFailure = !outcome.ok && outcome.envelope?.error
       ? (() => {
-        const lastCall = Array.isArray(outcome.envelope?.stats?.calls) && outcome.envelope.stats.calls.length > 0
-          ? outcome.envelope.stats.calls[0]
+        const failedTool = typeof outcome.envelope.error.toolName === 'string' && outcome.envelope.error.toolName.trim() !== ''
+          ? outcome.envelope.error.toolName
           : null;
-        const src = lastCall ? classifyCallSource(lastCall.tool ?? '', { alias: lastCall.alias ?? '' }) : null;
+        const src = failedTool ? classifyCallSource(failedTool) : null;
         return {
           code: outcome.timedOut
             ? 'TIMEOUT'

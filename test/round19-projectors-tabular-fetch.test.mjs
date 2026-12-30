@@ -109,6 +109,10 @@ test('R19 tabular projector: detects homogeneous arrays and ignores non-tabular 
   assert.equal(projected.value.rows.length, 5);
   assert.ok(projected.stats.foldedRows === 10);
 
+  // Row beyond sample limit containing a non-plain / already-projected object is rejected cleanly.
+  const lateInvalid = [...makeRows(26, 4, 10), { _projected: 'tabular', rows: [] }];
+  assert.equal(projectTabularResult(lateInvalid).changed, false);
+
   // Idempotent: already projected tabular object is never re-projected.
   assert.equal(isTabularResult(projected.value), false);
   const twice = projectPayload(projected.value);
