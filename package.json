@@ -84,7 +84,7 @@
     "bench": "node bench/benchmark.mjs",
     "bench:compare": "node bench/compare.mjs",
     "demo": "node examples/serve-mcp-demo.mjs",
-    "prepublishOnly": "npm test",
+    "prepublishOnly": "npm run pack:check",
     "release:verify": "node scripts/release-verify.mjs",
     "bench:search": "node bench/spill-search-bench.mjs",
     "bench:e2e": "node bench/e2e-workflow.mjs",
