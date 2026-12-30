@@ -109,6 +109,22 @@ function waitForCi(pr) {
   throw new Error(`timed out waiting for CI on PR #${pr}`);
 }
 
+function waitForMainCi(sha) {
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const raw = runGh(['run', 'list', '--workflow', 'CI', '--branch', 'main', '--limit', '20',
+      '--json', 'headSha,status,conclusion,url']);
+    const entry = JSON.parse(raw).find((runEntry) => runEntry.headSha === sha);
+    if (entry && entry.status === 'completed') {
+      if (entry.conclusion !== 'success') {
+        throw new Error(`CI on main for ${sha} ended ${entry.conclusion}: ${entry.url}`);
+      }
+      return entry.url;
+    }
+    sleep(20000);
+  }
+  throw new Error(`timed out waiting for CI on main for ${sha}`);
+}
+
 function waitForWorkflow(workflow, tag) {
   for (let attempt = 0; attempt < 90; attempt += 1) {
     const raw = runGh(['run', 'list', '--workflow', workflow, '--limit', '30',
@@ -182,6 +198,13 @@ function main(argv) {
   if (state !== 'MERGED') throw new Error(`PR #${prNumber} is ${state}, not MERGED`);
   run('git', ['checkout', 'main']);
   run('git', ['pull', '--ff-only', 'origin', 'main']);
+
+  // Pull requests run the reduced matrix, so the full Node 20 / 22 / 24 and macOS
+  // coverage lands with the CI run on main. Wait for it before tagging: the tag must
+  // not publish a version whose full-matrix checks have not passed yet.
+  const mergedSha = run('git', ['rev-parse', 'HEAD']);
+  step(`Waiting for CI on main for the merged commit ${mergedSha.slice(0, 12)}`);
+  console.log(waitForMainCi(mergedSha));
 
   step(`Tagging the merged commit ${tag}`);
   run('git', ['tag', '-a', tag, '-m', tag]);

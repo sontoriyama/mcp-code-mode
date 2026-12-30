@@ -124,7 +124,7 @@ export function wrapPluginToolWithCache({ namespace, fullName, fn, callCache, cw
 
 export const CACHEABLE_TOOLS_SYM = Symbol.for('mcp-code-mode.cacheableTools');
 
-export function createRegistry({ plugins = [], externalPlugins = [], manifestPath, manifest, mcpBridge, callCache, cwd } = {}) {
+export function createRegistry({ plugins = [], externalPlugins = [], manifestPath, manifest, extraManifests = [], mcpBridge, callCache, cwd } = {}) {
   const registry = Object.create(null);
   const flat = new Map();
   const catalog = [];
@@ -234,6 +234,17 @@ export function createRegistry({ plugins = [], externalPlugins = [], manifestPat
       flat.set(dottedName, fn);
     }
     catalog.push(...loadedManifest.catalog);
+  }
+
+  for (const extra of Array.isArray(extraManifests) ? extraManifests : []) {
+    if (!extra || !extra.manifest) continue;
+    const loadedExtra = createManifestTools(extra.manifest, extra.packName ? `pack:${extra.packName}` : 'pack:manifest');
+    for (const [dottedName, fn] of loadedExtra.flat.entries()) {
+      if (flat.has(dottedName)) throw new Error(`duplicate tool registration from pack ${extra.packName ?? 'manifest'}: ${dottedName}`);
+      setNested(registry, dottedName, fn);
+      flat.set(dottedName, fn);
+    }
+    catalog.push(...loadedExtra.catalog);
   }
 
   if (mcpBridge) {

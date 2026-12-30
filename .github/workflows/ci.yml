@@ -8,13 +8,35 @@ on:
 permissions:
   contents: read
 
+# Coverage policy: every push to `main` runs the full OS x Node matrix (Linux, macOS,
+# Windows x Node 20.10.0 / 22 / 24, plus both Bun and QuickJS sandbox jobs per OS), so a
+# Node 20/22 or macOS regression is still caught on the merged commit. Pull requests run a
+# reduced matrix (Node 24 on Linux + Windows, no macOS) plus a fast unit-only job, which
+# cuts PR runner minutes and gives the first signal in about a minute instead of waiting
+# for the slow spawn-heavy suite.
 jobs:
+
+  # Fast (unit) group only: pull-request feedback in roughly a minute.
+  unit:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Verify skill files are in sync
+        run: npm run skills:check
+      - name: Run the fast unit test group
+        run: npm run test:fast
+
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
-        node-version: ['20.10.0', '22', '24']
+        # Full matrix on main; reduced (Linux + Windows on Node 24) on pull requests.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest", "windows-latest"]') || fromJSON('["ubuntu-latest", "macos-15-intel", "windows-latest"]') }}
+        node-version: ${{ github.event_name == 'pull_request' && fromJSON('["24"]') || fromJSON('["20.10.0", "22", "24"]') }}
         exclude:
           - os: macos-15-intel
             node-version: '20.10.0'
@@ -47,7 +69,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Windows Bun runs on main pushes only; pull requests keep the Linux Bun gate.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "windows-latest"]') }}
 
     runs-on: ${{ matrix.os }}
 
@@ -92,7 +115,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Windows standalone-binary smoke runs on main pushes only.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,7 +131,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Windows QuickJS sandbox suite runs on main pushes only.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

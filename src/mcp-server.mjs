@@ -349,6 +349,7 @@ export function createDispatcher({
   getCacheStats = null,
   auditor = null,
   quotas = null,
+  projectionProfiles = [],
   sessionState = createSessionState(),
   sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false },
   notifyToolsListChanged = null,
@@ -1011,6 +1012,7 @@ export function createDispatcher({
             redact,
             redactPatterns: compiledRedactPatterns,
             project: typeof args?.project === 'boolean' ? args.project : true,
+            projectionProfiles,
             includeStack: runIncludeStack,
             label: 'run_code',
             spillStem: 'run_code',
@@ -1764,6 +1766,7 @@ export async function runMcpServer({
   getCacheStats = null,
   auditor = null,
   quotas = null,
+  projectionProfiles = [],
 }) {
   // Normalized before diverting stdio or creating the owned worker pool: invalid
   // limits, denyTools, or policy from a direct caller fail without leaving stdout diverted or leaking a pool.
@@ -1839,6 +1842,7 @@ export async function runMcpServer({
     getCacheStats,
     auditor,
     quotas: quotaLimits,
+    projectionProfiles,
     notifyToolsListChanged: () => { void send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }); },
     stderrWrite,
   });

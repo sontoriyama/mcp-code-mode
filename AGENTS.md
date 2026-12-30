@@ -35,8 +35,20 @@ node bench/benchmark.mjs
 npm pack --dry-run
 ```
 
-CI (`.github/workflows/ci.yml`) runs 13 jobs on every push to `main` and every PR: 7 `test` jobs
-(`ubuntu` and `windows` × Node 20 / 22 / 24, plus `macos` × Node 24 only — macOS Node 20 and 22 are excluded), 2 `bun-test` jobs (Ubuntu and Windows), 1 `pack-smoke` job (Ubuntu, installs the packed tarball into a clean prefix and runs the binary), and 3 `pack-binary` jobs (Ubuntu, Windows, macOS, Node 24 + Bun). All 13 must stay green.
+CI (`.github/workflows/ci.yml`) runs the full matrix on every push to `main` — 14 jobs: 7 `test`
+jobs (`ubuntu` and `windows` × Node 20 / 22 / 24, plus `macos` × Node 24 only — macOS Node 20 and 22
+are excluded), 2 `bun-test` jobs (Ubuntu and Windows), 1 `pack-smoke` job (Ubuntu, installs the
+packed tarball into a clean prefix and runs the binary), 2 `pack-binary` jobs (Ubuntu, Windows; Node
+24 + Bun) and 2 `quickjs-sandbox` jobs (Ubuntu, Windows, `CODEMODE_REQUIRE_QUICKJS=1`). Pull
+requests run a reduced matrix — `unit` (Ubuntu, Node 24, `npm run test:fast`), 2 `test` jobs
+(Ubuntu + Windows, Node 24), `bun-test` (Ubuntu), `pack-smoke`, `pack-binary` (Ubuntu) and
+`quickjs-sandbox` (Ubuntu) — so a Node 20/22 or macOS regression surfaces on the merged `main`
+commit, not before it. Every check on the PR must be green.
+
+`npm test` runs the fast group first (`npm run test:fast`, under a minute locally) and then the
+spawn-heavy group (`npm run test:slow`); each list stays explicit in `package.json` (no globs).
+A new `test/*.test.mjs` file must be added to one of the two lists —
+`test/round22-ci-split.test.mjs` fails until it is.
 
 When Bun is installed locally, run `bun test --timeout 30000` before pushing too: CI runs the suite
 on Bun 1.4.5 (Ubuntu and Windows), and tests must not pin Node-only details (a thrown error's

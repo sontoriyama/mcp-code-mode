@@ -31,8 +31,10 @@ something needs to be done by hand.
 1. **Branch work is pushed, then a PR is opened.** CI (`ci.yml`) only triggers on `pull_request`
    and `push` to `main`; pushing a branch alone produces no CI run. The version bump for the release
    belongs to this branch, so the merge lands a `main` that is already releasable.
-2. **Wait for every PR check to be green.** Branch protection refuses the merge while any check
-   is not `pass`. Auto-merge is disabled in this repo (`enablePullRequestAutoMerge`), so the merge
+2. **Wait for every PR check to be green.** Pull requests run the reduced CI matrix (`unit`,
+   Linux + Windows on Node 24, and one OS per auxiliary job), so the full Node 20 / 22 / 24 and
+   macOS coverage comes from the `CI` run on `main` in step 6. Branch protection refuses the merge
+   while any check is not `pass`. Auto-merge is disabled in this repo (`enablePullRequestAutoMerge`), so the merge
    has to be issued after the checks finish.
    - Hosted macOS runners sometimes cancel a queued job without ever starting it
      (`conclusion: cancelled`, empty `steps`, 15-minute wall clock, `startedAt` = queue time).
@@ -40,11 +42,13 @@ something needs to be done by hand.
    - Rerunning a cancelled macOS job is cheaper than pushing a new commit.
 3. **Merge the PR into `main`.** Verify the merge commit: `git log --oneline -1` after
    `git checkout main && git pull --ff-only origin main`.
-4. **Tag the merged `main` commit** (`git tag -a vX.Y.Z && git push origin vX.Y.Z`).
+4. **Wait for the `CI` workflow on `main` for that merge commit** to reach `success`. Pull
+   requests run the reduced matrix, so this run is the one that proves Node 20 / 22 and macOS on
+   the released code. Tagging before it finishes would publish an unverified version.
+5. **Tag the merged `main` commit** (`git tag -a vX.Y.Z && git push origin vX.Y.Z`).
    Tagging before the merge tags the wrong commit; the `Publish` workflow then fails its
    `tag vs package.json` guard and nothing is published.
-5. **Wait for the `Publish` workflow** of that tag to reach `success`. Publishing is asynchronous.
-6. **Wait for the `CI` workflow on `main`** to reach `success`.
+6. **Wait for the `Publish` workflow** of that tag to reach `success`. Publishing is asynchronous.
 7. **Verify the three evidences** with `npm run release:verify`:
    - `main` carries `package.json` with the released version (merge landed),
    - the `Publish` run for `vX.Y.Z` is `success`,
@@ -60,5 +64,7 @@ something needs to be done by hand.
 - **Never tag before the merge** and never reuse a tag after a failed `Publish`: delete it
   (`git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`) and retag the merged commit.
 - **`gh run rerun --failed`** reruns only failed/cancelled jobs; a full rerun costs another
-  full matrix (14 jobs).
+  full matrix (14 jobs on `main`, 7 on a pull request).
+- **The fast group fails first.** `npm test` runs `npm run test:fast` before `npm run test:slow`;
+  when a PR's unit test fails, run `npm run test:fast` alone to iterate in under a minute.
 - **A release is not done** until step 7 prints `ok` for every check.

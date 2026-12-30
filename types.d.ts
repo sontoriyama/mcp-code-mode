@@ -91,6 +91,10 @@ export interface RunProgramConfig {
   mcpServers?: Record<string, McpServerConfig>;
   /** Built-in plugin names, e.g. `['gh', 'engram']` (equivalent to `--plugins`). */
   plugins?: string[];
+  /** Level A declarative JSON pack paths or descriptors (`--pack`). */
+  packs?: Array<string | { path: string; allowManifest?: boolean; confinedRoot?: string }>;
+  /** Extra declarative projection profiles applied at the LLM-facing envelope boundary. */
+  projectionProfiles?: Array<Record<string, unknown>>;
   /** Programmatic tool manifest (equivalent to `--manifest`). */
   manifestPath?: string;
   /** Allow-list; `null`/absent allows everything, `[]` allows nothing (`--allow-tools`). */
@@ -527,6 +531,8 @@ export declare function projectTabularResult(rows: unknown, options?: ProjectorO
 export declare function isFetchDocument(text: string, options?: ProjectorOptions): boolean;
 /** Deterministically trims a long HTML or Markdown document while keeping title, URL, headings, and key links. */
 export declare function projectFetchDocument(text: string, options?: ProjectorOptions): ProjectedDocument;
+/** Applies a Level A declarative projection profile (`keepFields` or `dropFields`, bounds) to an object or array. */
+export declare function projectDeclarativeProfile(value: unknown, profile: Record<string, unknown>): { value: unknown; changed: boolean; stats: { inputChars: number; outputChars: number; foldedFields: number; foldedItems: number } };
 /** Projects every ARIA snapshot, tabular SQL array, or long fetch document found in a JSON-serialisable value. */
 export declare function projectPayload(value: unknown, options?: ProjectorOptions): ProjectedPayload;
 /** Explicit opt-in alias of `projectPayload` for hosts and scripts. */

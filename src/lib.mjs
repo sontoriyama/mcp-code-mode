@@ -27,10 +27,12 @@ export {
 };
 import { createCallCache } from './cache.mjs';
 import { mergeSignals } from './core.mjs';
+import { loadDeclarativePacks } from './pack-loader.mjs';
 import { parseRedactPatterns, redactDeep } from './redact.mjs';
 export {
   isAriaSnapshot,
   projectAriaSnapshot,
+  projectDeclarativeProfile,
   projectEnvelopeResult,
   projectPayload,
   projectResponse,
@@ -250,10 +252,23 @@ export async function runProgram(options = {}) {
   mcpBridge = Object.keys(mcpServers).length > 0
     ? createMcpBridge(mcpServers, bridgeOpts)
     : null;
+  let loadedPacks = { packs: [], wrapPresets: {}, wrapAutoRules: [], guardRules: [], projections: [], manifests: [] };
+  if (Array.isArray(cfg.packs) && cfg.packs.length > 0) {
+    loadedPacks = loadDeclarativePacks({
+      packPaths: cfg.packs,
+      cwd: cfg.cwd ?? process.cwd(),
+      allowManifest: cfg.allowManifest !== false && !(sandbox === 'quickjs' && cfg.allowCliPlugins !== true),
+    });
+  }
+  const projectionProfiles = Array.isArray(cfg.projectionProfiles)
+    ? [...loadedPacks.projections, ...cfg.projectionProfiles]
+    : loadedPacks.projections;
+
   const registry = createRegistry({
     plugins,
     externalPlugins,
     manifestPath: cfg.manifestPath || undefined,
+    extraManifests: loadedPacks.manifests,
     mcpBridge: mcpBridge || undefined,
     callCache: callCacheHook || undefined,
   });
@@ -406,6 +421,7 @@ export async function runProgram(options = {}) {
       redact: cfg.redact !== false,
       redactPatterns,
       project: cfg.project === true,
+      projectionProfiles,
       includeStack: Boolean(cfg.includeStack),
       label,
       spillStem,

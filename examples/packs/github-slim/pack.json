@@ -1,0 +1,50 @@
+{
+  "$schema": "../../../schemas/pack.schema.json",
+  "schemaVersion": 1,
+  "name": "github-slim",
+  "description": "Zero-code Level A pack for GitHub CLI/MCP noise: compact wrap preset, auto-rule, guard rule, and issue/PR projection profile. Safe by default under --sandbox quickjs.",
+  "wrapPresets": {
+    "gh-issue-slim": {
+      "thresholdBytes": 4096,
+      "headLines": 15,
+      "tailLines": 5,
+      "maxLineChars": 240,
+      "grep": "^(title:|state:|author:|labels:|number:|#\\d+)|error|fail|warn"
+    }
+  },
+  "wrapAutoRules": [
+    {
+      "preset": "gh-issue-slim",
+      "tokens": ["gh", "issue", "view"]
+    }
+  ],
+  "guardRules": [
+    {
+      "recipe": "wrap",
+      "pattern": "^gh\\s+issue\\s+view(?:\\s|$)(?![^\\n]*--json)",
+      "canRewrite": false,
+      "suggestedCommand": "mcp-code-mode wrap --preset gh-issue-slim -- gh issue view ..."
+    }
+  ],
+  "projections": [
+    {
+      "name": "gh-issue-item",
+      "match": {
+        "keys": ["number", "title", "state", "html_url"]
+      },
+      "keepFields": [
+        "number",
+        "title",
+        "state",
+        "html_url",
+        "labels",
+        "user",
+        "comments",
+        "updated_at"
+      ],
+      "maxArrayItems": 20,
+      "maxStringChars": 240,
+      "maxDepth": 3
+    }
+  ]
+}
