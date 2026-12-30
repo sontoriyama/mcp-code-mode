@@ -2739,6 +2739,7 @@ export async function executeProgram({
   redact = true,
   redactPatterns = [],
   project = false,
+  projectionProfiles = [],
   timeoutMs,
   signal,
   listTools,
@@ -3169,7 +3170,10 @@ export async function executeProgram({
   // saw split apart, so the projected view gets the same redaction pass (with cumulative count).
   // redact: false stays a no-op through applyEnvelopeRedaction.
   const projectAndRedact = (envelope) => {
-    const projected = projectEnvelopeResult(envelope);
+    const projected = projectEnvelopeResult(
+      envelope,
+      Array.isArray(projectionProfiles) && projectionProfiles.length > 0 ? { profiles: projectionProfiles } : undefined,
+    );
     if (!projected.changed) return envelope;
     if (redact === false) return projected.envelope;
     const priorCount = projected.envelope.stats?.redaction?.count;

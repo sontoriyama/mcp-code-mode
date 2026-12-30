@@ -27,6 +27,8 @@ import {
   evaluatePreToolUseHook,
   renderHookConfig,
 } from './hook-enforce.mjs';
+import { resolveEffectiveConfig } from './config.mjs';
+import { collectRequestedPackPaths, loadDeclarativePacks, parsePackPathList } from './pack-loader.mjs';
 import { collectExtraRules, collectRequestedPluginDirs, loadExternalPlugins, parsePluginDirList } from './plugin-loader.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } from './mcp-client.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
@@ -130,11 +132,11 @@ export const DEFAULT_CLI_LIST_TOOLS_LIMIT = 50;
 const SUPPORTED_CLI_FLAGS = [
   '--absorb-mcps', '--agents', '--agents-rule', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
   '--always-spill', '--apply', '--args-file', '--audit-actor', '--audit-log', '--backup', '--backup-dir', '--body-file', '--cache', '--cache-ttl',
-  '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
+  '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--config', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
   '--direct-node', '--doctor', '--dry-run', '--estimate-cost', '--execute-plan', '--filter', '--force', '--full', '--global', '--grep', '--head', '--help',
   '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--json', '--keep-direct', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
-  '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--path',
+  '--no-config', '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--pack', '--path',
   '--plugin-dir', '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--restore', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--since', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
@@ -261,7 +263,7 @@ export function parseCacheTtlSeconds(raw) {
   return Number(text) * 1000;
 }
 
-export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } = {}) {
+export function parseCliArgs(argv, env = process.env, { externalPlugins = [], externalPacks = null } = {}) {
   const hasEnvPlugins = env.CODEMODE_PLUGINS !== undefined && env.CODEMODE_PLUGINS !== null;
   const rawEnvCatalogLimit = env.CODEMODE_CATALOG_LIMIT;
   const hasEnvCatalogLimit = rawEnvCatalogLimit !== undefined && rawEnvCatalogLimit !== null && String(rawEnvCatalogLimit) !== '';
@@ -278,6 +280,10 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     plugins: hasEnvPlugins ? parsePluginList(env.CODEMODE_PLUGINS) : [],
     pluginDirs: parsePluginDirList(env.MCP_CODE_MODE_PLUGIN_DIRS ?? ''),
     externalPlugins: Array.isArray(externalPlugins) ? externalPlugins : [],
+    packPaths: parsePackPathList(env.MCP_CODE_MODE_PACKS ?? ''),
+    externalPacks: externalPacks && typeof externalPacks === 'object' ? externalPacks : null,
+    configPath: null,
+    noConfig: false,
     deprecatedNoDefaultPlugins: false,
     alwaysSpill: false,
     noSpill: parseNoSpillEnv(env.CODEMODE_NO_SPILL),
@@ -494,6 +500,30 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
         throw new Error('--plugin-dir requires a directory path');
       }
       opts.pluginDirs.push(dirValue.trim());
+    } else if (arg === '--pack') {
+      if (i + 1 >= argv.length || String(argv[i + 1]).trim() === '' || String(argv[i + 1]).startsWith('-')) {
+        throw new Error('--pack requires a path to a pack.json file or directory');
+      }
+      opts.packPaths.push(String(argv[++i]).trim());
+    } else if (arg.startsWith('--pack=')) {
+      const packValue = arg.slice('--pack='.length);
+      if (packValue.trim() === '') {
+        throw new Error('--pack requires a path to a pack.json file or directory');
+      }
+      opts.packPaths.push(packValue.trim());
+    } else if (arg === '--config') {
+      if (i + 1 >= argv.length || String(argv[i + 1]).trim() === '' || String(argv[i + 1]).startsWith('-')) {
+        throw new Error('--config requires a path to codemode.config.json');
+      }
+      opts.configPath = String(argv[++i]).trim();
+    } else if (arg.startsWith('--config=')) {
+      const cfgValue = arg.slice('--config='.length);
+      if (cfgValue.trim() === '') {
+        throw new Error('--config requires a path to codemode.config.json');
+      }
+      opts.configPath = cfgValue.trim();
+    } else if (arg === '--no-config') {
+      opts.noConfig = true;
     } else if (arg === '--plugins') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--plugins requires a comma-separated list');
@@ -1248,8 +1278,10 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
   }
   if (opts.recipePreset !== null) {
     if (opts.recipeName !== 'wrap') throw new Error('--preset requires the wrap subcommand');
-    if (opts.recipePreset !== 'auto' && !resolveWrapPreset(opts.recipePreset)) {
-      throw new Error(`unknown wrap preset: ${opts.recipePreset} (known: auto, ${Object.keys(WRAP_PRESETS).join(', ')})`);
+    const packPresets = opts.externalPacks?.wrapPresets ?? null;
+    if (opts.recipePreset !== 'auto' && !resolveWrapPreset(opts.recipePreset, packPresets)) {
+      const known = ['auto', ...Object.keys(WRAP_PRESETS), ...Object.keys(packPresets ?? {})];
+      throw new Error(`unknown wrap preset: ${opts.recipePreset} (known: ${known.join(', ')})`);
     }
   }
   if (opts.recipeHeadLines !== null && opts.recipeName !== 'wrap') {
@@ -2126,6 +2158,7 @@ export function buildRuntime(opts, { callCache } = {}) {
     plugins: opts.plugins,
     externalPlugins: opts.externalPlugins ?? [],
     manifestPath: opts.manifestPath || undefined,
+    extraManifests: opts.externalPacks?.manifests ?? [],
     mcpBridge: mcpBridge || undefined,
     callCache: callCache || undefined,
   });
@@ -2273,8 +2306,73 @@ async function main() {
       }
     }
   }
+  // Resolve codemode.config.json (explicit > user > repo safe subset).
+  let effectiveConfig = { disabled: true, config: {}, packRequests: [], sources: [], warnings: [] };
+  let externalPacks = null;
+  const wantsHelpOnly = argvHasAnyFlag(argv, ['--help', '-h', '--help-all']);
+  const wantsVersionOnly = argvHasAnyFlag(argv, ['--version', '-v']);
+  if (!wantsVersionOnly) {
+    let explicitCfg = null;
+    let noCfg = false;
+    for (let i = 0; i < argv.length; i += 1) {
+      const a = argv[i];
+      if (a === '--') break;
+      if (a === '--no-config') noCfg = true;
+      else if (a === '--config' && i + 1 < argv.length) { explicitCfg = argv[i + 1]; i += 1; }
+      else if (a.startsWith('--config=')) explicitCfg = a.slice('--config='.length);
+    }
+    try {
+      effectiveConfig = resolveEffectiveConfig({
+        explicitPath: explicitCfg,
+        noConfig: noCfg,
+        cwd: process.cwd(),
+        env: process.env,
+      });
+      for (const w of effectiveConfig.warnings) console.error(w);
+    } catch (e) {
+      console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(EXIT_CODES.USAGE_ERROR);
+    }
+    let cliPackPaths = [];
+    try {
+      cliPackPaths = collectRequestedPackPaths(argv, process.env);
+    } catch (e) {
+      console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(EXIT_CODES.USAGE_ERROR);
+    }
+    const allPackRequests = [
+      ...effectiveConfig.packRequests,
+      ...cliPackPaths.map((p) => ({ path: p, allowManifest: true, confinedRoot: null })),
+    ];
+    if (allPackRequests.length > 0 && !wantsHelpOnly) {
+      const cliSandboxQuickjs = argvRequestsQuickjsSandbox(argv, process.env);
+      const cliDisabledSandbox = argv.some((a) => a === '--sandbox=none' || (a === '--sandbox' && argv[argv.indexOf(a) + 1] === 'none'));
+      const cfgSandboxQuickjs = !cliDisabledSandbox && process.env.CODEMODE_SANDBOX === undefined && effectiveConfig.config?.sandbox === 'quickjs';
+      const allowCliPluginsEffective = argvHasFlag(argv, '--allow-cli-plugins') || effectiveConfig.config?.allowCliPlugins === true;
+      const quickjsNoCli = (cliSandboxQuickjs || cfgSandboxQuickjs) && !allowCliPluginsEffective;
+      try {
+        // Under QuickJS without --allow-cli-plugins, declarative presets/guardRules/projections
+        // still load safely; only CLI manifests are omitted. Repo packs still enforce their own
+        // req.allowManifest: false (PACK_MANIFEST_FORBIDDEN).
+        const loaded = loadDeclarativePacks({
+          packPaths: allPackRequests,
+          cwd: process.cwd(),
+          allowManifest: true,
+        });
+        externalPacks = loaded;
+        if (quickjsNoCli && loaded.manifests.length > 0) {
+          console.error(`[codemode] skipping CLI manifest(s) from pack(s) under --sandbox quickjs without --allow-cli-plugins: ${loaded.manifests.map((m) => m.packName).join(', ')}`);
+          externalPacks = Object.freeze({ ...loaded, manifests: Object.freeze([]) });
+        }
+      } catch (e) {
+        console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+        process.exit(EXIT_CODES.USAGE_ERROR);
+      }
+    }
+  }
+
   try {
-    opts = parseCliArgs(argv, process.env, { externalPlugins });
+    opts = parseCliArgs(argv, process.env, { externalPlugins, externalPacks });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (e?.code === 'ERR_UNKNOWN_FLAG') {
@@ -2285,6 +2383,80 @@ async function main() {
       console.error('[codemode] Run "mcp-code-mode --help" for usage.');
     }
     process.exit(EXIT_CODES.USAGE_ERROR);
+  }
+
+  // Apply codemode.config.json defaults only when neither CLI flags nor env vars set them.
+  const cfg = effectiveConfig.config;
+  if (cfg && typeof cfg === 'object') {
+    if (!opts.hasCliCatalogLimit && process.env.CODEMODE_CATALOG_LIMIT === undefined && Number.isInteger(cfg.catalogLimit) && cfg.catalogLimit >= 0) {
+      opts.catalogLimit = cfg.catalogLimit;
+    }
+    if (!opts.compactExplicit && !opts.fullExplicit && typeof cfg.compact === 'boolean') {
+      opts.compact = cfg.compact;
+    }
+    if (opts.recipeName === 'wrap' && opts.recipePreset === null && typeof cfg.wrapPreset === 'string' && cfg.wrapPreset.trim() !== '') {
+      const presetName = cfg.wrapPreset.trim();
+      const packPresets = opts.externalPacks?.wrapPresets ?? null;
+      if (presetName !== 'auto' && !resolveWrapPreset(presetName, packPresets)) {
+        const known = ['auto', ...Object.keys(WRAP_PRESETS), ...Object.keys(packPresets ?? {})];
+        console.error(`[codemode] unknown wrap preset in config: ${presetName} (known: ${known.join(', ')})`);
+        process.exit(EXIT_CODES.USAGE_ERROR);
+      }
+      opts.recipePreset = presetName;
+    }
+    if (process.env.CODEMODE_MAX_OUTPUT_CHARS === undefined && Number.isInteger(cfg.maxOutputChars) && cfg.maxOutputChars >= 64) {
+      process.env.CODEMODE_MAX_OUTPUT_CHARS = String(cfg.maxOutputChars);
+    }
+    if (!argvHasAnyFlag(argv, ['--sandbox']) && process.env.CODEMODE_SANDBOX === undefined && typeof cfg.sandbox === 'string') {
+      opts.sandbox = parseSandboxMode(cfg.sandbox, 'config.sandbox');
+    }
+    if (!argvHasAnyFlag(argv, ['--policy']) && typeof cfg.policy === 'string') {
+      opts.policy = parsePolicyMode(cfg.policy, 'config.policy');
+    }
+    if (!argvHasAnyFlag(argv, ['--allow-destructive']) && cfg.allowDestructive === true) {
+      opts.allowDestructive = true;
+    }
+    if (!argvHasAnyFlag(argv, ['--allow-cli-plugins']) && cfg.allowCliPlugins === true) {
+      opts.allowCliPlugins = true;
+    }
+    if (!argvHasAnyFlag(argv, ['--redact']) && cfg.redact === false) {
+      opts.redact = false;
+    }
+    if (!argvHasAnyFlag(argv, ['--allow-tools']) && Array.isArray(cfg.allowTools) && cfg.allowTools.length > 0) {
+      opts.allowTools = cfg.allowTools.map((s) => String(s).trim()).filter(Boolean);
+    }
+    if (!argvHasAnyFlag(argv, ['--deny-tools']) && Array.isArray(cfg.denyTools) && cfg.denyTools.length > 0) {
+      const denyList = cfg.denyTools.map((s) => String(s).trim()).filter(Boolean);
+      opts.denyTools = opts.denyTools ? [...opts.denyTools, ...denyList] : denyList;
+    }
+    if (!argvHasAnyFlag(argv, ['--deny-servers']) && Array.isArray(cfg.denyServers) && cfg.denyServers.length > 0) {
+      const denySrv = cfg.denyServers.map((s) => String(s).trim()).filter(Boolean);
+      for (const alias of denySrv) validateMcpAlias(alias);
+      const expanded = denySrv.map((alias) => `mcp.${alias}.*`);
+      opts.denyTools = opts.denyTools ? [...opts.denyTools, ...expanded] : expanded;
+      opts.denyServers = opts.denyServers ? [...opts.denyServers, ...denySrv] : denySrv;
+    }
+    if (!argvHasAnyFlag(argv, ['--allow-exec']) && Array.isArray(cfg.allowExec) && cfg.allowExec.length > 0) {
+      opts.allowExec = cfg.allowExec.map((s) => String(s).trim()).filter(Boolean);
+    }
+    if (!argvHasAnyFlag(argv, ['--deny-exec']) && Array.isArray(cfg.denyExec) && cfg.denyExec.length > 0) {
+      opts.denyExec = cfg.denyExec.map((s) => String(s).trim()).filter(Boolean);
+    }
+    if (!argvHasAnyFlag(argv, ['--audit-log']) && !opts.auditLog && typeof cfg.auditLog === 'string' && cfg.auditLog.trim() !== '') {
+      opts.auditLog = cfg.auditLog.trim();
+    }
+    if (!argvHasAnyFlag(argv, ['--redact-pattern']) && Array.isArray(cfg.redactPatterns) && cfg.redactPatterns.length > 0) {
+      opts.redactPatterns = [...(opts.redactPatterns ?? []), ...cfg.redactPatterns.map(String)];
+    }
+    if (!opts.hasCliMcpConfig && !opts.mcpConfigPath && typeof cfg.mcpConfig === 'string' && cfg.mcpConfig.trim() !== '') {
+      opts.mcpConfigPath = cfg.mcpConfig.trim();
+    }
+    if (!opts.manifestPath && typeof cfg.manifest === 'string' && cfg.manifest.trim() !== '') {
+      opts.manifestPath = cfg.manifest.trim();
+    }
+    if (typeof cfg.project === 'boolean') {
+      opts.projectFromConfig = cfg.project;
+    }
   }
 
   if (opts.cacheTtlMs > 0 && !opts.cacheDir && !opts.noCache) {
@@ -2320,9 +2492,11 @@ async function main() {
         subcallTimeoutMs: opts.subcallTimeoutMs,
       });
       const dispatch = createRunDispatch({ quotas: quotaLimits });
+      const packPresets = opts.externalPacks?.wrapPresets ?? null;
+      const packAutoRules = opts.externalPacks?.wrapAutoRules ?? null;
       const autoResolved = opts.recipePreset === 'auto'
-        ? resolveAutoWrapPreset(opts.recipeCommand)
-        : { name: opts.recipePreset, preset: resolveWrapPreset(opts.recipePreset) };
+        ? resolveAutoWrapPreset(opts.recipeCommand, packPresets, packAutoRules)
+        : { name: opts.recipePreset, preset: resolveWrapPreset(opts.recipePreset, packPresets) };
       const preset = autoResolved.preset;
       const resolvedPreset = autoResolved.name;
       runtime = opts.recipeName === 'mcp-batch' ? buildRuntime(opts) : null;
@@ -2525,7 +2699,14 @@ async function main() {
     const evaluated = evaluatePreToolUseHook(opts.hookTarget, rawInput, {
       mode: opts.hookEnforceMode ?? 'deny',
       env: process.env,
-      extraRules: collectExtraRules(opts.externalPlugins ?? []),
+      extraRules: [
+        ...collectExtraRules(opts.externalPlugins ?? []),
+        ...(opts.externalPacks?.guardRules ?? []).map((rule) => (
+          typeof rule.suggestedCommand === 'string' && rule.suggestedCommand.length > 0
+            ? { ...rule, suggest: () => rule.suggestedCommand }
+            : rule
+        )),
+      ],
     });
     if (evaluated.output !== null) {
       process.stdout.write(`${JSON.stringify(evaluated.output)}\n`);
@@ -3021,6 +3202,7 @@ async function main() {
       getCacheStats,
       auditor,
       quotas: quotaLimits,
+      projectionProfiles: opts.externalPacks?.projections ?? [],
     });
     return;
   }
@@ -3355,7 +3537,8 @@ async function main() {
         compact: opts.compact,
         redact: opts.redact,
         redactPatterns: opts.redactPatterns,
-        project: true,
+        project: opts.projectFromConfig ?? true,
+        projectionProfiles: opts.externalPacks?.projections ?? [],
         includeStack: opts.includeStack,
         label: programLabel,
         spillStem,

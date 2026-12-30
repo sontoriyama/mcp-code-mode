@@ -231,6 +231,11 @@ export function validatePackObject(raw, {
       if (!PACK_NAME_RE.test(preset)) {
         throw createPackError(`${sourcePath}: wrapAutoRules[${i}].preset "${preset}" is invalid`);
       }
+      if (!Object.hasOwn(WRAP_PRESETS, preset) && !localPresetNames.has(preset)) {
+        throw createPackError(
+          `${sourcePath}: wrapAutoRules[${i}].preset "${preset}" does not match any built-in preset or preset declared in this pack`,
+        );
+      }
       const tokens = assertStringArray(rule.tokens, {
         minItems: 1,
         maxItems: 8,

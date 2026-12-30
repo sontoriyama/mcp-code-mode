@@ -155,7 +155,17 @@ MCP_AUDIT_HMAC_KEY="<active-key>" mcp-code-mode --verify-audit ./audit.ndjson
 
 ---
 
-## 6. Deployment Security Checklist
+## 6. Declarative Packs & Safe `codemode.config.json` (Anti-Repo-Hijacking)
+
+- **Level A declarative JSON packs (`schemas/pack.schema.json`, `--pack <path>`):** zero-code JSON only (no `import()`, no arbitrary JS). Rejects prototype-pollution keys (`__proto__`, `prototype`, `constructor`), preset collisions, unsafe nested-quantifier regexes, files > 512 KiB, and conflicting `keepFields`/`dropFields`. Under `--sandbox quickjs` without `--allow-cli-plugins`, declarative `wrapPresets`, `wrapAutoRules`, `guardRules`, and `projections` load normally; only CLI `manifest` entries are omitted with a warning.
+- **`codemode.config.json` (`schemas/config.schema.json`, `--config <path>`, `--no-config`):** strict precedence `CLI flags > env vars > --config > user config (~/.config/mcp-code-mode/codemode.config.json) > repo config (<cwd>/codemode.config.json)`.
+  - **Anti-repo-hijacking:** repo configs are restricted to the safe allowlist (`schemaVersion`, `packs`, `catalogLimit`, `compact`, `project`, `maxOutputChars`, `wrapPreset`). Any security or execution key (`sandbox`, `policy`, `allowCliPlugins`, `allowDestructive`, `allowExec`, `allowRemote`, `allowTools`, `denyTools`, `denyServers`, `denyExec`, `pluginDirs`, `mcpConfig`, `upstreamsFile`, `auditLog`, `redact`, `redactPatterns`, `quotas`, `manifest`, `readOnlyTools`) is stripped with a `CONFIG_REPO_HIJACK_BLOCKED` warning.
+  - **Repo pack confinement:** packs declared in a repo config are locked to `confinedRoot: <cwd>` (realpath check blocks `../` and symlink escapes with `PACK_CONFINEMENT`) and `allowManifest: false` (blocks CLI manifest smuggling with `PACK_MANIFEST_FORBIDDEN`).
+  - **POSIX permissions guard:** group/world-writable user configs strip security-relaxing keys (`allowCliPlugins`, `allowDestructive`, `redact`, `sandbox`, `policy`, `allowExec`, `allowRemote`) with `CONFIG_INSECURE_PERMISSIONS`.
+
+---
+
+## 7. Deployment Security Checklist
 
 - [ ] Enable `--sandbox quickjs` whenever an LLM generates `run_code` snippets without human approval.
 - [ ] Pair `--sandbox quickjs` with `--policy readonly` (or `--preset read`) and least-privilege `--allow-tools` / `--deny-tools`.

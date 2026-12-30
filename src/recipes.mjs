@@ -52,9 +52,13 @@ export const WRAP_PRESETS = Object.freeze({
   'git-status': Object.freeze({ thresholdBytes: 4096, headLines: 25, tailLines: 5, grep: '^(?:On branch|HEAD detached|Changes|Untracked|modified:|new file:|deleted:|renamed:|\\t|(?:[MADRCUT?!][ MADRCUT?!]| [MADRCUT?!]) )|error|fail' }),
 });
 
-export function resolveWrapPreset(name) {
+export function resolveWrapPreset(name, extraPresets = null) {
   if (typeof name !== 'string' || name === '') return null;
-  return Object.prototype.hasOwnProperty.call(WRAP_PRESETS, name) ? WRAP_PRESETS[name] : null;
+  if (Object.prototype.hasOwnProperty.call(WRAP_PRESETS, name)) return WRAP_PRESETS[name];
+  if (extraPresets && typeof extraPresets === 'object' && Object.prototype.hasOwnProperty.call(extraPresets, name)) {
+    return extraPresets[name];
+  }
+  return null;
 }
 
 // Deterministic command -> wrap preset rules for `wrap --preset auto`.
@@ -97,7 +101,7 @@ const LEADING_VALUE_FLAGS = Object.freeze({
   docker: new Set(['-H', '--host', '--context', '--config']),
 });
 
-export function resolveAutoWrapPreset(command) {
+export function resolveAutoWrapPreset(command, extraPresets = null, extraAutoRules = null) {
   if (!Array.isArray(command) || command.length === 0) return { name: null, preset: null };
   const unwrapped = unwrapPackageRunner(command);
   const bin = unwrapped.bin;
@@ -115,9 +119,13 @@ export function resolveAutoWrapPreset(command) {
   if (tokens[0] === 'curl' && rawArgs.some((t) => t === '-v' || t === '--verbose')) {
     return { name: 'curl-v', preset: WRAP_PRESETS['curl-v'] };
   }
-  for (const rule of WRAP_AUTO_RULES) {
+  const rules = Array.isArray(extraAutoRules) && extraAutoRules.length > 0
+    ? [...extraAutoRules, ...WRAP_AUTO_RULES]
+    : WRAP_AUTO_RULES;
+  for (const rule of rules) {
     if (rule.tokens.length <= tokens.length && rule.tokens.every((tok, idx) => tokens[idx] === tok)) {
-      return { name: rule.preset, preset: WRAP_PRESETS[rule.preset] };
+      const resolved = resolveWrapPreset(rule.preset, extraPresets);
+      if (resolved) return { name: rule.preset, preset: resolved };
     }
   }
   return { name: null, preset: null };
