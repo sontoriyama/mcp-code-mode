@@ -8,10 +8,52 @@ import { PKG_NAME, VERSION } from './version.mjs';
 import { resolve } from 'node:path';
 import { buildSpawnSpec, formatMcpTimeoutMessage, quoteCmdArg, ToolCallError } from './core.mjs';
 import { stripInheritedAuditKey } from './audit.mjs';
-import { McpHttpClient, validateHttpUrl } from './mcp-http-client.mjs';
+import { McpHttpClient as BaseMcpHttpClient, validateHttpUrl } from './mcp-http-client.mjs';
 import { createInferredTypeCache, recordInferredType } from './ts-types.mjs';
 
-export { McpHttpClient, quoteCmdArg };
+const ENV_TEMPLATE_RE = /\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const ENV_SIMPLE_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)$/;
+
+// Resolve ${env:VAR} / ${VAR} / $VAR references at use time against process.env.
+// Never persist the resolved value back into config files; fail closed when unset.
+function resolveEnvPlaceholders(value, contextLabel) {
+  if (typeof value !== 'string') return value;
+  const simpleMatch = ENV_SIMPLE_RE.exec(value.trim());
+  if (simpleMatch) {
+    const name = simpleMatch[1];
+    const resolved = process.env[name];
+    if (resolved === undefined) {
+      throw new Error(`${contextLabel} references unset environment variable: ${name}`);
+    }
+    return resolved;
+  }
+  return value.replace(ENV_TEMPLATE_RE, (_match, name) => {
+    const resolved = process.env[name];
+    if (resolved === undefined) {
+      throw new Error(`${contextLabel} references unset environment variable: ${name}`);
+    }
+    return resolved;
+  });
+}
+
+// Runtime HTTP client that resolves env references in configured headers per request.
+export class McpHttpClient extends BaseMcpHttpClient {
+  _baseHeaders(options) {
+    const previous = this.headers;
+    const resolved = {};
+    for (const [key, value] of Object.entries(previous)) {
+      resolved[key] = resolveEnvPlaceholders(value, `MCP server "${this.alias}" header "${key}"`);
+    }
+    this.headers = resolved;
+    try {
+      return super._baseHeaders(options);
+    } finally {
+      this.headers = previous;
+    }
+  }
+}
+
+export { quoteCmdArg };
 
 const SAFE_ALIAS_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const RESERVED_ALIASES = new Set(['__proto__', 'prototype', 'constructor', 'describe', 'call', 'close', 'list']);
@@ -407,10 +449,33 @@ export class McpStdioClient {
     if (this.closed) {
       throw new ToolCallError(`mcp.${this.alias}`, 'MCP client is closed');
     }
+    const rawHop = process.env.MCP_CODE_MODE_HOP_COUNT;
+    const hopCount = rawHop === undefined || String(rawHop).trim() === '' ? 0 : Number(rawHop);
+    if (!Number.isFinite(hopCount) || hopCount < 0 || hopCount > 0) {
+      const err = new ToolCallError(
+        `mcp.${this.alias}`,
+        `MCP_LOOP_DETECTED: refusing to spawn upstream MCP server when MCP_CODE_MODE_HOP_COUNT=${rawHop}`,
+      );
+      err.code = 'MCP_LOOP_DETECTED';
+      throw err;
+    }
     const baseEnv = this.config.inheritEnv === false ? {} : { ...process.env };
     // The host audit HMAC key must never leak into an upstream MCP server process (any casing).
     stripInheritedAuditKey(baseEnv);
-    const env = this.config.env ? { ...baseEnv, ...this.config.env } : baseEnv;
+    let configEnv = null;
+    if (this.config.env) {
+      configEnv = {};
+      for (const [key, value] of Object.entries(this.config.env)) {
+        try {
+          configEnv[key] = resolveEnvPlaceholders(value, `MCP server "${this.alias}" env.${key}`);
+        } catch (err) {
+          throw new ToolCallError(`mcp.${this.alias}`, err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+    const env = configEnv ? { ...baseEnv, ...configEnv } : baseEnv;
+    // Propagate hop count so a recursively configured mcp-code-mode upstream aborts immediately.
+    env.MCP_CODE_MODE_HOP_COUNT = String((Number.isFinite(hopCount) && hopCount >= 0 ? hopCount : 0) + 1);
     const spec = buildSpawnSpec(this.config.command, this.config.args ?? [], env, this.config.cwd);
 
     const child = spawn(spec.cmd, spec.args, {
@@ -685,6 +750,7 @@ export class McpStdioClient {
         }
         this.era = null;
         this.protocolVersion = null;
+        this.readyPromise = null;
         throw err;
       });
       // Prevent unhandled rejection if every waiter aborted before handshake failed
@@ -891,6 +957,15 @@ export class McpStdioClient {
 }
 
 export function createMcpBridge(servers = {}, opts) {
+  const rawHop = process.env.MCP_CODE_MODE_HOP_COUNT;
+  const hopCount = rawHop === undefined || String(rawHop).trim() === '' ? 0 : Number(rawHop);
+  if ((!Number.isFinite(hopCount) || hopCount < 0 || hopCount > 0) && servers && Object.keys(servers).length > 0) {
+    const err = new Error(
+      `MCP_LOOP_DETECTED: refusing to register upstream MCP servers when MCP_CODE_MODE_HOP_COUNT=${rawHop}`,
+    );
+    err.code = 'MCP_LOOP_DETECTED';
+    throw err;
+  }
   const clients = new Map();
   const configs = Object.create(null);
   for (const [alias, cfg] of Object.entries(servers)) {

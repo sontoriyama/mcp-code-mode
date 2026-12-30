@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.35.0] - 2026-12-30
+
+### Added
+
+- **Native JS/TS test runners in `mcp-code-mode test` (`src/recipe-runners.mjs`):** the `test` recipe now also parses `vitest`, `jest`, `playwright` and `bun test` output into native runner counts and `failingTests` (`file:line`), next to `node --test`, `go test -json`, `pytest --junitxml` and `cargo test`. Package-runner prefixes (`npx`, `pnpm exec`, `yarn`, `bunx`) are unwrapped, `node --test` gets a TAP reporter, and `--rerun-failed` is offered only for runners where it is semantically equivalent (otherwise the failed targets are listed in the spill).
+- **`wrap --preset auto` (`src/recipe-rules.mjs`, `src/recipes.mjs`):** a deterministic command-to-preset rule table picks the wrap preset for the command being wrapped when `--preset auto` is passed (a wrap without `--preset` keeps the generic defaults); explicit flags still win, and `--preset <name>` keeps working as before.
+- **Transactional MCP absorption: `migrate --absorb-mcps` / `migrate --restore` (`src/migrate.mjs`, zero deps):** folds the other upstream MCP servers into a single `codemode` entry across the Claude Code, Codex CLI, Cursor and Gemini CLI configs. Dry-run by default (`--apply` writes), per-file `0600` backups outside the repository, atomic writes with automatic rollback (single- and multi-harness) on any post-write failure, `${env:VAR}` references preserved, alias collisions disambiguated instead of overwriting, literal secrets reported as `SECRET_LITERAL_DETECTED` without echoing the value, and a hard denylist for interactive-OAuth and bidirectional (Sampling/Roots/Elicitation) servers.
+- **Triple anti-loop guard for absorbed upstreams:** a self fingerprint in the migrated entry, `MCP_CODE_MODE_SELF=1`, and a runtime `MCP_CODE_MODE_HOP_COUNT` counter enforced in the client so a codemode run never re-enters itself through an absorbed upstream.
+- **Offline schema-token cost estimator (`--estimate-cost <file>`, `src/estimate-cost.mjs`):** reads a JSON or Codex TOML harness config, never spawns an upstream server, and reports per-server and total schema tokens against the ~15-tool break-even (the 5 static tools cost ~1.9k schema tokens).
+
 ## [2.34.0] - 2026-12-29
 
 ### Added

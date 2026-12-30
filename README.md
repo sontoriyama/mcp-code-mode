@@ -47,6 +47,7 @@ Tracked savings (upper bound)  110.1 KB (~28,176 tokens, ~$0.08 est. at $3.00/1M
 
 - **Mix MCP + local CLIs in 1 turn:** Collapse upstream stdio/HTTP/SSE MCP catalogs into 5 static tools (`run_code`, `read_spill`, `list_tools`, `search_tools`, `describe_tool`) at ~1.9k tokens (`--catalog-limit 0`, 0 upstream spawns until first use), and combine them with `execTool`/`execJson`, built-in plugins (`gh`, `engram`), or declarative CLI manifests (`--manifest`) in the same script.
 - **Less noise at both ends of the turn (v2.34.0):** the `wrap` recipe runs a zero-dep streaming normalizer (ANSI, `\r` progress bars, dedup with `×N`, folded vendor frames) before clipping, while the ARIA/Playwright projector folds static branches only at the LLM boundary — `tools.mcp.*` inside `run_code` still returns the raw redacted payload, and spills/cache keep the raw redacted snapshot.
+- **Native JS/TS runners, `wrap --preset auto` and transactional MCP migration (v2.35.0):** `mcp-code-mode test` now parses `vitest`, `jest`, `playwright` and `bun test` output into native counts and `failingTests` (`file:line`) alongside `node --test` / `go test` / `pytest` / `cargo test`, `wrap --preset auto` picks the wrap preset from the command, and `mcp-code-mode migrate --absorb-mcps` folds your other upstream MCP servers into codemode behind a dry-run-first, `0600`-backup, rollback-safe transaction (`--restore` undoes it, `--estimate-cost <config>` prices it offline).
 - **Searchable disk spill:** Oversized program outputs spill to `0600` disk files outside the repo — a **searchable spill — the envelope is always parseable JSON, and truncation is never blind** — so the agent pages (`spill.read()`), regex-searches (`spill.grep()`), or BM25-ranks (`spill.search()`) exact offsets without re-running tools.
 - **Cross-run caching & shared HTTP gateway:** Cache `readOnlyHint: true` calls across runs (`--cache`, ~12x faster warm hits with 1 upstream call) or run one shared `--serve-mcp --http --cache` gateway for all local agents.
 - **Safe by default + host-side guardrails:** Automatic secret redaction (`[redacted]`) that scrubs real credentials (`Bearer <token>`) without false-positiving normal prose (`"Bearer token is required"`), `destructiveHint` blocking on by default, opt-in `--policy readonly`, `--deny-tools`/`--deny-servers`, HMAC-hashed NDJSON `--audit-log` receipts (no payloads), pre-dispatch `QUOTA_*` limits (`--max-tool-calls`, `--max-upstream-bytes`, `--max-inflight`, `--subcall-timeout-ms`), and fail-closed QuickJS-ng WASM isolation (`--sandbox quickjs`).
@@ -274,7 +275,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.34.0",
+  "version": "2.35.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -475,7 +476,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.34.0",
+  "version": "2.35.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -578,16 +579,17 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 
 ### One-Line Recipes
 
-Six positional subcommands cover the daily jobs without writing a program. Each one redacts its output, writes the full text to the spill directory (when `wrap` exceeds `--threshold`) and appends an audit receipt when `--audit-log` is set, exactly like a normal program run.
+Seven positional subcommands cover the daily jobs without writing a program. Each one redacts its output, writes the full text to the spill directory (when `wrap` exceeds `--threshold`) and appends an audit receipt when `--audit-log` is set, exactly like a normal program run (`migrate` is the exception: it writes harness configs and `0600` backups but emits no audit receipt).
 
 | Command | What it prints |
 |---|---|
-| `mcp-code-mode test [--rerun-failed] -- <cmd>` | Only failures, native runner counts (`node --test`, `go test -json`, `pytest --junitxml`, `cargo test`), `failingTests` (`file:line`), and spill path; keeps exit code |
+| `mcp-code-mode test [--rerun-failed] -- <cmd>` | Only failures, native runner counts (`node --test`, `go test -json`, `pytest --junitxml`, `cargo test`, `vitest`, `jest`, `playwright`, `bun test`), `failingTests` (`file:line`), and spill path; keeps exit code |
 | `mcp-code-mode build -- <cmd>` | Only error and warning lines, plus counts and spill path |
 | `mcp-code-mode gh-prs [repo]` | Open PRs: number, title, checks, review decision, last activity |
 | `mcp-code-mode gh-ci [repo]` | Recent CI runs with status and the failed jobs of failing runs |
 | `mcp-code-mode mcp-batch <server> <tool> <args.jsonl>` | Batch MCP calls: ok/error counts, bounded preview and spill of every response |
-| `mcp-code-mode wrap [--diff] [--threshold <bytes>] [--grep <regex>] -- <cmd>` | Passthrough when output <= threshold (default 8 KB); otherwise runs the streaming normalizer (ANSI/CR/dedup/folded vendor frames), then prints a summary (head, tail, counts, `--grep` matches) + spill path; `--diff` always returns a JSON summary (even below the threshold) and compares against the last `--diff` run, or the initial qualifying plain-wrap baseline (`new`/`fixed`/`stillFailing`/`notRun`/`flaky`/`identical`; a first run with no history reports `baseline: true` instead of calling every failure `new`); keeps exit code |
+| `mcp-code-mode wrap [--preset <name\|auto>] [--diff] [--threshold <bytes>] [--grep <regex>] -- <cmd>` | Passthrough when output <= threshold (default 8 KB); otherwise runs the streaming normalizer (ANSI/CR/dedup/folded vendor frames; `--preset auto` picks the preset from the command, explicit flags win), then prints a summary (head, tail, counts, `--grep` matches) + spill path; `--diff` always returns a JSON summary (even below the threshold) and compares against the last `--diff` run, or the initial qualifying plain-wrap baseline (`new`/`fixed`/`stillFailing`/`notRun`/`flaky`/`identical`; a first run with no history reports `baseline: true` instead of calling every failure `new`); keeps exit code |
+| `mcp-code-mode migrate --absorb-mcps [--apply] [--restore]` (estimation is separate: `mcp-code-mode --estimate-cost <config>`) | Dry-run plan by default; `--apply` folds the other upstream MCP servers into a single `codemode` entry across the Claude Code, Codex, Cursor and Gemini configs, behind `0600` backups outside the repo and automatic rollback on any post-write failure (`--restore` undoes it; `--backup`, `--backup-dir`, `--keep-direct` and `--upstreams-file` tune it); `--estimate-cost <config>` prints the offline schema-token bill against the ~15-tool break-even |
 
 Each recipe takes `--help` and `--max-items <n>`, honours `--no-spill` and an explicit `--timeout-ms` (with `--validate`/`--dry-run` rejected), and enforces the same allow/deny policy and quotas as a program; full examples live in [`docs/cli-recipes.md`](./docs/cli-recipes.md).
 
