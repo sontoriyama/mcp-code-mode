@@ -718,6 +718,7 @@ function trimMarkdownLines(rawLines) {
   let title = null;
   let url = null;
   const kept = [];
+  const discardedLinkLines = [];
   let i = 0;
   while (i < rawLines.length) {
     const line = rawLines[i];
@@ -732,6 +733,11 @@ function trimMarkdownLines(rawLines) {
       let end = i;
       while (end < rawLines.length && MD_LINK_LIST_LINE_RE.test(rawLines[end])) end += 1;
       if (end - i >= 4) {
+        for (let j = i; j < end; j += 1) {
+          if (!MD_BOILERPLATE_RE.test(rawLines[j])) {
+            discardedLinkLines.push(rawLines[j]);
+          }
+        }
         i = end;
         continue;
       }
@@ -743,7 +749,7 @@ function trimMarkdownLines(rawLines) {
     kept.push(line);
     i += 1;
   }
-  return { title, url, content: normalizeTrimmedLines(kept.join('\n')).join('\n') };
+  return { title, url, content: normalizeTrimmedLines(kept.join('\n')).join('\n'), discardedLinkLines };
 }
 
 /**
@@ -796,6 +802,9 @@ export function projectFetchDocument(text, options = {}) {
     url = md.url;
     content = md.content;
     links = extractMarkdownLinks(content, maxLinks);
+    if (links.length === 0 && md.discardedLinkLines.length > 0) {
+      links = extractMarkdownLinks(md.discardedLinkLines.join('\n'), maxLinks);
+    }
   }
 
   const headerParts = [];

@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.36.1] - 2026-12-30
+
+### Fixed
+
+- **`migrate --absorb-mcps` with a pre-existing `codemode` self-entry (`src/migrate.mjs`):** confirmed self-entries created by `--setup` / `init` are no longer rejected with `MIGRATE_CONFLICT` during `--dry-run` or `--apply`; they are kept in `keptDirect`, updated in-place only when other upstreams are absorbed, and return `noop` without writing or creating a backup when `absorbed.length === 0`. Removed the `alias === 'codemode' && args.includes('--serve-mcp')` fallback in `isSelfMcpEntry` so a foreign server named `codemode` with `--serve-mcp` is absorbed safely instead of spoofing self-identity, recognized `bun` alongside `node` for package-verified self scripts, filtered `buildJsonSelfEntry` inherited `env` to string values, and added actionable remedies to `MIGRATE_CONFLICT` for `--keep-direct codemode` and non-absorbable conflicts.
+- **Hermetic test environment (`test/setup-env.mjs`, `bunfig.toml`, `package.json`):** added a shared preload clearing `MCP_CODE_MODE_*` and `CODEMODE_*` variables (preserving `CODEMODE_REQUIRE_QUICKJS`) and exporting `resetCodeModeEnv(env)` for both `node --test --import ./test/setup-env.mjs` and `bun test`.
+- **Markdown list-only link recovery (`src/project.mjs`):** `projectFetchDocument` now retains discarded non-boilerplate Markdown link list lines (`>= 4` consecutive bullets) and falls back to extracting safe, deduplicated links from them only when the trimmed body yields zero links, preventing navbar/footer noise when inline body links are present.
+
 ## [2.36.0] - 2026-12-30
 
 ### Added
