@@ -886,6 +886,9 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     const quotaField = envelope.quota && typeof envelope.quota === 'object'
       ? { quota: envelope.quota }
       : {};
+    const projectionField = envelope.projection && typeof envelope.projection === 'object'
+      ? { projection: envelope.projection }
+      : {};
     const redactionCount = Number.isInteger(envelope.stats?.redaction?.count) && envelope.stats.redaction.count > 0
       ? envelope.stats.redaction.count
       : 0;
@@ -938,6 +941,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ...(envelope.cancelled ? { cancelled: true } : {}),
       ...unavailableField,
       ...quotaField,
+      ...projectionField,
       ...redactedField,
       truncated: true,
       totalChars: outcome.text.length,
@@ -952,6 +956,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ...(envelope.cancelled ? { cancelled: true } : {}),
       ...unavailableField,
       ...quotaField,
+      ...projectionField,
       ...redactedField,
       truncated: true,
       totalChars: outcome.text.length,
@@ -970,6 +975,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
         ...(envelope.cancelled ? { cancelled: true } : {}),
         ...unavailableField,
         ...quotaField,
+        ...projectionField,
         ...redactedField,
         truncated: true,
         totalChars: outcome.text.length,

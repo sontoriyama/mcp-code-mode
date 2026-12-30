@@ -3,7 +3,7 @@
 // sandbox, policy, redaction, plugin dirs, manifests, MCP upstreams, or audit settings.
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 export const CONFIG_FILENAME = 'codemode.config.json';
 export const CONFIG_ENV = 'CODEMODE_CONFIG';
@@ -131,7 +131,7 @@ export function loadConfigFile(filePath, { scope = 'user', cwd = process.cwd() }
   }
   let raw;
   try {
-    raw = JSON.parse(content);
+    raw = JSON.parse(content.replace(/^\uFEFF/, ''));
   } catch (e) {
     throw new Error(`config JSON parse error in ${filePath}: ${e instanceof Error ? e.message : String(e)}`);
   }
@@ -184,9 +184,10 @@ export function loadConfigFile(filePath, { scope = 'user', cwd = process.cwd() }
     const canonicalCwd = scope === 'repo'
       ? (() => { try { return (realpathSync.native ?? realpathSync)(resolve(cwd)); } catch { return resolve(cwd); } })()
       : null;
+    const configDir = dirname(resolved);
     for (const p of data.packs) {
       packRequests.push({
-        path: p.trim(),
+        path: resolve(configDir, p.trim()),
         allowManifest: scope !== 'repo',
         confinedRoot: canonicalCwd,
         scope,

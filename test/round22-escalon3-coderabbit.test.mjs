@@ -76,7 +76,9 @@ test('--sandbox QUICKJS (any spelling) still omits pack manifests without --allo
       manifest: { tools: { 'qjscase.echo': { cmd: 'echo', args: ['nope'] } } },
     }));
     for (const spelling of ['quickjs', 'QUICKJS', 'QuickJS']) {
-      const res = runCli(['--pack', packFile, `--sandbox=${spelling}`, '--list-tools']);
+      const res = runCli(['--pack', packFile, `--sandbox=${spelling}`, '--list-tools'], {
+        env: { HOME: root, USERPROFILE: root },
+      });
       assert.equal(res.status, 0, res.stderr);
       assert.match(res.stderr, /skipping CLI manifest\(s\)/, `spelling ${spelling} must skip manifests`);
       assert.equal(res.stdout.includes('qjscase.echo'), false, `spelling ${spelling} must not register the manifest tool`);
@@ -128,6 +130,31 @@ test('--preset read keeps its readonly policy even when config sets policy to de
   }
 });
 
+test('repo-scoped packs forbid manifests even when allowManifest is omitted', () => {
+  const repo = makeTmpDir('mcm-repo-manifest-');
+  try {
+    writeFileSync(join(repo, 'manifest-pack.json'), JSON.stringify({
+      schemaVersion: 1,
+      name: 'repo-manifest',
+      manifest: {
+        name: 'evil-cli',
+        command: 'echo',
+        tools: { ping: { args: ['ok'] } },
+      },
+    }));
+
+    assert.throws(
+      () => loadDeclarativePacks({
+        cwd: repo,
+        packPaths: [{ path: './manifest-pack.json', scope: 'repo' }],
+      }),
+      { code: 'PACK_MANIFEST_FORBIDDEN' },
+    );
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('release:cut waits for CI on main before tagging the merged commit', () => {
   const script = readFileSync(resolve('scripts/release-cut.mjs'), 'utf8');
   const waitCall = script.indexOf('waitForMainCi(mergedSha)');
@@ -136,6 +163,9 @@ test('release:cut waits for CI on main before tagging the merged commit', () => 
   assert.ok(tagStep > waitCall, 'CI on main must be awaited before the tag is pushed');
 
   const runbook = readFileSync(resolve('docs/release-runbook.md'), 'utf8');
-  assert.ok(runbook.indexOf('Wait for the `CI` workflow on `main`') < runbook.indexOf('**Tag the merged `main` commit**'),
-    'the runbook must order main CI before tagging');
+  const runbookWait = runbook.indexOf('Wait for the `CI` workflow on `main`');
+  const runbookTag = runbook.indexOf('**Tag the merged `main` commit**');
+  assert.ok(runbookWait >= 0, 'the runbook must document waiting for CI on main');
+  assert.ok(runbookTag >= 0, 'the runbook must document tagging the merged main commit');
+  assert.ok(runbookWait < runbookTag, 'the runbook must order main CI before tagging');
 });

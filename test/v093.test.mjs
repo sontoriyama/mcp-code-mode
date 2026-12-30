@@ -460,12 +460,13 @@ test('error envelopes include additive error.name for Error instances (runtime, 
     assert.equal(timeoutJson.error.kind, 'timeout');
     assert.equal(timeoutJson.error.name, 'ExecutionTimeoutError');
 
-    // 6. ToolCallError
+    // 6. ToolDeniedError (extends ToolCallError)
     const toolRes = await runCli(['--allow-tools', '', '-e', 'return await callTool("gh.searchPRs", {});']);
     assert.equal(toolRes.code, EXIT_CODES.PROGRAM_ERROR);
     const toolJson = JSON.parse(toolRes.stdout);
     assert.equal(toolJson.error.kind, 'tool-call');
-    assert.equal(toolJson.error.name, 'ToolCallError');
+    assert.equal(toolJson.error.name, 'ToolDeniedError');
+    assert.equal(toolJson.error.code, 'TOOL_DENIED');
 
     // 7. Bounded/truncated error envelope preserves error.name
     const bigErrRes = await runCli(

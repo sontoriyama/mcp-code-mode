@@ -1026,6 +1026,9 @@ export function projectDeclarativeProfile(value, profile) {
     try { return JSON.stringify(out) ?? ''; } catch { return ''; }
   })();
   const outputChars = outputSerialized.length;
+  if (inputChars > 0 && outputChars >= inputChars) {
+    return { value, changed: false, stats: { inputChars, outputChars: inputChars, foldedFields: 0, foldedItems: 0 } };
+  }
   return {
     value: out,
     changed: true,

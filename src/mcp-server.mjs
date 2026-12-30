@@ -16,7 +16,7 @@ import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools, sortToolsForFilter } from './tool-search.mjs';
 import { DEFAULT_READ_SPILL_BM25_MATCHES, MAX_BM25_QUERY_CHARS, MAX_BM25_QUERY_TERMS, MAX_READ_SPILL_BM25_MATCHES } from './spill-search.mjs';
-import { createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
+import { assertKnownMcpAlias, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, makeExecMatcher, makeReadOnlyToolMatcher, mcpAliasOf, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
 import { createSessionState } from './session-state.mjs';
@@ -252,6 +252,8 @@ function schemaListToolsOutput() {
       hint: { type: 'string' },
       unavailable: { type: 'array', items: { type: 'string' } },
       unavailableReasons: { type: 'object' },
+      filteredByPolicy: { type: 'integer' },
+      deniedServers: { type: 'array', items: { type: 'string' } },
     },
     additionalProperties: true,
   };
@@ -284,6 +286,8 @@ function schemaSearchToolsOutput() {
       },
       unavailable: { type: 'array', items: { type: 'string' } },
       unavailableReasons: { type: 'object' },
+      filteredByPolicy: { type: 'integer' },
+      deniedServers: { type: 'array', items: { type: 'string' } },
     },
     additionalProperties: true,
   };
@@ -396,6 +400,12 @@ export function createDispatcher({
     }
     if (staticAnnotations.has(name)) return staticAnnotations.get(name);
     return mcpBridge && typeof mcpBridge.annotationsFor === 'function' ? mcpBridge.annotationsFor(name) : undefined;
+  }
+  function isStaticTool(name) {
+    if (!staticAnnotations) {
+      annotationsFor(name);
+    }
+    return staticAnnotations.has(name);
   }
   const spill = createSpillHelper(outDir, { savePolicy: { enabled: !noSpill, redact, patterns: compiledRedactPatterns } });
   const aliasTools = new Map();
@@ -565,14 +575,21 @@ export function createDispatcher({
     };
   }
 
+  function getDeniedServerAliases() {
+    return (mcpBridge ? mcpBridge.aliases : [])
+      .filter((alias) => isAliasFullyDenied(alias, denyTools))
+      .sort(compareBinary);
+  }
+
   function getUnavailableAliases() {
     return (mcpBridge ? mcpBridge.aliases : [])
-      .filter((alias) => !aliasTools.has(alias) && aliasFailures.has(alias))
+      .filter((alias) => !isAliasFullyDenied(alias, denyTools) && !aliasTools.has(alias) && aliasFailures.has(alias))
       .sort(compareBinary);
   }
 
   function resolveTargetAliases(aliases) {
-    const allAliases = mcpBridge ? mcpBridge.aliases : [];
+    const allAliases = (mcpBridge ? mcpBridge.aliases : [])
+      .filter((alias) => !isAliasFullyDenied(alias, denyTools));
     if (aliases === undefined) return allAliases;
     const known = new Set(allAliases);
     const out = [];
@@ -640,7 +657,7 @@ export function createDispatcher({
     await Promise.allSettled(targets.map((alias) => refreshAlias(alias)));
   }
 
-  async function ensureCatalog(aliases) {
+  async function ensureCatalogWithPolicyStats(aliases) {
     const targets = resolveTargetAliases(aliases);
     if (targets.length > 0) {
       await refreshCatalog(targets);
@@ -651,9 +668,15 @@ export function createDispatcher({
       const tools = aliasTools.get(alias);
       if (Array.isArray(tools)) upstreamEntries.push(...tools);
     }
-    return [...staticEntries, ...upstreamEntries]
+    const combined = [...staticEntries, ...upstreamEntries];
+    const entries = combined
       .filter((entry) => isPermitted(entry.name))
       .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
+    return { entries, filteredByPolicy: combined.length - entries.length };
+  }
+
+  async function ensureCatalog(aliases) {
+    return (await ensureCatalogWithPolicyStats(aliases)).entries;
   }
 
   function entrySignature(entry) {
@@ -1088,8 +1111,9 @@ export function createDispatcher({
               }
               if (!isAllowed(toolName)) {
                 dispatch?.denied(toolName, input);
-                throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
+                throw new ToolDeniedError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
               }
+              assertKnownMcpAlias(toolName, mcpBridge, denyTools, isStaticTool);
               await gateUpstreamTool({ policy: runPolicy, name: toolName, annotationsFor, ensureAnnotations });
               const callSignal = mergeSignals(controller.signal, opts?.signal);
               let traceToken;
@@ -1362,9 +1386,9 @@ export function createDispatcher({
         entries = await ensureCatalog();
       }
       const found = searchTools(entries, query, limit);
-      const unavailable = scopedAlias && getUnavailableAliases().includes(scopedAlias)
-        ? [scopedAlias]
-        : [];
+      const unavailable = scopedAlias
+        ? (getUnavailableAliases().includes(scopedAlias) ? [scopedAlias] : [])
+        : getUnavailableAliases();
       const unavailableReasons = Object.create(null);
       for (const a of unavailable) {
         const failure = aliasFailures.get(a);
@@ -1502,7 +1526,8 @@ export function createDispatcher({
       }
       const needle = args?.filter ? String(args.filter).toLowerCase() : null;
       const matched = matchingAliasPrefixes(needle);
-      const entries = await ensureCatalog(matched.length > 0 ? matched : undefined);
+      const { entries, filteredByPolicy } = await ensureCatalogWithPolicyStats(matched.length > 0 ? matched : undefined);
+      const deniedServers = getDeniedServerAliases();
       const filtered = needle
         ? entries.filter((entry) => entry.name.toLowerCase().includes(needle)
           || String(entry.description ?? '').toLowerCase().includes(needle))
@@ -1520,7 +1545,12 @@ export function createDispatcher({
         const entry = filtered[i];
         const { outputSchema: _outputSchema, ...rest } = entry;
         // Same lookup the gate uses: list_tools never promises a policy the gate skips.
-        const flags = policyFlagsFor(annotationsFor(entry.name), { allowDestructive, policy: policyMode });
+        const flags = policyFlagsFor(annotationsFor(entry.name), {
+          allowDestructive,
+          policy: policyMode,
+          toolName: entry.name,
+          isReadOnlyOverride,
+        });
         const formatted = { ...rest, signature: entrySignature(entry), ...(flags ?? {}) };
         if (!explicitLimit) {
           const itemChars = JSON.stringify(formatted).length + 1;
@@ -1550,6 +1580,8 @@ export function createDispatcher({
           unavailable,
           ...(Object.keys(unavailableReasons).length > 0 ? { unavailableReasons } : {}),
         } : {}),
+        ...(filteredByPolicy > 0 ? { filteredByPolicy } : {}),
+        ...(deniedServers.length > 0 ? { deniedServers } : {}),
       });
     }
     return fail(id, -32602, `Unknown tool: ${name} (run search_tools or list_tools to discover available tools)`);
