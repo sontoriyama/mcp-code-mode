@@ -117,6 +117,8 @@ export interface RunProgramConfig {
   spillDir?: string;
   /** Always write the full output to a spill file (`--always-spill`). */
   alwaysSpill?: boolean;
+  /** Disable all disk spills for this run (`--no-spill` / `CODEMODE_NO_SPILL=1`); output is never projected under `--no-spill`. */
+  noSpill?: boolean;
   /** Emit compact envelope omitting version, timestamps, and stats (`--compact`; default `true` when `policy` is `'readonly'`). */
   compact?: boolean;
   /** Emit full canonical debug envelope with version, timestamps, and stats (`--full` / `verbose: true`; overrides `compact`). */

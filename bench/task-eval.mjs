@@ -121,6 +121,7 @@ export async function runTaskEval() {
         config: {
           mcpServers: { e2e: { command: process.execPath, args: [MOCK_SERVER] } },
           outDir: spillDir,
+          maxChars: 32000,
         },
       });
       const passed = outcome.envelope.ok === true && outcome.envelope.result?.count === 4;
@@ -139,7 +140,7 @@ export async function runTaskEval() {
       const outcome = await runProgram({
         code: 'return { snapshot: args.snapshot };',
         args: { snapshot },
-        config: { outDir: spillDir, project: true, redact: true },
+        config: { outDir: spillDir, project: true, redact: true, maxChars: 32000 },
       });
       const spillPath = outcome.envelope.spill?.path;
       const spillRaw = spillPath ? JSON.parse(readFileSync(spillPath, 'utf8')) : null;
@@ -156,7 +157,7 @@ export async function runTaskEval() {
       const outcome = await runProgram({
         code: 'return { rows: args.rows };',
         args: { rows },
-        config: { outDir: spillDir, project: true, redact: true },
+        config: { outDir: spillDir, project: true, redact: true, maxChars: 32000 },
       });
       const projected = outcome.envelope.result?.rows;
       const spillPath = outcome.envelope.spill?.path;
@@ -212,6 +213,7 @@ export async function runTaskEval() {
           outDir: spillDir,
           alwaysSpill: true,
           redact: true,
+          maxChars: 32000,
         },
       });
       const spillPath = outcome.envelope.spill?.path;
