@@ -40,7 +40,7 @@ test('execResult returns ok: false without throwing on non-zero exit with stdout
   assert.equal(res.truncated, false);
 });
 
-test('execResult truncates combined stdout/stderr at opts.maxBytes without crashing', async () => {
+test('execResult truncates combined stdout/stderr at opts.maxBytes without splitting UTF-8 sequences', async () => {
   const res = await execResult(
     'node.big',
     process.execPath,
@@ -52,6 +52,17 @@ test('execResult truncates combined stdout/stderr at opts.maxBytes without crash
   assert.equal(res.exitCode, 0);
   assert.equal(res.truncated, true);
   assert.ok(Buffer.byteLength(res.stdout, 'utf8') + Buffer.byteLength(res.stderr, 'utf8') <= 120);
+
+  // 4-byte emoji repeated; maxBytes=10 falls inside the 3rd emoji and must not emit U+FFFD.
+  const utf8 = await execResult(
+    'node.utf8',
+    process.execPath,
+    ['-e', 'process.stdout.write("\\u{1F680}".repeat(10));'],
+    { maxBytes: 10 },
+  );
+  assert.equal(utf8.truncated, true);
+  assert.equal(utf8.stdout.includes('\uFFFD'), false);
+  assert.equal(utf8.stdout, '\u{1F680}\u{1F680}');
 });
 
 test('execResult rejects invalid opts.maxBytes', async () => {

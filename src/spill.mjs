@@ -513,6 +513,7 @@ export function writeSpillArtifact(outDirOrConfig, { label, text, buildText, raw
   const tmpPath = resolve(realOutDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
   let rawPath = null;
   let rawTmpPath = null;
+  let rawCreated = false;
   let finalText = initialText;
   let bytes = initialBytes;
   try {
@@ -535,13 +536,14 @@ export function writeSpillArtifact(outDirOrConfig, { label, text, buildText, raw
       writeFileSync(rawTmpPath, rawText, { mode: 0o600, flag: 'wx' });
       renameSync(rawTmpPath, rawPath);
       rawTmpPath = null;
+      rawCreated = true;
     }
     writeFileSync(tmpPath, finalText, { mode: 0o600, flag: 'wx' });
     renameSync(tmpPath, outPath);
   } catch (err) {
     try { unlinkSync(tmpPath); } catch {}
     if (rawTmpPath) { try { unlinkSync(rawTmpPath); } catch {} }
-    if (rawPath) { try { unlinkSync(rawPath); } catch {} }
+    if (rawCreated && rawPath) { try { unlinkSync(rawPath); } catch {} }
     throw err;
   }
   try {

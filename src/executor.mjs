@@ -2860,7 +2860,13 @@ export async function executeProgram({
     };
     const input = { cmd, args: cmdArgs };
     callTrace?.begin?.(name, input);
-    const out = await (dispatch ? dispatch.call(name, input, invoke, runSignal) : invoke(input));
+    let out;
+    try {
+      out = await (dispatch ? dispatch.call(name, input, invoke, runSignal) : invoke(input));
+    } catch (err) {
+      callTrace?.cancel?.(name);
+      throw err;
+    }
     callTrace?.end?.(name, out);
     directExecChars += measurePayloadChars(out);
     return out;

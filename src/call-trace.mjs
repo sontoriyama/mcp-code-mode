@@ -75,6 +75,15 @@ export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
     }
   }
 
+  function cancel(name) {
+    if (maxRows === 0) return;
+    const key = String(name);
+    const queue = pending.get(key);
+    if (!queue || queue.length === 0) return;
+    queue.shift();
+    if (queue.length === 0) pending.delete(key);
+  }
+
   function snapshot() {
     if (maxRows === 0) return { calls: [], summary: null };
     const calls = rows.slice().sort(byDuration);
@@ -92,5 +101,5 @@ export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
     };
   }
 
-  return { begin, end, snapshot };
+  return { begin, end, cancel, snapshot };
 }

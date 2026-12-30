@@ -369,6 +369,24 @@ function terminateProcessTree(pid) {
 
 const DEFAULT_MAX_EXEC_BUFFER = 64 * 1024 * 1024;
 
+function sliceUtf8Safe(buf, maxBytes) {
+  if (maxBytes <= 0) return buf.subarray(0, 0);
+  if (buf.length <= maxBytes) return buf;
+  let end = maxBytes;
+  // Walk back past any trailing UTF-8 continuation bytes to find the lead byte.
+  let lead = end - 1;
+  while (lead >= 0 && (buf[lead] & 0xc0) === 0x80) lead -= 1;
+  if (lead >= 0) {
+    const first = buf[lead];
+    let seqLen = 1;
+    if ((first & 0xe0) === 0xc0) seqLen = 2;
+    else if ((first & 0xf0) === 0xe0) seqLen = 3;
+    else if ((first & 0xf8) === 0xf0) seqLen = 4;
+    if (lead + seqLen > end) end = lead;
+  }
+  return buf.subarray(0, end);
+}
+
 function parseExecMaxBytes(raw, callerName = 'execResult') {
   if (raw === undefined || raw === null) return DEFAULT_MAX_EXEC_BUFFER;
   if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw <= 0) {
@@ -516,10 +534,12 @@ async function runExecProcess(toolName, cmd, args, opts, { callerName = 'execToo
         }
         if (buf.length > remaining) {
           truncated = true;
-          const slice = buf.subarray(0, remaining);
-          streamChunks.push(slice);
-          if (isStdout) stdoutLen += slice.length;
-          else stderrLen += slice.length;
+          const slice = sliceUtf8Safe(buf, remaining);
+          if (slice.length > 0) {
+            streamChunks.push(slice);
+            if (isStdout) stdoutLen += slice.length;
+            else stderrLen += slice.length;
+          }
           return;
         }
         streamChunks.push(buf);
