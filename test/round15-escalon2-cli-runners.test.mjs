@@ -159,9 +159,16 @@ describe('Escalón 2 Block 1: JS/TS native test runners', () => {
     assert.equal(jestRerun.filtered, true);
     assert.deepEqual(jestRerun.command, ['jest', '-t', '(?:User validates email)']);
 
+    // Playwright's shared .last-run.json is not command-specific: without a recorded file the
+    // rerun falls back to the full command instead of selecting another command's failures.
     const pwRerun = buildRerunCommand('playwright', ['npx', 'playwright', 'test'], [{ rawName: 'login' }]);
-    assert.equal(pwRerun.filtered, true);
-    assert.deepEqual(pwRerun.command, ['npx', 'playwright', 'test', '--last-failed']);
+    assert.equal(pwRerun.filtered, false);
+    assert.equal(pwRerun.fallbackFullCommand, true);
+    assert.deepEqual(pwRerun.command, ['npx', 'playwright', 'test']);
+
+    const pwFilesRerun = buildRerunCommand('playwright', ['npx', 'playwright', 'test'], [{ rawName: 'login', file: 'tests/login.spec.ts' }]);
+    assert.equal(pwFilesRerun.filtered, true);
+    assert.deepEqual(pwFilesRerun.command, ['npx', 'playwright', 'test', 'tests/login.spec.ts']);
 
     for (const flag of ['--headed', '--ui', '--debug']) {
       const pwUnsafe = buildRerunCommand('playwright', ['npx', 'playwright', 'test', flag], [{ rawName: 'login' }]);

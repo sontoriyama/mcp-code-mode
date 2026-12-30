@@ -17,6 +17,8 @@ import {
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { isSensitiveFieldName, redactText } from './redact.mjs';
+import { loadMcpConfig, validateMcpAlias } from './mcp-client.mjs';
+import { PKG_NAME } from './version.mjs';
 
 export const SELF_ENV_KEY = 'MCP_CODE_MODE_SELF';
 export const HOP_COUNT_ENV_KEY = 'MCP_CODE_MODE_HOP_COUNT';
@@ -147,6 +149,31 @@ export function detectMigrateHarnesses(homeDir = homedir()) {
   return found;
 }
 
+function packageNameForScript(scriptPath) {
+  if (typeof scriptPath !== 'string' || !scriptPath.trim()) return null;
+  let dir;
+  try {
+    dir = dirname(resolve(scriptPath));
+  } catch {
+    return null;
+  }
+  for (let depth = 0; depth < 6; depth++) {
+    const pkgPath = join(dir, 'package.json');
+    if (existsSync(pkgPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(pkgPath, 'utf8'));
+        return typeof parsed?.name === 'string' ? parsed.name : null;
+      } catch {
+        return null;
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
 // Triple anti-loop defense (static layer 1 & 2): command fingerprint + env.MCP_CODE_MODE_SELF=1.
 export function isSelfMcpEntry(alias, entry) {
   if (!isPlainObject(entry)) return false;
@@ -163,7 +190,7 @@ export function isSelfMcpEntry(alias, entry) {
   if (/^node(\.exe)?$/.test(base) && args.length > 0) {
     const first = (args[0].split(/[\\/]/).pop() ?? '').toLowerCase();
     if ((first === 'cli.mjs' || first === 'run.mjs') && args.includes('--serve-mcp')) {
-      return true;
+      if (packageNameForScript(args[0]) === PKG_NAME) return true;
     }
   }
   if (/^(npx|bunx)(\.(cmd|exe|bat|ps1))?$/.test(base)) {
@@ -290,6 +317,90 @@ function unquoteTomlString(raw) {
   return s;
 }
 
+function splitTomlTopLevel(text) {
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  let esc = false;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (esc) {
+      cur += ch;
+      esc = false;
+      continue;
+    }
+    if (quote === '"' && ch === '\\') {
+      cur += ch;
+      esc = true;
+      continue;
+    }
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '[' || ch === '{') {
+      depth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ']' || ch === '}') {
+      if (depth > 0) depth -= 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ',' && depth === 0) {
+      parts.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function findTomlTopLevelEquals(text) {
+  let quote = null;
+  let esc = false;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (esc) {
+      esc = false;
+      continue;
+    }
+    if (quote === '"' && ch === '\\') {
+      esc = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '[' || ch === '{') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ']' || ch === '}') {
+      if (depth > 0) depth -= 1;
+      continue;
+    }
+    if (ch === '=' && depth === 0) return i;
+  }
+  return -1;
+}
+
 function parseTomlValue(raw) {
   const s = raw.trim();
   if (s === 'true') return true;
@@ -302,40 +413,24 @@ function parseTomlValue(raw) {
     const inner = s.slice(1, -1).trim();
     if (!inner) return [];
     const items = [];
-    let cur = '';
-    let quote = null;
-    let esc = false;
-    for (let i = 0; i < inner.length; i++) {
-      const ch = inner[i];
-      if (esc) {
-        cur += ch;
-        esc = false;
-        continue;
-      }
-      if (quote === '"' && ch === '\\') {
-        cur += ch;
-        esc = true;
-        continue;
-      }
-      if (quote) {
-        cur += ch;
-        if (ch === quote) quote = null;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        quote = ch;
-        cur += ch;
-        continue;
-      }
-      if (ch === ',') {
-        if (cur.trim()) items.push(parseTomlValue(cur));
-        cur = '';
-        continue;
-      }
-      cur += ch;
+    for (const part of splitTomlTopLevel(inner)) {
+      if (part.trim()) items.push(parseTomlValue(part));
     }
-    if (cur.trim()) items.push(parseTomlValue(cur));
     return items;
+  }
+  if (s.startsWith('{') && s.endsWith('}')) {
+    const inner = s.slice(1, -1).trim();
+    const obj = {};
+    if (!inner) return obj;
+    for (const part of splitTomlTopLevel(inner)) {
+      const entry = part.trim();
+      if (!entry) continue;
+      const eq = findTomlTopLevelEquals(entry);
+      if (eq <= 0) continue;
+      const key = unquoteTomlString(entry.slice(0, eq).trim());
+      obj[key] = parseTomlValue(entry.slice(eq + 1).trim());
+    }
+    return obj;
   }
   return s;
 }
@@ -404,7 +499,10 @@ export function parseCodexTomlServers(text) {
     const rawLine = lines[i];
     const lineLen = rawLine.length + (src[offset + rawLine.length] === '\r' ? 2 : (offset + rawLine.length < src.length ? 1 : 0));
     const trimmed = stripTomlComment(rawLine).trim();
-    if (trimmed.startsWith('[') && !trimmed.startsWith('[[') && trimmed.endsWith(']')) {
+    if (trimmed.startsWith('[[') && trimmed.endsWith(']]')) {
+      if (current) current.end = offset;
+      current = null;
+    } else if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
       if (current) current.end = offset;
       const path = parseTomlHeaderPath(trimmed.slice(1, -1));
       current = { path, start: offset, end: src.length, lines: [] };
@@ -437,9 +535,11 @@ export function parseCodexTomlServers(text) {
       if (eq <= 0) continue;
       const key = unquoteTomlString(clean.slice(0, eq));
       let rawVal = clean.slice(eq + 1).trim();
-      // Support multiline TOML arrays: accumulate lines until closing `]`.
-      if (rawVal.startsWith('[') && !rawVal.endsWith(']')) {
-        while (li + 1 < sec.lines.length && !rawVal.endsWith(']')) {
+      // Support multiline TOML arrays and inline tables: accumulate until the closing bracket.
+      const openChar = rawVal[0];
+      if ((openChar === '[' && !rawVal.endsWith(']')) || (openChar === '{' && !rawVal.endsWith('}'))) {
+        const closeChar = openChar === '[' ? ']' : '}';
+        while (li + 1 < sec.lines.length && !rawVal.endsWith(closeChar)) {
           li += 1;
           const nextClean = stripTomlComment(sec.lines[li]).trim();
           if (nextClean) rawVal += ` ${nextClean}`;
@@ -499,6 +599,55 @@ function readExistingUpstreams(upstreamsPath) {
   }
   const servers = isPlainObject(parsed.mcpServers) ? { ...parsed.mcpServers } : {};
   return { existed: true, raw, data: { ...parsed, mcpServers: servers } };
+}
+
+function isValidMcpAlias(alias) {
+  try {
+    validateMcpAlias(alias);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeUpstreamAlias(rawAlias) {
+  const raw = String(rawAlias ?? '');
+  let normalized = raw.replace(/[^A-Za-z0-9_-]/g, '_');
+  if (!normalized) normalized = 'server';
+  if (!/^[A-Za-z]/.test(normalized)) normalized = `mcp_${normalized}`;
+  if (!isValidMcpAlias(normalized)) {
+    const base = `mcp_${normalized}`;
+    let candidate = base;
+    let suffix = 2;
+    while (!isValidMcpAlias(candidate)) {
+      candidate = `${base}_${suffix++}`;
+    }
+    normalized = candidate;
+  }
+  return normalized;
+}
+
+function resolveDesiredAlias(alias) {
+  return isValidMcpAlias(alias) ? alias : normalizeUpstreamAlias(alias);
+}
+
+function validateUpstreamsFile(filePath) {
+  loadMcpConfig(filePath, { onSkip: () => {} });
+}
+
+function validateUpstreamsCandidate(text, upstreamsPath) {
+  const dir = dirname(upstreamsPath);
+  ensureDir(dir, 0o700);
+  const tmpPath = join(dir, `.tmp-migrate-validate-${process.pid}-${randomBytes(6).toString('hex')}.json`);
+  try {
+    writeFileSync(tmpPath, text, { encoding: 'utf8', mode: 0o600 });
+    safeChmod(tmpPath, 0o600);
+    validateUpstreamsFile(tmpPath);
+  } finally {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {}
+  }
 }
 
 function parseHarnessConfig(spec, rawText) {
@@ -590,24 +739,13 @@ export function absorbMcps({
     };
   }
 
-  const results = [];
-  const allWarnings = [];
-  const initialUpstreams = apply ? readExistingUpstreams(paths.upstreamsPath) : null;
-  const appliedSnapshots = [];
-
+  // Preflight every requested harness before any write so a malformed config aborts cleanly.
+  const plans = [];
   for (const harnessId of requestedIds) {
     const spec = MIGRATE_HARNESSES[harnessId];
     const configPath = harnessConfigPath(harnessId, homeDir);
     if (!existsSync(configPath)) {
-      results.push({
-        harness: harnessId,
-        label: spec.label,
-        configPath,
-        status: 'missing',
-        absorbed: [],
-        keptDirect: [],
-        warnings: [],
-      });
+      plans.push({ harnessId, spec, configPath, missing: true });
       continue;
     }
 
@@ -621,22 +759,63 @@ export function absorbMcps({
     const absorbedMap = Object.create(null);
 
     for (const [alias, entry] of Object.entries(entries)) {
-      if (keepSet.has(alias)) {
-        keptDirect.push({ alias, reason: 'keep-direct' });
-        continue;
-      }
-      const denyReason = checkHardDenylist(alias, entry);
+      const keepReason = keepSet.has(alias) ? 'keep-direct' : null;
+      const denyReason = keepReason ?? checkHardDenylist(alias, entry);
       if (denyReason) {
+        if (alias === DEFAULT_SERVER_NAME) {
+          const conflict = new Error(
+            `cannot migrate ${spec.label}: harness entry "${DEFAULT_SERVER_NAME}" is kept direct (${denyReason}) and would be overwritten by the generated mcp-code-mode entry`,
+          );
+          conflict.code = 'MIGRATE_CONFLICT';
+          throw conflict;
+        }
         keptDirect.push({ alias, reason: denyReason });
         continue;
       }
       const entryWarnings = scanEntryLiteralSecrets(alias, entry);
       warnings.push(...entryWarnings);
-      allWarnings.push(...entryWarnings);
       absorbed.push(alias);
       // Clone raw entry verbatim so ${env:VAR} / ${VAR} are never resolved against process.env.
       absorbedMap[alias] = JSON.parse(JSON.stringify(entry));
     }
+
+    plans.push({
+      harnessId,
+      spec,
+      configPath,
+      missing: false,
+      originalRaw,
+      parsedHarness,
+      entries,
+      absorbed,
+      keptDirect,
+      warnings,
+      absorbedMap,
+    });
+  }
+
+  const results = [];
+  const allWarnings = [];
+  const initialUpstreams = apply ? readExistingUpstreams(paths.upstreamsPath) : null;
+  const appliedSnapshots = [];
+
+  for (const plan of plans) {
+    const { harnessId, spec, configPath } = plan;
+    if (plan.missing) {
+      results.push({
+        harness: harnessId,
+        label: spec.label,
+        configPath,
+        status: 'missing',
+        absorbed: [],
+        keptDirect: [],
+        warnings: [],
+      });
+      continue;
+    }
+
+    const { originalRaw, parsedHarness, entries, absorbed, keptDirect, warnings, absorbedMap } = plan;
+    allWarnings.push(...warnings);
 
     if (!apply) {
       results.push({
@@ -668,101 +847,122 @@ export function absorbMcps({
       continue;
     }
 
-    // Create immutable 0600 backup before any write (exclusive directory creation prevents collisions).
-    const existingUpstreams = readExistingUpstreams(paths.upstreamsPath);
-    const { backupId, backupPath } = createUniqueBackupDir(paths.backupDir, harnessId);
-
-    const originalConfigBackupPath = join(backupPath, 'original.config');
-    writeFileAtomic(originalConfigBackupPath, originalRaw, 0o600);
-
-    const originalUpstreamsBackupPath = join(backupPath, 'original.upstreams.json');
-    if (existingUpstreams.existed) {
-      writeFileAtomic(originalUpstreamsBackupPath, existingUpstreams.raw, 0o600);
-    }
-
-    const manifest = {
-      version: 1,
-      id: backupId,
-      timestamp: new Date().toISOString(),
-      harness: harnessId,
-      configPath,
-      upstreamsPath: paths.upstreamsPath,
-      upstreamsExisted: existingUpstreams.existed,
-      absorbed,
-      renamed: [],
-      keptDirect,
-      sha256Original: sha256Hex(originalRaw),
-    };
-    writeFileAtomic(join(backupPath, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 0o600);
-
-    // Prepare new upstreams.json + new harness config without silently overwriting differing aliases.
-    const mergedUpstreams = { ...existingUpstreams.data.mcpServers };
-    const renamed = [];
-    for (const [alias, entry] of Object.entries(absorbedMap)) {
-      if (Object.prototype.hasOwnProperty.call(mergedUpstreams, alias)) {
-        if (JSON.stringify(mergedUpstreams[alias]) === JSON.stringify(entry)) {
-          continue;
-        }
-        let targetAlias = `${harnessId}_${alias}`;
-        let suffix = 2;
-        while (Object.prototype.hasOwnProperty.call(mergedUpstreams, targetAlias)) {
-          targetAlias = `${harnessId}_${alias}_${suffix++}`;
-        }
-        mergedUpstreams[targetAlias] = entry;
-        renamed.push({ from: alias, to: targetAlias });
-      } else {
-        mergedUpstreams[alias] = entry;
-      }
-    }
-    const nextUpstreams = {
-      ...existingUpstreams.data,
-      mcpServers: mergedUpstreams,
-    };
-    const nextUpstreamsText = `${JSON.stringify(nextUpstreams, null, 2)}\n`;
-    manifest.renamed = renamed;
-    writeFileAtomic(join(backupPath, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 0o600);
-
-    let nextHarnessText;
-    if (spec.format === 'json') {
-      const { eol, indent } = detectJsonStyle(originalRaw);
-      const nextServers = {};
-      for (const [alias, entry] of Object.entries(entries)) {
-        if (!Object.prototype.hasOwnProperty.call(absorbedMap, alias)) {
-          nextServers[alias] = entry;
-        }
-      }
-      nextServers[DEFAULT_SERVER_NAME] = buildJsonSelfEntry(paths.upstreamsPath, nextServers[DEFAULT_SERVER_NAME]);
-      const nextDoc = { ...parsedHarness.parsed, [spec.container]: nextServers };
-      nextHarnessText = `${JSON.stringify(nextDoc, null, indent).replace(/\n/g, eol)}${eol}`;
-    } else {
-      const eol = originalRaw.includes('\r\n') ? '\r\n' : '\n';
-      const spansToRemove = [];
-      for (const alias of absorbed) {
-        const spans = parsedHarness.spansByAlias.get(alias) ?? [];
-        spansToRemove.push(...spans);
-      }
-      const existingSelfSpans = parsedHarness.spansByAlias.get(DEFAULT_SERVER_NAME) ?? [];
-      spansToRemove.push(...existingSelfSpans);
-      spansToRemove.sort((a, b) => b.start - a.start);
-      let out = originalRaw;
-      for (const span of spansToRemove) {
-        out = out.slice(0, span.start) + out.slice(span.end);
-      }
-      out = out.replace(/(\r?\n){3,}$/g, `${eol}${eol}`);
-      if (out.length > 0 && !out.endsWith(eol)) out += eol;
-      if (out.length > 0 && !out.endsWith(`${eol}${eol}`)) out += eol;
-      nextHarnessText = out + buildCodexSelfTomlBlock(paths.upstreamsPath, eol);
-    }
-
-    // Atomic writes + validation + full multi-harness rollback on any error.
+    let backupId = null;
+    let backupPath = null;
+    let renamed = [];
     try {
+      const existingUpstreams = readExistingUpstreams(paths.upstreamsPath);
+
+      // Prepare new upstreams.json without silently overwriting differing aliases,
+      // normalizing any alias the runtime loader would reject.
+      const mergedUpstreams = { ...existingUpstreams.data.mcpServers };
+      const createdUpstreams = [];
+      renamed = [];
+      for (const [alias, entry] of Object.entries(absorbedMap)) {
+        const desiredAlias = resolveDesiredAlias(alias);
+        const entryJson = JSON.stringify(entry);
+        if (Object.prototype.hasOwnProperty.call(mergedUpstreams, desiredAlias)) {
+          if (JSON.stringify(mergedUpstreams[desiredAlias]) === entryJson) {
+            if (desiredAlias !== alias) renamed.push({ from: alias, to: desiredAlias });
+            continue;
+          }
+          let targetAlias = `${harnessId}_${desiredAlias}`;
+          let suffix = 2;
+          while (Object.prototype.hasOwnProperty.call(mergedUpstreams, targetAlias)) {
+            targetAlias = `${harnessId}_${desiredAlias}_${suffix++}`;
+          }
+          mergedUpstreams[targetAlias] = entry;
+          createdUpstreams.push(targetAlias);
+          renamed.push({ from: alias, to: targetAlias });
+        } else {
+          mergedUpstreams[desiredAlias] = entry;
+          createdUpstreams.push(desiredAlias);
+          if (desiredAlias !== alias) renamed.push({ from: alias, to: desiredAlias });
+        }
+      }
+      const nextUpstreams = {
+        ...existingUpstreams.data,
+        mcpServers: mergedUpstreams,
+      };
+      const nextUpstreamsText = `${JSON.stringify(nextUpstreams, null, 2)}\n`;
+
+      // Create immutable 0600 backup before any write (exclusive directory creation prevents collisions).
+      const backup = createUniqueBackupDir(paths.backupDir, harnessId);
+      backupId = backup.backupId;
+      backupPath = backup.backupPath;
+
+      const originalConfigBackupPath = join(backupPath, 'original.config');
+      writeFileAtomic(originalConfigBackupPath, originalRaw, 0o600);
+
+      const originalUpstreamsBackupPath = join(backupPath, 'original.upstreams.json');
+      if (existingUpstreams.existed) {
+        writeFileAtomic(originalUpstreamsBackupPath, existingUpstreams.raw, 0o600);
+      }
+
+      const manifest = {
+        version: 1,
+        id: backupId,
+        timestamp: new Date().toISOString(),
+        harness: harnessId,
+        configPath,
+        upstreamsPath: paths.upstreamsPath,
+        upstreamsExisted: existingUpstreams.existed,
+        absorbed,
+        renamed,
+        createdUpstreams,
+        keptDirect,
+        sha256Original: sha256Hex(originalRaw),
+      };
+      writeFileAtomic(join(backupPath, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 0o600);
+
+      let nextHarnessText;
+      if (spec.format === 'json') {
+        const { eol, indent } = detectJsonStyle(originalRaw);
+        const nextServers = {};
+        for (const [alias, entry] of Object.entries(entries)) {
+          if (!Object.prototype.hasOwnProperty.call(absorbedMap, alias)) {
+            nextServers[alias] = entry;
+          }
+        }
+        nextServers[DEFAULT_SERVER_NAME] = buildJsonSelfEntry(paths.upstreamsPath, nextServers[DEFAULT_SERVER_NAME]);
+        const nextDoc = { ...parsedHarness.parsed, [spec.container]: nextServers };
+        nextHarnessText = `${JSON.stringify(nextDoc, null, indent).replace(/\n/g, eol)}${eol}`;
+      } else {
+        const eol = originalRaw.includes('\r\n') ? '\r\n' : '\n';
+        const spansToRemove = [];
+        const seenSpans = new Set();
+        const addSpans = (spans) => {
+          for (const span of spans) {
+            const key = `${span.start}:${span.end}`;
+            if (seenSpans.has(key)) continue;
+            seenSpans.add(key);
+            spansToRemove.push(span);
+          }
+        };
+        for (const alias of absorbed) {
+          addSpans(parsedHarness.spansByAlias.get(alias) ?? []);
+        }
+        addSpans(parsedHarness.spansByAlias.get(DEFAULT_SERVER_NAME) ?? []);
+        spansToRemove.sort((a, b) => b.start - a.start);
+        let out = originalRaw;
+        for (const span of spansToRemove) {
+          out = out.slice(0, span.start) + out.slice(span.end);
+        }
+        out = out.replace(/(\r?\n){3,}$/g, `${eol}${eol}`);
+        if (out.length > 0 && !out.endsWith(eol)) out += eol;
+        if (out.length > 0 && !out.endsWith(`${eol}${eol}`)) out += eol;
+        nextHarnessText = out + buildCodexSelfTomlBlock(paths.upstreamsPath, eol);
+      }
+
+      // Validate the generated upstreams through the runtime loader before and after writing.
+      validateUpstreamsCandidate(nextUpstreamsText, paths.upstreamsPath);
       writeFileAtomic(paths.upstreamsPath, nextUpstreamsText, 0o600);
       writeFileAtomic(configPath, nextHarnessText, 0o600);
       if (typeof onAfterWriteBeforeValidate === 'function') {
         onAfterWriteBeforeValidate({ harness: harnessId, configPath, upstreamsPath: paths.upstreamsPath });
       }
       validateWrittenConfig(spec, configPath);
-      JSON.parse(readFileSync(paths.upstreamsPath, 'utf8'));
+      validateUpstreamsFile(paths.upstreamsPath);
       appliedSnapshots.push({ configPath, originalRaw });
     } catch (err) {
       // Automatic rollback of current harness, all previously applied harnesses in this run,
@@ -899,27 +1099,36 @@ export function restoreBackup({
 
   writeFileAtomic(chosen.configPath, originalConfigRaw, 0o600);
   if (existsSync(chosen.upstreamsPath)) {
+    const currentRaw = readFileSync(chosen.upstreamsPath, 'utf8');
+    let currentUpstreams = null;
+    let parseFailed = false;
     try {
-      const currentUpstreams = JSON.parse(readFileSync(chosen.upstreamsPath, 'utf8'));
-      if (isPlainObject(currentUpstreams) && isPlainObject(currentUpstreams.mcpServers)) {
-        const ownedAliases = new Set([
-          ...(Array.isArray(chosen.absorbed) ? chosen.absorbed : []),
-          ...(Array.isArray(chosen.renamed) ? chosen.renamed.map((r) => r.to) : []),
-        ]);
-        for (const alias of ownedAliases) {
-          delete currentUpstreams.mcpServers[alias];
-        }
-        const remaining = Object.keys(currentUpstreams.mcpServers).length;
-        if (remaining === 0 && chosen.upstreamsExisted === false) {
-          unlinkSync(chosen.upstreamsPath);
-        } else if (remaining > 0) {
-          writeFileAtomic(chosen.upstreamsPath, `${JSON.stringify(currentUpstreams, null, 2)}\n`, 0o600);
-        } else if (hasUpstreamsBackup) {
-          writeFileAtomic(chosen.upstreamsPath, readFileSync(originalUpstreamsBackupPath, 'utf8'), 0o600);
-        }
-      }
+      currentUpstreams = JSON.parse(currentRaw);
     } catch {
+      parseFailed = true;
+    }
+    if (parseFailed) {
       if (hasUpstreamsBackup) {
+        writeFileAtomic(chosen.upstreamsPath, readFileSync(originalUpstreamsBackupPath, 'utf8'), 0o600);
+      }
+    } else if (isPlainObject(currentUpstreams) && isPlainObject(currentUpstreams.mcpServers)) {
+      const ownedAliases = new Set(
+        Array.isArray(chosen.createdUpstreams)
+          ? chosen.createdUpstreams
+          : [
+              ...(Array.isArray(chosen.absorbed) ? chosen.absorbed : []),
+              ...(Array.isArray(chosen.renamed) ? chosen.renamed.map((r) => r.to) : []),
+            ],
+      );
+      for (const alias of ownedAliases) {
+        delete currentUpstreams.mcpServers[alias];
+      }
+      const remaining = Object.keys(currentUpstreams.mcpServers).length;
+      if (remaining === 0 && chosen.upstreamsExisted === false) {
+        unlinkSync(chosen.upstreamsPath);
+      } else if (remaining > 0) {
+        writeFileAtomic(chosen.upstreamsPath, `${JSON.stringify(currentUpstreams, null, 2)}\n`, 0o600);
+      } else if (hasUpstreamsBackup) {
         writeFileAtomic(chosen.upstreamsPath, readFileSync(originalUpstreamsBackupPath, 'utf8'), 0o600);
       }
     }

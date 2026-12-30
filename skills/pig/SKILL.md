@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode-pig
-skill_version: "25"
+skill_version: "26"
 description: "Use on turn 1 whenever reading verbose CLI/MCP outputs, triaging noisy test/build runs (mcp-code-mode test -- <cmd>), mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG's native codemode tool for local harness logic when enabled; keep local file edits native."
 ---
 

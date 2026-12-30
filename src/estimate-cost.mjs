@@ -104,7 +104,7 @@ export function estimateConfigCost(filePath) {
     const totalChars = directToolsArray.reduce((acc, t) => acc + JSON.stringify(t).length, 0);
     const estimatedSchemaTokensPerTurn = Math.ceil(totalChars / 4);
     const estimatedTools = directToolsArray.length;
-    const aboveBreakEven = estimatedTools >= BREAK_EVEN_TOOLS;
+    const aboveBreakEven = estimatedSchemaTokensPerTurn > CODEMODE_CATALOG_LIMIT_0_TOKENS;
     const netSavingsPerTurn = Math.max(0, estimatedSchemaTokensPerTurn - CODEMODE_CATALOG_LIMIT_0_TOKENS);
     return {
       ok: true,
@@ -119,8 +119,8 @@ export function estimateConfigCost(filePath) {
       aboveBreakEven,
       servers: [],
       recommendation: aboveBreakEven
-        ? `Above break-even (~${BREAK_EVEN_TOOLS} tools): mcp-code-mode --catalog-limit 0 saves ~${netSavingsPerTurn} est. tokens/turn.`
-        : `Below break-even (~${BREAK_EVEN_TOOLS} tools): direct MCP is lighter than mcp-code-mode for this catalog.`,
+        ? `Above break-even (schema ~${estimatedSchemaTokensPerTurn} tok/turn > ~${CODEMODE_CATALOG_LIMIT_0_TOKENS}, ~${BREAK_EVEN_TOOLS}-tool guidance): mcp-code-mode --catalog-limit 0 saves ~${netSavingsPerTurn} est. tokens/turn.`
+        : `Below break-even (schema ~${estimatedSchemaTokensPerTurn} tok/turn <= ~${CODEMODE_CATALOG_LIMIT_0_TOKENS}, ~${BREAK_EVEN_TOOLS}-tool guidance): direct MCP is lighter than mcp-code-mode for this catalog.`,
     };
   }
 
@@ -147,7 +147,7 @@ export function estimateConfigCost(filePath) {
     });
   }
 
-  const aboveBreakEven = estimatedTools >= BREAK_EVEN_TOOLS;
+  const aboveBreakEven = estimatedSchemaTokensPerTurn > CODEMODE_CATALOG_LIMIT_0_TOKENS;
   const netSavingsPerTurn = Math.max(0, estimatedSchemaTokensPerTurn - CODEMODE_CATALOG_LIMIT_0_TOKENS);
 
   return {
@@ -163,8 +163,8 @@ export function estimateConfigCost(filePath) {
     aboveBreakEven,
     servers,
     recommendation: aboveBreakEven
-      ? `Above break-even (~${BREAK_EVEN_TOOLS} tools): absorbing ${servers.length} server(s) behind mcp-code-mode --catalog-limit 0 saves ~${netSavingsPerTurn} est. tokens/turn.`
-      : `Below break-even (~${BREAK_EVEN_TOOLS} tools): direct MCP is lighter than mcp-code-mode for this config.`,
+      ? `Above break-even (schema ~${estimatedSchemaTokensPerTurn} tok/turn > ~${CODEMODE_CATALOG_LIMIT_0_TOKENS}, ~${BREAK_EVEN_TOOLS}-tool guidance): absorbing ${servers.length} server(s) behind mcp-code-mode --catalog-limit 0 saves ~${netSavingsPerTurn} est. tokens/turn.`
+      : `Below break-even (schema ~${estimatedSchemaTokensPerTurn} tok/turn <= ~${CODEMODE_CATALOG_LIMIT_0_TOKENS}, ~${BREAK_EVEN_TOOLS}-tool guidance): direct MCP is lighter than mcp-code-mode for this config.`,
   };
 }
 

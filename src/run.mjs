@@ -1035,7 +1035,9 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
       if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
         throw new Error('--keep-direct requires a comma-separated list of server aliases');
       }
-      opts.migrateKeepDirect.push(...argv[++i].split(',').map((s) => s.trim()).filter(Boolean));
+      const keepDirectList = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+      if (keepDirectList.length === 0) throw new Error('--keep-direct requires a comma-separated list of server aliases');
+      opts.migrateKeepDirect.push(...keepDirectList);
     } else if (arg.startsWith('--keep-direct=')) {
       const value = arg.slice('--keep-direct='.length);
       const list = value.split(',').map((s) => s.trim()).filter(Boolean);
@@ -1251,7 +1253,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     throw new Error('--max-line-chars requires the wrap subcommand');
   }
 
-  if (opts.setupAgents !== null && opts.mode !== 'setup' && opts.mode !== 'init' && opts.mode !== 'agents-rule') {
+  if (opts.setupAgents !== null && opts.mode !== 'setup' && opts.mode !== 'init' && opts.mode !== 'agents-rule' && opts.mode !== 'migrate') {
     throw new Error('--agents requires --setup');
   }
   if (opts.setupTarget !== null && opts.mode !== 'setup' && opts.mode !== 'init') {
@@ -2617,6 +2619,11 @@ async function main() {
       const harnesses = opts.setupAgents
         ? opts.setupAgents.split(',').map((s) => s.trim()).filter(Boolean)
         : null;
+      if (harnesses && harnesses.length === 0) {
+        const usageErr = new Error('--agents requires a comma-separated list of harness ids');
+        usageErr.code = 'MIGRATE_USAGE';
+        throw usageErr;
+      }
       const report = opts.migrateAction === 'restore'
         ? restoreBackup({
             backupId: opts.migrateBackupId,

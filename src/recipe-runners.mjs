@@ -42,7 +42,7 @@ export function unwrapPackageRunner(command) {
     if (i < args.length && args[i] === 'exec') {
       i += 1;
       while (i < args.length && args[i].startsWith('-') && args[i] !== '--') {
-        if (PM_VALUE_FLAGS.has(args[i]) && i + 1 < args.length) i += 2;
+        if ((PM_VALUE_FLAGS.has(args[i]) || NPX_VALUE_FLAGS.has(args[i])) && i + 1 < args.length) i += 2;
         else i += 1;
       }
       if (i < args.length && args[i] === '--') i += 1;
@@ -50,6 +50,45 @@ export function unwrapPackageRunner(command) {
     }
   }
   return { bin, args };
+}
+
+// Index inside the full argv of the runner executable token (e.g. `jest` in `npm exec -- jest`).
+// Options must be inserted after this token, never before a package manager's own `--` separator.
+export function findRunnerExecutableIndex(command) {
+  if (!Array.isArray(command) || command.length === 0) return -1;
+  const bin = cmdName(command[0]);
+  const args = command.slice(1).map(String);
+  if (bin === 'npx' || bin === 'bunx') {
+    let i = 0;
+    while (i < args.length && args[i].startsWith('-')) {
+      if (NPX_VALUE_FLAGS.has(args[i]) && i + 1 < args.length) i += 2;
+      else i += 1;
+    }
+    return i < args.length ? i + 1 : 0;
+  }
+  if (bin === 'pnpm' || bin === 'npm' || bin === 'yarn' || bin === 'bun') {
+    let i = 0;
+    while (i < args.length && args[i] !== 'exec' && args[i] !== 'x') {
+      if (PM_VALUE_FLAGS.has(args[i]) && i + 1 < args.length) {
+        i += 2;
+      } else if (args[i].startsWith('-')) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+    if (i < args.length && (args[i] === 'exec' || args[i] === 'x')) {
+      i += 1;
+      while (i < args.length && args[i].startsWith('-') && args[i] !== '--') {
+        if ((PM_VALUE_FLAGS.has(args[i]) || NPX_VALUE_FLAGS.has(args[i])) && i + 1 < args.length) i += 2;
+        else i += 1;
+      }
+      if (i < args.length && args[i] === '--') i += 1;
+      return i < args.length ? i + 1 : 0;
+    }
+    return 1;
+  }
+  return 0;
 }
 
 export function detectTestRunner(command) {
@@ -467,17 +506,21 @@ function parseJestOrVitestJson(report, scrubFn) {
         file: file ? clip(file, scrubFn) : null,
         line,
         message: firstMsg ? clip(firstMsg, scrubFn) : null,
+        fromJson: true,
       });
     }
     // Suite-level crash with no assertionResults (e.g. syntax/import error)
     if (suite.status === 'failed' && assertions.length === 0 && file) {
       const msg = typeof suite.message === 'string' ? suite.message.split('\n')[0].trim() : null;
+      // A suite that crashed before running any test (import/syntax error) has only a file name,
+      // not a test title: a `-t <pattern>` rerun can never match it.
       failingTests.push({
         name: clip(file, scrubFn),
         rawName: file,
         file: clip(file, scrubFn),
         line: null,
         message: msg ? clip(msg, scrubFn) : null,
+        suiteLevel: true,
       });
     }
   }
@@ -500,7 +543,11 @@ function parseVitest(stdout, stderr, scrubFn) {
   const text = stripAnsi(`${String(stdout ?? '')}\n${String(stderr ?? '')}`).replace(/\r\n/g, '\n');
   const lines = text.split('\n');
   const failingTests = [];
+  // Two Vitest output shapes describe the same failure (inline `× suite > name` before the
+  // detailed `FAIL file > suite > name`). Index by name so the detail enriches the inline entry
+  // instead of adding a duplicate that eats the bounded failure list.
   const seen = new Set();
+  const byName = new Map();
 
   for (let i = 0; i < lines.length; i += 1) {
     const trimmed = lines[i].trim();
@@ -510,34 +557,43 @@ function parseVitest(stdout, stderr, scrubFn) {
       const file = failM[1].replace(/\\/g, '/');
       const rawName = failM[2].trim();
       const key = `${file}::${rawName}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        const nextLine = lines[i + 1]?.trim() ?? '';
-        const msg = nextLine && !nextLine.startsWith('FAIL') && !nextLine.startsWith('❯') ? nextLine : null;
-        failingTests.push({
-          name: clip(rawName, scrubFn),
-          rawName,
-          file: clip(file, scrubFn),
-          line: null,
-          message: msg ? clip(msg, scrubFn) : null,
-        });
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const nextLine = lines[i + 1]?.trim() ?? '';
+      const msg = nextLine && !nextLine.startsWith('FAIL') && !nextLine.startsWith('❯') ? nextLine : null;
+      const existing = byName.get(rawName);
+      if (existing) {
+        if (!existing.file) {
+          existing.file = clip(file, scrubFn);
+          if (msg && !existing.message) existing.message = clip(msg, scrubFn);
+        }
+        continue;
       }
+      const entry = {
+        name: clip(rawName, scrubFn),
+        rawName,
+        file: clip(file, scrubFn),
+        line: null,
+        message: msg ? clip(msg, scrubFn) : null,
+      };
+      byName.set(rawName, entry);
+      failingTests.push(entry);
       continue;
     }
     // Vitest inline failure: "× suite > test name 12ms"
     const crossM = /^[×✗✕]\s+(.+?)(?:\s+\d+\s*ms)?$/.exec(trimmed);
     if (crossM) {
       const rawName = crossM[1].trim();
-      if (!seen.has(rawName)) {
-        seen.add(rawName);
-        failingTests.push({
-          name: clip(rawName, scrubFn),
-          rawName,
-          file: null,
-          line: null,
-          message: null,
-        });
-      }
+      if (byName.has(rawName)) continue;
+      const entry = {
+        name: clip(rawName, scrubFn),
+        rawName,
+        file: null,
+        line: null,
+        message: null,
+      };
+      byName.set(rawName, entry);
+      failingTests.push(entry);
     }
   }
 
@@ -640,8 +696,11 @@ function collectPlaywrightSuites(suites, failingTests, seen, counts, scrubFn) {
         for (const t of tests) {
           const results = Array.isArray(t.results) ? t.results : [];
           const last = results[results.length - 1];
-          const status = last?.status ?? t.status;
-          if (status === 'passed' || status === 'expected') {
+          // `t.status` is the test outcome (`expected` / `unexpected` / `flaky` / `skipped`);
+          // `last.status` is only the last attempt, so an expected failure (last=failed) and an
+          // unexpectedly passing test (t.status=unexpected, last=passed) would both be misread.
+          const status = typeof t.status === 'string' ? t.status : last?.status;
+          if (status === 'passed' || status === 'expected' || status === 'flaky') {
             counts.passed += 1;
           } else if (status === 'failed' || status === 'timedOut' || status === 'interrupted' || status === 'unexpected') {
             counts.failed += 1;
@@ -790,10 +849,17 @@ export function buildRerunCommand(runner, command, failingTests) {
   if (entries.some((entry) => entry && typeof entry === 'object' && entry.identityChanged)) {
     return { command, filtered: false, fallbackFullCommand: true };
   }
-  const names = [...new Set(entries
-    .map((entry) => (typeof entry === 'string' ? entry : (entry?.rawName ?? entry?.name ?? '')))
-    .map((s) => String(s).trim())
-    .filter(Boolean))];
+  // A suite that crashed on import/syntax has only a file name, which no `-t` pattern can match.
+  if (entries.some((entry) => entry && typeof entry === 'object' && entry.suiteLevel === true)) {
+    return { command, filtered: false, fallbackFullCommand: true };
+  }
+  const nameEntries = entries
+    .map((entry) => (typeof entry === 'string'
+      ? { name: String(entry).trim(), fromJson: false }
+      : { name: String(entry?.rawName ?? entry?.name ?? '').trim(), fromJson: entry?.fromJson === true }))
+    .filter((entry) => entry.name);
+  const fromJsonNames = new Set(nameEntries.filter((entry) => entry.fromJson).map((entry) => entry.name));
+  const names = [...new Set(nameEntries.map((entry) => entry.name))];
 
   if (!runner || names.length === 0) {
     return { command, filtered: false, fallbackFullCommand: true };
@@ -845,31 +911,41 @@ export function buildRerunCommand(runner, command, failingTests) {
     };
   }
   if (runner === 'vitest' || runner === 'jest') {
-    const stripped = [];
-    for (let i = 0; i < command.length; i += 1) {
-      const arg = String(command[i]);
+    // Locate the executor inside the argv: for `npm exec -- jest`, options belong after `jest`,
+    // never before npm's own `--` separator (npm would consume the filter as its own option).
+    const exeIdx = findRunnerExecutableIndex(command);
+    // Keep a leading runner subcommand (`vitest run`) ahead of the injected filter.
+    const subcommands = new Set(['run', 'watch', 'test', 'related']);
+    let insertAt = exeIdx >= 0 ? exeIdx + 1 : 0;
+    if (exeIdx >= 0 && insertAt < command.length && subcommands.has(String(command[insertAt]))) insertAt += 1;
+    const headWithSub = command.slice(0, insertAt);
+    const tailArgs = command.slice(insertAt);
+    const strippedTail = [];
+    for (let i = 0; i < tailArgs.length; i += 1) {
+      const arg = String(tailArgs[i]);
       if (arg === '-t' || arg === '--testNamePattern') {
         i += 1;
         continue;
       }
       if (arg.startsWith('--testNamePattern=')) continue;
-      stripped.push(command[i]);
+      strippedTail.push(tailArgs[i]);
     }
     // Avoid rigid ^...$ anchors: Vitest/Jest -t matches against the full suite+test name
     // which may differ in separator formatting (` > ` vs ` `) from text summary lines.
+    // Names taken from a JSON report are literal: keep their characters intact.
     // Strip control chars/newlines so raw names cannot inject multiline patterns.
     const normalizedNames = names
       // eslint-disable-next-line no-control-regex
-      .map((n) => n.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s*>\s*/g, ' ').trim())
+      .map((n) => {
+        const clean = n.replace(/[\x00-\x1f\x7f]+/g, ' ');
+        return fromJsonNames.has(n) ? clean.replace(/\s+/g, ' ').trim() : clean.replace(/\s*>\s*/g, ' ').trim();
+      })
       .filter(Boolean);
     if (normalizedNames.length === 0) {
       return { command, filtered: false, fallbackFullCommand: true };
     }
     const pattern = `(?:${normalizedNames.map(escapeRegex).join('|')})`;
-    const sepIdx = stripped.indexOf('--');
-    const nextCmd = sepIdx >= 0
-      ? [...stripped.slice(0, sepIdx), '-t', pattern, ...stripped.slice(sepIdx)]
-      : [...stripped, '-t', pattern];
+    const nextCmd = [...headWithSub, '-t', pattern, ...strippedTail];
     return {
       command: nextCmd,
       filtered: true,
@@ -881,11 +957,17 @@ export function buildRerunCommand(runner, command, failingTests) {
     if (command.some((a) => interactive.has(String(a)))) {
       return { command, filtered: false, fallbackFullCommand: true };
     }
-    if (command.some((a) => String(a) === '--last-failed')) {
-      return { command, filtered: true, fallbackFullCommand: false };
+    // Playwright's `--last-failed` reads the shared `.last-run.json` of the output directory, which
+    // any other Playwright command can overwrite; filter by the recorded failing files instead.
+    const files = [...new Set(entries
+      .map((entry) => (entry && typeof entry === 'object' ? entry.file : null))
+      .filter((f) => typeof f === 'string' && f.trim()))];
+    if (files.length === 0) {
+      return { command, filtered: false, fallbackFullCommand: true };
     }
+    const base = command.filter((a) => String(a) !== '--last-failed');
     return {
-      command: [...command, '--last-failed'],
+      command: [...base, ...files],
       filtered: true,
       fallbackFullCommand: false,
     };
