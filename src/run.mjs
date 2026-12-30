@@ -3356,6 +3356,7 @@ async function main() {
         getUpstreamChars: () => cliUpstreamChars,
         getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
         getCacheStats,
+        callTrace: cliTrace,
         getCallTrace: () => cliTrace.snapshot(),
         getPolicyStats: () => cliPolicy.stats(),
         isolateProcess: true,

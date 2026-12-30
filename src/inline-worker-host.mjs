@@ -93,6 +93,7 @@ export function runInWorker({
   spill,
   execTool,
   execJson,
+  execResult,
   listTools,
   callTool,
   signal,
@@ -245,6 +246,8 @@ export function runInWorker({
           return execTool(...msg.args);
         case 'execJson':
           return execJson(...msg.args);
+        case 'execResult':
+          return execResult(...msg.args);
         case 'callTool':
           return callTool(...msg.args);
         default:

@@ -31,6 +31,7 @@ export const SANDBOX_BLOCKED_GLOBALS = Object.freeze([
   'WebAssembly',
   'execTool',
   'execJson',
+  'execResult',
 ]);
 
 export class SandboxConfigError extends Error {

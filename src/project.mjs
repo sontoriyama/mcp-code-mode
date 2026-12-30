@@ -87,6 +87,8 @@ function ownKept(node) {
   return false;
 }
 
+const BLOCK_SCALAR_END = /:\s*[|>][+-]?\d*\s*$/;
+
 /**
  * Projects a Playwright ARIA snapshot string: keeps role/name/ref/states/errors and
  * collapses static non-interactive branches into `… (N static nodes folded)` markers.
@@ -100,10 +102,29 @@ export function projectAriaSnapshot(text, options = {}) {
   const stack = [];
   const roots = [];
   let nodesDropped = 0;
+  let activeScalar = null;
 
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i];
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (activeScalar) {
+      if (line.trim() === '') {
+        activeScalar.lastLineIndex = i;
+        entries.push({ kind: 'continuation', owner: activeScalar, raw: line, index: i });
+        continue;
+      }
+      const lineIndent = line.length - line.trimStart().length;
+      if (lineIndent > activeScalar.indent) {
+        activeScalar.lastLineIndex = i;
+        if (ERROR_PATTERN.test(line)) {
+          activeScalar.hasError = true;
+          activeScalar.kept = true;
+        }
+        entries.push({ kind: 'continuation', owner: activeScalar, raw: line, index: i });
+        continue;
+      }
+      activeScalar = null;
+    }
     if (FOLD_MARKER.test(line)) {
       entries.push({ kind: 'meta', raw: line, index: i });
       continue;
@@ -123,6 +144,7 @@ export function projectAriaSnapshot(text, options = {}) {
       kind: 'node',
       raw: line,
       index: i,
+      lastLineIndex: i,
       ...parsed,
       parent,
       children: [],
@@ -133,6 +155,7 @@ export function projectAriaSnapshot(text, options = {}) {
     else roots.push(node);
     stack.push(node);
     entries.push(node);
+    if (BLOCK_SCALAR_END.test(parsed.rest)) activeScalar = node;
   }
 
   const markKeptUp = (node) => {
@@ -149,7 +172,7 @@ export function projectAriaSnapshot(text, options = {}) {
     if (node.counted) return node.nodeCount;
     node.counted = true;
     let total = 1;
-    let end = node.index + 1;
+    let end = Math.max(node.index, node.lastLineIndex) + 1;
     for (const child of node.children) {
       total += countNodes(child);
       end = Math.max(end, child.endIndex);
@@ -165,6 +188,10 @@ export function projectAriaSnapshot(text, options = {}) {
   for (const entry of entries) {
     if (entry.index < skipUntilIndex) continue;
     if (entry.kind === 'empty') continue; // snapshots are pure indentation trees
+    if (entry.kind === 'continuation') {
+      if (entry.owner.kept) out.push(entry.raw);
+      continue;
+    }
     if (entry.kind === 'meta') {
       out.push(entry.raw);
       continue;

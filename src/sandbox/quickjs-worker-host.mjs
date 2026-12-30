@@ -20,6 +20,7 @@ function runOnWorker(worker, {
   listTools,
   execTool = null,
   execJson = null,
+  execResult = null,
   allowExec = false,
   logs,
   timeoutMs,
@@ -235,9 +236,8 @@ function runOnWorker(worker, {
         return;
       }
 
-      if (msg.type === 'execTool' || msg.type === 'execJson') {
-        const isJson = msg.type === 'execJson';
-        const fn = isJson ? execJson : execTool;
+      if (msg.type === 'execTool' || msg.type === 'execJson' || msg.type === 'execResult') {
+        const fn = msg.type === 'execResult' ? execResult : (msg.type === 'execJson' ? execJson : execTool);
         const callController = new AbortController();
         inflightExecs.set(msg.reqId, callController);
         Promise.resolve()
@@ -249,6 +249,9 @@ function runOnWorker(worker, {
             const safeOpts = { signal: mergeSignals(rpcController.signal, callController.signal) };
             if (typeof rawOpts.timeout === 'number' && Number.isFinite(rawOpts.timeout) && rawOpts.timeout > 0) {
               safeOpts.timeout = Math.floor(rawOpts.timeout);
+            }
+            if (typeof rawOpts.maxBytes === 'number' && Number.isFinite(rawOpts.maxBytes) && Number.isInteger(rawOpts.maxBytes) && rawOpts.maxBytes > 0) {
+              safeOpts.maxBytes = rawOpts.maxBytes;
             }
             if (rawOpts.cwd !== undefined) {
               safeOpts.cwd = resolveConfinedQuickJSCwd(rawOpts.cwd);

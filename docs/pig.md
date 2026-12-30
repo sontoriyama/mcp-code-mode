@@ -31,7 +31,7 @@ Same job, different runtime. The differences that bite when you port a script:
 | `mapBounded(items, n, fn)` + `{ signal }` | `Promise.allSettled([...])` — there is **no** `mapBounded` |
 | `tools.mcp.github.get_issue(...)` | `tools.mcp__github__get_issue({...})` (double underscore) |
 | `tools.gh.*`, `tools.engram.*` plugins | `tools.bash({ command })`, or an MCP server's tools |
-| `execTool` / `execJson` (under `--sandbox quickjs`, omitted/blocked with `SANDBOX_ESCAPE_BLOCKED` unless `--allow-exec` is configured; `mapBounded`'s callback `{ signal }` cancels in-flight calls) | `tools.bash({ command })` (host-privileged; no `--allow-exec` gate) |
+| `execTool` / `execJson` / `execResult` (under `--sandbox quickjs`, omitted/blocked with `SANDBOX_ESCAPE_BLOCKED` unless `--allow-exec` is configured; `execResult` returns a monomorphic `{ ok, exitCode, signal, stdout, stderr, durationMs, truncated }` without throwing on non-zero exit; `mapBounded`'s callback `{ signal }` cancels in-flight calls) | `tools.bash({ command })` (host-privileged; no `--allow-exec` gate) |
 | `--mcp-config .mcp.json` / `--mcp "alias=cmd"` | `mcp.json` managed by `pig` / `/mcp`; exposure `codemode` by default |
 | `--list-tools [filter]` | `searchTools(q)`, `describeTool(name)`, `describeNamespace(ns)`, `ALL_TOOLS` |
 | `--manifest tools.json` | no equivalent — see *Where the runner still wins* |
@@ -62,8 +62,9 @@ Limits worth knowing: 256 MB per VM, at most two live VMs per `pig` process
 
 ## One-line recipes
 
-The runner's `test -- <cmd>` (`node --test`, `go test`, `pytest`, `cargo test`, `vitest`, `jest`, `playwright`, `bun test`), `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]`, `mcp-batch`, `wrap --preset <name|auto> -- <cmd>` and
+The runner's `test -- <cmd>` (`node --test`, `go test`, `pytest`, `cargo test`, `vitest`, `jest`, `playwright`, `bun test`), `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]`, `mcp-batch`, `wrap --preset <name|auto> -- <cmd>` (with streaming ANSI/OSC/CR/dedup/vendor-frame normalization before clipping) and
 `migrate --absorb-mcps [--apply]` / `migrate --restore` (plus the offline `--estimate-cost <config>`) recipes (`docs/cli-recipes.md`) are subcommands of this Node runner, not of PiG's native `codemode`.
+At the MCP/CLI envelope boundary, Playwright ARIA snapshots are projected by default only after the raw redacted payload has been spilled to disk (never under `--no-spill` or when the spill write fails); inside `run_code`, `tools.mcp.*` always returns the raw payload.
 With `codemode` on, do the same triage in the script via `tools.bash` + a `// @options` output
 budget; with `codemode` off, run the recipe through the fallback CLI.
 

@@ -249,6 +249,7 @@ const spill = Object.freeze({ ...(spillDir !== undefined ? { dir: spillDir } : {
 const state = Object.freeze(methodsBridge('state', stateMethods));
 const execTool = (toolName, cmd, cmdArgs, opts) => asyncCall('execTool', { args: stripSignals([toolName, cmd, cmdArgs, opts]) });
 const execJson = (toolName, cmd, cmdArgs, opts) => asyncCall('execJson', { args: stripSignals([toolName, cmd, cmdArgs, opts]) });
+const execResult = (toolName, cmd, cmdArgs, opts) => asyncCall('execResult', { args: stripSignals([toolName, cmd, cmdArgs, opts]) });
 const listTools = hasListTools ? (...callArgs) => syncCall('listTools', { args: callArgs }) : undefined;
 const callTool = hasCallTool ? (...callArgs) => asyncCall('callTool', { args: stripSignals(callArgs) }) : undefined;
 const scopedMapBounded = (items, concurrency, fn, opts) => mapBounded(items, concurrency, fn, opts ?? { signal: controller.signal });
@@ -329,6 +330,7 @@ const scope = {
   mapBounded: scopedMapBounded,
   execTool,
   execJson,
+  execResult,
   signal: controller.signal,
   console,
 };
@@ -364,7 +366,7 @@ async function runProgram() {
     return run(scope);
   }
   return fn(
-    scope.tools, scope.args, scope.mapBounded, scope.execTool, scope.execJson, scope.spill,
+    scope.tools, scope.args, scope.mapBounded, scope.execTool, scope.execJson, scope.execResult, scope.spill,
     scope.state, scope.listTools, scope.callTool, scope.signal, scope.console,
   );
 }

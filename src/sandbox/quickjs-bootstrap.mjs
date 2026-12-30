@@ -23,7 +23,7 @@ export function buildGuestBootstrapSource({
   const safeToolErrNonce = typeof toolErrNonce === 'string' ? toolErrNonce : '';
   const enableExec = Boolean(allowExec);
   const effectiveBlockedGlobals = enableExec
-    ? SANDBOX_BLOCKED_GLOBALS.filter((g) => g !== 'execTool' && g !== 'execJson')
+    ? SANDBOX_BLOCKED_GLOBALS.filter((g) => g !== 'execTool' && g !== 'execJson' && g !== 'execResult')
     : SANDBOX_BLOCKED_GLOBALS;
 
   return `(function __codemodeBootstrap() {
@@ -78,7 +78,7 @@ export function buildGuestBootstrapSource({
   const _log = globalThis.__host_log;
   const _argsJson = globalThis.__host_argsJson;
   const _userSource = globalThis.__host_userSource;
-  ${enableExec ? 'const _execTool = globalThis.__host_execTool;\n  const _execJson = globalThis.__host_execJson;\n  const _cancelExec = globalThis.__host_cancelExec;' : ''}
+  ${enableExec ? 'const _execTool = globalThis.__host_execTool;\n  const _execJson = globalThis.__host_execJson;\n  const _execResult = globalThis.__host_execResult;\n  const _cancelExec = globalThis.__host_cancelExec;' : ''}
 
   delete globalThis.__host_callTool;
   delete globalThis.__host_listTools;
@@ -87,7 +87,7 @@ export function buildGuestBootstrapSource({
   delete globalThis.__host_log;
   delete globalThis.__host_argsJson;
   delete globalThis.__host_userSource;
-  ${enableExec ? 'delete globalThis.__host_execTool;\n  delete globalThis.__host_execJson;\n  delete globalThis.__host_cancelExec;' : ''}
+  ${enableExec ? 'delete globalThis.__host_execTool;\n  delete globalThis.__host_execJson;\n  delete globalThis.__host_execResult;\n  delete globalThis.__host_cancelExec;' : ''}
 
   function makeSandboxEscapeError(surface) {
     const err = new _Error('Sandbox escape blocked: "' + surface + '" is not available inside --sandbox quickjs');
@@ -351,6 +351,12 @@ export function buildGuestBootstrapSource({
       }
       if (typeof opts.timeout === 'number' && _numberIsFinite(opts.timeout) && opts.timeout > 0) {
         safeOpts.timeout = _mathFloor(opts.timeout);
+      }
+      if (opts.maxBytes !== undefined) {
+        if (typeof opts.maxBytes !== 'number' || !_numberIsFinite(opts.maxBytes) || _mathFloor(opts.maxBytes) !== opts.maxBytes || opts.maxBytes <= 0) {
+          throw new _TypeError('execResult: opts.maxBytes must be a positive integer');
+        }
+        safeOpts.maxBytes = opts.maxBytes;
       }
     }
     const optsJson = _jsonStringify(safeOpts);
@@ -722,6 +728,12 @@ export function buildGuestBootstrapSource({
       if (typeof opts.timeout === 'number' && _numberIsFinite(opts.timeout) && opts.timeout > 0) {
         safeOpts.timeout = _mathFloor(opts.timeout);
       }
+      if (opts.maxBytes !== undefined) {
+        if (typeof opts.maxBytes !== 'number' || !_numberIsFinite(opts.maxBytes) || _mathFloor(opts.maxBytes) !== opts.maxBytes || opts.maxBytes <= 0) {
+          throw new _TypeError('execResult: opts.maxBytes must be a positive integer');
+        }
+        safeOpts.maxBytes = opts.maxBytes;
+      }
       if (opts.cwd !== undefined) {
         if (typeof opts.cwd !== 'string' || _call.call(_strTrim, opts.cwd).length === 0) {
           throw new _TypeError('execTool: opts.cwd must be a non-empty string');
@@ -772,6 +784,11 @@ export function buildGuestBootstrapSource({
     const raw = await runGuestExec(_execJson, toolName, cmd, cmdArgs, opts);
     return raw === '' || raw === undefined ? null : _jsonParse(raw);
   }
+
+  async function execResult(toolName, cmd, cmdArgs, opts) {
+    const raw = await runGuestExec(_execResult, toolName, cmd, cmdArgs, opts);
+    return raw === '' || raw === undefined ? null : _jsonParse(raw);
+  }
   ` : ''}
 
   const args = deepFreeze(_jsonParse(_argsJson || '{}'));
@@ -784,7 +801,7 @@ export function buildGuestBootstrapSource({
     listTools,
     callTool,
     mapBounded,
-    ${enableExec ? 'execTool,\n    execJson,' : ''}
+    ${enableExec ? 'execTool,\n    execJson,\n    execResult,' : ''}
     console: sandboxConsole,
     ToolCallError,
   };
@@ -813,11 +830,11 @@ export function buildGuestBootstrapSource({
         'callTool',
         'mapBounded',
         'console',
-        ${enableExec ? "'execTool',\n        'execJson'," : ''}
+        ${enableExec ? "'execTool',\n        'execJson',\n        'execResult'," : ''}
         "'use strict';\\n" + _userSource,
       );
       try {
-        const value = await userFn(tools, args, spill, state, listTools, callTool, mapBounded, sandboxConsole${enableExec ? ', execTool, execJson' : ''});
+        const value = await userFn(tools, args, spill, state, listTools, callTool, mapBounded, sandboxConsole${enableExec ? ', execTool, execJson, execResult' : ''});
         return safeJsonStringify(value, MAX_BRIDGE_BYTES);
       } catch (err) {
         const hostMeta = (err && (typeof err === 'object' || typeof err === 'function'))

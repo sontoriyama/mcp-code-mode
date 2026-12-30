@@ -264,6 +264,9 @@ function sanitizeExecOpts(parsedOpts) {
     if (typeof parsedOpts.timeout === 'number' && Number.isFinite(parsedOpts.timeout) && parsedOpts.timeout > 0) {
       safe.timeout = Math.floor(parsedOpts.timeout);
     }
+    if (typeof parsedOpts.maxBytes === 'number' && Number.isFinite(parsedOpts.maxBytes) && Number.isInteger(parsedOpts.maxBytes) && parsedOpts.maxBytes > 0) {
+      safe.maxBytes = parsedOpts.maxBytes;
+    }
     if (parsedOpts.cwd !== undefined) {
       safe.cwd = resolveConfinedQuickJSCwd(parsedOpts.cwd);
     }
@@ -278,6 +281,7 @@ export async function executeInQuickJSInProcess({
   listTools,
   execTool = null,
   execJson = null,
+  execResult = null,
   allowExec = false,
   spill,
   sessionState = null,
@@ -624,6 +628,7 @@ export async function executeInQuickJSInProcess({
       };
       registerExecBridge('__host_execTool', execTool, false);
       registerExecBridge('__host_execJson', execJson, true);
+      registerExecBridge('__host_execResult', execResult, true);
     }
 
     // Evaluate guest bootstrap (captures host fns, deletes them from globalThis, defines frozen API).

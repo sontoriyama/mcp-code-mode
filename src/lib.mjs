@@ -419,6 +419,7 @@ export async function runProgram(options = {}) {
       getToolCallCount: () => toolCalls,
       getUpstreamChars: () => upstreamChars,
       getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
+      callTrace,
       getCallTrace: () => callTrace.snapshot(),
       getPolicyStats: () => policy.stats(),
       getCacheStats: cache

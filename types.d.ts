@@ -68,6 +68,22 @@ export interface ExecToolOptions {
   cwd?: string;
 }
 
+export interface ExecResultOptions extends ExecToolOptions {
+  /** Optional cap for combined captured stdout+stderr bytes (positive integer, capped at 64 MiB). */
+  maxBytes?: number;
+}
+
+/** Monomorphic result returned by `execResult(...)` for exit 0, exit != 0, and child-signal terminations. */
+export interface ExecResult {
+  ok: boolean;
+  exitCode: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  truncated: boolean;
+}
+
 export interface RunProgramConfig {
   /** Path to an mcp.json-style config; merged before `mcpServers`. */
   mcpConfigPath?: string;
@@ -115,9 +131,9 @@ export interface RunProgramConfig {
   policy?: PolicyMode;
   /** Tools treated as read-only under `policy: 'readonly'` when upstream servers omit annotations (e.g. `['cbm:search_graph,get_architecture']` or `['cbm:*']`; never overrides `destructiveHint: true`). */
   readOnlyTools?: string[] | string | null;
-  /** Executables permitted for `execTool`/`execJson` (`--allow-exec`; precedence `denyExec > allowExec > policy`, matched by executable name/path, never by `toolName`). */
+  /** Executables permitted for `execTool`/`execJson`/`execResult` (`--allow-exec`; precedence `denyExec > allowExec > policy`, matched by executable name/path, never by `toolName`). */
   allowExec?: string[] | string | null;
-  /** Executables denied for `execTool`/`execJson` (`--deny-exec`; always overrides `allowExec`, rejects with `EXEC_POLICY_DENIED`). */
+  /** Executables denied for `execTool`/`execJson`/`execResult` (`--deny-exec`; always overrides `allowExec`, rejects with `EXEC_POLICY_DENIED`). */
   denyExec?: string[] | string | null;
   /** Allow tools declaring `annotations.destructiveHint: true` inside programs (`--allow-destructive`; default blocked). Host-owned: never a `run_code` argument. */
   allowDestructive?: boolean;
@@ -358,6 +374,8 @@ export interface SpillSaveResult {
   path: string;
   /** File name (`save-<label>-<stamp>-<pid>-<hex>.json`), usable with spill.read/grep `{ name }`. */
   name: string;
+  /** Absolute path of the line-oriented raw sibling file inside `<outDir>/raw/`. */
+  rawPath?: string;
   /** Sanitized label actually used in the file name. */
   label: string;
   /** Bytes written to disk (JSON wrapper included). */

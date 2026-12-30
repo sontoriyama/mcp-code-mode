@@ -16,9 +16,41 @@ import {
 import { join } from 'node:path';
 import { ensureOutDir, safeRealpath } from './spill.mjs';
 import { withAdvisoryLock } from './telemetry.mjs';
+import { normalizeOutput } from './wrap-normalize.mjs';
 
 export const RECIPE_HISTORY_MAX_BYTES = 512 * 1024;
+export const RECIPE_HISTORY_VERSION = 2;
 const OUTCOME_WINDOW = 5;
+
+function normalizeHistoryItem(item) {
+  const normalized = normalizeOutput(String(item ?? ''), { dedupe: false, foldVendorFrames: false }).text;
+  return normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
+}
+
+function migrateHistoryRecord(prev) {
+  if (!prev || typeof prev !== 'object') return prev;
+  const version = Number.isInteger(prev.version) ? prev.version : 1;
+  if (version >= RECIPE_HISTORY_VERSION) return prev;
+  const failingItems = [...new Set((Array.isArray(prev.failingItems) ? prev.failingItems : []).map(normalizeHistoryItem))];
+  const seenItems = [...new Set((Array.isArray(prev.seenItems) ? prev.seenItems : []).map(normalizeHistoryItem))];
+  const streaks = {};
+  if (prev.streaks && typeof prev.streaks === 'object') {
+    for (const [rawKey, value] of Object.entries(prev.streaks)) {
+      const key = normalizeHistoryItem(rawKey);
+      const count = Number.isInteger(value) ? value : 1;
+      streaks[key] = streaks[key] !== undefined ? Math.max(streaks[key], count) : count;
+    }
+  }
+  const outcomes = {};
+  if (prev.outcomes && typeof prev.outcomes === 'object') {
+    for (const [rawKey, value] of Object.entries(prev.outcomes)) {
+      if (!Array.isArray(value)) continue;
+      const key = normalizeHistoryItem(rawKey);
+      outcomes[key] = value.slice(-OUTCOME_WINDOW);
+    }
+  }
+  return { ...prev, version: RECIPE_HISTORY_VERSION, failingItems, seenItems, streaks, outcomes };
+}
 
 function canonicalizeCwd(cwd = process.cwd()) {
   let resolved;
@@ -177,7 +209,8 @@ function countStateFlips(history) {
   return flips;
 }
 
-export function computeWrapDiff(prev, { exitCode, failingItems = [], seenItems = [] }) {
+export function computeWrapDiff(rawPrev, { exitCode, failingItems = [], seenItems = [] }) {
+  const prev = migrateHistoryRecord(rawPrev);
   const currFailSet = new Set(failingItems);
   const currSeenSet = new Set(seenItems);
   const prevFailList = Array.isArray(prev?.failingItems) ? prev.failingItems : [];
@@ -245,7 +278,7 @@ export function computeWrapDiff(prev, { exitCode, failingItems = [], seenItems =
     identical,
     summary,
     nextRecord: {
-      version: 1,
+      version: RECIPE_HISTORY_VERSION,
       updatedAt: new Date().toISOString(),
       exitCode,
       failingItems: [...currFailSet],

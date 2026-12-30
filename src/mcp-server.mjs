@@ -1027,6 +1027,7 @@ export function createDispatcher({
             getUpstreamChars: () => runUpstreamChars,
             getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
             getCacheStats: typeof getCacheStats === 'function' ? () => getCacheStats() : undefined,
+            callTrace,
             getCallTrace: () => callTrace.snapshot(),
             getPolicyStats: () => runPolicy.stats(),
             // Projected inside the run's fixed point (pure, repeatable) and committed once after
