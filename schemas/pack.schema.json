@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/schemas/pack.schema.json",
+  "title": "mcp-code-mode Declarative Pack (Level A, zero-code)",
+  "description": "Strict zero-code declarative pack format for wrap presets, guard rules, MCP payload projection profiles, and optional CLI manifests. Safe by default under --sandbox quickjs when no manifest is present.",
+  "type": "object",
+  "required": ["schemaVersion", "name"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 300
+    },
+    "wrapPresets": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "thresholdBytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1048576
+          },
+          "headLines": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 200
+          },
+          "tailLines": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 200
+          },
+          "maxLineChars": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 4000
+          },
+          "grep": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      }
+    },
+    "wrapAutoRules": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "required": ["preset", "tokens"],
+        "additionalProperties": false,
+        "properties": {
+          "preset": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+          },
+          "tokens": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          }
+        }
+      }
+    },
+    "guardRules": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "required": ["recipe", "pattern"],
+        "additionalProperties": false,
+        "properties": {
+          "recipe": {
+            "type": "string",
+            "enum": ["test", "build", "wrap"]
+          },
+          "pattern": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "flags": {
+            "type": "string",
+            "pattern": "^[imsu]*$"
+          },
+          "canRewrite": {
+            "type": "boolean"
+          },
+          "suggestedCommand": {
+            "type": "string",
+            "maxLength": 300
+          }
+        }
+      }
+    },
+    "projections": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+          },
+          "match": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "tool": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "server": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "keys": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                }
+              }
+            }
+          },
+          "keepFields": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          "dropFields": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          "maxArrayItems": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          },
+          "maxStringChars": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 20000
+          },
+          "maxDepth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 12
+          }
+        },
+        "not": {
+          "required": ["keepFields", "dropFields"]
+        }
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "required": ["tools"],
+      "additionalProperties": true,
+      "properties": {
+        "tools": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

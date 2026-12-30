@@ -897,6 +897,143 @@ export function projectFetchDocument(text, options = {}) {
 }
 
 /**
+ * Checks whether a declarative projection profile matches `value` and optional
+ * `{ server, tool }` context.
+ */
+function matchesDeclarativeProfile(value, profile, toolContext) {
+  if (!profile || typeof profile !== 'object') return false;
+  const match = profile.match;
+  if (!match || typeof match !== 'object') return false;
+  if (match.server && (!toolContext || toolContext.server !== match.server)) return false;
+  if (match.tool && (!toolContext || toolContext.tool !== match.tool)) return false;
+  if (Array.isArray(match.keys) && match.keys.length > 0) {
+    const sample = Array.isArray(value)
+      ? (value.length > 0 && value[0] && typeof value[0] === 'object' && !Array.isArray(value[0]) ? value[0] : null)
+      : (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+    if (!sample) return false;
+    for (const key of match.keys) {
+      if (!Object.hasOwn(sample, key)) return false;
+    }
+  }
+  return Boolean(match.server || match.tool || (Array.isArray(match.keys) && match.keys.length > 0));
+}
+
+/**
+ * Applies a Level A declarative projection profile (`keepFields` OR `dropFields`,
+ * `maxArrayItems`, `maxStringChars`, `maxDepth`) to an object or array of objects.
+ * Cycle-safe via WeakMap and idempotent via `_projected: "declarative:<name>"`.
+ * @returns {{ value: any, changed: boolean, stats: { inputChars: number, outputChars: number, foldedFields: number, foldedItems: number } }}
+ */
+export function projectDeclarativeProfile(value, profile) {
+  const inputSerialized = (() => {
+    try { return JSON.stringify(value) ?? ''; } catch { return ''; }
+  })();
+  const inputChars = inputSerialized.length;
+  if (!profile || typeof profile !== 'object' || typeof profile.name !== 'string') {
+    return { value, changed: false, stats: { inputChars, outputChars: inputChars, foldedFields: 0, foldedItems: 0 } };
+  }
+  const marker = `declarative:${profile.name}`;
+  if (value && typeof value === 'object' && !Array.isArray(value) && value._projected === marker) {
+    return { value, changed: false, stats: { inputChars, outputChars: inputChars, foldedFields: 0, foldedItems: 0 } };
+  }
+  const keepSet = Array.isArray(profile.keepFields) ? new Set(profile.keepFields) : null;
+  const dropSet = !keepSet && Array.isArray(profile.dropFields) ? new Set(profile.dropFields) : null;
+  const maxArrayItems = Number.isInteger(profile.maxArrayItems) ? profile.maxArrayItems : Infinity;
+  const maxStringChars = Number.isInteger(profile.maxStringChars) ? profile.maxStringChars : Infinity;
+  const maxDepth = Number.isInteger(profile.maxDepth) ? profile.maxDepth : Infinity;
+  let foldedFields = 0;
+  let foldedItems = 0;
+  let changed = false;
+  const memo = new WeakMap();
+
+  const walk = (node, depth, isTopObject) => {
+    if (typeof node === 'string') {
+      if (node.length > maxStringChars) {
+        changed = true;
+        return maxStringChars <= 1 ? '…' : `${node.slice(0, maxStringChars - 1)}…`;
+      }
+      return node;
+    }
+    if (node === null || typeof node !== 'object') return node;
+    const seen = memo.get(node);
+    if (seen) return seen;
+
+    if (depth >= maxDepth) {
+      changed = true;
+      return Array.isArray(node) ? `[… ${node.length} items]` : '{…}';
+    }
+    if (Array.isArray(node)) {
+      const copy = [];
+      memo.set(node, copy);
+      const limit = Math.min(node.length, maxArrayItems);
+      for (let i = 0; i < limit; i += 1) {
+        copy.push(walk(node[i], depth + 1, false));
+      }
+      if (node.length > maxArrayItems) {
+        foldedItems += node.length - maxArrayItems;
+        changed = true;
+      }
+      return copy;
+    }
+    if (node._projected === marker) return node;
+    const copy = {};
+    memo.set(node, copy);
+    for (const key of Object.keys(node)) {
+      if (isTopObject && keepSet && !keepSet.has(key)) {
+        foldedFields += 1;
+        changed = true;
+        continue;
+      }
+      if (dropSet && dropSet.has(key)) {
+        foldedFields += 1;
+        changed = true;
+        continue;
+      }
+      copy[key] = walk(node[key], depth + 1, false);
+    }
+    if (isTopObject && changed) copy._projected = marker;
+    return copy;
+  };
+
+  let out;
+  if (Array.isArray(value)) {
+    const arr = [];
+    memo.set(value, arr);
+    const limit = Math.min(value.length, maxArrayItems);
+    for (let i = 0; i < limit; i += 1) {
+      const item = value[i];
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        arr.push(walk(item, 0, true));
+      } else {
+        arr.push(walk(item, 1, false));
+      }
+    }
+    if (value.length > maxArrayItems) {
+      foldedItems += value.length - maxArrayItems;
+      changed = true;
+    }
+    out = arr;
+  } else if (value && typeof value === 'object') {
+    out = walk(value, 0, true);
+  } else {
+    out = value;
+  }
+
+  if (!changed) {
+    return { value, changed: false, stats: { inputChars, outputChars: inputChars, foldedFields: 0, foldedItems: 0 } };
+  }
+  const outputSerialized = (() => {
+    try { return JSON.stringify(out) ?? ''; } catch { return ''; }
+  })();
+  const outputChars = outputSerialized.length;
+  return {
+    value: out,
+    changed: true,
+    stats: { inputChars, outputChars, foldedFields, foldedItems },
+  };
+}
+
+/**
  * Projects every ARIA snapshot, tabular SQL array, or long fetch document found in an
  * arbitrary JSON-serializable value (string, array, or nested object). Everything else
  * is returned untouched.
@@ -906,6 +1043,8 @@ export function projectPayload(value, options = {}) {
   const stats = { beforeChars: 0, afterChars: 0, foldedNodes: 0, foldedRows: 0, trimmedDocs: 0 };
   const kinds = new Set();
   let changed = false;
+  const profiles = Array.isArray(options?.profiles) ? options.profiles : [];
+  const toolContext = options?.toolContext && typeof options.toolContext === 'object' ? options.toolContext : null;
   // Memoizes node -> projected copy: a shared object or array is projected once and
   // every later occurrence receives the projected copy, never the raw original.
   const memo = new WeakMap();
@@ -937,7 +1076,7 @@ export function projectPayload(value, options = {}) {
       return { value: node, changed: false };
     }
     if (Array.isArray(node) || (node && typeof node === 'object')) {
-      if (!Array.isArray(node) && node._projected === 'tabular') {
+      if (!Array.isArray(node) && (node._projected === 'tabular' || (typeof node._projected === 'string' && node._projected.startsWith('declarative:')))) {
         return { value: node, changed: false };
       }
       const seen = memo.get(node);
@@ -947,6 +1086,23 @@ export function projectPayload(value, options = {}) {
         // actually changed, so a shared object keeps being projected at every occurrence.
         if (!seen.done) return { value: seen.copy, changed: false };
         return { value: seen.changed ? seen.copy : node, changed: seen.changed };
+      }
+      if (profiles.length > 0) {
+        for (const profile of profiles) {
+          if (matchesDeclarativeProfile(node, profile, toolContext)) {
+            const res = projectDeclarativeProfile(node, profile);
+            if (res.changed) {
+              changed = true;
+              kinds.add('declarative');
+              stats.beforeChars += res.stats.inputChars;
+              stats.afterChars += res.stats.outputChars;
+              stats.foldedNodes += res.stats.foldedFields + res.stats.foldedItems;
+              const rec = { copy: res.value, changed: true, done: true };
+              memo.set(node, rec);
+              return { value: res.value, changed: true };
+            }
+          }
+        }
       }
       if (Array.isArray(node) && isTabularResult(node, options)) {
         const res = projectTabularResult(node, options);
