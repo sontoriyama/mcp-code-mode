@@ -1,5 +1,7 @@
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { createDispatcher, DEFAULT_RUN_TIMEOUT_MS, makeDenyMatcher } from './mcp-server.mjs';
 import { makeExecMatcher, makeReadOnlyToolMatcher, validatePolicyConfig } from './policy.mjs';
 import { parseRedactPatterns } from './redact.mjs';
@@ -20,6 +22,99 @@ const SESSION_IDLE_MS = 30 * 60 * 1000;
 export function isLoopbackHost(host) {
   const h = String(host).trim().toLowerCase().replace(/^\[|\]$/g, '');
   return h === 'localhost' || h === '::1' || h === '127.0.0.1' || /^127(\.\d{1,3}){3}$/.test(h);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM means the process exists and belongs to another user.
+    return e?.code === 'EPERM';
+  }
+}
+
+function safeTokenEquals(provided, expected) {
+  const a = Buffer.from(String(provided ?? ''), 'utf8');
+  const b = Buffer.from(String(expected ?? ''), 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function writeLockAtomic(lockPath, data) {
+  const dir = dirname(lockPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${lockPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const fd = openSync(tmpPath, 'wx', 0o600);
+  try {
+    writeSync(fd, `${JSON.stringify(data, null, 2)}\n`);
+  } finally {
+    closeSync(fd);
+  }
+  try { chmodSync(tmpPath, 0o600); } catch {}
+  renameSync(tmpPath, lockPath);
+  try { chmodSync(lockPath, 0o600); } catch {}
+}
+
+function acquireLock(lockPath, initialData) {
+  const resolved = resolve(lockPath);
+  mkdirSync(dirname(resolved), { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(resolved, 'wx', 0o600);
+      try {
+        writeSync(fd, `${JSON.stringify(initialData, null, 2)}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      try { chmodSync(resolved, 0o600); } catch {}
+      return resolved;
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+      let existing = null;
+      let fileAgeMs = Infinity;
+      try {
+        fileAgeMs = Date.now() - statSync(resolved).mtimeMs;
+        existing = JSON.parse(readFileSync(resolved, 'utf8'));
+      } catch {
+        existing = null;
+      }
+      if (existing && isPidAlive(existing.pid)) {
+        const err = new Error(`HTTP gateway already running (pid ${existing.pid}, url ${existing.url ?? 'unknown'}, lock ${resolved})`);
+        err.code = 'GATEWAY_ALREADY_RUNNING';
+        err.existing = existing;
+        throw err;
+      }
+      // If a concurrent starter just created the file and has not finished writing JSON yet,
+      // treat it as contended rather than unlinking it mid-write.
+      if (!existing && fileAgeMs < 5000) {
+        const err = new Error(`HTTP gateway lock is currently being initialized: ${resolved}`);
+        err.code = 'GATEWAY_ALREADY_RUNNING';
+        throw err;
+      }
+      if (attempt === 0) {
+        try { unlinkSync(resolved); } catch {}
+        continue;
+      }
+      const err = new Error(`could not acquire HTTP gateway lock file: ${resolved}`);
+      err.code = 'GATEWAY_LOCK_FAILED';
+      throw err;
+    }
+  }
+  return resolved;
+}
+
+function releaseLockIfOwned(lockPath, nonce) {
+  if (!lockPath) return;
+  try {
+    const raw = JSON.parse(readFileSync(lockPath, 'utf8'));
+    if (raw?.pid === process.pid && raw?.nonce === nonce) {
+      unlinkSync(lockPath);
+    }
+  } catch {
+    // Already removed or unreadable; ignore on shutdown.
+  }
 }
 
 function hostnameOf(hostHeader) {
@@ -81,6 +176,8 @@ export async function startHttpServer({
   host = DEFAULT_HTTP_HOST,
   port = DEFAULT_HTTP_PORT,
   allowRemote = false,
+  authToken = null,
+  lockFile = null,
   maxBodyBytes = MAX_HTTP_BODY_BYTES,
   version,
   registry,
@@ -92,6 +189,7 @@ export async function startHttpServer({
   redact = true,
   redactPatterns = [],
   projectionProfiles = [],
+  pluginProjectors = [],
   includeStack,
   allowTools = null,
   denyTools = null,
@@ -127,6 +225,14 @@ export async function startHttpServer({
   const compiledDenyExec = makeExecMatcher(denyExec, '--deny-exec');
   makeDenyMatcher(denyTools);
   const compiledRedactPatterns = parseRedactPatterns(redactPatterns);
+  const effectiveToken = authToken === 'auto'
+    ? randomBytes(32).toString('hex')
+    : (typeof authToken === 'string' && authToken.length > 0 ? authToken : null);
+  const startedAt = new Date().toISOString();
+  const lockNonce = lockFile ? randomUUID() : null;
+  const acquiredLockPath = lockFile
+    ? acquireLock(lockFile, { pid: process.pid, nonce: lockNonce, host, port, url: null, startedAt, ...(effectiveToken ? { token: effectiveToken } : {}) })
+    : null;
   let ownedWorkerPool = null;
   let effectiveSandboxOptions = sandboxOptions;
   if (
@@ -136,12 +242,17 @@ export async function startHttpServer({
     && sandboxOptions?.provider === undefined
     && sandboxOptions?.importer === undefined
   ) {
-    const { createQuickJSWorkerPool } = await import('./sandbox/quickjs-worker-host.mjs');
-    ownedWorkerPool = createQuickJSWorkerPool();
-    effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
+    try {
+      const { createQuickJSWorkerPool } = await import('./sandbox/quickjs-worker-host.mjs');
+      ownedWorkerPool = createQuickJSWorkerPool();
+      effectiveSandboxOptions = { ...(sandboxOptions ?? {}), workerPool: ownedWorkerPool };
+    } catch (err) {
+      releaseLockIfOwned(acquiredLockPath, lockNonce);
+      throw err;
+    }
   }
   const dispatcherOptions = {
-    version, registry, mcpBridge, alwaysSpill, noSpill, compact, redact, redactPatterns: compiledRedactPatterns, projectionProfiles, allowTools, denyTools, readOnlyTools: compiledReadOnlyTools, allowExec: compiledAllowExec, denyExec: compiledDenyExec, policy: policyMode, allowDestructive, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
+    version, registry, mcpBridge, alwaysSpill, noSpill, compact, redact, redactPatterns: compiledRedactPatterns, projectionProfiles, pluginProjectors, allowTools, denyTools, readOnlyTools: compiledReadOnlyTools, allowExec: compiledAllowExec, denyExec: compiledDenyExec, policy: policyMode, allowDestructive, timeoutMs, spillIndex, sandbox, sandboxOptions: effectiveSandboxOptions, ensureCacheableTools, getCacheStats, auditor, quotas: quotaLimits, sessionStats, stderrWrite,
     ...(callTraceLimit !== undefined ? { callTraceLimit } : {}),
     ...(outDir !== undefined ? { outDir } : {}),
     ...(includeStack !== undefined ? { includeStack } : {}),
@@ -176,6 +287,14 @@ export async function startHttpServer({
         let originHost = '';
         try { originHost = new URL(origin).hostname; } catch {}
         if (!isLoopbackHost(originHost)) return transportError(res, 403, 'Forbidden origin');
+      }
+    }
+
+    if (effectiveToken) {
+      const authHeader = String(req.headers.authorization ?? '');
+      const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+      if (!match || !safeTokenEquals(match[1], effectiveToken)) {
+        return transportError(res, 401, 'Unauthorized', { 'WWW-Authenticate': 'Bearer' });
       }
     }
 
@@ -288,6 +407,7 @@ export async function startHttpServer({
     });
   } catch (err) {
     try { await ownedWorkerPool?.close(); } catch {}
+    releaseLockIfOwned(acquiredLockPath, lockNonce);
     throw err;
   }
   // Pre-warm 1 unref'd QuickJS worker asynchronously only after the socket binds cleanly.
@@ -295,8 +415,30 @@ export async function startHttpServer({
   const address = server.address();
   const boundPort = typeof address === 'object' && address ? address.port : port;
   const displayHost = host.includes(':') ? `[${host}]` : host;
-  stderrWrite(`[codemode] http listening on http://${displayHost}:${boundPort}${MCP_PATH}\n`);
-  if (!isLoopbackHost(host) && allowRemote) {
+  const boundUrl = `http://${displayHost}:${boundPort}${MCP_PATH}`;
+  if (acquiredLockPath) {
+    try {
+      writeLockAtomic(acquiredLockPath, {
+        pid: process.pid,
+        nonce: lockNonce,
+        host,
+        port: boundPort,
+        url: boundUrl,
+        startedAt,
+        ...(effectiveToken ? { token: effectiveToken } : {}),
+      });
+    } catch (err) {
+      releaseLockIfOwned(acquiredLockPath, lockNonce);
+      try { await ownedWorkerPool?.close(); } catch {}
+      await new Promise((resolveClose) => {
+        server.close(() => resolveClose());
+        server.closeAllConnections?.();
+      });
+      throw err;
+    }
+  }
+  stderrWrite(`[codemode] http listening on ${boundUrl}\n`);
+  if (!isLoopbackHost(host) && allowRemote && !effectiveToken) {
     stderrWrite('[codemode] warning: listening beyond loopback with --allow-remote and NO built-in authentication; put a reverse proxy with auth in front\n');
   }
 
@@ -304,12 +446,15 @@ export async function startHttpServer({
     server,
     host,
     port: boundPort,
-    url: `http://${displayHost}:${boundPort}${MCP_PATH}`,
+    url: boundUrl,
+    ...(effectiveToken ? { token: effectiveToken } : {}),
+    ...(acquiredLockPath ? { lockFile: acquiredLockPath } : {}),
     sessionStats,
     async close() {
       for (const s of sessions.values()) s.dispatcher.close('server shutting down');
       sessions.clear();
       try { await ownedWorkerPool?.close(); } catch {}
+      releaseLockIfOwned(acquiredLockPath, lockNonce);
       await new Promise((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections?.();

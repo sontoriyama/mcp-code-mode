@@ -1046,16 +1046,67 @@ export function projectPayload(value, options = {}) {
   const stats = { beforeChars: 0, afterChars: 0, foldedNodes: 0, foldedRows: 0, trimmedDocs: 0 };
   const kinds = new Set();
   let changed = false;
+  const pluginProjectors = Array.isArray(options?.pluginProjectors) ? options.pluginProjectors : [];
   const profiles = Array.isArray(options?.profiles) ? options.profiles : [];
   const toolContext = options?.toolContext && typeof options.toolContext === 'object' ? options.toolContext : null;
   // Memoizes node -> projected copy: a shared object or array is projected once and
   // every later occurrence receives the projected copy, never the raw original.
   const memo = new WeakMap();
 
+  const tryPluginProjectors = (node) => {
+    if (pluginProjectors.length === 0) return null;
+    for (const projector of pluginProjectors) {
+      if (!projector || typeof projector.match !== 'function' || typeof projector.project !== 'function') continue;
+      let matched = false;
+      try {
+        matched = Boolean(projector.match(node, toolContext));
+      } catch {
+        continue;
+      }
+      if (!matched) continue;
+      let res;
+      try {
+        res = projector.project(node, options);
+      } catch {
+        continue;
+      }
+      if (!res || res.changed !== true || !Object.hasOwn(res, 'value')) continue;
+      let beforeChars = 0;
+      let afterChars = 0;
+      try {
+        beforeChars = Number.isInteger(res.stats?.inputChars) ? res.stats.inputChars : (JSON.stringify(node)?.length ?? 0);
+        afterChars = Number.isInteger(res.stats?.outputChars) ? res.stats.outputChars : (JSON.stringify(res.value)?.length ?? 0);
+      } catch {
+        continue;
+      }
+      if (beforeChars > 0 && afterChars >= beforeChars) continue;
+      let outVal = res.value;
+      if (outVal && typeof outVal === 'object' && !Array.isArray(outVal) && !Object.hasOwn(outVal, '_projected')) {
+        outVal = { ...outVal, _projected: `plugin:${projector.name}` };
+      }
+      return {
+        value: outVal,
+        beforeChars,
+        afterChars,
+        foldedNodes: Number.isInteger(res.stats?.foldedNodes) ? res.stats.foldedNodes : 0,
+      };
+    }
+    return null;
+  };
+
   // Every visit returns { value, changed } so a back-reference can hand out the projected
   // copy without counting as a change by itself.
   const visit = (node) => {
     if (typeof node === 'string') {
+      const pluginRes = tryPluginProjectors(node);
+      if (pluginRes) {
+        changed = true;
+        kinds.add('plugin');
+        stats.beforeChars += pluginRes.beforeChars;
+        stats.afterChars += pluginRes.afterChars;
+        stats.foldedNodes += pluginRes.foldedNodes;
+        return { value: pluginRes.value, changed: true };
+      }
       if (isAriaSnapshot(node)) {
         const res = projectAriaSnapshot(node, options);
         if (!res.changed) return { value: node, changed: false };
@@ -1079,7 +1130,10 @@ export function projectPayload(value, options = {}) {
       return { value: node, changed: false };
     }
     if (Array.isArray(node) || (node && typeof node === 'object')) {
-      if (!Array.isArray(node) && (node._projected === 'tabular' || (typeof node._projected === 'string' && node._projected.startsWith('declarative:')))) {
+      if (!Array.isArray(node) && (
+        node._projected === 'tabular'
+        || (typeof node._projected === 'string' && (node._projected.startsWith('declarative:') || node._projected.startsWith('plugin:')))
+      )) {
         return { value: node, changed: false };
       }
       const seen = memo.get(node);
@@ -1089,6 +1143,17 @@ export function projectPayload(value, options = {}) {
         // actually changed, so a shared object keeps being projected at every occurrence.
         if (!seen.done) return { value: seen.copy, changed: false };
         return { value: seen.changed ? seen.copy : node, changed: seen.changed };
+      }
+      const pluginRes = tryPluginProjectors(node);
+      if (pluginRes) {
+        changed = true;
+        kinds.add('plugin');
+        stats.beforeChars += pluginRes.beforeChars;
+        stats.afterChars += pluginRes.afterChars;
+        stats.foldedNodes += pluginRes.foldedNodes;
+        const rec = { copy: pluginRes.value, changed: true, done: true };
+        memo.set(node, rec);
+        return { value: pluginRes.value, changed: true };
       }
       if (profiles.length > 0) {
         for (const profile of profiles) {

@@ -3,6 +3,8 @@
 // Zero external dependencies; Node.js >=20 ESM. Importing this module stays side-effect free.
 import { spawn, spawnSync } from 'node:child_process';
 
+export const apiVersion = 1;
+export const capabilities = Object.freeze({ requiresExec: true, requiresNetwork: true });
 export const name = 'himalaya';
 
 const DEFAULT_MAILBOX_FALLBACK = 'INBOX';
@@ -1290,4 +1292,4 @@ export const piRules = [
   },
 ];
 
-export default { name, tools, recipes, rules, piRules };
+export default { apiVersion, capabilities, name, tools, recipes, rules, piRules };

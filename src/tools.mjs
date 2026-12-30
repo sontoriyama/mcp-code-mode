@@ -340,12 +340,24 @@ export function createRegistry({ plugins = [], externalPlugins = [], manifestPat
 
 export const TOOL_DENIED = 'TOOL_DENIED';
 export const UNKNOWN_MCP_ALIAS = 'UNKNOWN_MCP_ALIAS';
+export const NOT_AVAILABLE = 'NOT_AVAILABLE';
 
 export class ToolDeniedError extends ToolCallError {
   constructor(toolName, message = `tool denied by --deny-tools: ${toolName}`) {
     super(toolName, message);
     this.name = 'ToolDeniedError';
     this.code = TOOL_DENIED;
+  }
+}
+
+export class NotAvailableError extends ToolCallError {
+  constructor(toolName, alias, reason = null) {
+    const suffix = reason ? ` (${reason})` : '';
+    super(toolName, `upstream MCP server "${alias}" is not available${suffix}`);
+    this.name = 'NotAvailableError';
+    this.code = NOT_AVAILABLE;
+    this.alias = alias;
+    if (reason) this.reason = reason;
   }
 }
 
@@ -471,6 +483,7 @@ export function createScopedTools(registry, {
   policy = null,
   annotationsFor = null,
   ensureAnnotations = null,
+  checkAvailable = null,
 } = {}) {
   const checkAccess = (name, input, countable = true) => {
     if (isDenied(name)) {
@@ -486,14 +499,20 @@ export function createScopedTools(registry, {
   // blocked tool leaves no audit receipt and no upstream request. Annotations for
   // upstream MCP tools are resolved lazily (one catalog listing on first use)
   // because the lookup is async only when the tool was never listed.
+  // checkAvailable runs right after policy gating so TOOL_DENIED, READONLY_POLICY_BLOCKED,
+  // and DESTRUCTIVE_UNVERIFIED retain exact precedence over NOT_AVAILABLE.
   const gate = (name, run) => {
-    if (!policy) return run();
+    const runChecked = () => {
+      if (typeof checkAvailable === 'function') checkAvailable(name);
+      return run();
+    };
+    if (!policy) return runChecked();
     const annotations = typeof annotationsFor === 'function' ? annotationsFor(name) : undefined;
     if (annotations !== undefined || !name.startsWith('mcp.') || typeof ensureAnnotations !== 'function') {
       policy.check(name, annotations ?? null);
-      return run();
+      return runChecked();
     }
-    return gateUpstreamTool({ policy, name, annotationsFor, ensureAnnotations }).then(run);
+    return gateUpstreamTool({ policy, name, annotationsFor, ensureAnnotations }).then(runChecked);
   };
   const track = typeof onToolCall === 'function' ? onToolCall : null;
   const trackResult = typeof onToolResult === 'function' ? onToolResult : null;

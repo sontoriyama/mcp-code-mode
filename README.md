@@ -338,7 +338,25 @@ curl -s http://127.0.0.1:8787/mcp -H 'Content-Type: application/json' -H 'Accept
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}' -i
 ```
 
-`POST /mcp` takes one JSON-RPC message (stateless 2026-07-28 requests need no session; legacy `initialize` returns `Mcp-Session-Id`, which later calls must send; `DELETE /mcp` closes it). JSON-RPC errors come back in-band with HTTP 200; notifications get `202`; bodies over 1 MB get `413`. It binds `127.0.0.1` by default and refuses other addresses unless you pass `--allow-remote`. **There is no authentication: put it behind a reverse proxy with auth if you bind beyond loopback.**
+`POST /mcp` takes one JSON-RPC message (stateless 2026-07-28 requests need no session; legacy `initialize` returns `Mcp-Session-Id`, which later calls must send; `DELETE /mcp` closes it). JSON-RPC errors come back in-band with HTTP 200; notifications get `202`; bodies over 1 MB get `413`. It binds `127.0.0.1` by default and refuses other addresses unless you pass `--allow-remote`.
+
+For shared local multi-agent gateways, opt into Bearer auth and a single-instance PID/token lock file:
+
+- `--http-token <token|auto>` (or `CODEMODE_HTTP_TOKEN`): requires `Authorization: Bearer <token>` (timing-safe comparison; returns `401` with `WWW-Authenticate: Bearer` when missing/invalid). `auto` generates a 32-byte hex token without printing it to stderr (if `--http-lock` is also set, the token is written to that `0600` lock file so local agents can discover it — keep lock files in a private user directory).
+- `--http-lock <path>`: creates an atomic `0600` lock file (`{ pid, nonce, host, port, url, startedAt, token? }`), fails with `GATEWAY_ALREADY_RUNNING` if another live PID holds it (or if a fresh unreadable lock is still being initialized), recovers stale locks automatically, and removes it on clean shutdown only if both `pid` and `nonce` match.
+
+Without `--http-token`, the server has no authentication — bind beyond loopback only behind a reverse proxy with auth.
+
+### Level B ESM Plugins (`apiVersion: 1`) & Official Catalog
+
+External plugins loaded via `--plugin-dir <dir>` (or `MCP_CODE_MODE_PLUGIN_DIRS`) support `apiVersion: 1`, explicit `capabilities: { requiresExec, requiresNetwork }`, and domain `projectors` (`{ name, match, project }`) that run before declarative packs and core projectors while preserving all Anexo B invariants (`tools.*` returns raw payloads inside `run_code`, redaction runs before spill/projection, and `--sandbox quickjs` blocks external plugins unless `--allow-cli-plugins` is explicitly passed). Official opt-in plugins shipped under `examples/plugins/` (0 deps):
+
+- `examples/plugins/git` (`requiresExec: true`) and `examples/plugins/himalaya` (`requiresExec: true, requiresNetwork: true`)
+- `examples/plugins/issue-pr-slimmer` — Jira/Confluence ADF flattening + `customfield_*` stripping, Linear GraphQL `edges`/`nodes`, GitHub PR/issue slimmer
+- `examples/plugins/chrome-devtools` — anomalous/slow network requests and deduplicated console logs with top stack frames
+- `examples/plugins/notion` — recursive block tree flattener stripping author/metadata noise
+- `examples/plugins/sentry` — separates `in_app` frames from vendor frames and keeps the last 5 breadcrumbs
+- `examples/plugins/sec-audit` (`requiresExec: true`) — deduplicated severity-sorted parser & recipe for `trivy`, `semgrep`, `gitleaks`, and `npm audit`
 
 ### Standalone binary
 

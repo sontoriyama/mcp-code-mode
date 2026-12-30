@@ -16,7 +16,7 @@ import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools, sortToolsForFilter } from './tool-search.mjs';
 import { DEFAULT_READ_SPILL_BM25_MATCHES, MAX_BM25_QUERY_CHARS, MAX_BM25_QUERY_TERMS, MAX_READ_SPILL_BM25_MATCHES } from './spill-search.mjs';
-import { assertKnownMcpAlias, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
+import { assertKnownMcpAlias, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, NOT_AVAILABLE, NotAvailableError, ToolCallError, ToolDeniedError } from './tools.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, makeExecMatcher, makeReadOnlyToolMatcher, mcpAliasOf, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
 import { createSessionState } from './session-state.mjs';
@@ -354,6 +354,7 @@ export function createDispatcher({
   auditor = null,
   quotas = null,
   projectionProfiles = [],
+  pluginProjectors = [],
   sessionState = createSessionState(),
   sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false },
   notifyToolsListChanged = null,
@@ -1003,6 +1004,14 @@ export function createDispatcher({
             quotas: quotaLimits,
           });
           const runIncludeStack = typeof args?.includeStack === 'boolean' ? args.includeStack : Boolean(includeStack);
+          const checkAvailable = (toolName) => {
+            const alias = mcpAliasOf(toolName);
+            if (!alias || !aliasFailures.has(alias)) return;
+            const failure = aliasFailures.get(alias);
+            if (failure && Date.now() - failure.at < FAILURE_BACKOFF_MS) {
+              throw new NotAvailableError(toolName, alias, failure.reason ?? null);
+            }
+          };
           const scopeTools = createScopedTools(registry, {
             signal: controller.signal,
             isAllowed,
@@ -1011,6 +1020,7 @@ export function createDispatcher({
             policy: runPolicy,
             annotationsFor,
             ensureAnnotations,
+            checkAvailable,
             onToolCall: (name, input) => { runToolCalls += 1; return callTrace.begin(name, input); },
             onToolResult: (name, val, token) => {
               runUpstreamChars += measurePayloadChars(val);
@@ -1036,6 +1046,7 @@ export function createDispatcher({
             redactPatterns: compiledRedactPatterns,
             project: typeof args?.project === 'boolean' ? args.project : true,
             projectionProfiles,
+            pluginProjectors,
             includeStack: runIncludeStack,
             label: 'run_code',
             spillStem: 'run_code',
@@ -1115,6 +1126,7 @@ export function createDispatcher({
               }
               assertKnownMcpAlias(toolName, mcpBridge, denyTools, isStaticTool);
               await gateUpstreamTool({ policy: runPolicy, name: toolName, annotationsFor, ensureAnnotations });
+              checkAvailable(toolName);
               const callSignal = mergeSignals(controller.signal, opts?.signal);
               let traceToken;
               const invoke = (inp, extraSignal, budget) => {
@@ -1390,7 +1402,9 @@ export function createDispatcher({
         ? (getUnavailableAliases().includes(scopedAlias) ? [scopedAlias] : [])
         : getUnavailableAliases();
       const unavailableReasons = Object.create(null);
+      const unavailableCodes = Object.create(null);
       for (const a of unavailable) {
+        unavailableCodes[a] = NOT_AVAILABLE;
         const failure = aliasFailures.get(a);
         if (failure?.reason) unavailableReasons[a] = failure.reason;
       }
@@ -1407,6 +1421,7 @@ export function createDispatcher({
         })),
         ...(unavailable.length > 0 ? {
           unavailable,
+          unavailableCodes,
           ...(Object.keys(unavailableReasons).length > 0 ? { unavailableReasons } : {}),
         } : {}),
       });
@@ -1436,7 +1451,20 @@ export function createDispatcher({
             const failedAlias = scopedAliases[0];
             const failure = aliasFailures.get(failedAlias);
             const reason = failure?.reason ? ` (${failure.reason})` : '';
-            throw new Error(`describe_tool: upstream MCP server "${failedAlias}" is unavailable${reason}; cannot describe "${name}".`);
+            const message = `describe_tool: upstream MCP server "${failedAlias}" is unavailable${reason}; cannot describe "${name}".`;
+            return ok(id, {
+              resultType: 'complete',
+              isError: true,
+              content: [{ type: 'text', text: message }],
+              structuredContent: {
+                ok: false,
+                error: {
+                  code: NOT_AVAILABLE,
+                  alias: failedAlias,
+                  ...(failure?.reason ? { reason: failure.reason } : {}),
+                },
+              },
+            });
           }
           const rawMatches = entries.filter((candidate) => rawNameOf(candidate) === name);
           if (rawMatches.length === 1) {
@@ -1563,7 +1591,9 @@ export function createDispatcher({
       const truncated = offset + page.length < total;
       const unavailable = getRelevantUnavailableAliases(needle);
       const unavailableReasons = Object.create(null);
+      const unavailableCodes = Object.create(null);
       for (const alias of unavailable) {
+        unavailableCodes[alias] = NOT_AVAILABLE;
         const failure = aliasFailures.get(alias);
         if (failure?.reason) unavailableReasons[alias] = failure.reason;
       }
@@ -1578,6 +1608,7 @@ export function createDispatcher({
         } : {}),
         ...(unavailable.length > 0 ? {
           unavailable,
+          unavailableCodes,
           ...(Object.keys(unavailableReasons).length > 0 ? { unavailableReasons } : {}),
         } : {}),
         ...(filteredByPolicy > 0 ? { filteredByPolicy } : {}),
@@ -1799,6 +1830,7 @@ export async function runMcpServer({
   auditor = null,
   quotas = null,
   projectionProfiles = [],
+  pluginProjectors = [],
 }) {
   // Normalized before diverting stdio or creating the owned worker pool: invalid
   // limits, denyTools, or policy from a direct caller fail without leaving stdout diverted or leaking a pool.
@@ -1875,6 +1907,7 @@ export async function runMcpServer({
     auditor,
     quotas: quotaLimits,
     projectionProfiles,
+    pluginProjectors,
     notifyToolsListChanged: () => { void send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }); },
     stderrWrite,
   });

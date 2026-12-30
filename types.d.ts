@@ -589,3 +589,61 @@ export interface ProjectedPayload {
   kinds: string[];
   stats: { beforeChars: number; afterChars: number; foldedNodes: number; foldedRows: number; trimmedDocs: number };
 }
+
+/** Deterministic error code when an upstream MCP server is unavailable or in backoff. */
+export declare const NOT_AVAILABLE: 'NOT_AVAILABLE';
+
+/** Error thrown when an upstream MCP server is unavailable or in backoff. */
+export declare class NotAvailableError extends Error {
+  code: 'NOT_AVAILABLE';
+  toolName: string;
+  alias: string;
+  reason?: string;
+  constructor(toolName: string, alias: string, reason?: string | null);
+}
+
+/** Supported Level B external ESM plugin contract version. */
+export declare const SUPPORTED_PLUGIN_API_VERSION: 1;
+
+export interface PluginCapabilities {
+  requiresExec: boolean;
+  requiresNetwork: boolean;
+}
+
+export interface PluginProjector {
+  name: string;
+  plugin: string;
+  match: (node: unknown, toolContext?: Record<string, unknown> | null) => boolean;
+  project: (node: unknown, options?: ProjectorOptions) => {
+    value: unknown;
+    changed: boolean;
+    stats?: { inputChars?: number; outputChars?: number; foldedNodes?: number };
+  };
+}
+
+/** Validate a Level B external ESM plugin module against apiVersion 1. */
+export declare function validatePluginContract(mod: unknown, opts?: Record<string, unknown>): {
+  ok: true;
+  plugin: {
+    apiVersion: 1;
+    name: string;
+    path: string;
+    capabilities: PluginCapabilities;
+    projectors: readonly PluginProjector[];
+    [key: string]: unknown;
+  };
+};
+
+/** Collect all normalized projectors from loaded Level B plugins in load order. */
+export declare function collectPluginProjectors(plugins?: readonly unknown[]): readonly PluginProjector[];
+
+/** Shared HTTP gateway lifecycle options (opt-in Bearer auth and PID/token lock file). */
+export interface HttpGatewayOptions {
+  /** Bearer token or `'auto'` to generate a CSPRNG 32-byte hex token (also `CODEMODE_HTTP_TOKEN`). */
+  authToken?: string | null;
+  /** Atomic `0600` PID/URL/token lock file path preventing duplicate live gateways. */
+  lockFile?: string | null;
+}
+
+/** Unavailable alias error code map returned by `list_tools` / `search_tools`. */
+export type UnavailableCodesMap = Record<string, 'NOT_AVAILABLE'>;
