@@ -1,7 +1,7 @@
 // Safe configuration loader for codemode.config.json (user, explicit, and repo-scoped).
 // Enforces hard anti-repo-hijacking: a config inside a working repo can NEVER relax
 // sandbox, policy, redaction, plugin dirs, manifests, MCP upstreams, or audit settings.
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -99,22 +99,49 @@ export function resolveUserConfigPath(env = process.env) {
 export function loadConfigFile(filePath, { scope = 'user', cwd = process.cwd() } = {}) {
   const resolved = resolve(cwd, filePath);
   const warnings = [];
-  if (!existsSync(resolved)) {
-    if (scope === 'explicit') {
-      throw new Error(`config file not found: ${filePath}`);
+  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  let fd;
+  try {
+    fd = openSync(resolved, openFlags);
+  } catch (e) {
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) {
+      if (scope === 'explicit') {
+        throw new Error(`config file not found: ${filePath}`);
+      }
+      return { exists: false, path: resolved, scope, data: {}, packRequests: [], warnings };
     }
-    return { exists: false, path: resolved, scope, data: {}, packRequests: [], warnings };
+    if (e && e.code === 'ELOOP') {
+      throw new Error(`config file must not be a symlink: ${filePath}`);
+    }
+    throw e;
   }
-  const stat = statSync(resolved);
-  if (!stat.isFile()) {
-    throw new Error(`config path is not a regular file: ${filePath}`);
-  }
-  if (stat.size > MAX_CONFIG_BYTES) {
-    throw new Error(`config file exceeds ${MAX_CONFIG_BYTES} bytes: ${filePath}`);
+  let stat;
+  let content;
+  try {
+    stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`config path is not a regular file: ${filePath}`);
+    }
+    if (stat.size > MAX_CONFIG_BYTES) {
+      throw new Error(`config file exceeds ${MAX_CONFIG_BYTES} bytes: ${filePath}`);
+    }
+    const buf = Buffer.allocUnsafe(MAX_CONFIG_BYTES + 1);
+    let total = 0;
+    while (total <= MAX_CONFIG_BYTES) {
+      const n = readSync(fd, buf, total, buf.length - total, null);
+      if (n === 0) break;
+      total += n;
+    }
+    if (total > MAX_CONFIG_BYTES) {
+      throw new Error(`config file exceeds ${MAX_CONFIG_BYTES} bytes: ${filePath}`);
+    }
+    content = buf.toString('utf8', 0, total);
+  } finally {
+    closeSync(fd);
   }
   let raw;
   try {
-    raw = JSON.parse(readFileSync(resolved, 'utf8'));
+    raw = JSON.parse(content);
   } catch (e) {
     throw new Error(`config JSON parse error in ${filePath}: ${e instanceof Error ? e.message : String(e)}`);
   }
@@ -167,11 +194,14 @@ export function loadConfigFile(filePath, { scope = 'user', cwd = process.cwd() }
     if (!Array.isArray(data.packs) || data.packs.some((p) => typeof p !== 'string' || p.trim() === '')) {
       throw new Error(`${filePath}: "packs" must be an array of non-empty path strings`);
     }
+    const canonicalCwd = scope === 'repo'
+      ? (() => { try { return (realpathSync.native ?? realpathSync)(resolve(cwd)); } catch { return resolve(cwd); } })()
+      : null;
     for (const p of data.packs) {
       packRequests.push({
         path: p.trim(),
         allowManifest: scope !== 'repo',
-        confinedRoot: scope === 'repo' ? resolve(cwd) : null,
+        confinedRoot: canonicalCwd,
         scope,
       });
     }

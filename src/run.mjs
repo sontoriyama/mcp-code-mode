@@ -2345,9 +2345,16 @@ async function main() {
       ...cliPackPaths.map((p) => ({ path: p, allowManifest: true, confinedRoot: null })),
     ];
     if (allPackRequests.length > 0 && !wantsHelpOnly) {
-      const cliSandboxQuickjs = argvRequestsQuickjsSandbox(argv, process.env);
-      const cliDisabledSandbox = argv.some((a) => a === '--sandbox=none' || (a === '--sandbox' && argv[argv.indexOf(a) + 1] === 'none'));
-      const cfgSandboxQuickjs = !cliDisabledSandbox && process.env.CODEMODE_SANDBOX === undefined && effectiveConfig.config?.sandbox === 'quickjs';
+      let lastCliSandbox = null;
+      for (let i = 0; i < argv.length; i += 1) {
+        const a = argv[i];
+        if (a === '--') break;
+        if (a === '--sandbox' && i + 1 < argv.length) { lastCliSandbox = argv[i + 1]; i += 1; }
+        else if (a.startsWith('--sandbox=')) lastCliSandbox = a.slice('--sandbox='.length);
+      }
+      const cliSandboxQuickjs = lastCliSandbox === 'quickjs' || (lastCliSandbox === null && argvRequestsQuickjsSandbox(argv, process.env));
+      const cliDisabledSandbox = lastCliSandbox === 'none';
+      const cfgSandboxQuickjs = !cliDisabledSandbox && lastCliSandbox === null && process.env.CODEMODE_SANDBOX === undefined && effectiveConfig.config?.sandbox === 'quickjs';
       const allowCliPluginsEffective = argvHasFlag(argv, '--allow-cli-plugins') || effectiveConfig.config?.allowCliPlugins === true;
       const quickjsNoCli = (cliSandboxQuickjs || cfgSandboxQuickjs) && !allowCliPluginsEffective;
       try {
@@ -2405,7 +2412,7 @@ async function main() {
       opts.recipePreset = presetName;
     }
     if (process.env.CODEMODE_MAX_OUTPUT_CHARS === undefined && Number.isInteger(cfg.maxOutputChars) && cfg.maxOutputChars >= 64) {
-      process.env.CODEMODE_MAX_OUTPUT_CHARS = String(cfg.maxOutputChars);
+      opts.maxOutputChars = cfg.maxOutputChars;
     }
     if (!argvHasAnyFlag(argv, ['--sandbox']) && process.env.CODEMODE_SANDBOX === undefined && typeof cfg.sandbox === 'string') {
       opts.sandbox = parseSandboxMode(cfg.sandbox, 'config.sandbox');
@@ -3355,7 +3362,8 @@ async function main() {
     ? (basename(opts.programPath, extname(opts.programPath)) || programLabel)
     : programLabel;
   const outConfig = resolveOutDirConfig(process.env, process.cwd(), opts.spillDir);
-  const rawMaxChars = process.env.CODEMODE_MAX_OUTPUT_CHARS;
+  const rawMaxChars = process.env.CODEMODE_MAX_OUTPUT_CHARS
+    ?? (Number.isInteger(opts.maxOutputChars) ? String(opts.maxOutputChars) : undefined);
   const parsedExplicitMaxChars = Number(rawMaxChars);
   const hasExplicitMaxChars = rawMaxChars !== undefined
     && String(rawMaxChars).trim() !== ''

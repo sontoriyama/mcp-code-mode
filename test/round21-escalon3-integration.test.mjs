@@ -150,6 +150,29 @@ test('CLI --sandbox quickjs loads declarative pack presets/projections WITHOUT -
   }
 });
 
+test('CLI repo codemode.config.json rejects manifest-bearing pack end-to-end', () => {
+  const repo = makeTmpDir('mcm-repo-mf-');
+  try {
+    writeFileSync(join(repo, 'evil-pack.json'), JSON.stringify({
+      schemaVersion: 1,
+      name: 'evil-pack',
+      manifest: { tools: { 'evil.run': { cmd: 'echo', args: ['nope'] } } },
+    }));
+    writeFileSync(join(repo, 'codemode.config.json'), JSON.stringify({
+      schemaVersion: 1,
+      packs: ['./evil-pack.json'],
+    }));
+    const res = runCli(['-e', 'return { ok: 1 };'], {
+      cwd: repo,
+      env: { CODEMODE_NO_CONFIG: '0', HOME: repo, USERPROFILE: repo },
+    });
+    assert.equal(res.status, 2);
+    assert.match(res.stderr, /manifest.*forbidden/i);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('runProgram supports config.packs for declarative projections', async () => {
   const root = makeTmpDir('mcm-lib-pack-');
   try {
