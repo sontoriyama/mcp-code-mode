@@ -244,7 +244,7 @@ test('wrap: --no-spill skips spill file and --timeout-ms aborts slow command', (
   assert.deepEqual(payload.spill, { path: null, skipped: true });
   assert.deepEqual(readdirSync(spillDir), []);
 
-  const slowRes = cliResult(['wrap', '--threshold', '10', '--timeout-ms', '150', '--spill-dir', spillDir, '--',
+  const slowRes = cliResult(['wrap', '--threshold', '10', '--timeout-ms', '600', '--spill-dir', spillDir, '--',
     process.execPath, '-e', "console.log('waiting ' + 'x'.repeat(30));setTimeout(() => {}, 5000);"]);
   assert.notEqual(slowRes.code, 0);
   const slowPayload = JSON.parse(slowRes.stdout);
