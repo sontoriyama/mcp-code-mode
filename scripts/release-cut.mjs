@@ -56,6 +56,21 @@ function run(cmd, args, options = {}) {
   return execFileSync(cmd, args, { encoding: 'utf8', shell, cwd: ROOT, ...options }).trim();
 }
 
+function runGh(args) {
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    try {
+      return execFileSync('gh', args, { encoding: 'utf8', cwd: ROOT }).trim();
+    } catch (error) {
+      const detail = String(error?.stderr ?? error?.message ?? error);
+      const transient = /error connecting to api\.github\.com|HTTP 5\d\d|timeout|EAI_AGAIN|ECONNRESET/i.test(detail);
+      if (attempt === 4 || !transient) throw error;
+      console.error(`gh ${args[0]} ${args[1] ?? ''} failed transiently, retrying (${attempt}/4)`);
+      sleep(5000);
+    }
+  }
+  throw new Error('unreachable');
+}
+
 function step(message) {
   console.log(`\n== ${message}`);
 }
@@ -74,7 +89,7 @@ function sleep(ms) {
 
 function waitForCi(pr) {
   for (let attempt = 0; attempt < 90; attempt += 1) {
-    const raw = run('gh', ['pr', 'view', String(pr), '--json', 'statusCheckRollup']);
+    const raw = runGh(['pr', 'view', String(pr), '--json', 'statusCheckRollup']);
     const rollup = JSON.parse(raw).statusCheckRollup ?? [];
     const pending = rollup.filter((check) => {
       const state = check.status ?? check.state;
@@ -96,7 +111,7 @@ function waitForCi(pr) {
 
 function waitForWorkflow(workflow, tag) {
   for (let attempt = 0; attempt < 90; attempt += 1) {
-    const raw = run('gh', ['run', 'list', '--workflow', workflow, '--limit', '30',
+    const raw = runGh(['run', 'list', '--workflow', workflow, '--limit', '30',
       '--json', 'headBranch,status,conclusion,url']);
     const runs = JSON.parse(raw).filter((entry) => entry.headBranch === tag);
     const latest = runs[0];
@@ -148,7 +163,7 @@ function main(argv) {
   run('git', ['push', '-u', 'origin', `release/${tag}`]);
 
   step('Opening the pull request');
-  const prUrl = run('gh', ['pr', 'create', '--base', 'main', '--head', `release/${tag}`,
+  const prUrl = runGh(['pr', 'create', '--base', 'main', '--head', `release/${tag}`,
     '--title', `chore(release): ${tag}`,
     '--body', `Version bump to ${version}. No source changes beyond the release bump.`]);
   console.log(prUrl);
@@ -162,8 +177,8 @@ function main(argv) {
   waitForCi(prNumber);
 
   step('Merging the pull request');
-  run('gh', ['pr', 'merge', prNumber, '--merge', '--admin']);
-  const state = JSON.parse(run('gh', ['pr', 'view', prNumber, '--json', 'state'])).state;
+  runGh(['pr', 'merge', prNumber, '--merge', '--admin']);
+  const state = JSON.parse(runGh(['pr', 'view', prNumber, '--json', 'state'])).state;
   if (state !== 'MERGED') throw new Error(`PR #${prNumber} is ${state}, not MERGED`);
   run('git', ['checkout', 'main']);
   run('git', ['pull', '--ff-only', 'origin', 'main']);
