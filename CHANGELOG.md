@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.36.0] - 2026-12-30
+
+### Added
+
+- **Tabular/SQL and Fetch projectors (`src/project.mjs`, `types.d.ts`):** `isTabularResult` and `projectTabularResult` detect homogeneous arrays of objects (including `{ rows }` / `{ data }` wrappers) and bound rows (`maxRows: 10`), columns (`maxColumns: 12`, or an explicit `columns` list) and cells (`maxCellChars: 160` + `…`), emitting `{ _projected: 'tabular', rowCount, shownRows, truncated, columns, omittedColumns?, totalColumns?, rows }` with every row validated and double projection guarded. `isFetchDocument` and `projectFetchDocument` trim long HTML/Markdown fetch documents in linear time (no backtracking regexes) to Title, URL, main sections and deduplicated Key links, with a fixed-point footer of exact length (`… (trimmed from N to M chars; full document in spill)`).
+- **Anexo B guarantees preserved on every projector path:** `tools.mcp.*` inside `run_code` still returns the raw redacted payload, redaction runs before the spill write and before projection, `--no-spill` never projects (`noSpill` is forwarded in `src/lib.mjs`), and `--cache` stores the raw redacted payload; the pure-ARIA `projection` shape is unchanged.
+- **`stats` v2 diagnostics (100 % local, no payloads — `src/telemetry.mjs`, `src/stats.mjs`, `src/run.mjs`, `src/mcp-server.mjs`):** telemetry schema v3 while still reading v1/v2 stores, sanitized call-source attribution (`classifyCallSource` / `summarizeCallSources`: `mcp-upstream`, `plugin`, `cli`; URLs and tokens collapse to `external`), schema-token estimates (`scanSchemaSavings`, `est. chars/4`) comparing harness direct configs against `upstreams.json` (`scanConfigs: false` by default in the API, `true` in the CLI), `stats --failures [--audit-log <file>]` aggregating sanitized failures from telemetry and an NDJSON audit log (symlinks rejected, bounded 16 MiB `readSync` read, malformed lines tolerated), failure attribution taken only from `outcome.envelope.error.toolName`, and deterministic actionable recommendations (`buildRecommendations`: `migrate --absorb-mcps --dry-run` hints and per-failure-code hints).
+- **Harness Fit report (`scripts/harness-probe.mjs --report` / `--markdown`):** `buildHarnessReport` and `formatHarnessReportMarkdown` label every row without a non-skipped run as `Unmeasured`.
+- **Offline deterministic task eval (`bench/task-eval.mjs`, `npm run bench:eval`):** 6 tasks run offline and report `pass@1` and median turns (`pass@1: 100.0% (6/6)`, median 1 turn in the reference run).
+- **Program helpers and issue #37 fixes (`src/lib.mjs`, redaction / `spill.save`):** added the `execResult` helper, tightened redaction and `spill.save`, and fixed the reported issue #37 items.
+
+### Fixed
+
+- **UTF-8-safe truncation and trace cancellation:** truncation preserves UTF-8 boundaries, raw spill cleanup is guarded, failed traces are cancelled, and a pending call entry is cancelled by its exact token.
+- **Review fixes on the tabular and fetch projectors:** every tabular row is validated instead of only the sampling window, the fetch footer loop reaches a fixed point with the exact trimmed length, `runFailure` attributes `sourceKind` / `sourceId` from `error.toolName` instead of `calls[0]`, and `readAuditFailures` reads through the bounded `readSync` loop.
+
 ## [2.35.0] - 2026-12-30
 
 ### Added
