@@ -187,7 +187,7 @@ export function isSelfMcpEntry(alias, entry) {
   const args = Array.isArray(entry.args) ? entry.args.filter((a) => typeof a === 'string') : [];
   const base = cmd ? (cmd.split(/[\\/]/).pop() ?? '').toLowerCase() : '';
   if (/^mcp-code-mode(\.(cmd|exe|bat|ps1|mjs))?$/.test(base)) return true;
-  if (/^node(\.exe)?$/.test(base) && args.length > 0) {
+  if (/^(node|bun)(\.exe)?$/.test(base) && args.length > 0) {
     const first = (args[0].split(/[\\/]/).pop() ?? '').toLowerCase();
     if ((first === 'cli.mjs' || first === 'run.mjs') && args.includes('--serve-mcp')) {
       if (packageNameForScript(args[0]) === PKG_NAME) return true;
@@ -200,7 +200,6 @@ export function isSelfMcpEntry(alias, entry) {
       return true;
     }
   }
-  if (alias === DEFAULT_SERVER_NAME && args.includes('--serve-mcp')) return true;
   return false;
 }
 
@@ -572,7 +571,12 @@ function buildCodexSelfTomlBlock(upstreamsPath, eol = '\n') {
 }
 
 function buildJsonSelfEntry(upstreamsPath, existingEntry = null) {
-  const prevEnv = isPlainObject(existingEntry?.env) ? { ...existingEntry.env } : {};
+  const prevEnv = {};
+  if (isPlainObject(existingEntry?.env)) {
+    for (const [k, v] of Object.entries(existingEntry.env)) {
+      if (typeof v === 'string') prevEnv[k] = v;
+    }
+  }
   prevEnv[SELF_ENV_KEY] = '1';
   return {
     command: 'mcp-code-mode',
@@ -763,8 +767,15 @@ export function absorbMcps({
       const denyReason = keepReason ?? checkHardDenylist(alias, entry);
       if (denyReason) {
         if (alias === DEFAULT_SERVER_NAME) {
+          if (denyReason === 'self-mcp-code-mode' && !keepReason) {
+            keptDirect.push({ alias, reason: 'self-mcp-code-mode' });
+            continue;
+          }
+          const remedy = keepReason
+            ? `remove "${DEFAULT_SERVER_NAME}" from --keep-direct and retry`
+            : `rename or remove the conflicting "${DEFAULT_SERVER_NAME}" entry (${denyReason}) in ${configPath} and retry`;
           const conflict = new Error(
-            `cannot migrate ${spec.label}: harness entry "${DEFAULT_SERVER_NAME}" is kept direct (${denyReason}) and would be overwritten by the generated mcp-code-mode entry`,
+            `cannot migrate ${spec.label}: harness entry "${DEFAULT_SERVER_NAME}" is kept direct (${denyReason}) and would be overwritten by the generated mcp-code-mode entry; ${remedy}`,
           );
           conflict.code = 'MIGRATE_CONFLICT';
           throw conflict;
