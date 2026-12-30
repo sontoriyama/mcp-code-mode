@@ -9,7 +9,24 @@ pushed but unreleased, and never ask whether to release: bump the version (`pack
 `CHANGELOG.md`, `server.json`, and any doc quoting the version) on the PR branch so the merged
 `main` commit already carries it.
 
-## Steps
+## One command
+
+```bash
+npm run release:cut -- patch     # or minor / major
+npm run release:cut -- --version 2.37.0
+npm run release:cut -- patch --dry-run    # plan only
+npm run release:cut -- patch --no-merge   # stop after the PR is open
+```
+
+`release:cut` does the whole list below in one run: it bumps `package.json`, `server.json`,
+`gemini-extension.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and the
+README snippets, seals the `## [Unreleased]` section of `CHANGELOG.md` with the new version and
+today's date, commits on `release/vX.Y.Z`, opens the PR, waits for CI, merges with `--admin`,
+tags the merged commit, waits for `Publish`, and finishes with `npm run release:verify`.
+It refuses to start on a dirty tree or off `main`. The manual steps below are the fallback when
+something needs to be done by hand.
+
+## Steps (manual fallback)
 
 1. **Branch work is pushed, then a PR is opened.** CI (`ci.yml`) only triggers on `pull_request`
    and `push` to `main`; pushing a branch alone produces no CI run. The version bump for the release
