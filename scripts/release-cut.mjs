@@ -191,8 +191,21 @@ function main(argv) {
   const publishUrl = waitForWorkflow('Publish', tag);
   console.log(publishUrl);
 
-  step('Verifying the release landed');
-  console.log(run('npm', ['run', '--silent', 'release:verify']));
+  step('Verifying the release landed (waiting for npm registry propagation)');
+  let verified = false;
+  for (let attempt = 1; attempt <= 15; attempt += 1) {
+    try {
+      console.log(run('npm', ['run', '--silent', 'release:verify']));
+      verified = true;
+      break;
+    } catch (error) {
+      const detail = String(error?.stdout ?? error?.message ?? '');
+      if (attempt === 15 || !/npm registry serves the released version/.test(detail)) throw error;
+      console.error(`registry has not propagated ${version} yet (${attempt}/15), waiting 20s`);
+      sleep(20000);
+    }
+  }
+  if (!verified) throw new Error('release:verify did not pass');
 
   step('Done. Next: npm i -g . && mcp-code-mode --install-skill all --force && mcp-code-mode --doctor --compact');
 }
