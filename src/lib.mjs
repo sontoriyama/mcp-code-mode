@@ -400,6 +400,7 @@ export async function runProgram(options = {}) {
       spill: createSpillHelper(outConfig),
       outDir: outConfig,
       alwaysSpill: Boolean(cfg.alwaysSpill),
+      noSpill: Boolean(cfg.noSpill),
       compact: effectiveCompact,
       redact: cfg.redact !== false,
       redactPatterns,

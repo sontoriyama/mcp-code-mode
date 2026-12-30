@@ -53,12 +53,14 @@ import {
 } from './recipes.mjs';
 import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
 import {
+  classifyCallSource,
   computeRunSavings,
   formatRunSavingsLine,
   isSavingsSummaryRequested,
   isTelemetryDisabled,
   parseSinceEpochMs,
   recordLocalSavings,
+  summarizeCallSources,
 } from './telemetry.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { BUILTIN_PLUGIN_NAMES, CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
@@ -367,6 +369,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     recipeDiff: false,
     recipeRerunFailed: false,
     statsRequested: false,
+    statsFailures: false,
     statsSinceRaw: null,
     statsSinceExplicit: false,
     statsSinceMs: null,
@@ -1146,6 +1149,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
       opts.recipeDiff = true;
     } else if (arg === '--rerun-failed') {
       opts.recipeRerunFailed = true;
+    } else if (arg === '--failures') {
+      opts.statsFailures = true;
     } else if (arg === '--since') {
       if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
         throw new Error('--since requires a timestamp (epoch milliseconds or ISO-8601, e.g. 1798246800000 or 2026-12-27T01:00:00Z)');
@@ -1206,6 +1211,9 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
       ? '--version'
       : (opts.mode === 'help-all') ? '--help' : `--${opts.mode}`;
     throw new Error(`stats cannot be combined with ${flag}`);
+  }
+  if (opts.statsFailures && opts.mode !== 'stats') {
+    throw new Error('--failures requires the stats|gain command');
   }
   if (opts.statsSinceExplicit && opts.mode !== 'stats') {
     // --since is a stats|gain option: reject it with any other mode, help included, so a typo
@@ -1607,7 +1615,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [] } =
     if (opts.hookEnforceMode !== null) {
       throw new Error('--enforce-mode can only be used with --print-hook --enforce or --hook-eval');
     }
-    if (opts.auditLog !== null) {
+    if (opts.auditLog !== null && !opts.statsFailures) {
       throw new Error('--audit-log cannot be combined with stats');
     }
     if (opts.replayStore !== null) {
@@ -1920,7 +1928,7 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 
 function statsHelpText() {
   return [
-    'usage: mcp-code-mode stats|gain [--json] [--since <epochMs|ISO>]',
+    'usage: mcp-code-mode stats|gain [--json] [--since <epochMs|ISO>] [--failures] [--audit-log <file>]',
     '',
     'Prints the local savings summary for this workspace from the local telemetry store',
     '(zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and',
@@ -1929,6 +1937,8 @@ function statsHelpText() {
     'options:',
     '  --json            Print the same report as canonical JSON (no decoration)',
     '  --since <epochMs|ISO>  Report only runs recorded at or after this moment (epoch milliseconds or ISO-8601)',
+    '  --failures        Include aggregated sanitized failure diagnostics from telemetry/audit log',
+    '  --audit-log <file>  Optional NDJSON audit log to include with --failures (no payloads read)',
     '  --no-telemetry    Show the disabled notice instead of reading the store',
     '  --help, -h        Show this help',
     '',
@@ -2671,6 +2681,11 @@ async function main() {
         cwd: process.cwd(),
         env: process.env,
         disabled: opts.noTelemetry,
+        scanConfigs: true,
+        ...(opts.statsFailures ? {
+          failures: true,
+          auditLogPath: opts.auditLog || process.env.CODEMODE_AUDIT_LOG || null,
+        } : {}),
         ...(opts.statsSinceMs === null ? {} : { sinceMs: opts.statsSinceMs }),
       });
       console.log(opts.json ? formatStatsJson(report) : formatStatsHuman(report));
@@ -3393,6 +3408,21 @@ async function main() {
         : '';
     const outBytes = Buffer.byteLength(outcome.text, 'utf8');
     const shownBytes = Buffer.byteLength(shown, 'utf8');
+    const runSources = summarizeCallSources(outcome.envelope?.stats?.calls ?? []);
+    const runFailure = !outcome.ok && outcome.envelope?.error
+      ? (() => {
+        const lastCall = Array.isArray(outcome.envelope?.stats?.calls) && outcome.envelope.stats.calls.length > 0
+          ? outcome.envelope.stats.calls[0]
+          : null;
+        const src = lastCall ? classifyCallSource(lastCall.tool ?? '', { alias: lastCall.alias ?? '' }) : null;
+        return {
+          code: outcome.timedOut
+            ? 'TIMEOUT'
+            : (outcome.envelope.error.code || outcome.envelope.error.kind || 'ERROR'),
+          ...(src ?? {}),
+        };
+      })()
+      : null;
     const runSavings = computeRunSavings({
       toolCalls: outcome.envelope?.stats?.toolCalls ?? 0,
       compact: opts.compact,
@@ -3400,6 +3430,8 @@ async function main() {
       shownBytes,
       cacheStats: outcome.envelope?.stats?.cache ?? null,
       spillBytes: outPath ? outBytes : 0,
+      sources: runSources,
+      failure: runFailure,
     });
     if (!opts.noTelemetry) {
       recordLocalSavings(runSavings, { env: process.env, cwd: process.cwd() });

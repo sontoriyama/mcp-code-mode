@@ -15,13 +15,103 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { BUILTIN_PLUGIN_NAMES } from './builtin-plugins.mjs';
 import { listSpills } from './spill.mjs';
 
-export const TELEMETRY_SCHEMA_VERSION = 2;
+export const TELEMETRY_SCHEMA_VERSION = 3;
 export const TELEMETRY_FILENAME = 'savings-summary.json';
 // Additive per-run ledger bound: the aggregate counters stay authoritative and unbounded,
 // while windowed views (`stats --since`) only see the most recent runs kept here.
 export const TELEMETRY_RUNS_LOG_MAX = 500;
+export const TELEMETRY_MAX_SOURCES = 64;
+export const TELEMETRY_MAX_FAILURES = 100;
+
+const BUILTIN_PLUGIN_SET = new Set(BUILTIN_PLUGIN_NAMES);
+const SAFE_SOURCE_ID_RE = /[^a-zA-Z0-9._-]/g;
+const SAFE_ERROR_CODE_RE = /^[A-Z0-9_]{1,64}$/;
+
+export function sanitizeSourceId(raw) {
+  let text = String(raw ?? '').trim();
+  if (!text) return 'unknown';
+  // Never store URL hostnames, paths, or query tokens in telemetry.
+  if (/[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text) || text.includes('?')) return 'external';
+  const hIdx = text.indexOf('#');
+  if (hIdx !== -1) text = text.slice(0, hIdx);
+  if (text.includes('/') || text.includes('\\')) {
+    const parts = text.split(/[\\/]+/).filter(Boolean);
+    text = parts[parts.length - 1] ?? 'unknown';
+    if (/^(?:sk-|ghp_|gho_|tvly-|gsk_|hf_|token=)/i.test(text) || text.length > 32) {
+      return 'external';
+    }
+  }
+  const clean = text.replace(SAFE_SOURCE_ID_RE, '').slice(0, 48);
+  if (!clean || /^(?:sk-|ghp_|gho_|tvly-|gsk_|hf_)/i.test(clean)) return 'external';
+  return clean;
+}
+
+export function classifyCallSource(name, { alias = '' } = {}) {
+  const rawName = String(name ?? '').trim();
+  const rawAlias = String(alias ?? '').trim();
+  const full = rawAlias ? `${rawAlias}.${rawName}` : rawName;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(full) || full.includes('?')) {
+    return { sourceKind: 'cli', sourceId: sanitizeSourceId(full) };
+  }
+  const parts = full.split('.').filter(Boolean);
+  if (parts[0] === 'mcp' && parts.length >= 2) {
+    return { sourceKind: 'mcp-upstream', sourceId: sanitizeSourceId(parts[1]) };
+  }
+  if (parts.length >= 1 && BUILTIN_PLUGIN_SET.has(parts[0])) {
+    return { sourceKind: 'plugin', sourceId: sanitizeSourceId(parts[0]) };
+  }
+  return { sourceKind: 'cli', sourceId: sanitizeSourceId(parts[0] || rawAlias || rawName || 'unknown') };
+}
+
+export function summarizeCallSources(calls = []) {
+  if (!Array.isArray(calls) || calls.length === 0) return [];
+  const counts = new Map();
+  for (const call of calls) {
+    if (!call || typeof call !== 'object') continue;
+    const { sourceKind, sourceId } = classifyCallSource(call.tool ?? call.name ?? '', { alias: call.alias ?? '' });
+    const key = `${sourceKind}\0${sourceId}`;
+    const prev = counts.get(key);
+    if (prev) prev.calls += 1;
+    else counts.set(key, { sourceKind, sourceId, calls: 1 });
+  }
+  return [...counts.values()]
+    .sort((a, b) => b.calls - a.calls || (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0))
+    .slice(0, TELEMETRY_MAX_SOURCES);
+}
+
+function sanitizeSourceEntries(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const kind = item.sourceKind === 'mcp-upstream' || item.sourceKind === 'plugin' || item.sourceKind === 'cli'
+      ? item.sourceKind
+      : 'cli';
+    const sourceId = sanitizeSourceId(item.sourceId);
+    const calls = nonNegInt(item.calls);
+    if (calls > 0) out.push({ sourceKind: kind, sourceId, calls });
+    if (out.length >= TELEMETRY_MAX_SOURCES) break;
+  }
+  return out;
+}
+
+export function sanitizeFailureEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const codeRaw = String(raw.code ?? raw.errorCode ?? raw.kind ?? '').trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+  const code = SAFE_ERROR_CODE_RE.test(codeRaw) ? codeRaw : 'ERROR';
+  const sourceKind = raw.sourceKind === 'mcp-upstream' || raw.sourceKind === 'plugin' || raw.sourceKind === 'cli'
+    ? raw.sourceKind
+    : null;
+  const sourceId = raw.sourceId ? sanitizeSourceId(raw.sourceId) : null;
+  return {
+    code,
+    ...(sourceKind ? { sourceKind } : {}),
+    ...(sourceId ? { sourceId } : {}),
+  };
+}
 
 const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
 
@@ -174,6 +264,8 @@ function emptyStore() {
     spillBytesWritten: 0,
     runsLogged: 0,
     runsLog: [],
+    sources: [],
+    failures: [],
   };
 }
 
@@ -189,6 +281,8 @@ function sanitizeRunEntry(raw) {
   if (!Number.isFinite(parsedAt) || parsedAt < 0) return null;
   const at = Math.floor(parsedAt);
   if (!isRepresentableDateMs(at)) return null;
+  const sources = sanitizeSourceEntries(raw.sources);
+  const failure = sanitizeFailureEntry(raw.failure);
   return {
     at,
     // Explicit flag when present; older entries fall back to "moved some bytes" inference.
@@ -203,6 +297,8 @@ function sanitizeRunEntry(raw) {
     cacheMisses: nonNegInt(raw.cacheMisses),
     spillsWritten: nonNegInt(raw.spillsWritten),
     spillBytes: nonNegInt(raw.spillBytes),
+    ...(sources.length > 0 ? { sources } : {}),
+    ...(failure ? { failure } : {}),
   };
 }
 
@@ -216,11 +312,52 @@ function sanitizeRunsLog(raw) {
   return entries.length > TELEMETRY_RUNS_LOG_MAX ? entries.slice(-TELEMETRY_RUNS_LOG_MAX) : entries;
 }
 
+function mergeSources(existing = [], added = []) {
+  const map = new Map();
+  for (const item of [...existing, ...added]) {
+    if (!item || typeof item !== 'object') continue;
+    const calls = nonNegInt(item.calls);
+    if (calls <= 0) continue;
+    const kind = item.sourceKind === 'mcp-upstream' || item.sourceKind === 'plugin' || item.sourceKind === 'cli'
+      ? item.sourceKind
+      : 'cli';
+    const sourceId = sanitizeSourceId(item.sourceId);
+    const key = `${kind}\0${sourceId}`;
+    const prev = map.get(key);
+    if (prev) prev.calls += calls;
+    else map.set(key, { sourceKind: kind, sourceId, calls });
+  }
+  return [...map.values()]
+    .sort((a, b) => b.calls - a.calls || (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0))
+    .slice(0, TELEMETRY_MAX_SOURCES);
+}
+
+function aggregateFailures(entries = []) {
+  const byCode = {};
+  const bySource = {};
+  let total = 0;
+  for (const raw of entries) {
+    const f = sanitizeFailureEntry(raw);
+    if (!f) continue;
+    total += 1;
+    byCode[f.code] = (byCode[f.code] ?? 0) + 1;
+    if (f.sourceKind && f.sourceId) {
+      const sk = `${f.sourceKind}:${f.sourceId}`;
+      bySource[sk] = (bySource[sk] ?? 0) + 1;
+    }
+  }
+  return { total, byCode, bySource };
+}
+
 function sanitizeStore(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyStore();
-  // v1 stores have no runsLog: they load cleanly with an empty ledger (pre-change runs
-  // keep counting in the aggregate but cannot be attributed to any time window).
+  // v1/v2 stores load cleanly with empty v3 arrays (pre-change runs keep counting in the
+  // aggregate and cannot invent source/failure attribution).
   const runsLog = sanitizeRunsLog(raw.runsLog);
+  const sources = sanitizeSourceEntries(raw.sources);
+  const failures = Array.isArray(raw.failures)
+    ? raw.failures.map(sanitizeFailureEntry).filter(Boolean).slice(-TELEMETRY_MAX_FAILURES)
+    : [];
   return {
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
@@ -238,6 +375,8 @@ function sanitizeStore(raw) {
     // window note can tell pre-v2 runs apart from runs evicted by the cap.
     runsLogged: Math.max(nonNegInt(raw.runsLogged), runsLog.length),
     runsLog,
+    sources,
+    failures,
   };
 }
 
@@ -305,6 +444,8 @@ export function computeRunSavings({
   shownBytes = 0,
   cacheStats = null,
   spillBytes = 0,
+  sources = null,
+  failure = null,
 } = {}) {
   const calls = nonNegInt(toolCalls);
   const collapsedCalls = Math.max(0, calls - 1);
@@ -322,6 +463,8 @@ export function computeRunSavings({
   const cacheHitRatePct = roundPct(cacheHits, cacheTotal);
 
   const spilledBytes = nonNegInt(spillBytes);
+  const cleanSources = sanitizeSourceEntries(sources);
+  const cleanFailure = sanitizeFailureEntry(failure);
 
   return {
     toolCalls: calls,
@@ -336,6 +479,8 @@ export function computeRunSavings({
     cacheTotal,
     cacheHitRatePct,
     spillBytes: spilledBytes,
+    ...(cleanSources.length > 0 ? { sources: cleanSources } : {}),
+    ...(cleanFailure ? { failure: cleanFailure } : {}),
   };
 }
 
@@ -424,6 +569,8 @@ export function recordLocalSavings(runSavings, {
     // Keep the ledger chronological even if the clock jumps backwards (NTP, injected now()).
     // Take the maximum, not just the last entry, so an externally edited ledger stays ordered.
     const lastLoggedAt = prev.runsLog.reduce((acc, entry) => Math.max(acc, entry.at), 0);
+    const runSources = sanitizeSourceEntries(runSavings.sources);
+    const runFailure = sanitizeFailureEntry(runSavings.failure);
     const entry = {
       at: Math.max(Number.isFinite(parsedAt) ? parsedAt : Date.now(), lastLoggedAt),
       compact: Boolean(runSavings.compact),
@@ -435,9 +582,15 @@ export function recordLocalSavings(runSavings, {
       cacheMisses: nonNegInt(runSavings.cacheMisses),
       spillsWritten: nonNegInt(runSavings.spillBytes) > 0 ? 1 : 0,
       spillBytes: nonNegInt(runSavings.spillBytes),
+      ...(runSources.length > 0 ? { sources: runSources } : {}),
+      ...(runFailure ? { failure: runFailure } : {}),
     };
     const runsLog = [...prev.runsLog, entry];
     if (runsLog.length > TELEMETRY_RUNS_LOG_MAX) runsLog.splice(0, runsLog.length - TELEMETRY_RUNS_LOG_MAX);
+    const nextSources = mergeSources(prev.sources, runSources);
+    const nextFailures = runFailure
+      ? [...prev.failures, runFailure].slice(-TELEMETRY_MAX_FAILURES)
+      : prev.failures;
     const next = {
       schemaVersion: TELEMETRY_SCHEMA_VERSION,
       updatedAt,
@@ -453,6 +606,8 @@ export function recordLocalSavings(runSavings, {
       spillBytesWritten: prev.spillBytesWritten + nonNegInt(runSavings.spillBytes),
       runsLogged: prev.runsLogged + 1,
       runsLog,
+      sources: nextSources,
+      failures: nextFailures,
     };
 
     const ok = writeStoreFileAtomic(target, next);
@@ -502,6 +657,8 @@ export function readLocalSavingsSummary({
   // With it, only per-run ledger entries at or after that instant are summed.
   let totals;
   let windowMeta = null;
+  let resolvedSources = [];
+  let resolvedFailures = [];
   if (sinceEpochMs === null) {
     totals = {
       runs: store.runs,
@@ -515,6 +672,8 @@ export function readLocalSavingsSummary({
       spillsWritten: store.spillsWritten,
       spillBytesWritten: store.spillBytesWritten,
     };
+    resolvedSources = store.sources;
+    resolvedFailures = store.failures;
   } else {
     totals = {
       runs: 0,
@@ -542,6 +701,8 @@ export function readLocalSavingsSummary({
       totals.cacheMisses += entry.cacheMisses;
       totals.spillsWritten += entry.spillsWritten;
       totals.spillBytesWritten += entry.spillBytes;
+      if (entry.sources) resolvedSources = mergeSources(resolvedSources, entry.sources);
+      if (entry.failure) resolvedFailures.push(entry.failure);
     }
     const sinceIso = new Date(sinceEpochMs).toISOString();
     // Runs recorded before the ledger existed and runs evicted past the 500-entry cap both stay
@@ -571,6 +732,7 @@ export function readLocalSavingsSummary({
 
   const compactSaved = Math.max(0, totals.compactBytesBefore - totals.compactBytesAfter);
   const cacheTotal = totals.cacheHits + totals.cacheMisses;
+  const failureSummary = resolvedFailures.length > 0 ? aggregateFailures(resolvedFailures) : null;
 
   return {
     enabled: true,
@@ -601,5 +763,7 @@ export function readLocalSavingsSummary({
       currentBytes: currentSpillBytes,
       ...(currentSpillsTruncated ? { truncated: true } : {}),
     },
+    ...(resolvedSources.length > 0 ? { sources: resolvedSources } : {}),
+    ...(failureSummary ? { failures: failureSummary } : {}),
   };
 }

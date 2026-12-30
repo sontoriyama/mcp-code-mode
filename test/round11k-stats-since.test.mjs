@@ -296,7 +296,7 @@ test('R11k T7: a pre-existing v1 store without a ledger loads cleanly and report
       spillBytes: 0,
     }), { dir: telemetryDir, now: () => '2026-12-22T00:00:00.000Z' });
     const raw = JSON.parse(readFileSync(resolveTelemetryPath({ dir: telemetryDir }), 'utf8'));
-    assert.equal(raw.schemaVersion, 2);
+    assert.equal(raw.schemaVersion, 3);
     assert.equal(raw.runs, 6);
     assert.equal(raw.toolCalls, 24);
     assert.equal(raw.compactBytesBefore, 1800);
@@ -443,7 +443,7 @@ test('R11k T7: the per-run ledger is capped at 500 entries while the aggregate k
     }
     const storePath = resolveTelemetryPath({ dir: telemetryDir });
     const raw = JSON.parse(readFileSync(storePath, 'utf8'));
-    assert.equal(raw.schemaVersion, 2);
+    assert.equal(raw.schemaVersion, 3);
     assert.equal(raw.runs, total);
     assert.equal(raw.toolCalls, total);
     assert.equal(raw.runsLog.length, 500);

@@ -20,7 +20,7 @@ import { createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, To
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, makeExecMatcher, makeReadOnlyToolMatcher, mcpAliasOf, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
 import { createSessionState } from './session-state.mjs';
-import { computeRunSavings, isTelemetryDisabled, recordLocalSavings } from './telemetry.mjs';
+import { classifyCallSource, computeRunSavings, isTelemetryDisabled, recordLocalSavings, summarizeCallSources } from './telemetry.mjs';
 
 export { createScopedTools, makeAllowMatcher, makeDenyMatcher };
 
@@ -1110,6 +1110,21 @@ export function createDispatcher({
       if (!isTelemetryDisabled(process.env)) {
         const fullBytes = Buffer.byteLength(outcome.text, 'utf8');
         const shownBytes = Buffer.byteLength(boundText, 'utf8');
+        const runSources = summarizeCallSources(outcome.envelope?.stats?.calls ?? []);
+        const runFailure = !outcome.ok && outcome.envelope?.error
+          ? (() => {
+            const lastCall = Array.isArray(outcome.envelope?.stats?.calls) && outcome.envelope.stats.calls.length > 0
+              ? outcome.envelope.stats.calls[0]
+              : null;
+            const src = lastCall ? classifyCallSource(lastCall.tool ?? '', { alias: lastCall.alias ?? '' }) : null;
+            return {
+              code: outcome.timedOut
+                ? 'TIMEOUT'
+                : (outcome.envelope.error.code || outcome.envelope.error.kind || 'ERROR'),
+              ...(src ?? {}),
+            };
+          })()
+          : null;
         recordLocalSavings(computeRunSavings({
           toolCalls: outcome.envelope?.stats?.toolCalls ?? 0,
           compact: runCompact,
@@ -1117,6 +1132,8 @@ export function createDispatcher({
           shownBytes,
           cacheStats: outcome.envelope?.stats?.cache ?? null,
           spillBytes: outcome.spillPath ? fullBytes : 0,
+          sources: runSources,
+          failure: runFailure,
         }), { env: process.env, cwd: process.cwd() });
       }
       return ok(id, {

@@ -7,9 +7,10 @@
 //   node scripts/harness-probe.mjs --print-cmd pi
 //   node scripts/harness-probe.mjs --run pi --bank <dir>
 //   node scripts/harness-probe.mjs --run all --timeout 240
+//   node scripts/harness-probe.mjs --report [--bank <dir>] [--markdown]
 //   node scripts/harness-probe.mjs --install-skill --bank <dir>
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,10 +34,12 @@ function requireValue(argv, index, flag) {
 }
 
 export function parseArgs(argv) {
-  const opts = { mode: 'list', ids: [], bank: DEFAULT_BANK, timeoutMs: 240_000, manifest: null, promptFile: null };
+  const opts = { mode: 'list', ids: [], bank: DEFAULT_BANK, timeoutMs: 240_000, manifest: null, promptFile: null, markdown: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--list') opts.mode = 'list';
+    else if (arg === '--report') opts.mode = 'report';
+    else if (arg === '--markdown') opts.markdown = true;
     else if (arg === '--print-cmd') { opts.mode = 'print'; opts.ids.push(...requireValue(argv, ++i, arg).split(',')); }
     else if (arg === '--run') { opts.mode = 'run'; opts.ids.push(...requireValue(argv, ++i, arg).split(',')); }
     else if (arg === '--install-skill') opts.mode = 'install-skill';
@@ -189,13 +192,99 @@ function writeRecord(bank, runId, harness, record) {
   return join(dir, `${harness.id}.json`);
 }
 
+export function buildHarnessReport(manifest, bank) {
+  const runsDir = join(bank, 'runs');
+  const latestByHarness = new Map();
+  if (existsSync(runsDir)) {
+    let runIds = [];
+    try {
+      runIds = readdirSync(runsDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort()
+        .reverse();
+    } catch {
+      runIds = [];
+    }
+    for (const harness of manifest.harnesses ?? []) {
+      for (const runId of runIds) {
+        const file = join(runsDir, runId, `${harness.id}.json`);
+        if (!existsSync(file)) continue;
+        try {
+          const rec = JSON.parse(readFileSync(file, 'utf8'));
+          if (rec && rec.skipped) continue;
+          latestByHarness.set(harness.id, rec);
+          break;
+        } catch {
+          // Ignore malformed record and continue scanning older runs.
+        }
+      }
+    }
+  }
+
+  const rows = (manifest.harnesses ?? []).map((h) => {
+    const rec = latestByHarness.get(h.id);
+    if (!rec) {
+      return {
+        id: h.id,
+        label: h.label ?? h.id,
+        status: 'Unmeasured',
+        probe: isConnectProbe(h) ? 'connection' : 'prompt',
+        runId: null,
+        finishedAt: null,
+        version: null,
+      };
+    }
+    const connect = rec.probe === 'connection' || isConnectProbe(h);
+    const passed = connect
+      ? connectVerdict(h, { status: rec.exitCode, stdout: rec.stdout, stderr: rec.stderr })
+      : rec.exitCode === 0 && !rec.timedOut && !rec.error;
+    return {
+      id: h.id,
+      label: h.label ?? h.id,
+      status: passed ? 'Probed (pass)' : 'Probed (negative)',
+      probe: connect ? 'connection' : 'prompt',
+      runId: rec.runId ?? null,
+      finishedAt: rec.finishedAt ?? null,
+      version: rec.version?.version ?? null,
+    };
+  });
+
+  return {
+    bank,
+    generatedAt: new Date().toISOString(),
+    rows,
+  };
+}
+
+export function formatHarnessReportMarkdown(report) {
+  const lines = [
+    '| Harness | Status | Probe | Version | Run |',
+    '| :--- | :--- | :--- | :--- | :--- |',
+  ];
+  for (const row of report.rows ?? []) {
+    lines.push(
+      `| ${row.label} (\`${row.id}\`) | ${row.status} | ${row.probe} | ${row.version ?? '—'} | ${row.runId ?? '—'} |`,
+    );
+  }
+  lines.push('');
+  lines.push(`*Bank: \`${report.bank}\` — rows without a non-skipped run record are explicitly labeled \`Unmeasured\`.*`);
+  return lines.join('\n');
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.mode === 'help') {
-    console.log('usage: harness-probe.mjs [--list] [--print-cmd <ids|all>] [--run <ids|all>] [--install-skill] [--bank <dir>] [--timeout <s>] [--manifest <file>] [--prompt-file <file>]');
+    console.log('usage: harness-probe.mjs [--list] [--report [--markdown]] [--print-cmd <ids|all>] [--run <ids|all>] [--install-skill] [--bank <dir>] [--timeout <s>] [--manifest <file>] [--prompt-file <file>]');
     return 0;
   }
   const manifest = loadManifest(opts.manifest);
+
+  if (opts.mode === 'report') {
+    const report = buildHarnessReport(manifest, opts.bank);
+    console.log(opts.markdown ? formatHarnessReportMarkdown(report) : JSON.stringify(report, null, 2));
+    return 0;
+  }
 
   if (opts.mode === 'install-skill') {
     const results = select(manifest, opts.ids).filter((h) => h.skillTarget).map((h) => ({
