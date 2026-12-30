@@ -93,6 +93,7 @@ export function runInWorker({
   spill,
   execTool,
   execJson,
+  execResult,
   listTools,
   callTool,
   signal,
@@ -151,10 +152,15 @@ export function runInWorker({
     });
 
     let settled = false;
+    const activeRpcs = new Map();
     const settle = (fn, value) => {
       if (settled) return;
       settled = true;
       signal?.removeEventListener('abort', onAbort);
+      for (const rpcController of activeRpcs.values()) {
+        if (!rpcController.signal.aborted) rpcController.abort(new Error('run finished'));
+      }
+      activeRpcs.clear();
       port1.removeAllListeners();
       worker.removeAllListeners('message');
       worker.removeAllListeners('error');
@@ -232,7 +238,23 @@ export function runInWorker({
       replySync({ ok: true, value: cloneable(value) });
     });
 
-    const handleAsync = async (msg) => {
+    // A real AbortSignal cannot cross the worker port, so the guest sends `rpcCancel` instead.
+    // Attach the per-RPC controller to the host helper while preserving an invalid `opts.signal`
+    // so the host still rejects it exactly like the in-process path.
+    const attachRpcSignal = (args, rpcSignal, optsIndex) => {
+      if (!rpcSignal) return args;
+      const copy = args.slice();
+      const opts = copy[optsIndex];
+      if (opts === undefined || opts === null) {
+        copy[optsIndex] = { signal: rpcSignal };
+      } else if (typeof opts === 'object' && !Array.isArray(opts)) {
+        if (opts.signal !== undefined && opts.signal !== null) return copy;
+        copy[optsIndex] = { ...opts, signal: rpcSignal };
+      }
+      return copy;
+    };
+
+    const handleAsync = async (msg, rpcSignal) => {
       switch (msg.op) {
         case 'tool': {
           const { parent, node } = resolvePath(registry, msg.path);
@@ -242,11 +264,13 @@ export function runInWorker({
           return Reflect.apply(node, parent, msg.args);
         }
         case 'execTool':
-          return execTool(...msg.args);
+          return execTool(...attachRpcSignal(msg.args, rpcSignal, 3));
         case 'execJson':
-          return execJson(...msg.args);
+          return execJson(...attachRpcSignal(msg.args, rpcSignal, 3));
+        case 'execResult':
+          return execResult(...attachRpcSignal(msg.args, rpcSignal, 3));
         case 'callTool':
-          return callTool(...msg.args);
+          return callTool(...attachRpcSignal(msg.args, rpcSignal, 2));
         default:
           throw new TypeError(`codemode: unknown host operation "${msg.op}"`);
       }
@@ -258,10 +282,23 @@ export function runInWorker({
         logs.push(msg.line);
       } else if (msg.type === 'meta') {
         onMeta?.(msg);
+      } else if (msg.type === 'rpcCancel') {
+        const rpcController = activeRpcs.get(msg.id);
+        if (rpcController && !rpcController.signal.aborted) {
+          rpcController.abort(new Error('call aborted'));
+        }
       } else if (msg.type === 'rpc') {
-        inRunScope(() => handleAsync(msg)).then(
-          (value) => ({ type: 'rpcResult', id: msg.id, ok: true, value: cloneable(value) }),
-          (err) => ({ type: 'rpcResult', id: msg.id, ok: false, error: serializeHostError(err) }),
+        const rpcController = new AbortController();
+        activeRpcs.set(msg.id, rpcController);
+        inRunScope(() => handleAsync(msg, rpcController.signal)).then(
+          (value) => {
+            activeRpcs.delete(msg.id);
+            return { type: 'rpcResult', id: msg.id, ok: true, value: cloneable(value) };
+          },
+          (err) => {
+            activeRpcs.delete(msg.id);
+            return { type: 'rpcResult', id: msg.id, ok: false, error: serializeHostError(err) };
+          },
         ).then((reply) => {
           if (!settled) worker.postMessage(reply);
         });

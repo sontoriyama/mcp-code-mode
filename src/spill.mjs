@@ -224,6 +224,52 @@ function ensureOwnedPrivateDir(dirPath) {
   assertOwnedPrivateDir(dirPath);
 }
 
+// Validate the `raw/` subdirectory before writing or pruning through it: an existing
+// symlink (or a path resolving outside the spill directory) must never redirect raw
+// writes or raw sibling unlinks outside the spill dir.
+function ensureSafeRawDir(baseReal) {
+  const rawDir = resolve(baseReal, 'raw');
+  let exists = false;
+  try {
+    const st = lstatSync(rawDir);
+    exists = true;
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new SpillSecurityError(`Refusing to use non-directory or symlink spill raw path: ${rawDir}`);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (!exists) {
+    mkdirSync(rawDir, { recursive: true, mode: 0o700 });
+  }
+  const st = lstatSync(rawDir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new SpillSecurityError(`Refusing to use non-directory or symlink spill raw path: ${rawDir}`);
+  }
+  let rawReal;
+  try {
+    rawReal = safeRealpath(rawDir);
+  } catch {
+    throw new SpillSecurityError(`Refusing to use unresolvable spill raw path: ${rawDir}`);
+  }
+  if (!isInsideDir(baseReal, rawReal)) {
+    throw new SpillSecurityError(`Refusing to use spill raw path outside spill directory: ${rawDir}`);
+  }
+  return rawReal;
+}
+
+function existingSafeRawDir(baseReal) {
+  const rawDir = resolve(baseReal, 'raw');
+  try {
+    const st = lstatSync(rawDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    const rawReal = safeRealpath(rawDir);
+    return isInsideDir(baseReal, rawReal) ? rawReal : null;
+  } catch {
+    return null;
+  }
+}
+
 export function ensureOutDir(outDirOrConfig) {
   const config = normalizeOutConfig(outDirOrConfig);
   if (config.isManagedTemp) {
@@ -488,22 +534,67 @@ export function sanitizeSpillLabel(label) {
 // Writes one program-chosen artifact into the spill directory with the same naming,
 // 0600 atomic write and retention as run spills, so spill.read/grep/list and pruning
 // treat it like any other spill. Synchronous on purpose: the QuickJS bridge is sync.
-export function writeSpillArtifact(outDirOrConfig, { label, text, maxBytes = parseSpillSaveMaxBytes(), now = new Date() } = {}) {
-  const bytes = Buffer.byteLength(text, 'utf8');
-  if (bytes > maxBytes) {
-    throw new RangeError(`spill.save: payload is ${bytes} bytes, over the ${maxBytes}-byte limit (CODEMODE_SPILL_SAVE_MAX_BYTES)`);
+// When `rawText` is provided, a line-oriented sibling file is written under `<outDir>/raw/`
+// with mode 0600 so line-based readers can inspect multi-line logs/JSON without escaping.
+export function writeSpillArtifact(outDirOrConfig, { label, text, buildText, rawText, rawExt = 'txt', maxBytes = parseSpillSaveMaxBytes(), now = new Date() } = {}) {
+  const hasRaw = typeof rawText === 'string';
+  const safeRawExt = rawExt === 'json' ? 'json' : 'txt';
+  if (hasRaw) {
+    const rawBytes = Buffer.byteLength(rawText, 'utf8');
+    if (rawBytes > maxBytes) {
+      throw new RangeError(`spill.save: raw payload is ${rawBytes} bytes, over the ${maxBytes}-byte limit (CODEMODE_SPILL_SAVE_MAX_BYTES)`);
+    }
+  }
+  const initialText = typeof buildText === 'function' ? buildText(null) : text;
+  const initialBytes = Buffer.byteLength(initialText, 'utf8');
+  if (initialBytes > maxBytes) {
+    throw new RangeError(`spill.save: payload is ${initialBytes} bytes, over the ${maxBytes}-byte limit (CODEMODE_SPILL_SAVE_MAX_BYTES)`);
   }
   const config = normalizeOutConfig(outDirOrConfig);
   const realOutDir = ensureOutDir(config);
   const stamp = now.toISOString().replace(/[:.]/g, '-');
-  const name = `save-${label}-${stamp}-${process.pid}-${randomBytes(4).toString('hex')}.json`;
+  const stem = `save-${label}-${stamp}-${process.pid}-${randomBytes(4).toString('hex')}`;
+  const name = `${stem}.json`;
   const outPath = resolve(realOutDir, name);
   const tmpPath = resolve(realOutDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
+  let rawPath = null;
+  let rawTmpPath = null;
+  let rawCreated = false;
+  let finalText = initialText;
+  let bytes = initialBytes;
   try {
-    writeFileSync(tmpPath, text, { mode: 0o600, flag: 'wx' });
+    if (hasRaw) {
+      const rawDir = resolve(realOutDir, 'raw');
+      let rawBase;
+      if (config.isManagedTemp) {
+        ensureOwnedPrivateDir(rawDir);
+        rawBase = safeRealpath(rawDir);
+        if (!isInsideDir(realOutDir, rawBase)) {
+          throw new SpillSecurityError(`Refusing to use spill raw path outside spill directory: ${rawDir}`);
+        }
+      } else {
+        rawBase = ensureSafeRawDir(realOutDir);
+      }
+      rawPath = resolve(rawBase, `${stem}.${safeRawExt}`);
+      if (typeof buildText === 'function') {
+        finalText = buildText(rawPath);
+        bytes = Buffer.byteLength(finalText, 'utf8');
+        if (bytes > maxBytes) {
+          throw new RangeError(`spill.save: payload is ${bytes} bytes, over the ${maxBytes}-byte limit (CODEMODE_SPILL_SAVE_MAX_BYTES)`);
+        }
+      }
+      rawTmpPath = resolve(rawBase, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
+      writeFileSync(rawTmpPath, rawText, { mode: 0o600, flag: 'wx' });
+      renameSync(rawTmpPath, rawPath);
+      rawTmpPath = null;
+      rawCreated = true;
+    }
+    writeFileSync(tmpPath, finalText, { mode: 0o600, flag: 'wx' });
     renameSync(tmpPath, outPath);
   } catch (err) {
     try { unlinkSync(tmpPath); } catch {}
+    if (rawTmpPath) { try { unlinkSync(rawTmpPath); } catch {} }
+    if (rawCreated && rawPath) { try { unlinkSync(rawPath); } catch {} }
     throw err;
   }
   try {
@@ -511,7 +602,7 @@ export function writeSpillArtifact(outDirOrConfig, { label, text, maxBytes = par
   } catch {
     // Best-effort retention cleanup; never fail a completed save.
   }
-  return { path: outPath, name, bytes };
+  return { path: outPath, name, bytes, ...(rawPath ? { rawPath } : {}) };
 }
 
 // Streaming variant of writeSpillArtifact for bounded-memory writers such as mcp-batch.
@@ -637,6 +728,8 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardM
     return { removed: 0 };
   }
 
+  const rawBase = existingSafeRawDir(baseReal);
+
   const TMP_ORPHAN_AGE_MS = 60_000;
   // Hard bound: a live-looking owner pid (or a heartbeat that could not run) must not exempt a
   // leftover temp from retention forever.
@@ -690,6 +783,12 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardM
       try {
         unlinkSync(file.path);
         removed += 1;
+        if (rawBase && file.name.startsWith('save-') && file.name.endsWith('.json')) {
+          const stem = file.name.slice(0, -5);
+          for (const ext of ['txt', 'json']) {
+            try { unlinkSync(resolve(rawBase, `${stem}.${ext}`)); } catch { /* ignore */ }
+          }
+        }
       } catch {
         // Ignore concurrent removal or transient unlink failures.
       }

@@ -184,7 +184,35 @@ function isSafeNonSecretToken(token, offset = 0, fullText = '') {
   return false;
 }
 
+function isBenignPathSegment(seg) {
+  if (!seg || seg.length > 64) return false;
+  // Pure numeric / version segments (e.g., "2", "v2", "1.2.3").
+  if (/^v?\d+(?:\.\d+)*$/.test(seg)) return true;
+  // All-lowercase path/file segment with at least one letter (e.g., "keycloak-idp", "index.mjs").
+  if (/^[a-z0-9._-]+$/.test(seg) && /[a-z]/.test(seg)) return true;
+  // All-uppercase identifier/doc segment with at least one letter (e.g., "README", "LICENSE").
+  if (/^[A-Z0-9._-]+$/.test(seg) && /[A-Z]/.test(seg)) return true;
+  // Standard camelCase / PascalCase / kebab / snake filename words (no random mixed entropy).
+  if (/^[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)*$/.test(seg)) return true;
+  if (/^[a-z][a-z0-9]*(?:[A-Z][a-z0-9]+)+$/.test(seg)) return true;
+  if (/^[A-Za-z][a-z0-9]*(?:[-_.][A-Za-z0-9][a-z0-9]*)+$/.test(seg)) return true;
+  return false;
+}
+
+function isBenignRelativePath(match, offset, fullText) {
+  if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
+  const segments = match.split('/');
+  if (segments.length < 2 || segments.some((s) => s.length === 0)) return false;
+  const after = fullText ? fullText.slice(offset + match.length, offset + match.length + 24) : '';
+  const hasFileExt = /^\.[A-Za-z][A-Za-z0-9]{0,9}(?:\.[A-Za-z0-9]{1,10})*(?=$|[\s"'`),;\]}])/.test(after);
+  // Require a real filename extension after the match: without one, a slash-separated
+  // high-entropy token is ambiguous and must be redacted as a whole.
+  if (!hasFileExt) return false;
+  return segments.every(isBenignPathSegment);
+}
+
 // Absolute POSIX paths (`/var/folders/...`), forward-slash Windows paths (`C:/...`),
+// relative repo paths (`development/examples/keycloak-idp/README.md`),
 // and URL path tails (including tails split after `.` such as `/.gemini/...` or
 // `/my.repo/...`) contain `/` without `+`/`=`. Inspect each `/`-separated segment
 // for those so paths/URLs stay readable while standalone base64/compound secrets
@@ -192,6 +220,7 @@ function isSafeNonSecretToken(token, offset = 0, fullText = '') {
 function isPathLikeSlashToken(match, offset, fullText) {
   if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
   if (POSIX_ROOT_PATH_RE.test(match)) return true;
+  if (isBenignRelativePath(match, offset, fullText)) return true;
   const prefix = fullText.slice(Math.max(0, offset - 256), offset);
   if (WINDOWS_DRIVE_PREFIX_RE.test(prefix)) return true;
   return URL_OR_WIN_PATH_PREFIX_RE.test(prefix) || POSIX_PATH_PREFIX_RE.test(prefix);

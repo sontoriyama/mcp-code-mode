@@ -20,7 +20,7 @@ import { createScopedTools, makeAllowMatcher, makeDenyMatcher, ToolCallError, To
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, makeExecMatcher, makeReadOnlyToolMatcher, mcpAliasOf, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
 import { createSessionState } from './session-state.mjs';
-import { computeRunSavings, isTelemetryDisabled, recordLocalSavings } from './telemetry.mjs';
+import { classifyCallSource, computeRunSavings, createCallSourceCounter, isTelemetryDisabled, recordLocalSavings, trackCallSources } from './telemetry.mjs';
 
 export { createScopedTools, makeAllowMatcher, makeDenyMatcher };
 
@@ -895,6 +895,7 @@ export function createDispatcher({
       ? false
       : (typeof args?.compact === 'boolean' ? args.compact : Boolean(compact));
     const controller = new AbortController();
+    const runSourceCounter = createCallSourceCounter();
     inflight.set(id, controller);
     if (cancelledEarly.delete(id)) {
       controller.abort(new Error('run_code cancelled by client'));
@@ -941,7 +942,7 @@ export function createDispatcher({
         try {
           let runToolCalls = 0;
           let runUpstreamChars = 0;
-          const callTrace = createCallTrace({ limit: callTraceLimit });
+          const callTrace = trackCallSources(createCallTrace({ limit: callTraceLimit }), runSourceCounter);
           const runPolicy = createPolicyState({
             allowDestructive,
             policy: policyMode,
@@ -986,10 +987,10 @@ export function createDispatcher({
             policy: runPolicy,
             annotationsFor,
             ensureAnnotations,
-            onToolCall: (name, input) => { runToolCalls += 1; callTrace.begin(name, input); },
-            onToolResult: (name, val) => {
+            onToolCall: (name, input) => { runToolCalls += 1; return callTrace.begin(name, input); },
+            onToolResult: (name, val, token) => {
               runUpstreamChars += measurePayloadChars(val);
-              callTrace.end(name, val);
+              callTrace.end(name, val, token);
             },
           });
           const runUnavailable = new Set();
@@ -1027,6 +1028,7 @@ export function createDispatcher({
             getUpstreamChars: () => runUpstreamChars,
             getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
             getCacheStats: typeof getCacheStats === 'function' ? () => getCacheStats() : undefined,
+            callTrace,
             getCallTrace: () => callTrace.snapshot(),
             getPolicyStats: () => runPolicy.stats(),
             // Projected inside the run's fixed point (pure, repeatable) and committed once after
@@ -1088,16 +1090,17 @@ export function createDispatcher({
               }
               await gateUpstreamTool({ policy: runPolicy, name: toolName, annotationsFor, ensureAnnotations });
               const callSignal = mergeSignals(controller.signal, opts?.signal);
+              let traceToken;
               const invoke = (inp, extraSignal, budget) => {
                 runToolCalls += 1;
-                callTrace.begin(toolName, inp);
+                traceToken = callTrace.begin(toolName, inp);
                 const merged = { ...(opts ?? {}), signal: extraSignal ? mergeSignals(callSignal, extraSignal) : callSignal };
                 if (budget !== null && budget !== undefined) merged[QUOTA_BUDGET] = budget;
                 return registry.call(toolName, inp, merged);
               };
               const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, controller.signal) : invoke(input ?? {}));
               runUpstreamChars += measurePayloadChars(res);
-              callTrace.end(toolName, res);
+              callTrace.end(toolName, res, traceToken);
               return res;
             },
           }));
@@ -1109,6 +1112,21 @@ export function createDispatcher({
       if (!isTelemetryDisabled(process.env)) {
         const fullBytes = Buffer.byteLength(outcome.text, 'utf8');
         const shownBytes = Buffer.byteLength(boundText, 'utf8');
+        const runSources = runSourceCounter.entries();
+        const runFailure = !outcome.ok && outcome.envelope?.error
+          ? (() => {
+            const failedTool = typeof outcome.envelope.error.toolName === 'string' && outcome.envelope.error.toolName.trim() !== ''
+              ? outcome.envelope.error.toolName
+              : null;
+            const src = failedTool ? classifyCallSource(failedTool) : null;
+            return {
+              code: outcome.timedOut
+                ? 'TIMEOUT'
+                : (outcome.envelope.error.code || outcome.envelope.error.kind || 'ERROR'),
+              ...(src ?? {}),
+            };
+          })()
+          : null;
         recordLocalSavings(computeRunSavings({
           toolCalls: outcome.envelope?.stats?.toolCalls ?? 0,
           compact: runCompact,
@@ -1116,6 +1134,8 @@ export function createDispatcher({
           shownBytes,
           cacheStats: outcome.envelope?.stats?.cache ?? null,
           spillBytes: outcome.spillPath ? fullBytes : 0,
+          sources: runSources,
+          failure: runFailure,
         }), { env: process.env, cwd: process.cwd() });
       }
       return ok(id, {

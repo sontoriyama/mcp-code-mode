@@ -182,6 +182,12 @@ parentPort.on('message', async (msg) => {
       return sendRpc(runId, pendingRpcs, 'execJson', { toolName, cmd, cmdArgs, opts: restOpts }, callSignal ?? controller.signal);
     }
     : null;
+  const execResult = enableExec
+    ? (toolName, cmd, cmdArgs, opts) => {
+      const { signal: callSignal, ...restOpts } = opts && typeof opts === 'object' ? opts : {};
+      return sendRpc(runId, pendingRpcs, 'execResult', { toolName, cmd, cmdArgs, opts: restOpts }, callSignal ?? controller.signal);
+    }
+    : null;
 
   const logs = [];
   try {
@@ -192,6 +198,7 @@ parentPort.on('message', async (msg) => {
       listTools,
       execTool,
       execJson,
+      execResult,
       allowExec: enableExec,
       spill: runSpill,
       stateRpc,

@@ -10,6 +10,7 @@ import {
   assertRepo,
   clampConcurrency,
   execJson,
+  execResult,
   execTool,
   findClosestMatch,
   mapBounded,
@@ -464,15 +465,16 @@ export function createScopedTools(registry, {
   };
   const track = typeof onToolCall === 'function' ? onToolCall : null;
   const trackResult = typeof onToolResult === 'function' ? onToolResult : null;
-  const withResult = (name, res) => {
+  const withResult = (name, res, tokenRef) => {
     if (!trackResult) return res;
+    const token = () => (typeof tokenRef === 'function' ? tokenRef() : tokenRef);
     if (res && typeof res.then === 'function') {
       return res.then((val) => {
-        trackResult(name, val);
+        trackResult(name, val, token());
         return val;
       });
     }
-    trackResult(name, res);
+    trackResult(name, res, token());
     return res;
   };
   const withSignal = (opts) => {
@@ -492,13 +494,14 @@ export function createScopedTools(registry, {
     checkAccess(name, input, countable);
     const run = () => {
       const nextOpts = withSignal(opts);
+      let traceToken;
       const invoke = (inp, extraSignal, budget) => {
-        if (countable && track) track(name, inp);
+        if (countable && track) traceToken = track(name, inp);
         const merged = withDispatchArgs(nextOpts, extraSignal, budget);
         return merged === undefined ? fn(inp) : fn(inp, merged);
       };
       const res = countable && dispatch ? dispatch.call(name, input, invoke, signal) : invoke(input);
-      return countable ? withResult(name, res) : res;
+      return countable ? withResult(name, res, () => traceToken) : res;
     };
     if (localControl === 'readonly') return run();
     if (localControl === 'mutating') {
@@ -530,13 +533,14 @@ export function createScopedTools(registry, {
               checkAccess(full, input, true);
               return gate(full, () => {
                 const nextOpts = withSignal(opts);
+                let traceToken;
                 const invoke = (inp, extraSignal, budget) => {
-                  if (track) track(full, inp);
+                  if (track) traceToken = track(full, inp);
                   const merged = withDispatchArgs(nextOpts, extraSignal, budget);
                   return merged === undefined ? value(raw, inp) : value(raw, inp, merged);
                 };
                 const res = dispatch ? dispatch.call(full, input, invoke, signal) : invoke(input);
-                return withResult(full, res);
+                return withResult(full, res, () => traceToken);
               });
             };
           }
@@ -589,6 +593,7 @@ export {
   createManifestTools,
   engram,
   execJson,
+  execResult,
   execTool,
   gh,
   ISSUE_FIELDS,

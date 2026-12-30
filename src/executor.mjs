@@ -47,7 +47,7 @@ import {
   SandboxImportError,
   SandboxUnavailableError,
 } from './sandbox/index.mjs';
-import { BUILTIN_PLUGIN_NAMES, execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
+import { BUILTIN_PLUGIN_NAMES, execJson, execResult, execTool, mapBounded, ToolCallError } from './tools.mjs';
 
 const SANDBOX_FILE_IMPORT_ERROR_MSG = '--sandbox quickjs only supports single-file <program.mjs> modules without import/re-export syntax (use export default async function run(...)); workaround: remove imports or pass an async body via --body-file <file>, -e "<js>", stdin (-), or MCP run_code';
 const SANDBOX_ESM_SYNTAX_ERROR_MSG = '--sandbox quickjs does not support ESM import/export syntax; workaround: remove import/export and pass an async body via --body-file <file>, -e "<js>", stdin (-), or MCP run_code';
@@ -341,7 +341,7 @@ function prepareQuickJSSingleFileModule(fileSource, { allowExec = false } = {}) 
   }
 
   const ctxMembers = allowExec
-    ? 'tools, args, mapBounded, execTool, execJson, spill, state, listTools, callTool, console'
+    ? 'tools, args, mapBounded, execTool, execJson, execResult, spill, state, listTools, callTool, console'
     : 'tools, args, mapBounded, spill, state, listTools, callTool, console';
   return [
     `const __codemode_ctx__ = { ${ctxMembers} };`,
@@ -1304,7 +1304,7 @@ function matchesUndeclaredAssignment(source, ident) {
 }
 
 const FILE_MODE_HELPERS = new Set([
-  'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'state', 'listTools', 'callTool', 'signal',
+  'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'execResult', 'spill', 'state', 'listTools', 'callTool', 'signal',
 ]);
 
 const TS_VAR_ANNOT_RE = /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*(?:[A-Za-z_$][\w$]*(?:<[^>]+>|\[\])*|\{[^}]*\})\s*(?:[;=]|$)/m;
@@ -1737,27 +1737,54 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       let text;
       let redacted;
       let payloadText;
+      let rawText;
+      let rawExt = 'txt';
       try {
         redacted = policy.redact ? redactDeep(payload, { patterns: policy.patterns }) : { value: payload, count: 0 };
-        text = JSON.stringify({
-          ok: true,
-          kind: 'spill.save',
-          label: safeLabel,
-          savedAt: new Date().toISOString(),
-          payload: redacted.value,
-        }, null, isText ? 0 : 2);
+        if (isText) {
+          const trimmed = redacted.value.trim();
+          let parsedJson = null;
+          if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try {
+              const candidate = JSON.parse(trimmed);
+              if (candidate !== null && typeof candidate === 'object') parsedJson = candidate;
+            } catch { /* plain text that starts with { or [ */ }
+          }
+          if (parsedJson !== null) {
+            rawText = `${JSON.stringify(parsedJson, null, 2)}\n`;
+            rawExt = 'json';
+          } else {
+            rawText = redacted.value;
+            rawExt = 'txt';
+          }
+        } else {
+          rawText = `${JSON.stringify(redacted.value, null, 2)}\n`;
+          rawExt = 'json';
+        }
         payloadText = isText ? redacted.value : JSON.stringify(redacted.value);
       } catch (err) {
         throw new TypeError(`spill.save(payload, label?) expects a JSON-serializable payload: ${err instanceof Error ? err.message : String(err)}`);
       }
+      const savedAt = new Date().toISOString();
+      const buildEnvelopeText = (rawPath) => JSON.stringify({
+        ok: true,
+        kind: 'spill.save',
+        label: safeLabel,
+        savedAt,
+        ...(rawPath ? { rawPath } : {}),
+        payload: redacted.value,
+      }, null, 2);
+      text = buildEnvelopeText(null);
       if (text === undefined) {
         throw new TypeError('spill.save(payload, label?) expects a JSON-serializable payload');
       }
-      const written = writeSpillArtifact(config, { label: safeLabel, text });
+      // Write raw sibling and JSON envelope atomically with the final rawPath embedded.
+      const written = writeSpillArtifact(config, { label: safeLabel, buildText: buildEnvelopeText, rawText, rawExt });
       saveCount += 1;
       return {
         path: written.path,
         name: written.name,
+        ...(written.rawPath ? { rawPath: written.rawPath } : {}),
         label: safeLabel,
         bytes: written.bytes,
         chars: payloadText.length,
@@ -2314,6 +2341,7 @@ async function executeSourceCode(code, scope, meta = null) {
     scope.mapBounded ?? mapBounded,
     scope.execTool ?? execTool,
     scope.execJson ?? execJson,
+    scope.execResult ?? execResult,
     scope.spill,
     scope.state,
     scope.listTools,
@@ -2369,7 +2397,7 @@ export function validateProgram({
       validatedSource = fileSource;
       const quickjsSource = prepareQuickJSSingleFileModule(fileSource, { allowExec });
       const params = allowExec
-        ? ['tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'state', 'listTools', 'callTool', 'console']
+        ? ['tools', 'args', 'mapBounded', 'execTool', 'execJson', 'execResult', 'spill', 'state', 'listTools', 'callTool', 'console']
         : ['tools', 'args', 'mapBounded', 'spill', 'state', 'listTools', 'callTool', 'console'];
       new AsyncFunction(...params, `"use strict";\n${quickjsSource}`);
       return { ok: true, valid: true, syntax: 'module' };
@@ -2724,6 +2752,7 @@ export async function executeProgram({
   commitSessionStats,
   getCacheStats,
   getQuotaStats,
+  callTrace = null,
   getCallTrace,
   getPolicyStats,
   isolateProcess = false,
@@ -2830,12 +2859,21 @@ export async function executeProgram({
       return run(name, snapshot.cmd, snapshot.args, callOpts);
     };
     const input = { cmd, args: cmdArgs };
-    const out = await (dispatch ? dispatch.call(name, input, invoke, runSignal) : invoke(input));
+    const traceToken = callTrace?.begin?.(name, input);
+    let out;
+    try {
+      out = await (dispatch ? dispatch.call(name, input, invoke, runSignal) : invoke(input));
+    } catch (err) {
+      callTrace?.cancel?.(name, traceToken);
+      throw err;
+    }
+    callTrace?.end?.(name, out, traceToken);
     directExecChars += measurePayloadChars(out);
     return out;
   };
   const scopedExecTool = async (toolName, cmd, cmdArgs, opts) => scopedDirectExec(execTool, toolName, cmd, cmdArgs, opts);
   const scopedExecJson = async (toolName, cmd, cmdArgs, opts) => scopedDirectExec(execJson, toolName, cmd, cmdArgs, opts);
+  const scopedExecResult = async (toolName, cmd, cmdArgs, opts) => scopedDirectExec(execResult, toolName, cmd, cmdArgs, opts);
 
   let timer = null;
   let lastImplicitSpillRead = null;
@@ -2903,6 +2941,7 @@ export async function executeProgram({
         listTools,
         execTool: allowQuickJSExec ? scopedExecTool : null,
         execJson: allowQuickJSExec ? scopedExecJson : null,
+        execResult: allowQuickJSExec ? scopedExecResult : null,
         allowExec: allowQuickJSExec,
         spill: runSpill,
         spillConfig: trackedSpillConfig ? { ...trackedSpillConfig, savePolicy: runSavePolicy } : null,
@@ -2956,6 +2995,7 @@ export async function executeProgram({
         spill: runSpill,
         execTool: scopedExecTool,
         execJson: scopedExecJson,
+        execResult: scopedExecResult,
         listTools,
         callTool,
         signal: runSignal,
@@ -2997,6 +3037,7 @@ export async function executeProgram({
         mapBounded: scopedMapBounded,
         execTool: scopedExecTool,
         execJson: scopedExecJson,
+        execResult: scopedExecResult,
         signal: runSignal,
         console: scopedConsole,
       };
@@ -3105,10 +3146,10 @@ export async function executeProgram({
   };
   // B5: nested call trace (absent when disabled with limit 0 or when no traced
   // call completed, so envelopes without nested calls stay byte-identical).
-  const callTrace = typeof getCallTrace === 'function' ? getCallTrace() : null;
-  if (callTrace && callTrace.summary && callTrace.calls.length > 0) {
-    stats.calls = callTrace.calls;
-    stats.callsSummary = callTrace.summary;
+  const callTraceSnapshot = typeof getCallTrace === 'function' ? getCallTrace() : null;
+  if (callTraceSnapshot && callTraceSnapshot.summary && callTraceSnapshot.calls.length > 0) {
+    stats.calls = callTraceSnapshot.calls;
+    stats.callsSummary = callTraceSnapshot.summary;
   }
   // B6: policy outcome, only when a destructive tool was blocked or allowed.
   const policyStats = typeof getPolicyStats === 'function' ? getPolicyStats() : null;
@@ -3124,6 +3165,21 @@ export async function executeProgram({
     : [];
 
   const finalizeEnvelope = (envelope) => applyEnvelopeRedaction(envelope, redact, compiledRedactPatterns, preRedactionCount);
+  // Projection can remove tags/decode entities and join text that the first redaction pass
+  // saw split apart, so the projected view gets the same redaction pass (with cumulative count).
+  // redact: false stays a no-op through applyEnvelopeRedaction.
+  const projectAndRedact = (envelope) => {
+    const projected = projectEnvelopeResult(envelope);
+    if (!projected.changed) return envelope;
+    if (redact === false) return projected.envelope;
+    const priorCount = projected.envelope.stats?.redaction?.count;
+    return applyEnvelopeRedaction(
+      projected.envelope,
+      true,
+      compiledRedactPatterns,
+      Number.isInteger(priorCount) && priorCount > 0 ? priorCount : 0,
+    );
+  };
 
   const serialize = (spillPath, { raw = false } = {}) => {
     const envelope = {
@@ -3144,10 +3200,11 @@ export async function executeProgram({
     };
     try {
       const redactedEnvelope = finalizeEnvelope(envelope);
-      // Projection runs at the LLM-facing boundary, after redaction. The raw redacted
-      // envelope is what the spill receives (serialize(outPath, { raw: true })).
-      const finalEnvelope = !raw && project
-        ? projectEnvelopeResult(redactedEnvelope).envelope
+      // Projection runs at the LLM-facing boundary, after redaction, and ONLY when raw spill
+      // is enabled (otherwise the folded content would be lost). The raw redacted envelope is
+      // what the spill receives (serialize(outPath, { raw: true })).
+      const finalEnvelope = !raw && project && !isNoSpill
+        ? projectAndRedact(redactedEnvelope)
         : redactedEnvelope;
       return { envelope: finalEnvelope, text: safeJsonStringify(finalEnvelope, 2) };
     } catch (e) {
@@ -3279,9 +3336,9 @@ export async function executeProgram({
         if (!project || !raw.envelope || !Object.hasOwn(raw.envelope, 'result')) {
           return { raw, returned: raw };
         }
-        const projected = projectEnvelopeResult(raw.envelope);
-        return projected.changed
-          ? { raw, returned: { envelope: projected.envelope, text: safeJsonStringify(projected.envelope, 2) } }
+        const projectedEnvelope = projectAndRedact(raw.envelope);
+        return projectedEnvelope !== raw.envelope
+          ? { raw, returned: { envelope: projectedEnvelope, text: safeJsonStringify(projectedEnvelope, 2) } }
           : { raw, returned: raw };
       };
       let boundary = serializeBoundary(outPath);
@@ -3291,14 +3348,15 @@ export async function executeProgram({
         refineAgainst(() => serializeBoundary(outPath).returned.text);
         boundary = serializeBoundary(outPath);
       }
-      serialized = boundary.returned;
-      truncated = exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes);
       tmpPath = resolve(realOutDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
-      // Spill the raw redacted envelope: the returned view may be projected, the file never is.
+      // Spill the raw redacted envelope BEFORE committing the projected view: if the spill
+      // write fails, the caller keeps the full unprojected redacted envelope.
       const spillSerialized = boundary.raw;
       writeFileSync(tmpPath, spillSerialized.text, { mode: 0o600, flag: 'wx' });
       await renameWithRetry(tmpPath, outPath);
       tmpPath = null;
+      serialized = boundary.returned;
+      truncated = exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes);
       try {
         pruneSpillDir(outConfig, { keepPath: outPath });
       } catch {
@@ -3312,7 +3370,7 @@ export async function executeProgram({
       spillError = e?.code || (e instanceof Error ? e.message : String(e));
       log(`[codemode] spill-write-failed: ${e instanceof Error ? e.message : String(e)}`);
       outPath = null;
-      serialized = serialize(null);
+      serialized = serialize(null, { raw: true });
       truncated = exceedsOutputLimit(serialized.text, maxChars, normalizedMaxBytes);
     }
   }

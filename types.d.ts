@@ -68,6 +68,22 @@ export interface ExecToolOptions {
   cwd?: string;
 }
 
+export interface ExecResultOptions extends ExecToolOptions {
+  /** Optional cap for combined captured stdout+stderr bytes (positive integer, capped at 64 MiB). */
+  maxBytes?: number;
+}
+
+/** Monomorphic result returned by `execResult(...)` for exit 0, exit != 0, and child-signal terminations. */
+export interface ExecResult {
+  ok: boolean;
+  exitCode: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  truncated: boolean;
+}
+
 export interface RunProgramConfig {
   /** Path to an mcp.json-style config; merged before `mcpServers`. */
   mcpConfigPath?: string;
@@ -101,6 +117,8 @@ export interface RunProgramConfig {
   spillDir?: string;
   /** Always write the full output to a spill file (`--always-spill`). */
   alwaysSpill?: boolean;
+  /** Disable all disk spills for this run (`--no-spill` / `CODEMODE_NO_SPILL=1`); output is never projected under `--no-spill`. */
+  noSpill?: boolean;
   /** Emit compact envelope omitting version, timestamps, and stats (`--compact`; default `true` when `policy` is `'readonly'`). */
   compact?: boolean;
   /** Emit full canonical debug envelope with version, timestamps, and stats (`--full` / `verbose: true`; overrides `compact`). */
@@ -115,9 +133,9 @@ export interface RunProgramConfig {
   policy?: PolicyMode;
   /** Tools treated as read-only under `policy: 'readonly'` when upstream servers omit annotations (e.g. `['cbm:search_graph,get_architecture']` or `['cbm:*']`; never overrides `destructiveHint: true`). */
   readOnlyTools?: string[] | string | null;
-  /** Executables permitted for `execTool`/`execJson` (`--allow-exec`; precedence `denyExec > allowExec > policy`, matched by executable name/path, never by `toolName`). */
+  /** Executables permitted for `execTool`/`execJson`/`execResult` (`--allow-exec`; precedence `denyExec > allowExec > policy`, matched by executable name/path, never by `toolName`). */
   allowExec?: string[] | string | null;
-  /** Executables denied for `execTool`/`execJson` (`--deny-exec`; always overrides `allowExec`, rejects with `EXEC_POLICY_DENIED`). */
+  /** Executables denied for `execTool`/`execJson`/`execResult` (`--deny-exec`; always overrides `allowExec`, rejects with `EXEC_POLICY_DENIED`). */
   denyExec?: string[] | string | null;
   /** Allow tools declaring `annotations.destructiveHint: true` inside programs (`--allow-destructive`; default blocked). Host-owned: never a `run_code` argument. */
   allowDestructive?: boolean;
@@ -358,6 +376,8 @@ export interface SpillSaveResult {
   path: string;
   /** File name (`save-<label>-<stamp>-<pid>-<hex>.json`), usable with spill.read/grep `{ name }`. */
   name: string;
+  /** Absolute path of the line-oriented raw sibling file inside `<outDir>/raw/`. */
+  rawPath?: string;
   /** Sanitized label actually used in the file name. */
   label: string;
   /** Bytes written to disk (JSON wrapper included). */
@@ -484,27 +504,47 @@ export declare function verifyAuditLog(filePath: string, options?: VerifyAuditOp
  */
 export declare function runProgram(options: RunProgramOptions): Promise<{ envelope: CodeModeEnvelope }>;
 
-/** Projection metadata added to an envelope when an ARIA snapshot was folded. */
+/** Projection metadata added to an envelope when a payload was folded or trimmed. */
 export interface EnvelopeProjection {
   kind: string;
+  kinds?: string[];
   beforeChars: number;
   afterChars: number;
   foldedNodes: number;
+  foldedRows?: number;
+  trimmedDocs?: number;
 }
 
 /** Result of projecting a Playwright ARIA snapshot (role/name/ref/states kept). */
 export declare function projectAriaSnapshot(text: string, options?: ProjectorOptions): ProjectedSnapshot;
 /** True when a string looks like a Playwright ARIA snapshot tree. */
 export declare function isAriaSnapshot(text: string): boolean;
-/** Projects every ARIA snapshot found in a JSON-serialisable value. */
+/** True when a value is a homogeneous array of plain objects exceeding `maxRows`. */
+export declare function isTabularResult(value: unknown, options?: ProjectorOptions): boolean;
+/** Projects a homogeneous array of SQL/tabular rows into a bounded summary object. */
+export declare function projectTabularResult(rows: unknown, options?: ProjectorOptions): ProjectedTabular;
+/** True when a string looks like a long fetched HTML or Markdown document. */
+export declare function isFetchDocument(text: string, options?: ProjectorOptions): boolean;
+/** Deterministically trims a long HTML or Markdown document while keeping title, URL, headings, and key links. */
+export declare function projectFetchDocument(text: string, options?: ProjectorOptions): ProjectedDocument;
+/** Projects every ARIA snapshot, tabular SQL array, or long fetch document found in a JSON-serialisable value. */
 export declare function projectPayload(value: unknown, options?: ProjectorOptions): ProjectedPayload;
 /** Explicit opt-in alias of `projectPayload` for hosts and scripts. */
 export declare function projectResponse(value: unknown, options?: ProjectorOptions): ProjectedPayload;
 /** Applies projection to an envelope's `result`, returning the projected envelope plus its projection metadata. */
-export declare function projectEnvelopeResult(envelope: CodeModeEnvelope): { envelope: CodeModeEnvelope; changed: boolean; projection: EnvelopeProjection | null };
+export declare function projectEnvelopeResult(envelope: CodeModeEnvelope, options?: ProjectorOptions): { envelope: CodeModeEnvelope; changed: boolean; projection: EnvelopeProjection | null };
 
-/** Projector options (reserved for future profile selection). */
-export interface ProjectorOptions { [key: string]: unknown }
+/** Projector options for ARIA, tabular SQL, and fetch document projection. */
+export interface ProjectorOptions {
+  maxRows?: number;
+  maxColumns?: number;
+  maxCellChars?: number;
+  columns?: string[];
+  minDocumentChars?: number;
+  maxOutputChars?: number;
+  maxLinks?: number;
+  [key: string]: unknown;
+}
 
 /** Result of projecting one ARIA snapshot string. */
 export interface ProjectedSnapshot {
@@ -513,10 +553,33 @@ export interface ProjectedSnapshot {
   stats: { inputChars: number; outputChars: number; inputLines: number; outputLines: number; foldedNodes: number };
 }
 
+/** Result of projecting a tabular SQL row array. */
+export interface ProjectedTabular {
+  value: unknown;
+  changed: boolean;
+  stats: {
+    inputChars: number;
+    outputChars: number;
+    rowCount: number;
+    shownRows: number;
+    foldedRows: number;
+    columns: number;
+    omittedColumns: number;
+  };
+}
+
+/** Result of trimming a long HTML or Markdown fetch document. */
+export interface ProjectedDocument {
+  text: string;
+  changed: boolean;
+  stats: { inputChars: number; outputChars: number; kind: 'html' | 'markdown' | null; linksKept: number };
+}
+
 /** Result of projecting a JSON value. */
 export interface ProjectedPayload {
   value: unknown;
   changed: boolean;
   kind: string | null;
-  stats: { beforeChars: number; afterChars: number; foldedNodes: number };
+  kinds: string[];
+  stats: { beforeChars: number; afterChars: number; foldedNodes: number; foldedRows: number; trimmedDocs: number };
 }

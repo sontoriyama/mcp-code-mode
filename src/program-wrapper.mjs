@@ -17,7 +17,7 @@ export function buildUserProgramBody(source) {
 // Parameters injected into the compiled user program (one single source of truth for
 // the AsyncFunction parameter list and the parser probe below).
 export const CODE_FUNCTION_PARAMS = Object.freeze([
-  'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'state',
+  'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'execResult', 'spill', 'state',
   'listTools', 'callTool', 'signal', 'console',
 ]);
 

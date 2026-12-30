@@ -367,8 +367,63 @@ function terminateProcessTree(pid) {
   }
 }
 
-export async function execTool(toolName, cmd, args, opts) {
-  const safeToolName = typeof toolName === 'string' && toolName.trim() ? toolName : 'execTool';
+const DEFAULT_MAX_EXEC_BUFFER = 64 * 1024 * 1024;
+
+function sliceUtf8Safe(buf, maxBytes) {
+  if (maxBytes <= 0) return buf.subarray(0, 0);
+  if (buf.length <= maxBytes) return buf;
+  let end = maxBytes;
+  // Walk back past any trailing UTF-8 continuation bytes to find the lead byte.
+  let lead = end - 1;
+  while (lead >= 0 && (buf[lead] & 0xc0) === 0x80) lead -= 1;
+  if (lead >= 0) {
+    const first = buf[lead];
+    let seqLen = 1;
+    if ((first & 0xe0) === 0xc0) seqLen = 2;
+    else if ((first & 0xf0) === 0xe0) seqLen = 3;
+    else if ((first & 0xf8) === 0xf0) seqLen = 4;
+    if (lead + seqLen > end) end = lead;
+  }
+  return buf.subarray(0, end);
+}
+
+// Drop an incomplete trailing UTF-8 sequence from a captured stream before decoding,
+// so a chunk boundary in the middle of a multibyte character never turns into U+FFFD
+// (which is wider than the bytes it replaced and could exceed maxBytes).
+function trimIncompleteUtf8Tail(buf) {
+  if (buf.length === 0) return buf;
+  let lead = buf.length - 1;
+  let continuations = 0;
+  while (lead >= 0 && (buf[lead] & 0xc0) === 0x80 && continuations < 3) {
+    lead -= 1;
+    continuations += 1;
+  }
+  if (lead < 0) return buf.subarray(0, 0);
+  const first = buf[lead];
+  let seqLen = 1;
+  if ((first & 0x80) === 0) seqLen = 1;
+  else if ((first & 0xe0) === 0xc0) seqLen = 2;
+  else if ((first & 0xf0) === 0xe0) seqLen = 3;
+  else if ((first & 0xf8) === 0xf0) seqLen = 4;
+  else return buf;
+  if (lead + seqLen > buf.length) return buf.subarray(0, lead);
+  return buf;
+}
+
+function decodeCapturedUtf8(chunks) {
+  return trimIncompleteUtf8Tail(Buffer.concat(chunks)).toString('utf8');
+}
+
+function parseExecMaxBytes(raw, callerName = 'execResult') {
+  if (raw === undefined || raw === null) return DEFAULT_MAX_EXEC_BUFFER;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw <= 0) {
+    throw new TypeError(`${callerName}: opts.maxBytes must be a positive integer`);
+  }
+  return Math.min(raw, DEFAULT_MAX_EXEC_BUFFER);
+}
+
+async function runExecProcess(toolName, cmd, args, opts, { callerName = 'execTool', throwOnMaxBuffer = true } = {}) {
+  const safeToolName = typeof toolName === 'string' && toolName.trim() ? toolName : callerName;
   if (
     typeof toolName !== 'string'
     || !toolName.trim()
@@ -380,7 +435,7 @@ export async function execTool(toolName, cmd, args, opts) {
   ) {
     throw new ToolCallError(
       safeToolName,
-      'expected signature: execTool(toolName, cmd, args: string[], opts?) — e.g. execJson("gh.repo", "gh", ["api", "repos/owner/name"], { signal })',
+      `expected signature: ${callerName}(toolName, cmd, args: string[], opts?) — e.g. execJson("gh.repo", "gh", ["api", "repos/owner/name"], { signal })`,
     );
   }
   const { timeout = 180000 } = opts ?? {};
@@ -388,10 +443,13 @@ export async function execTool(toolName, cmd, args, opts) {
   let cwd;
   if (opts?.cwd !== undefined) {
     if (typeof opts.cwd !== 'string' || opts.cwd.trim() === '') {
-      throw new TypeError('execTool: opts.cwd must be a non-empty string');
+      throw new TypeError(`${callerName}: opts.cwd must be a non-empty string`);
     }
     cwd = opts.cwd;
   }
+  const maxBytes = throwOnMaxBuffer
+    ? DEFAULT_MAX_EXEC_BUFFER
+    : parseExecMaxBytes(opts?.maxBytes, callerName);
   // The audit HMAC key is host-only: never hand it to a spawned CLI (any casing).
   const preResolved = opts?.[RESOLVED_EXEC_SYM] ?? null;
   const env = preResolved?.env ? preResolved.env : stripInheritedAuditKey({ ...process.env });
@@ -401,10 +459,10 @@ export async function execTool(toolName, cmd, args, opts) {
   } catch (e) {
     throw new ToolCallError(toolName, e instanceof Error ? e.message : String(e), { cause: e });
   }
-  const MAX_BUFFER = 64 * 1024 * 1024;
+  const startedAt = Date.now();
   let childPid;
   try {
-    const stdout = await new Promise((resolvePromise, rejectPromise) => {
+    const outcome = await new Promise((resolvePromise, rejectPromise) => {
       if (signal?.aborted) {
         const abortErr = new Error('The operation was aborted');
         abortErr.name = 'AbortError';
@@ -418,6 +476,7 @@ export async function execTool(toolName, cmd, args, opts) {
       let settled = false;
       let timedOut = false;
       let maxBufferErr = null;
+      let truncated = false;
       let stdoutLen = 0;
       let stderrLen = 0;
       const stdoutChunks = [];
@@ -425,8 +484,8 @@ export async function execTool(toolName, cmd, args, opts) {
       let timeoutTimer = null;
       let child = null;
 
-      const collectOut = () => Buffer.concat(stdoutChunks).toString('utf8');
-      const collectErr = () => Buffer.concat(stderrChunks).toString('utf8');
+      const collectOut = () => decodeCapturedUtf8(stdoutChunks);
+      const collectErr = () => decodeCapturedUtf8(stderrChunks);
 
       const stopChild = () => {
         try { child?.kill('SIGTERM'); } catch {}
@@ -467,6 +526,54 @@ export async function execTool(toolName, cmd, args, opts) {
         rejectPromise(err);
       };
 
+      const appendChunk = (streamChunks, buf, isStdout) => {
+        if (throwOnMaxBuffer) {
+          if (isStdout) {
+            stdoutLen += buf.length;
+            if (stdoutLen > DEFAULT_MAX_EXEC_BUFFER) {
+              if (!maxBufferErr) {
+                maxBufferErr = new RangeError('stdout maxBuffer length exceeded');
+                maxBufferErr.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+                maxBufferErr.killed = true;
+                stopChild();
+              }
+              return;
+            }
+          } else {
+            stderrLen += buf.length;
+            if (stderrLen > DEFAULT_MAX_EXEC_BUFFER) {
+              if (!maxBufferErr) {
+                maxBufferErr = new RangeError('stderr maxBuffer length exceeded');
+                maxBufferErr.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+                maxBufferErr.killed = true;
+                stopChild();
+              }
+              return;
+            }
+          }
+          streamChunks.push(buf);
+          return;
+        }
+        const remaining = maxBytes - (stdoutLen + stderrLen);
+        if (remaining <= 0) {
+          truncated = true;
+          return;
+        }
+        if (buf.length > remaining) {
+          truncated = true;
+          const slice = sliceUtf8Safe(buf, remaining);
+          if (slice.length > 0) {
+            streamChunks.push(slice);
+            if (isStdout) stdoutLen += slice.length;
+            else stderrLen += slice.length;
+          }
+          return;
+        }
+        streamChunks.push(buf);
+        if (isStdout) stdoutLen += buf.length;
+        else stderrLen += buf.length;
+      };
+
       const isNativeSignal = typeof AbortSignal === 'function' && signal instanceof AbortSignal;
       try {
         // Use spawn directly: Node's execFile silently drops options.argv0.
@@ -499,32 +606,12 @@ export async function execTool(toolName, cmd, args, opts) {
 
       child.stdout?.on('data', (chunk) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-        stdoutLen += buf.length;
-        if (stdoutLen > MAX_BUFFER) {
-          if (!maxBufferErr) {
-            maxBufferErr = new RangeError('stdout maxBuffer length exceeded');
-            maxBufferErr.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-            maxBufferErr.killed = true;
-            stopChild();
-          }
-          return;
-        }
-        stdoutChunks.push(buf);
+        appendChunk(stdoutChunks, buf, true);
       });
 
       child.stderr?.on('data', (chunk) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-        stderrLen += buf.length;
-        if (stderrLen > MAX_BUFFER) {
-          if (!maxBufferErr) {
-            maxBufferErr = new RangeError('stderr maxBuffer length exceeded');
-            maxBufferErr.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-            maxBufferErr.killed = true;
-            stopChild();
-          }
-          return;
-        }
-        stderrChunks.push(buf);
+        appendChunk(stderrChunks, buf, false);
       });
 
       child.on('error', (err) => {
@@ -558,23 +645,20 @@ export async function execTool(toolName, cmd, args, opts) {
           settleReject(toErr);
           return;
         }
-        if (code === 0 && !childSignal) {
-          settleResolve(collectOut());
-          return;
-        }
-        const failErr = new Error(`Command failed: ${spec.cmd}`);
-        if (Number.isInteger(code)) {
-          failErr.code = code;
-          failErr.exitCode = code;
-        }
-        if (childSignal) {
-          failErr.signal = childSignal;
-          failErr.killed = true;
-        }
-        settleReject(failErr);
+        const exitCode = Number.isInteger(code) ? code : null;
+        const normalizedSignal = childSignal || null;
+        settleResolve({
+          ok: exitCode === 0 && normalizedSignal === null,
+          exitCode,
+          signal: normalizedSignal,
+          stdout: collectOut(),
+          stderr: collectErr(),
+          durationMs: Math.max(0, Date.now() - startedAt),
+          truncated,
+        });
       });
     });
-    return stdout;
+    return { result: outcome, spec };
   } catch (e) {
     // Timeout and AbortSignal only stop the immediate child: on Windows that is cmd.exe for a
     // batch target, so its descendants must be terminated explicitly.
@@ -598,6 +682,38 @@ export async function execTool(toolName, cmd, args, opts) {
     if (exitCode !== undefined) err.exitCode = exitCode;
     throw err;
   }
+}
+
+export async function execResult(toolName, cmd, args, opts) {
+  const { result } = await runExecProcess(toolName, cmd, args, opts, {
+    callerName: 'execResult',
+    throwOnMaxBuffer: false,
+  });
+  return result;
+}
+
+export async function execTool(toolName, cmd, args, opts) {
+  const { result, spec } = await runExecProcess(toolName, cmd, args, opts, {
+    callerName: 'execTool',
+    throwOnMaxBuffer: true,
+  });
+  if (result.ok) return result.stdout;
+  const failErr = new Error(`Command failed: ${spec.cmd}`);
+  if (result.exitCode !== null) {
+    failErr.code = result.exitCode;
+    failErr.exitCode = result.exitCode;
+  }
+  if (result.signal !== null) {
+    failErr.signal = result.signal;
+    failErr.killed = true;
+  }
+  failErr.stdout = result.stdout;
+  failErr.stderr = result.stderr;
+  const err = new ToolCallError(toolName, formatExecErrorDetail(failErr, cmd), { cause: failErr });
+  err.stdout = result.stdout;
+  err.stderr = result.stderr;
+  if (result.exitCode !== null) err.exitCode = result.exitCode;
+  throw err;
 }
 
 export async function execJson(toolName, cmd, args, opts) {

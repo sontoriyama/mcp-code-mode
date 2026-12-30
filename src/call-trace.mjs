@@ -40,25 +40,34 @@ export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
   let spilled = 0;
   let durationMs = 0;
 
-  // Queues per tool name: concurrent calls of the same tool complete in any order
-  // and each result pairs with the oldest open call of that name.
+  // Queues per tool name: concurrent calls of the same tool complete in any order.
+  // Callers that keep the token from begin() pair each completion/cancellation
+  // with its exact entry; legacy callers without a token fall back to the oldest.
   function begin(name, input) {
-    if (maxRows === 0) return;
+    if (maxRows === 0) return null;
     const key = String(name);
     const entry = { start: now(), bytesIn: payloadBytes(input) };
     const queue = pending.get(key);
     if (queue) queue.push(entry);
     else pending.set(key, [entry]);
+    return entry;
   }
 
   // Only completed calls are traced: a call that throws leaves no row, so the
   // aggregate never claims a payload size it never saw.
-  function end(name, value) {
+  function end(name, value, token) {
     if (maxRows === 0) return;
     const key = String(name);
     const queue = pending.get(key);
     if (!queue || queue.length === 0) return;
-    const entry = queue.shift();
+    let entry;
+    if (token !== undefined && token !== null) {
+      const idx = queue.indexOf(token);
+      if (idx === -1) return;
+      [entry] = queue.splice(idx, 1);
+    } else {
+      entry = queue.shift();
+    }
     if (queue.length === 0) pending.delete(key);
     const elapsed = Math.max(0.001, now() - entry.start);
     const out = payloadBytes(value);
@@ -73,6 +82,21 @@ export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
     if (rows.length > maxRows) {
       rows = rows.slice().sort(byDuration).slice(0, maxRows);
     }
+  }
+
+  function cancel(name, token) {
+    if (maxRows === 0) return;
+    const key = String(name);
+    const queue = pending.get(key);
+    if (!queue || queue.length === 0) return;
+    if (token !== undefined && token !== null) {
+      const idx = queue.indexOf(token);
+      if (idx === -1) return;
+      queue.splice(idx, 1);
+    } else {
+      queue.shift();
+    }
+    if (queue.length === 0) pending.delete(key);
   }
 
   function snapshot() {
@@ -92,5 +116,5 @@ export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
     };
   }
 
-  return { begin, end, snapshot };
+  return { begin, end, cancel, snapshot };
 }

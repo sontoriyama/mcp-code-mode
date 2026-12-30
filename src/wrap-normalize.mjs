@@ -82,7 +82,56 @@ export function createNormalizer(options = {}) {
     lastLine: null,
     repeat: 0,
     vendor: null, // { first, folded, kind }
+    inOsc: false,
+    oscSawEsc: false,
+    pendingEsc: false,
   };
+
+  function stripCrossChunkOsc(input) {
+    if (!input && !state.pendingEsc && !state.inOsc) return '';
+    let out = '';
+    for (let i = 0; i < input.length; i += 1) {
+      const ch = input[i];
+      if (state.inOsc) {
+        if (state.oscSawEsc) {
+          state.oscSawEsc = false;
+          if (ch === '\\') {
+            state.inOsc = false;
+          } else if (ch === '\u001b') {
+            state.oscSawEsc = true;
+          } else if (ch === '\u0007') {
+            state.inOsc = false;
+          }
+          continue;
+        }
+        if (ch === '\u0007') {
+          state.inOsc = false;
+          continue;
+        }
+        if (ch === '\u001b') {
+          state.oscSawEsc = true;
+        }
+        continue;
+      }
+      if (state.pendingEsc) {
+        state.pendingEsc = false;
+        if (ch === ']') {
+          state.inOsc = true;
+          state.oscSawEsc = false;
+          stats.ansiSequences += 1;
+          continue;
+        }
+        out += '\u001b' + ch;
+        continue;
+      }
+      if (ch === '\u001b') {
+        state.pendingEsc = true;
+        continue;
+      }
+      out += ch;
+    }
+    return out;
+  }
 
   // Renders only what became available since the previous call: the lines already
   // delivered are dropped, so long outputs stay linear in time and flat in memory
@@ -186,11 +235,23 @@ export function createNormalizer(options = {}) {
   return {
     stats,
     push(chunk) {
-      state.pending += String(chunk ?? '');
+      const raw = String(chunk ?? '');
+      state.pending += opts.stripAnsi ? stripCrossChunkOsc(raw) : raw;
       consumeTerminatedLines();
       return delta();
     },
     flush() {
+      if (opts.stripAnsi) {
+        if (state.pendingEsc) {
+          state.pendingEsc = false;
+          state.pending += '\u001b';
+        }
+        // Unterminated OSC at EOF: discard state cleanly without leaking its payload.
+        if (state.inOsc) {
+          state.inOsc = false;
+          state.oscSawEsc = false;
+        }
+      }
       if (state.pending.length > 0) {
         const rawLine = state.pending;
         state.pending = '';
