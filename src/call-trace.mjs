@@ -43,12 +43,13 @@ export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
   // Queues per tool name: concurrent calls of the same tool complete in any order
   // and each result pairs with the oldest open call of that name.
   function begin(name, input) {
-    if (maxRows === 0) return;
+    if (maxRows === 0) return null;
     const key = String(name);
     const entry = { start: now(), bytesIn: payloadBytes(input) };
     const queue = pending.get(key);
     if (queue) queue.push(entry);
     else pending.set(key, [entry]);
+    return entry;
   }
 
   // Only completed calls are traced: a call that throws leaves no row, so the
@@ -75,12 +76,18 @@ export function createCallTrace({ limit = DEFAULT_CALL_TRACE_LIMIT } = {}) {
     }
   }
 
-  function cancel(name) {
+  function cancel(name, token) {
     if (maxRows === 0) return;
     const key = String(name);
     const queue = pending.get(key);
     if (!queue || queue.length === 0) return;
-    queue.shift();
+    if (token !== undefined && token !== null) {
+      const idx = queue.indexOf(token);
+      if (idx === -1) return;
+      queue.splice(idx, 1);
+    } else {
+      queue.shift();
+    }
     if (queue.length === 0) pending.delete(key);
   }
 
