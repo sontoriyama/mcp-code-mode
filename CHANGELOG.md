@@ -9,7 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **CI turnaround and release pipeline (`.github/workflows/ci.yml`, `.github/workflows/publish.yml`, `package.json`, `.coderabbit.yaml`):** the macOS test job now runs on `macos-15-intel` instead of the arm64 `macos-latest` runner whose hosted queue repeatedly timed out jobs before they started; `prepublishOnly` is now `npm run pack:check` so `npm publish` no longer re-runs the full test suite a second time (the `Publish` workflow already runs it once explicitly); and a `.coderabbit.yaml` sets `profile: chill`, disables the summary/poem/walkthrough boilerplate, and filters `test/fixtures/**`, `skills/**` and `CHANGELOG.md` out of automated review.
+- **CI turnaround and release pipeline (`.github/workflows/ci.yml`, `package.json`, `.coderabbit.yaml`):** the macOS test job now runs on `macos-15-intel` instead of the arm64 `macos-latest` runner whose hosted queue repeatedly timed out jobs before they started; `prepublishOnly` is now `npm run pack:check` so `npm publish` no longer re-runs the full test suite a second time (the `Publish` workflow already runs it once explicitly); and a `.coderabbit.yaml` sets `profile: chill`, turns off the high-level summary, poem, review status and changed-files summary, collapses the walkthrough, and filters `test/fixtures/**`, `skills/**` and `CHANGELOG.md` out of automated review.
 
 ## [2.36.1] - 2026-12-30
 
