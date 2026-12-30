@@ -2247,70 +2247,50 @@ function argvFirstPositional(argv) {
   return null;
 }
 
-function argvRequestsQuickjsSandbox(argv, env) {
-  // Reuse parseSandboxMode so pre-load sandbox checks stay aligned with parseCliArgs,
-  // failing closed on invalid/missing --sandbox values before importing external plugins.
+function resolveEffectiveSandbox(argv, env, configSandbox) {
+  // Reuse parseSandboxMode so pre-load decisions stay aligned with parseCliArgs, and fail closed
+  // on an invalid or missing value before importing plugins or registering manifests.
+  // Precedence mirrors the config loader: last --sandbox flag (scanning stops at --) >
+  // CODEMODE_SANDBOX > codemode.config.json sandbox.
   let raw = env?.CODEMODE_SANDBOX;
   let source = 'CODEMODE_SANDBOX';
+  let fromCli = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = String(argv[i]);
     if (arg === '--') break;
     if (arg === '--sandbox') {
       raw = argv[i + 1];
       source = '--sandbox';
-      if (raw === undefined) return true;
+      fromCli = true;
+      if (raw === undefined) return 'quickjs';
       i += 1;
     } else if (arg.startsWith('--sandbox=')) {
       raw = arg.slice('--sandbox='.length);
       source = '--sandbox';
+      fromCli = true;
     }
   }
+  if (!fromCli && raw === undefined && typeof configSandbox === 'string') {
+    raw = configSandbox;
+    source = 'config.sandbox';
+  }
   try {
-    return parseSandboxMode(raw, source) === 'quickjs';
+    return parseSandboxMode(raw, source);
   } catch {
-    return true;
+    return 'quickjs';
   }
 }
-
 async function main() {
   let opts;
   let externalPlugins = [];
   const argv = process.argv.slice(2);
-  let requestedPluginDirs = [];
-  try {
-    requestedPluginDirs = collectRequestedPluginDirs(argv, process.env);
-  } catch (e) {
-    console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
-    console.error('[codemode] Run "mcp-code-mode --help" for usage.');
-    process.exit(EXIT_CODES.USAGE_ERROR);
-  }
-  if (requestedPluginDirs.length > 0) {
-    const wantsHelp = argvHasAnyFlag(argv, ['--help', '-h', '--help-all']);
-    const wantsVersion = argvHasAnyFlag(argv, ['--version', '-v']);
-    const builtinLeading = new Set([...RECIPE_NAMES, 'init', 'stats', 'gain', 'spill.search', 'verify-audit']);
-    const leadingPositional = argvFirstPositional(argv);
-    const externalRecipeHelp = wantsHelp && typeof leadingPositional === 'string' && !builtinLeading.has(leadingPositional);
-    const skipForHelpOrVersion = wantsVersion || (wantsHelp && !externalRecipeHelp);
-    const quickjsWithoutOptIn = argvRequestsQuickjsSandbox(argv, process.env) && !argvHasFlag(argv, '--allow-cli-plugins');
-    if (!skipForHelpOrVersion && !quickjsWithoutOptIn) {
-      try {
-        externalPlugins = await loadExternalPlugins({
-          pluginDirs: requestedPluginDirs,
-          builtinNames: BUILTIN_PLUGIN_NAMES,
-          reservedRecipeNames: RECIPE_NAMES,
-        });
-      } catch (e) {
-        console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
-        console.error('[codemode] Run "mcp-code-mode --help" for usage.');
-        process.exit(EXIT_CODES.USAGE_ERROR);
-      }
-    }
-  }
-  // Resolve codemode.config.json (explicit > user > repo safe subset).
-  let effectiveConfig = { disabled: true, config: {}, packRequests: [], sources: [], warnings: [] };
-  let externalPacks = null;
   const wantsHelpOnly = argvHasAnyFlag(argv, ['--help', '-h', '--help-all']);
   const wantsVersionOnly = argvHasAnyFlag(argv, ['--version', '-v']);
+
+  // Resolve codemode.config.json (explicit > user > repo safe subset) BEFORE importing
+  // external plugins: a config-selected sandbox, policy or allowCliPlugins must already be
+  // in force when plugin code is imported, not only after parseCliArgs runs.
+  let effectiveConfig = { disabled: true, config: {}, packRequests: [], sources: [], warnings: [] };
   if (!wantsVersionOnly) {
     let explicitCfg = null;
     let noCfg = false;
@@ -2333,6 +2313,42 @@ async function main() {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
       process.exit(EXIT_CODES.USAGE_ERROR);
     }
+  }
+  // Effective sandbox shared by the pre-import plugin guard and the pack manifest guard.
+  const effectiveSandbox = resolveEffectiveSandbox(argv, process.env, effectiveConfig.config?.sandbox);
+  const allowCliPluginsRequested = argvHasFlag(argv, '--allow-cli-plugins') || effectiveConfig.config?.allowCliPlugins === true;
+
+  let requestedPluginDirs = [];
+  try {
+    requestedPluginDirs = collectRequestedPluginDirs(argv, process.env);
+  } catch (e) {
+    console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+    console.error('[codemode] Run "mcp-code-mode --help" for usage.');
+    process.exit(EXIT_CODES.USAGE_ERROR);
+  }
+  if (requestedPluginDirs.length > 0) {
+    const builtinLeading = new Set([...RECIPE_NAMES, 'init', 'stats', 'gain', 'spill.search', 'verify-audit']);
+    const leadingPositional = argvFirstPositional(argv);
+    const externalRecipeHelp = wantsHelpOnly && typeof leadingPositional === 'string' && !builtinLeading.has(leadingPositional);
+    const skipForHelpOrVersion = wantsVersionOnly || (wantsHelpOnly && !externalRecipeHelp);
+    const quickjsWithoutOptIn = effectiveSandbox === 'quickjs' && !allowCliPluginsRequested;
+    if (!skipForHelpOrVersion && !quickjsWithoutOptIn) {
+      try {
+        externalPlugins = await loadExternalPlugins({
+          pluginDirs: requestedPluginDirs,
+          builtinNames: BUILTIN_PLUGIN_NAMES,
+          reservedRecipeNames: RECIPE_NAMES,
+        });
+      } catch (e) {
+        console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+        console.error('[codemode] Run "mcp-code-mode --help" for usage.');
+        process.exit(EXIT_CODES.USAGE_ERROR);
+      }
+    }
+  }
+
+  let externalPacks = null;
+  if (!wantsVersionOnly) {
     let cliPackPaths = [];
     try {
       cliPackPaths = collectRequestedPackPaths(argv, process.env);
@@ -2342,25 +2358,14 @@ async function main() {
     }
     const allPackRequests = [
       ...effectiveConfig.packRequests,
-      ...cliPackPaths.map((p) => ({ path: p, allowManifest: true, confinedRoot: null })),
+      ...cliPackPaths.map((p) => ({ path: p, allowManifest: true, confinedRoot: null, scope: 'cli' })),
     ];
     if (allPackRequests.length > 0 && !wantsHelpOnly) {
-      let lastCliSandbox = null;
-      for (let i = 0; i < argv.length; i += 1) {
-        const a = argv[i];
-        if (a === '--') break;
-        if (a === '--sandbox' && i + 1 < argv.length) { lastCliSandbox = argv[i + 1]; i += 1; }
-        else if (a.startsWith('--sandbox=')) lastCliSandbox = a.slice('--sandbox='.length);
-      }
-      const cliSandboxQuickjs = lastCliSandbox === 'quickjs' || (lastCliSandbox === null && argvRequestsQuickjsSandbox(argv, process.env));
-      const cliDisabledSandbox = lastCliSandbox === 'none';
-      const cfgSandboxQuickjs = !cliDisabledSandbox && lastCliSandbox === null && process.env.CODEMODE_SANDBOX === undefined && effectiveConfig.config?.sandbox === 'quickjs';
-      const allowCliPluginsEffective = argvHasFlag(argv, '--allow-cli-plugins') || effectiveConfig.config?.allowCliPlugins === true;
-      const quickjsNoCli = (cliSandboxQuickjs || cfgSandboxQuickjs) && !allowCliPluginsEffective;
+      const quickjsNoCli = effectiveSandbox === 'quickjs' && !allowCliPluginsRequested;
       try {
         // Under QuickJS without --allow-cli-plugins, declarative presets/guardRules/projections
         // still load safely; only CLI manifests are omitted. Repo packs still enforce their own
-        // req.allowManifest: false (PACK_MANIFEST_FORBIDDEN).
+        // req.allowManifest: false (PACK_MANIFEST_FORBIDDEN) and cannot rewrite commands.
         const loaded = loadDeclarativePacks({
           packPaths: allPackRequests,
           cwd: process.cwd(),
@@ -2392,6 +2397,7 @@ async function main() {
     process.exit(EXIT_CODES.USAGE_ERROR);
   }
 
+
   // Apply codemode.config.json defaults only when neither CLI flags nor env vars set them.
   const cfg = effectiveConfig.config;
   if (cfg && typeof cfg === 'object') {
@@ -2418,7 +2424,11 @@ async function main() {
       opts.sandbox = parseSandboxMode(cfg.sandbox, 'config.sandbox');
     }
     if (!argvHasAnyFlag(argv, ['--policy']) && typeof cfg.policy === 'string') {
-      opts.policy = parsePolicyMode(cfg.policy, 'config.policy');
+      const configPolicy = parsePolicyMode(cfg.policy, 'config.policy');
+      // --preset read already forces readonly: config may keep it, never loosen it.
+      if (!(opts.policy === 'readonly' && configPolicy !== 'readonly')) {
+        opts.policy = configPolicy;
+      }
     }
     if (!argvHasAnyFlag(argv, ['--allow-destructive']) && cfg.allowDestructive === true) {
       opts.allowDestructive = true;

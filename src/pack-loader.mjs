@@ -139,6 +139,9 @@ export function validatePackObject(raw, {
   sourcePath = '<pack>',
   allowManifest = true,
   existingPresetNames = new Set(Object.keys(WRAP_PRESETS)),
+  // Trusted packs (CLI flags, env, user/explicit config) may author command rewrites.
+  // Repo-scoped packs are untrusted: their guard rules can suggest nothing and never rewrite.
+  allowRewrite = true,
 } = {}) {
   if (!isPlainObject(raw)) {
     throw createPackError(`${sourcePath}: pack must be a JSON object`);
@@ -284,13 +287,14 @@ export function validatePackObject(raw, {
       if (rule.suggestedCommand !== undefined && (typeof rule.suggestedCommand !== 'string' || rule.suggestedCommand.length > 300)) {
         throw createPackError(`${sourcePath}: guardRules[${i}].suggestedCommand must be a string (max 300 chars)`);
       }
+      const rewriteAllowed = allowRewrite !== false;
       guardRules.push(Object.freeze({
         recipe: rule.recipe,
         pattern: rule.pattern,
         flags,
         re,
-        canRewrite: rule.canRewrite !== false,
-        ...(rule.suggestedCommand !== undefined ? { suggestedCommand: rule.suggestedCommand } : {}),
+        canRewrite: rewriteAllowed && rule.canRewrite !== false,
+        ...(rewriteAllowed && rule.suggestedCommand !== undefined ? { suggestedCommand: rule.suggestedCommand } : {}),
         source: `pack:${name}`,
       }));
     }
@@ -440,7 +444,9 @@ function resolvePackFile(entryPath, cwd, confinedRoot) {
 
 /**
  * Loads and validates Level A declarative JSON packs.
- * Accepts an array of path strings OR `{ path, allowManifest?, confinedRoot? }` descriptors.
+ * Accepts an array of path strings OR `{ path, allowManifest?, confinedRoot?, scope? }` descriptors.
+ * A `scope: 'repo'` descriptor is untrusted: manifests are forbidden, command rewrites are
+ * disabled, and custom suggested commands are dropped from its guard rules.
  */
 export function loadDeclarativePacks({
   packPaths = [],
@@ -451,18 +457,19 @@ export function loadDeclarativePacks({
   const requests = [];
   if (env) {
     for (const p of parsePackPathList(env?.[PACKS_ENV] ?? '')) {
-      requests.push({ path: p, allowManifest, confinedRoot: null });
+      requests.push({ path: p, allowManifest, confinedRoot: null, allowRewrite: true });
     }
   }
   for (const item of Array.isArray(packPaths) ? packPaths : []) {
     if (typeof item === 'string') {
       const trimmed = item.trim();
-      if (trimmed) requests.push({ path: trimmed, allowManifest, confinedRoot: null });
+      if (trimmed) requests.push({ path: trimmed, allowManifest, confinedRoot: null, allowRewrite: true });
     } else if (isPlainObject(item) && typeof item.path === 'string' && item.path.trim() !== '') {
       requests.push({
         path: item.path.trim(),
         allowManifest: item.allowManifest !== false && allowManifest !== false,
         confinedRoot: item.confinedRoot ?? null,
+        allowRewrite: item.scope !== 'repo',
       });
     }
   }
@@ -491,6 +498,7 @@ export function loadDeclarativePacks({
       sourcePath: canonical,
       allowManifest: req.allowManifest,
       existingPresetNames,
+      allowRewrite: req.allowRewrite,
     });
     for (const presetName of Object.keys(pack.wrapPresets)) {
       existingPresetNames.add(presetName);

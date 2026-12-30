@@ -143,7 +143,7 @@ test('resolveEffectiveConfig enforces explicit > user > repo precedence and hono
   }
 });
 
-test('POSIX group/world-writable user config strips security-relaxing keys', { skip: process.platform === 'win32' }, () => {
+test('POSIX group/world-writable user config is ignored entirely (fail closed)', { skip: process.platform === 'win32' }, () => {
   const dir = makeTmpDir('mcm-posix-');
   try {
     const cfg = join(dir, CONFIG_FILENAME);
@@ -151,14 +151,18 @@ test('POSIX group/world-writable user config strips security-relaxing keys', { s
       schemaVersion: 1,
       allowCliPlugins: true,
       sandbox: 'none',
+      policy: 'readonly',
       compact: true,
+      packs: ['./pack.json'],
     }));
     chmodSync(cfg, 0o666);
     const loaded = loadConfigFile(cfg, { scope: 'user', cwd: dir });
-    assert.equal(loaded.data.compact, true);
-    assert.equal(Object.hasOwn(loaded.data, 'allowCliPlugins'), false);
-    assert.equal(Object.hasOwn(loaded.data, 'sandbox'), false);
-    assert.equal(loaded.warnings.some((w) => w.includes('CONFIG_INSECURE_PERMISSIONS')), true);
+    // Neither relaxing values (allowCliPlugins, sandbox) nor tightening ones (policy) from an
+    // untrusted file are applied, and its packs are never requested.
+    assert.deepEqual(loaded.data, {});
+    assert.deepEqual(loaded.packRequests, []);
+    assert.match(loaded.warnings.join('\n'), /CONFIG_INSECURE_PERMISSIONS/);
+    assert.match(loaded.warnings.join('\n'), /ignored the whole file/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

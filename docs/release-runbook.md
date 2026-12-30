@@ -42,11 +42,13 @@ something needs to be done by hand.
    - Rerunning a cancelled macOS job is cheaper than pushing a new commit.
 3. **Merge the PR into `main`.** Verify the merge commit: `git log --oneline -1` after
    `git checkout main && git pull --ff-only origin main`.
-4. **Tag the merged `main` commit** (`git tag -a vX.Y.Z && git push origin vX.Y.Z`).
+4. **Wait for the `CI` workflow on `main` for that merge commit** to reach `success`. Pull
+   requests run the reduced matrix, so this run is the one that proves Node 20 / 22 and macOS on
+   the released code. Tagging before it finishes would publish an unverified version.
+5. **Tag the merged `main` commit** (`git tag -a vX.Y.Z && git push origin vX.Y.Z`).
    Tagging before the merge tags the wrong commit; the `Publish` workflow then fails its
    `tag vs package.json` guard and nothing is published.
-5. **Wait for the `Publish` workflow** of that tag to reach `success`. Publishing is asynchronous.
-6. **Wait for the `CI` workflow on `main`** to reach `success`.
+6. **Wait for the `Publish` workflow** of that tag to reach `success`. Publishing is asynchronous.
 7. **Verify the three evidences** with `npm run release:verify`:
    - `main` carries `package.json` with the released version (merge landed),
    - the `Publish` run for `vX.Y.Z` is `success`,

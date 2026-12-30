@@ -48,16 +48,6 @@ export const SECURITY_AND_EXEC_KEYS = Object.freeze([
 
 const REPO_ALLOWED_SET = new Set(['$schema', ...REPO_CONFIG_ALLOWED_KEYS]);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
-const WRITABLE_USER_STRIP_KEYS = new Set([
-  'allowCliPlugins',
-  'allowDestructive',
-  'redact',
-  'sandbox',
-  'policy',
-  'allowExec',
-  'allowRemote',
-]);
-
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
@@ -175,15 +165,12 @@ export function loadConfigFile(filePath, { scope = 'user', cwd = process.cwd() }
       data[key] = value;
     }
     if (scope === 'user' && process.platform !== 'win32' && (stat.mode & 0o022) !== 0) {
-      const stripped = [];
-      for (const key of Object.keys(data)) {
-        if (WRITABLE_USER_STRIP_KEYS.has(key)) {
-          delete data[key];
-          stripped.push(key);
-        }
-      }
+      // Fail closed: a group/world-writable file is untrusted, so it can neither relax
+      // protections (sandbox, policy, allowCliPlugins, manifests, MCP upstreams, ...) nor
+      // be trusted to tighten them. The whole layer is dropped, packs included.
+      for (const key of Object.keys(data)) delete data[key];
       warnings.push(
-        `[codemode] CONFIG_INSECURE_PERMISSIONS: ${resolved} is group/world-writable (mode ${(stat.mode & 0o777).toString(8)}); run chmod 600${stripped.length > 0 ? `. Stripped: ${stripped.join(', ')}` : ''}`,
+        `[codemode] CONFIG_INSECURE_PERMISSIONS: ${resolved} is group/world-writable (mode ${(stat.mode & 0o777).toString(8)}); ignored the whole file — run chmod 600`,
       );
     }
   }
