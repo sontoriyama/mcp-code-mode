@@ -62,8 +62,8 @@ test('v2.40.0 NOISY_RULES detects bun check, bunx tsc, vite build, biome, and fl
   const expected = [
     ['bun check', 'wrap', 'mcp-code-mode wrap --preset typecheck -- bun check'],
     ['bun run check', 'wrap', 'mcp-code-mode wrap --preset typecheck -- bun run check'],
-    ['bunx tsc --noEmit', 'build', 'mcp-code-mode build -- bunx tsc --noEmit'],
-    ['pnpm exec tsc --noEmit', 'build', 'mcp-code-mode build -- pnpm exec tsc --noEmit'],
+    ['bunx tsc --noEmit', 'wrap', 'mcp-code-mode wrap --preset typecheck -- bunx tsc --noEmit'],
+    ['pnpm exec tsc --noEmit', 'wrap', 'mcp-code-mode wrap --preset typecheck -- pnpm exec tsc --noEmit'],
     ['vite build', 'wrap', 'mcp-code-mode wrap --preset vite-build -- vite build'],
     ['bunx vite build', 'wrap', 'mcp-code-mode wrap --preset vite-build -- bunx vite build'],
     ['npx vite build --mode prod', 'wrap', 'mcp-code-mode wrap --preset vite-build -- npx vite build --mode prod'],

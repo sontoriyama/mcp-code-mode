@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Redaction (`src/redact.mjs`): redact userless credential URLs (e.g. `redis://:password@host:6379`) without touching `host:port` URLs, support standalone Fly.io tokens (`fo1_`/`fm2_`/`fm1r_`) and `_`/`-` in `sk_`/`rk_` keys, and preserve benign Git branch refs (`owner/fix/slug`) in the high-entropy slash-token filter.
+- `fly-logs` wrap preset (`src/wrap-presets.mjs`): support Pino JSON records with string `level` fields (`error`, `fatal`, `warn`, `warning`, etc., case-insensitive) so structured error/warn logs are not silently dropped.
+- Monorepo rules and `tsc` routing (`src/recipe-rules.mjs`, `src/recipes.mjs`): match repeatable Bun monorepo flags (`--cwd`, `--filter`, `-F`) before `test`/`build`/`check`, and route `tsc` / `bunx tsc` / `npx tsc` / `pnpm exec tsc` to `wrap --preset typecheck`.
+
 ## [2.40.1] - 2026-12-31
 
 ### Fixed

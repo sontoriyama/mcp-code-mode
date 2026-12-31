@@ -11,11 +11,18 @@ export const COMPOUND_SHELL_RE = /&&|\|\||[;|<>`&]|\$\(|[\r\n]/;
 
 export const ALREADY_WRAPPED_RE = /(?:^|[\s/\\])mcp-code-mode(?:\.(?:cmd|ps1|bat|exe))?(?:\s|$)|(?:^|\s)node(?:\.exe)?\s+\S*run\.mjs\s+(?:test|build|wrap|gh-prs|gh-ci|mcp-batch)\b/i;
 
+// Disjoint alternatives prevent catastrophic backtracking on repeated flags.
+const BUN_FLAG_VAL = '(?:"[^"]+"|\'[^\']+\'|[^\\s"\']\\S*)';
+const BUN_FLAGS = `(?:\\s+(?:--(?:cwd|filter)|-F)(?:=${BUN_FLAG_VAL}|\\s+${BUN_FLAG_VAL}))*`;
+const BUN_TEST_RE = new RegExp(`^(?:(?:npm|pnpm|yarn)\\s+(?:run\\s+)?test|bun${BUN_FLAGS}\\s+(?:run${BUN_FLAGS}\\s+)?test)(?:\\s|$)`);
+const BUN_BUILD_RE = new RegExp(`^(?:(?:npm|pnpm|yarn)\\s+(?:run\\s+)?build|bun${BUN_FLAGS}\\s+(?:run${BUN_FLAGS}\\s+)?build)(?:\\s|$)`);
+const BUN_CHECK_RE = new RegExp(`^bun${BUN_FLAGS}\\s+(?:run${BUN_FLAGS}\\s+)?check(?:\\s|$)`);
+
 // Narrow, conservative list of noisy commands known to dump large outputs.
 // Ordinary Bash commands (ls, git status, cat, rg, etc.) are intentionally NOT matched.
 export const NOISY_RULES = Object.freeze([
   // Test runners -> mcp-code-mode test -- <cmd>
-  Object.freeze({ recipe: 'test', re: /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)/ }),
+  Object.freeze({ recipe: 'test', re: BUN_TEST_RE }),
   Object.freeze({ recipe: 'test', re: /^node(?:\.exe)?\s+(?:--\S+\s+)*--test(?:\s|=|$)/ }),
   Object.freeze({ recipe: 'test', re: /^go\s+test(?:\s|$)/ }),
   Object.freeze({ recipe: 'test', re: /^pytest(?:\s|$)/ }),
@@ -26,11 +33,11 @@ export const NOISY_RULES = Object.freeze([
   Object.freeze({ recipe: 'test', re: /^(?:vitest|jest|mocha|ava)(?:\s|$)/ }),
 
   // Build tools -> mcp-code-mode build -- <cmd>
-  Object.freeze({ recipe: 'build', re: /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?:\s|$)/ }),
+  Object.freeze({ recipe: 'build', re: BUN_BUILD_RE }),
   Object.freeze({ recipe: 'build', re: /^cargo\s+build(?:\s|$)/ }),
   Object.freeze({ recipe: 'build', re: /^go\s+build(?:\s|$)/ }),
-  Object.freeze({ recipe: 'build', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?tsc(?!\s+(?:--version|-v|--help|-h)\b)(?:\s|$)/ }),
-  Object.freeze({ recipe: 'wrap', preset: 'typecheck', re: /^bun\s+(?:run\s+)?check(?:\s|$)/ }),
+  Object.freeze({ recipe: 'wrap', preset: 'typecheck', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?tsc(?!\s+(?:--version|-v|--help|-h)\b)(?:\s|$)/ }),
+  Object.freeze({ recipe: 'wrap', preset: 'typecheck', re: BUN_CHECK_RE }),
   Object.freeze({ recipe: 'wrap', preset: 'vite-build', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?vite\s+build(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', preset: 'biome', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?biome\s+(?:check|lint|ci)(?:\s|$)/ }),
 

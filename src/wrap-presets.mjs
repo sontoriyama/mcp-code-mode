@@ -234,6 +234,17 @@ export function summarizeFlyLogsOutput(text, {
   const oomRe = /\b(?:OOM|out of memory|oom-kill(?:ed)?|killed process)\b/i;
   const restartRe = /\b(?:restarting|Main child exited|Starting machine|Stopping machine|exit code)\b/i;
   const levelTextRe = /\b(?:ERROR|FATAL|WARN(?:ING)?|PANIC|CRITICAL)\b|\[(?:error|ERROR|fatal|FATAL|warn|WARN|warning|WARNING|panic|PANIC|critical|CRITICAL)\]/;
+  const pinoStringLevels = {
+    trace: 10,
+    debug: 20,
+    info: 30,
+    warn: 40,
+    warning: 40,
+    error: 50,
+    fatal: 60,
+    panic: 60,
+    critical: 60,
+  };
 
   const allocSet = new Set();
   const ooms = [];
@@ -264,7 +275,18 @@ export function summarizeFlyLogsOutput(text, {
       allocSet.add(parsed.alloc_id.trim());
     }
 
-    if (parsed && typeof parsed.level === 'number' && Number.isFinite(parsed.level)) {
+    let parsedLevel = null;
+    if (parsed) {
+      if (typeof parsed.level === 'number' && Number.isFinite(parsed.level)) {
+        parsedLevel = parsed.level;
+      } else if (typeof parsed.level === 'string') {
+        const levelKey = parsed.level.trim().toLowerCase();
+        if (Object.hasOwn(pinoStringLevels, levelKey)) {
+          parsedLevel = pinoStringLevels[levelKey];
+        }
+      }
+    }
+    if (parsedLevel !== null) {
       if (oomRe.test(body)) {
         ooms.push(clip(line, maxLineChars));
         continue;
@@ -273,7 +295,7 @@ export function summarizeFlyLogsOutput(text, {
         restarts.push(clip(line, maxLineChars));
         continue;
       }
-      if (parsed.level < 40) {
+      if (parsedLevel < 40 && !hasAlertLevel) {
         omittedPinoInfoLines += 1;
         continue;
       }
