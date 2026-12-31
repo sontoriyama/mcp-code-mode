@@ -15,7 +15,7 @@ export const ALREADY_WRAPPED_RE = /(?:^|[\s/\\])mcp-code-mode(?:\.(?:cmd|ps1|bat
 // Ordinary Bash commands (ls, git status, cat, rg, etc.) are intentionally NOT matched.
 export const NOISY_RULES = Object.freeze([
   // Test runners -> mcp-code-mode test -- <cmd>
-  Object.freeze({ recipe: 'test', re: /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)/ }),
+  Object.freeze({ recipe: 'test', re: /^(?:(?:npm|pnpm|yarn)\s+|bun(?:\s+--(?:cwd|filter)(?:=(?:"[^"]+"|'[^']+'|\S+)|\s+(?:"[^"]+"|'[^']+'|\S+)))*\s+)(?:run\s+)?test(?:\s|$)/ }),
   Object.freeze({ recipe: 'test', re: /^node(?:\.exe)?\s+(?:--\S+\s+)*--test(?:\s|=|$)/ }),
   Object.freeze({ recipe: 'test', re: /^go\s+test(?:\s|$)/ }),
   Object.freeze({ recipe: 'test', re: /^pytest(?:\s|$)/ }),
@@ -26,11 +26,11 @@ export const NOISY_RULES = Object.freeze([
   Object.freeze({ recipe: 'test', re: /^(?:vitest|jest|mocha|ava)(?:\s|$)/ }),
 
   // Build tools -> mcp-code-mode build -- <cmd>
-  Object.freeze({ recipe: 'build', re: /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?:\s|$)/ }),
+  Object.freeze({ recipe: 'build', re: /^(?:(?:npm|pnpm|yarn)\s+|bun(?:\s+--(?:cwd|filter)(?:=(?:"[^"]+"|'[^']+'|\S+)|\s+(?:"[^"]+"|'[^']+'|\S+)))*\s+)(?:run\s+)?build(?:\s|$)/ }),
   Object.freeze({ recipe: 'build', re: /^cargo\s+build(?:\s|$)/ }),
   Object.freeze({ recipe: 'build', re: /^go\s+build(?:\s|$)/ }),
-  Object.freeze({ recipe: 'build', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?tsc(?!\s+(?:--version|-v|--help|-h)\b)(?:\s|$)/ }),
-  Object.freeze({ recipe: 'wrap', preset: 'typecheck', re: /^bun\s+(?:run\s+)?check(?:\s|$)/ }),
+  Object.freeze({ recipe: 'wrap', preset: 'typecheck', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?tsc(?!\s+(?:--version|-v|--help|-h)\b)(?:\s|$)/ }),
+  Object.freeze({ recipe: 'wrap', preset: 'typecheck', re: /^bun(?:\s+--(?:cwd|filter)(?:=(?:"[^"]+"|'[^']+'|\S+)|\s+(?:"[^"]+"|'[^']+'|\S+)))*\s+(?:run\s+)?check(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', preset: 'vite-build', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?vite\s+build(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', preset: 'biome', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?biome\s+(?:check|lint|ci)(?:\s|$)/ }),
 

@@ -92,16 +92,16 @@ test('R11a classifier: detects conservative noisy test/build/log commands and ig
     ['pnpm build', 'build'],
     ['cargo build', 'build'],
     ['go build ./...', 'build'],
-    ['tsc', 'build'],
+    ['tsc', 'wrap', 'mcp-code-mode wrap --preset typecheck -- tsc'],
     ['docker logs mycontainer', 'wrap'],
     ['kubectl logs pod/x', 'wrap'],
     ['journalctl -u foo', 'wrap'],
   ];
-  for (const [cmd, expectedRecipe] of noisy) {
+  for (const [cmd, expectedRecipe, expectedSuggested] of noisy) {
     const res = classifyNoisyCommand(cmd);
     assert.ok(res, `expected "${cmd}" to be classified as noisy`);
     assert.equal(res.recipe, expectedRecipe, `wrong recipe for "${cmd}"`);
-    assert.equal(res.suggestedCommand, `mcp-code-mode ${expectedRecipe} -- ${cmd}`);
+    assert.equal(res.suggestedCommand, expectedSuggested ?? `mcp-code-mode ${expectedRecipe} -- ${cmd}`);
     assert.equal(res.canRewrite, true, `simple "${cmd}" should be rewritable`);
   }
 

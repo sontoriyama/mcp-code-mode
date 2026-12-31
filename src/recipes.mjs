@@ -120,7 +120,7 @@ export const WRAP_AUTO_RULES = Object.freeze([
   Object.freeze({ preset: 'lint', tokens: ['biome'] }),
   Object.freeze({ preset: 'lint', tokens: ['ruff'] }),
   Object.freeze({ preset: 'lint', tokens: ['mypy'] }),
-  Object.freeze({ preset: 'lint', tokens: ['tsc'] }),
+  Object.freeze({ preset: 'typecheck', tokens: ['tsc'] }),
   Object.freeze({ preset: 'npm-build', tokens: ['npm', 'run', 'build'] }),
   Object.freeze({ preset: 'npm-build', tokens: ['pnpm', 'run', 'build'] }),
   Object.freeze({ preset: 'npm-build', tokens: ['pnpm', 'build'] }),
@@ -131,6 +131,7 @@ export const WRAP_AUTO_RULES = Object.freeze([
 const LEADING_VALUE_FLAGS = Object.freeze({
   git: new Set(['-C', '--git-dir', '--work-tree', '-c']),
   docker: new Set(['-H', '--host', '--context', '--config']),
+  bun: new Set(['--cwd', '--filter', '-F']),
 });
 
 export function resolveAutoWrapPreset(command, extraPresets = null, extraAutoRules = null) {

@@ -12,7 +12,7 @@ export const ENTROPY_THRESHOLD = 4.2;
 // fields before custom patterns and the generic entropy scan).
 const PEM_BLOCK_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
 const PEM_HEADER_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
-const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/]+):([^\s@/]+)@/gi;
+const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/]*):([^\s@/]+)@/gi;
 const AUTH_HEADER_RE = /\b(Authorization[ \t]*:[ \t]*(?:Bearer|Basic)[ \t]+)([^\s"'`<>\\,;()[\]{}]+)/gi;
 const BARE_BEARER_RE = /\b(Bearer[ \t]+)([^\s"'`<>\\,;()[\]{}]+)/gi;
 const BEARER_PROSE_WORDS = new Set([
@@ -43,11 +43,12 @@ const KNOWN_PREFIX_RES = [
   /\bAIza[0-9A-Za-z_-]{30,}/g,
   /\bnpm_[A-Za-z0-9]{20,}/g,
   /\bpypi-[A-Za-z0-9_-]{20,}/g,
-  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{16,}/g,
   /\bsk-[A-Za-z0-9_-]{8,}/g,
   /\bwhsec_[A-Za-z0-9+/=_-]{16,}/g,
   /\bflyv1[ \t]+[A-Za-z0-9+/_.-]{16,}={0,2}(?![A-Za-z0-9+/_=.-])(?:,[A-Za-z0-9+/_.-]{16,}(?:==|=(?!["']))?(?![A-Za-z0-9+/_=.-]))*/gi,
   /\bflyv1_[A-Za-z0-9+/=_-]{16,}/gi,
+  /\b(?:fo1|fm2|fm1r)_[A-Za-z0-9+/_-]{16,}={0,2}/g,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\btvly-[A-Za-z0-9_-]{16,}/g,
   /\bgsk_[A-Za-z0-9]{20,}/g,
@@ -215,6 +216,16 @@ function isBenignRelativePath(match, offset, fullText) {
   return segments.every(isBenignPathSegment);
 }
 
+function isBenignGitRef(match) {
+  if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
+  const segments = match.split('/');
+  if (segments.length < 2 || segments.some((s) => s.length === 0)) return false;
+  if (!segments.every(isBenignPathSegment)) return false;
+  const hasKebabSlug = segments.some((s) => /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(s));
+  if (!hasKebabSlug) return false;
+  return segments.every((s) => s.includes('-') || s.length <= 24);
+}
+
 // Absolute POSIX paths (`/var/folders/...`), forward-slash Windows paths (`C:/...`),
 // relative repo paths (`development/examples/keycloak-idp/README.md`),
 // and URL path tails (including tails split after `.` such as `/.gemini/...` or
@@ -225,6 +236,7 @@ function isPathLikeSlashToken(match, offset, fullText) {
   if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
   if (POSIX_ROOT_PATH_RE.test(match)) return true;
   if (isBenignRelativePath(match, offset, fullText)) return true;
+  if (isBenignGitRef(match)) return true;
   const prefix = fullText.slice(Math.max(0, offset - 256), offset);
   if (WINDOWS_DRIVE_PREFIX_RE.test(prefix)) return true;
   return URL_OR_WIN_PATH_PREFIX_RE.test(prefix) || POSIX_PATH_PREFIX_RE.test(prefix);
