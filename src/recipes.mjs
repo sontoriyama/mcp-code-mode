@@ -134,6 +134,15 @@ const LEADING_VALUE_FLAGS = Object.freeze({
   bun: new Set(['--cwd', '--filter', '-F']),
 });
 
+function skipLeadingFlags(args, startIdx, valueFlags) {
+  let idx = startIdx;
+  while (idx < args.length && args[idx].startsWith('-')) {
+    if (valueFlags.has(args[idx]) && idx + 1 < args.length) idx += 2;
+    else idx += 1;
+  }
+  return idx;
+}
+
 export function resolveAutoWrapPreset(command, extraPresets = null, extraAutoRules = null) {
   if (!Array.isArray(command) || command.length === 0) return { name: null, preset: null };
   const unwrapped = unwrapPackageRunner(command);
@@ -141,14 +150,14 @@ export function resolveAutoWrapPreset(command, extraPresets = null, extraAutoRul
   const rawArgs = unwrapped.args;
   // Skip leading global flags (e.g. `git -C repo diff`, `docker -H host build .`) before matching subcommands.
   const valueFlags = LEADING_VALUE_FLAGS[bin];
-  let startIdx = 0;
-  if (valueFlags) {
-    while (startIdx < rawArgs.length && rawArgs[startIdx].startsWith('-')) {
-      if (valueFlags.has(rawArgs[startIdx]) && startIdx + 1 < rawArgs.length) startIdx += 2;
-      else startIdx += 1;
-    }
+  const startIdx = valueFlags ? skipLeadingFlags(rawArgs, 0, valueFlags) : 0;
+  let tokens;
+  if (bin === 'bun' && rawArgs[startIdx] === 'run' && valueFlags) {
+    const afterRunIdx = skipLeadingFlags(rawArgs, startIdx + 1, valueFlags);
+    tokens = [bin, 'run', ...rawArgs.slice(afterRunIdx)];
+  } else {
+    tokens = [bin, ...rawArgs.slice(startIdx)];
   }
-  const tokens = [bin, ...rawArgs.slice(startIdx)];
   if (tokens[0] === 'curl' && rawArgs.some((t) => t === '-v' || t === '--verbose')) {
     return { name: 'curl-v', preset: WRAP_PRESETS['curl-v'] };
   }

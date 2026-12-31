@@ -216,10 +216,15 @@ function isBenignRelativePath(match, offset, fullText) {
   return segments.every(isBenignPathSegment);
 }
 
-function isBenignGitRef(match) {
+const GIT_REF_CONTEXT_RE = /(?:^|[\s"'`(])(?:from|branch|ref|checkout|merge|rebase|cherry-pick)\s+$/i;
+
+function isBenignGitRef(match, offset, fullText) {
   if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
   const segments = match.split('/');
   if (segments.length < 2 || segments.some((s) => s.length === 0)) return false;
+  const prefix = fullText ? fullText.slice(Math.max(0, offset - 64), offset) : '';
+  const hasGitContext = GIT_REF_CONTEXT_RE.test(prefix) || /refs\/(?:heads|remotes|tags)\/$/i.test(prefix);
+  if (!hasGitContext) return false;
   if (!segments.every(isBenignPathSegment)) return false;
   const hasKebabSlug = segments.some((s) => /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(s));
   if (!hasKebabSlug) return false;
@@ -236,7 +241,7 @@ function isPathLikeSlashToken(match, offset, fullText) {
   if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
   if (POSIX_ROOT_PATH_RE.test(match)) return true;
   if (isBenignRelativePath(match, offset, fullText)) return true;
-  if (isBenignGitRef(match)) return true;
+  if (isBenignGitRef(match, offset, fullText)) return true;
   const prefix = fullText.slice(Math.max(0, offset - 256), offset);
   if (WINDOWS_DRIVE_PREFIX_RE.test(prefix)) return true;
   return URL_OR_WIN_PATH_PREFIX_RE.test(prefix) || POSIX_PATH_PREFIX_RE.test(prefix);

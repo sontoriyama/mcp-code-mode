@@ -280,8 +280,10 @@ export function summarizeFlyLogsOutput(text, {
       if (typeof parsed.level === 'number' && Number.isFinite(parsed.level)) {
         parsedLevel = parsed.level;
       } else if (typeof parsed.level === 'string') {
-        const mapped = pinoStringLevels[parsed.level.trim().toLowerCase()];
-        if (mapped !== undefined) parsedLevel = mapped;
+        const levelKey = parsed.level.trim().toLowerCase();
+        if (Object.hasOwn(pinoStringLevels, levelKey)) {
+          parsedLevel = pinoStringLevels[levelKey];
+        }
       }
     }
     if (parsedLevel !== null) {
@@ -293,7 +295,7 @@ export function summarizeFlyLogsOutput(text, {
         restarts.push(clip(line, maxLineChars));
         continue;
       }
-      if (parsedLevel < 40) {
+      if (parsedLevel < 40 && !hasAlertLevel) {
         omittedPinoInfoLines += 1;
         continue;
       }
