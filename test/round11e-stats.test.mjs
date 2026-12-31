@@ -63,10 +63,12 @@ test('R11e S1: stats report pins exact human format, derived savings, and --json
       spillBytes: 4096,
       bytesUpperBound: 12096,
       basis: 'compact.bytesSaved + spill.totalBytesWritten: upper bound (a run that both compacted and spilled counts in both)',
+      note: 'Estimates bytes kept out of context (upper bound at 4 B/tok), not actual provider billing or harness truncation deductions.',
       estimatedTokens: 3024,
       estimatedUsd: 0.01,
       usdPerMillionTokens: 3,
     });
+    assert.equal(report.startedAt, '2026-12-27T01:00:00.000Z');
     assert.equal(report.global, undefined);
 
     const expectedHuman = [
@@ -74,6 +76,7 @@ test('R11e S1: stats report pins exact human format, derived savings, and --json
       '',
       `Workspace  ${workspace}`,
       'Scope      local',
+      'Started    2026-12-27T01:00:00.000Z',
       'Updated    2026-12-27T01:05:00.000Z',
       '',
       'Runs           2',
@@ -85,6 +88,7 @@ test('R11e S1: stats report pins exact human format, derived savings, and --json
       'Cache          3/6 hits (50.0%)',
       '',
       'Tracked savings (upper bound)  11.8 KB (~3,024 tokens, ~$0.01 est. at $3.00/1M input tokens; compact + spill)',
+      '  Note: Estimates bytes kept out of context (upper bound at 4 B/tok), not actual provider billing or harness truncation deductions.',
     ].join('\n');
     assert.equal(formatStatsHuman(report), expectedHuman);
 
@@ -137,6 +141,10 @@ test('R11e S1: stats reports enabled:false when telemetry is disabled', () => {
     const human = formatStatsHuman(report);
     assert.match(human, /^mcp-code-mode stats - local savings summary\n\nSavings telemetry is disabled \(scope: local\)\./);
     assert.deepEqual(JSON.parse(formatStatsJson(report)), report);
+
+    const legacyHuman = formatStatsHuman({ enabled: true, startedAt: null, updatedAt: null });
+    assert.match(legacyHuman, /Started    unknown/);
+    assert.match(legacyHuman, /Estimates bytes kept out of context/);
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }

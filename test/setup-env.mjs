@@ -14,3 +14,4 @@ export function resetCodeModeEnv(env = process.env) {
 
 resetCodeModeEnv(process.env);
 process.env.CODEMODE_NO_CONFIG = '1';
+process.env.CODEMODE_NO_TELEMETRY = '1';

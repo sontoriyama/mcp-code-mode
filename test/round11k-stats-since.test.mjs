@@ -81,7 +81,7 @@ test('R11k T7: sinceMs windows the per-run ledger and ignores older runs', () =>
     seedTwoRuns(env, workspace);
 
     const sinceMs = Date.parse(BETWEEN_AT);
-    const windowed = readLocalSavingsSummary({ dir: telemetryDir, sinceMs });
+    const windowed = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs });
     assert.equal(windowed.sinceMs, sinceMs);
     assert.equal(windowed.since, BETWEEN_AT);
     assert.equal(windowed.samples, 1);
@@ -104,10 +104,10 @@ test('R11k T7: sinceMs windows the per-run ledger and ignores older runs', () =>
     assert.equal(windowed.updatedAt, RUN_B_AT);
 
     // The whole store is still visible without a window.
-    assert.equal(readLocalSavingsSummary({ dir: telemetryDir }).runs, 2);
+    assert.equal(readLocalSavingsSummary({ dir: telemetryDir, env }).runs, 2);
 
     // A window that starts before every recorded run sums exactly to the aggregate.
-    const all = readLocalSavingsSummary({ dir: telemetryDir, sinceMs: 0 });
+    const all = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs: 0 });
     assert.equal(all.samples, 2);
     assert.equal(all.runs, 2);
     assert.equal(all.toolCalls, 8);
@@ -121,7 +121,7 @@ test('R11k T7: sinceMs windows the per-run ledger and ignores older runs', () =>
     assert.equal(all.note, null);
 
     // A cut-off after every recorded run is an explicit zero delta, not missing data.
-    const empty = readLocalSavingsSummary({ dir: telemetryDir, sinceMs: Date.parse('2026-12-28T00:00:00.000Z') });
+    const empty = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs: Date.parse('2026-12-28T00:00:00.000Z') });
     assert.equal(empty.samples, 0);
     assert.equal(empty.runs, 0);
     assert.equal(empty.toolCalls, 0);
@@ -179,21 +179,22 @@ test('R11k T7: stats without --since keeps the pre-change aggregate shape byte-f
     const env = { CODEMODE_TELEMETRY_DIR: telemetryDir };
     seedTwoRuns(env, workspace);
 
-    const summary = readLocalSavingsSummary({ dir: telemetryDir });
+    const summary = readLocalSavingsSummary({ dir: telemetryDir, env });
     assert.deepEqual(Object.keys(summary), [
-      'enabled', 'scope', 'file', 'updatedAt', 'runs', 'toolCalls', 'collapsedCalls',
-      'compact', 'cache', 'spill',
+      'enabled', 'scope', 'file', 'startedAt', 'updatedAt', 'runs', 'toolCalls', 'collapsedCalls',
+      'compact', 'cache', 'spill', 'last24h',
     ]);
     assert.deepEqual(Object.keys(summary.compact), ['runs', 'bytesBefore', 'bytesAfter', 'bytesSaved', 'savingsPct']);
     assert.deepEqual(Object.keys(summary.cache), ['hits', 'misses', 'total', 'hitRatePct']);
     assert.deepEqual(Object.keys(summary.spill), ['runsSpilled', 'totalBytesWritten', 'currentFiles', 'currentBytes']);
+    assert.deepEqual(Object.keys(summary.last24h), ['runs', 'collapsedCalls', 'compactBytesSaved', 'windowTruncated']);
     assert.equal('sinceMs' in summary, false);
     assert.equal('samples' in summary, false);
     assert.equal('note' in summary, false);
 
     const report = buildStatsReport({ cwd: workspace, env, outDir: spillDir });
     assert.deepEqual(Object.keys(report), [
-      'enabled', 'scope', 'workspace', 'file', 'updatedAt', 'runs', 'toolCalls', 'collapsedCalls',
+      'enabled', 'scope', 'workspace', 'file', 'startedAt', 'updatedAt', 'runs', 'toolCalls', 'collapsedCalls',
       'collapsedPct', 'compact', 'cache', 'spill', 'savings',
     ]);
 
@@ -202,6 +203,7 @@ test('R11k T7: stats without --since keeps the pre-change aggregate shape byte-f
       '',
       `Workspace  ${workspace}`,
       'Scope      local',
+      `Started    ${RUN_A_AT}`,
       `Updated    ${RUN_B_AT}`,
       '',
       'Runs           2',
@@ -213,6 +215,7 @@ test('R11k T7: stats without --since keeps the pre-change aggregate shape byte-f
       'Cache          3/6 hits (50.0%)',
       '',
       'Tracked savings (upper bound)  11.8 KB (~3,024 tokens, ~$0.01 est. at $3.00/1M input tokens; compact + spill)',
+      '  Note: Estimates bytes kept out of context (upper bound at 4 B/tok), not actual provider billing or harness truncation deductions.',
     ].join('\n');
     assert.equal(formatStatsHuman(report), expectedHuman);
     assert.deepEqual(JSON.parse(formatStatsJson(report)), report);
@@ -246,7 +249,7 @@ test('R11k T7: a pre-existing v1 store without a ledger loads cleanly and report
     const env = { CODEMODE_TELEMETRY_DIR: telemetryDir };
 
     // Without a window the v1 aggregate is fully readable, and carries no ledger metadata.
-    const aggregate = readLocalSavingsSummary({ dir: telemetryDir });
+    const aggregate = readLocalSavingsSummary({ dir: telemetryDir, env });
     assert.equal(aggregate.runs, 5);
     assert.equal(aggregate.toolCalls, 20);
     assert.equal(aggregate.compact.bytesSaved, 600);
@@ -256,7 +259,7 @@ test('R11k T7: a pre-existing v1 store without a ledger loads cleanly and report
 
     // A window cannot attribute pre-change runs: explicit samples 0 + note, never NaN/throw.
     const sinceMs = Date.parse('2026-12-21T00:00:00.000Z');
-    const windowed = readLocalSavingsSummary({ dir: telemetryDir, sinceMs });
+    const windowed = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs });
     assert.equal(windowed.samples, 0);
     assert.equal(windowed.runs, 0);
     assert.equal(windowed.toolCalls, 0);
@@ -294,8 +297,8 @@ test('R11k T7: a pre-existing v1 store without a ledger loads cleanly and report
       shownBytes: 200,
       cacheStats: { hits: 1, misses: 0 },
       spillBytes: 0,
-    }), { dir: telemetryDir, now: () => '2026-12-22T00:00:00.000Z' });
-    const raw = JSON.parse(readFileSync(resolveTelemetryPath({ dir: telemetryDir }), 'utf8'));
+    }), { dir: telemetryDir, env, now: () => '2026-12-22T00:00:00.000Z' });
+    const raw = JSON.parse(readFileSync(resolveTelemetryPath({ dir: telemetryDir, env }), 'utf8'));
     assert.equal(raw.schemaVersion, 3);
     assert.equal(raw.runs, 6);
     assert.equal(raw.toolCalls, 24);
@@ -307,7 +310,7 @@ test('R11k T7: a pre-existing v1 store without a ledger loads cleanly and report
     assert.equal(raw.runsLog[0].at, Date.parse('2026-12-22T00:00:00.000Z'));
     assert.equal(raw.runsLog[0].toolCalls, 4);
 
-    const afterUpgrade = readLocalSavingsSummary({ dir: telemetryDir, sinceMs: Date.parse('2026-12-22T00:00:00.000Z') });
+    const afterUpgrade = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs: Date.parse('2026-12-22T00:00:00.000Z') });
     assert.equal(afterUpgrade.samples, 1);
     assert.equal(afterUpgrade.runs, 1);
     assert.equal(afterUpgrade.toolCalls, 4);
@@ -326,14 +329,14 @@ test('R11k T7: a pre-existing v1 store without a ledger loads cleanly and report
         spillsWritten: 0, spillBytes: 0,
       }],
     }, null, 2)}\n`, 'utf8');
-    const tolerant = readLocalSavingsSummary({ dir: telemetryDir, sinceMs: 0 });
+    const tolerant = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs: 0 });
     assert.equal(tolerant.samples, 2);
     assert.equal(tolerant.toolCalls, 2);
 
     writeFileSync(storePath, `${JSON.stringify({
       schemaVersion: 2, updatedAt: '2026-12-22T00:00:00.000Z', runs: 1, runsLog: 'garbage',
     })}\n`, 'utf8');
-    const nonArray = readLocalSavingsSummary({ dir: telemetryDir, sinceMs: 0 });
+    const nonArray = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs: 0 });
     assert.equal(nonArray.samples, 0);
     assert.equal(typeof nonArray.note, 'string');
   } finally {
@@ -433,15 +436,17 @@ test('R11k T7: the per-run ledger is capped at 500 entries while the aggregate k
   const root = mkdtempSync(join(tmpdir(), 'cm-r11k-since-cap-'));
   try {
     const telemetryDir = join(root, 'telemetry');
+    const env = { CODEMODE_TELEMETRY_DIR: telemetryDir };
     const base = Date.parse('2026-12-27T00:00:00.000Z');
     const total = 505;
     for (let i = 0; i < total; i += 1) {
       recordLocalSavings(computeRunSavings({ toolCalls: 1 }), {
         dir: telemetryDir,
+        env,
         now: () => new Date(base + i * 1000).toISOString(),
       });
     }
-    const storePath = resolveTelemetryPath({ dir: telemetryDir });
+    const storePath = resolveTelemetryPath({ dir: telemetryDir, env });
     const raw = JSON.parse(readFileSync(storePath, 'utf8'));
     assert.equal(raw.schemaVersion, 3);
     assert.equal(raw.runs, total);
@@ -452,11 +457,11 @@ test('R11k T7: the per-run ledger is capped at 500 entries while the aggregate k
     assert.equal(raw.runsLog[499].at, base + 504 * 1000);
     assert.ok(raw.runsLog.every((entry, i) => entry.at === base + (i + 5) * 1000));
 
-    const windowed = readLocalSavingsSummary({ dir: telemetryDir, sinceMs: 0 });
+    const windowed = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs: 0 });
     assert.equal(windowed.samples, 500);
     assert.equal(windowed.runs, 500);
     // The aggregate (unwindowed) still reports every run.
-    assert.equal(readLocalSavingsSummary({ dir: telemetryDir }).runs, total);
+    assert.equal(readLocalSavingsSummary({ dir: telemetryDir, env }).runs, total);
 
     // An oversized ledger in a hand-edited store is trimmed on read instead of growing without bound.
     const entries = Array.from({ length: 520 }, (_, i) => ({
@@ -477,11 +482,12 @@ test('R11k T7: the per-run ledger is capped at 500 entries while the aggregate k
       toolCalls: 520,
       runsLog: entries,
     }, null, 2)}\n`, 'utf8');
-    const trimmed = readLocalSavingsSummary({ dir: telemetryDir, sinceMs: 0 });
+    const trimmed = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs: 0 });
     assert.equal(trimmed.samples, 500);
     assert.equal(trimmed.runs, 500);
     recordLocalSavings(computeRunSavings({ toolCalls: 1 }), {
       dir: telemetryDir,
+      env,
       now: () => new Date(base + 900 * 1000).toISOString(),
     });
     const afterWrite = JSON.parse(readFileSync(storePath, 'utf8'));
@@ -496,20 +502,22 @@ test('R11k T7 review: evicted-by-cap runs and pre-ledger runs are reported apart
   const root = mkdtempSync(join(tmpdir(), 'cm-r11k-since-evict-'));
   try {
     const telemetryDir = join(root, 'telemetry');
+    const env = { CODEMODE_TELEMETRY_DIR: telemetryDir };
     const base = Date.parse('2026-12-27T00:00:00.000Z');
     for (let i = 0; i < 505; i += 1) {
       recordLocalSavings(computeRunSavings({ toolCalls: 1 }), {
         dir: telemetryDir,
+        env,
         now: () => new Date(base + i * 1000).toISOString(),
       });
     }
-    const windowed = readLocalSavingsSummary({ dir: telemetryDir, sinceMs: base + 504 * 1000 });
+    const windowed = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs: base + 504 * 1000 });
     assert.equal(windowed.samples, 1);
     assert.match(windowed.note, /5 run\(s\) were evicted by the 500-run ledger cap/);
     assert.doesNotMatch(windowed.note, /predate per-run timestamps/);
 
     // A hand-written v2 store with runs beyond runsLogged reports the pre-ledger bucket instead.
-    const storePath = resolveTelemetryPath({ dir: telemetryDir });
+    const storePath = resolveTelemetryPath({ dir: telemetryDir, env });
     writeFileSync(storePath, `${JSON.stringify({
       schemaVersion: 2,
       updatedAt: new Date(base).toISOString(),
@@ -518,7 +526,7 @@ test('R11k T7 review: evicted-by-cap runs and pre-ledger runs are reported apart
       runsLogged: 1,
       runsLog: [{ at: base, toolCalls: 1, collapsedCalls: 0, compactBytesBefore: 0, compactBytesAfter: 0, cacheHits: 0, cacheMisses: 0, spillsWritten: 0, spillBytes: 0 }],
     }, null, 2)}\n`, 'utf8');
-    const mixed = readLocalSavingsSummary({ dir: telemetryDir, sinceMs: base + 60_000 });
+    const mixed = readLocalSavingsSummary({ dir: telemetryDir, env, sinceMs: base + 60_000 });
     assert.equal(mixed.samples, 0);
     assert.match(mixed.note, /9 earlier run\(s\) predate per-run timestamps/);
   } finally {
