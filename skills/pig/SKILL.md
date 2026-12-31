@@ -1,7 +1,7 @@
 ---
 name: mcp-code-mode-pig
-skill_version: "26"
-description: "Use on turn 1 whenever reading verbose CLI/MCP outputs, triaging noisy test/build runs (mcp-code-mode test -- <cmd>), mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG's native codemode tool for local harness logic when enabled; keep local file edits native."
+skill_version: "27"
+description: "Use on turn 1 whenever reading verbose CLI/MCP outputs, triaging noisy test/build/typecheck/lint/log runs (mcp-code-mode test -- <cmd>, build -- <cmd>, wrap --preset <p> -- <cmd>), mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG's native codemode tool for local harness logic when enabled; keep local file edits native."
 ---
 
 # Code mode on PiG

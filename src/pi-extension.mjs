@@ -55,7 +55,11 @@ const ENGINE_SOURCE = String.raw`
 // Compiled once at load time: tool_call runs on the hot path and must not rebuild regexes.
 const COMPILED_RULES = RULES.map(function (r) {
   // Stateful flags would advance lastIndex between tool calls on a compiled regex.
-  return { recipe: r.recipe, re: new RegExp(r.source, String(r.flags || '').replace(/[gy]/g, '')) };
+  return {
+    recipe: r.recipe,
+    preset: r.preset || null,
+    re: new RegExp(r.source, String(r.flags || '').replace(/[gy]/g, '')),
+  };
 });
 const BYPASS_VALUES = new Set(['0', 'off', 'false', 'no']);
 const PI_RULES_ENV = 'MCP_CODE_MODE_PI_RULES_FILE';
@@ -214,9 +218,12 @@ export function classifyGuardCommand(rawCommand, extraRules) {
 
   for (const rule of COMPILED_RULES) {
     if (rule.re.test(firstSegment)) {
+      const suggestedCommand = (rule.preset && rule.recipe === 'wrap')
+        ? 'mcp-code-mode wrap --preset ' + rule.preset + ' -- ' + trimmed
+        : 'mcp-code-mode ' + rule.recipe + ' -- ' + trimmed;
       return {
         recipe: rule.recipe,
-        suggestedCommand: 'mcp-code-mode ' + rule.recipe + ' -- ' + trimmed,
+        suggestedCommand: suggestedCommand,
         canRewrite: rule.canRewrite === false ? false : canRewrite,
       };
     }
@@ -274,7 +281,12 @@ export default function registerMcpCodeModeGuard(pi) {
 
 function rulesJson() {
   return JSON.stringify(
-    NOISY_RULES.map((r) => ({ recipe: r.recipe, source: r.re.source, flags: r.re.flags })),
+    NOISY_RULES.map((r) => ({
+      recipe: r.recipe,
+      ...(r.preset ? { preset: r.preset } : {}),
+      source: r.re.source,
+      flags: r.re.flags,
+    })),
     null,
     2,
   );

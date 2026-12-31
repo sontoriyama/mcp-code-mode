@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Universal shell-output rule and skill v27 covering `bun test`, `bun check`, `bun run build`, `vite build`, `biome check`/`lint`, `fly logs`, `yarn test`, `tsc`, `docker logs`, and `kubectl logs`, plus an explicit catch-all for any verbose test, build, typecheck, lint, or log command.
+- `NOISY_RULES` detection (and Pi/Gentle Shell guard sync) for `bun check` / `bun run check`, `bunx tsc` / `pnpm exec tsc`, `vite build` / `bunx vite build` / `npx vite build`, `biome check`/`lint`/`ci`, and `fly logs` / `flyctl logs`, emitting `--preset <name>` on wrap rewrites.
+- Structured compact wrap presets (`src/wrap-presets.mjs`): `typecheck` / `bun-check` (grouped by `TSxxxx` code and file), `vite-build` (duration, chunk count, top 5 largest chunks, warnings/errors), `biome` (grouped by rule and file), and `fly-logs` (collapses Pino info and healthchecks; surfaces `level >= 40`, `alloc_id`, OOMs, and restarts).
+- Redaction patterns for Stripe webhook secrets (`whsec_...`) and Fly.io tokens (`FlyV1 ...` / `flyv1_...`), with an explicit exemption for 32-char Chrome extension IDs (`^[a-p]{32}$`).
+- PowerShell DX improvement: `test`, `build`, and `wrap` accept known commands directly without `--` (e.g. `mcp-code-mode test npm test`, `mcp-code-mode wrap --preset fly-logs fly logs -a app`) to avoid bare `--` being swallowed by npm's `.ps1` shim.
+
 ## [2.39.1] - 2026-12-31
 
 ### Changed
