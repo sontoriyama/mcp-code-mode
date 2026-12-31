@@ -338,6 +338,65 @@ export function summarizeFlyLogsOutput(text, {
 }
 
 /**
+ * Recursively prune noisy metadata keys from GitHub API / `gh` JSON output.
+ * Drops `node_id`, `gravatar_id`, `performed_via_github_app`, `site_admin`, `user_view_type`,
+ * and any `*_url` key except `html_url`. Preserves `author_association`.
+ */
+const GH_PRUNED_KEYS = new Set([
+  'node_id',
+  'gravatar_id',
+  'performed_via_github_app',
+  'site_admin',
+  'user_view_type',
+]);
+const GH_MAX_DEPTH = 32;
+
+export function summarizeGhJsonOutput(text, {
+  maxItems = DEFAULT_MAX_ITEMS,
+} = {}) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  let prunedKeys = 0;
+  const prune = (value, depth) => {
+    if (depth > GH_MAX_DEPTH || value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map((item) => prune(item, depth + 1));
+    const out = {};
+    for (const [key, val] of Object.entries(value)) {
+      if (GH_PRUNED_KEYS.has(key) || (key.endsWith('_url') && key !== 'html_url')) {
+        prunedKeys += 1;
+        continue;
+      }
+      out[key] = prune(val, depth + 1);
+    }
+    return out;
+  };
+
+  const pruned = prune(parsed, 0);
+  if (Array.isArray(pruned)) {
+    return {
+      kind: 'gh',
+      prunedKeys,
+      totalItems: pruned.length,
+      omittedItems: Math.max(0, pruned.length - maxItems),
+      data: pruned.slice(0, maxItems),
+    };
+  }
+  return {
+    kind: 'gh',
+    prunedKeys,
+    data: pruned,
+  };
+}
+
+/**
  * Dispatch to the structured summarizer matching a named wrap preset, if any.
  */
 export function summarizeWrapPreset(presetName, text, opts = {}) {
@@ -351,6 +410,8 @@ export function summarizeWrapPreset(presetName, text, opts = {}) {
       return summarizeBiomeOutput(text, opts);
     case 'fly-logs':
       return summarizeFlyLogsOutput(text, opts);
+    case 'gh':
+      return summarizeGhJsonOutput(text, opts);
     default:
       return null;
   }

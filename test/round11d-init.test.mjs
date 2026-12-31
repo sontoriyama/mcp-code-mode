@@ -729,7 +729,7 @@ test('R11k review: init --dry-run keeps refused conflicts as differs and plans u
     assert.equal(blockedReport.results[0].hook.status, 'differs');
     assert.match(blockedReport.summary[0], /skill=differs/);
     assert.match(blockedReport.summary[0], /hook=differs/);
-    assert.equal(blockedReport.summary.at(-1), 'init: failed');
+    assert.equal(blockedReport.summary.at(-1), 'init: would require --force');
 
     const forced = runNode(RUN_MJS, ['init', '--agents', 'claude', '--dry-run', '--force', '--json', '--no-direct-node'], { cwd: ws.cwd, env });
     assert.equal(forced.status, 0, forced.stderr + forced.stdout);

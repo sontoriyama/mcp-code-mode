@@ -13,6 +13,7 @@ import { normalizeOutput } from './wrap-normalize.mjs';
 import {
   summarizeBiomeOutput,
   summarizeFlyLogsOutput,
+  summarizeGhJsonOutput,
   summarizeTypecheckOutput,
   summarizeViteBuildOutput,
   summarizeWrapPreset,
@@ -21,6 +22,7 @@ import {
 export {
   summarizeBiomeOutput,
   summarizeFlyLogsOutput,
+  summarizeGhJsonOutput,
   summarizeTypecheckOutput,
   summarizeViteBuildOutput,
   summarizeWrapPreset,
@@ -29,6 +31,7 @@ export {
 import { BUILTIN_RECIPE_NAMES as RECIPE_NAMES } from './builtin-plugins.mjs';
 export { RECIPE_NAMES };
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
+const TEST_SHORT_FAILURE_BYTES = 2048;
 export const WRAP_DEFAULT_THRESHOLD_BYTES = 8 * 1024;
 export const WRAP_DEFAULT_GREP = 'error|fail|warn|\\bnot ok\\b';
 export const WRAP_HEAD_LINES = 10;
@@ -43,6 +46,7 @@ export const WRAP_PRESETS = Object.freeze({
   'git-diff': Object.freeze({ thresholdBytes: 4096, headLines: 20, tailLines: 5, grep: '^(?:diff --git|@@|\\+\\+\\+|\\-\\-\\-)|error|fail|warn' }),
   'git-log': Object.freeze({ thresholdBytes: 4096, headLines: 20, tailLines: 5, grep: '^(?:commit |Author:|Date:)|error|fail|warn' }),
   'gh-log': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|error:|FAIL|passed|failed' }),
+  gh: Object.freeze({ thresholdBytes: 8192, headLines: 5, tailLines: 5, grep: 'error|fail|warn|HTTP [45]\\d\\d|message' }),
   'npm-build': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 10, grep: 'error|ERR!|fail|warn' }),
   'docker-build': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'ERROR|CANCELED|error|failed to solve|exit code:|#[0-9]+\\s+ERROR' }),
   'docker-logs': Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|exception|panic' }),
@@ -94,6 +98,9 @@ export const WRAP_AUTO_RULES = Object.freeze([
   Object.freeze({ preset: 'git-status', tokens: ['git', 'status'] }),
   Object.freeze({ preset: 'git-status', tokens: ['git', 'branch'] }),
   Object.freeze({ preset: 'gh-log', tokens: ['gh', 'run', 'view'] }),
+  Object.freeze({ preset: 'gh', tokens: ['gh', 'api'] }),
+  Object.freeze({ preset: 'gh', tokens: ['gh', 'pr'] }),
+  Object.freeze({ preset: 'gh', tokens: ['gh', 'issue'] }),
   Object.freeze({ preset: 'docker-build', tokens: ['docker', 'build'] }),
   Object.freeze({ preset: 'docker-build', tokens: ['docker', 'buildx', 'build'] }),
   Object.freeze({ preset: 'docker-build', tokens: ['docker', 'compose', 'build'] }),
@@ -193,7 +200,7 @@ const HELP = Object.freeze({
     'usage: mcp-code-mode test [options] -- <command> [args...]',
     '',
     'Runs a test command and prints only failures, counts, and the spill path.',
-    'Recognizes node --test, go test -json, pytest (--junitxml), cargo test,',
+    'Recognizes node --test, go test, go test -json, pytest (--junitxml), cargo test,',
     'vitest, jest, playwright test, and bun test to report native counts and',
     'failingTests with file:line when available.',
     'The exit code of the command is preserved (0 pass, non-zero fail).',
@@ -203,10 +210,10 @@ const HELP = Object.freeze({
     '  --max-items <n>       Maximum failure entries in the summary (default: 12)',
     '',
     'example:',
-    '  mcp-code-mode test -- npm test',
-    '  mcp-code-mode test npm test          # "--" optional before known commands (PowerShell friendly)',
+    '  mcp-code-mode test npm test            # "--" optional before known commands (PowerShell friendly)',
     '  mcp-code-mode test --rerun-failed -- node --test test/a.test.mjs',
-    '  mcp-code-mode test --max-items 5 -- go test ./...',
+    '  mcp-code-mode test --max-items 5 go test ./...',
+    '  mcp-code-mode test \'--\' ./custom-test  # quote \'--\' in PowerShell for arbitrary commands',
   ].join('\n'),
   build: [
     'usage: mcp-code-mode build [options] -- <command> [args...]',
@@ -215,8 +222,9 @@ const HELP = Object.freeze({
     'The exit code of the command is preserved.',
     '',
     'example:',
-    '  mcp-code-mode build -- npm run build',
-    '  mcp-code-mode build vite build        # "--" optional before known commands (PowerShell friendly)',
+    '  mcp-code-mode build vite build         # "--" optional before known commands (PowerShell friendly)',
+    '  mcp-code-mode build npm run build',
+    '  mcp-code-mode build \'--\' ./custom-build # quote \'--\' in PowerShell for arbitrary commands',
   ].join('\n'),
   'gh-prs': [
     'usage: mcp-code-mode gh-prs [owner/repo] [--max-items <n>]',
@@ -270,10 +278,10 @@ const HELP = Object.freeze({
     '  --diff                Compare against previous run (new, fixed, stillFailing, notRun, flaky, identical; first run reports baseline)',
     '',
     'example:',
-    '  mcp-code-mode wrap -- npm test',
-    '  mcp-code-mode wrap --threshold 4096 --grep "timeout|retry" -- node script.mjs',
-    '  mcp-code-mode wrap --preset git-diff -- git diff',
-    '  mcp-code-mode wrap --preset fly-logs fly logs -a app   # "--" optional before known commands',
+    '  mcp-code-mode wrap --preset fly-logs fly logs -a app   # "--" optional before known commands (PowerShell friendly)',
+    '  mcp-code-mode wrap --preset gh gh api repos/owner/repo/issues/1/comments',
+    '  mcp-code-mode wrap --preset git-diff git diff',
+    '  mcp-code-mode wrap --threshold 4096 --grep "timeout|retry" \'--\' ./custom-cmd  # quote \'--\' in PowerShell',
   ].join('\n'),
 });
 
@@ -797,10 +805,11 @@ export function summarizeGhCi(runs, { maxItems = RECIPE_DEFAULT_MAX_ITEMS, scrub
   return { total: list.length, showing: rows.length, rows };
 }
 
-function spillFullOutput({ text, label, spillDir, redact, patterns, noSpill = false }) {
+function spillFullOutput({ text, label, spillDir, redact, patterns, noSpill = false, preScrubbed = false }) {
   // --no-spill / CODEMODE_NO_SPILL=1 disables every disk artifact, including recipe spills.
   if (noSpill) return { path: null, skipped: true };
-  const safeText = scrub(text, redact, patterns);
+  // preScrubbed means the caller already ran scrub() on this exact text (single-pass reuse).
+  const safeText = preScrubbed ? text : scrub(text, redact, patterns);
   try {
     const written = writeSpillArtifact(spillDir ?? undefined, { label, text: safeText });
     return { path: written.path, bytes: written.bytes };
@@ -1011,7 +1020,7 @@ async function executeRecipeInner({
     const summary = name === 'test'
       ? summarizeTestOutput(outcome.stdout, outcome.stderr)
       : summarizeBuildOutput(outcome.stdout, outcome.stderr);
-    const native = name === 'test' && runner && runner !== 'go-test'
+    const native = name === 'test' && runner
       ? parseRunnerOutput(runner, execCommand, outcome.stdout, outcome.stderr, { cwd, scrubFn })
       : null;
     const raw = `${normalizeText(outcome.stdout)}${outcome.stderr ? `\n${normalizeText(outcome.stderr)}` : ''}`;
@@ -1072,6 +1081,26 @@ async function executeRecipeInner({
       }
       : summary.counts;
 
+    let shortFailureOutput = null;
+    if (name === 'test' && outcome.exitCode !== 0) {
+      const rawBytes = Buffer.byteLength(raw, 'utf8');
+      const hasDetailedFailure = Boolean(native && native.failingTests.some((t) => t.message));
+      const hasCollectedFailures = boundedList.items.length > 0 || Boolean(boundedNative && boundedNative.items.length > 0);
+      if (!hasDetailedFailure && !hasCollectedFailures && rawBytes > 0) {
+        const clippedRaw = scrubFn(raw).trim();
+        if (Buffer.byteLength(clippedRaw, 'utf8') <= TEST_SHORT_FAILURE_BYTES) {
+          shortFailureOutput = clippedRaw;
+        } else {
+          const buf = Buffer.from(clippedRaw, 'utf8');
+          // Reserve the 3 bytes of the ellipsis so the final string stays within the budget.
+          let end = Math.min(TEST_SHORT_FAILURE_BYTES - 3, buf.length);
+          // Never cut inside a UTF-8 continuation sequence.
+          while (end > 0 && end < buf.length && (buf[end] & 0xc0) === 0x80) end -= 1;
+          shortFailureOutput = `${buf.subarray(0, end).toString('utf8')}...`;
+        }
+      }
+    }
+
     const payload = {
       ok: outcome.exitCode === 0,
       recipe: name,
@@ -1086,6 +1115,7 @@ async function executeRecipeInner({
       [name === 'test' ? 'failures' : 'issues']: boundedList.items,
       ...(boundedNative ? { failingTests: boundedNative.items } : {}),
       ...(boundedNative && boundedNative.omitted > 0 ? { omittedFailingTests: boundedNative.omitted } : {}),
+      ...(shortFailureOutput !== null ? { output: shortFailureOutput } : {}),
       omitted: boundedList.omitted,
       spill,
       ...(spillFailed(spill) ? { spillDegraded: true } : {}),
@@ -1389,6 +1419,37 @@ async function executeRecipeInner({
     const totalBytes = rawOutBytes.length + rawErrBytes.length;
     const exitCode = typeof outcome.exitCode === 'number' ? outcome.exitCode : 1;
     if (!diff && totalBytes <= thresholdBytes && !outcome.truncated) {
+      if (resolvedPreset === 'gh' && totalBytes > 512) {
+        const combinedGh = combineOutput(rawOut, rawErr);
+        // Plain-text gh output cannot be summarized: skip scrubbing and JSON.parse entirely.
+        const ghLead = combinedGh.trimStart()[0];
+        if (ghLead === '{' || ghLead === '[') {
+          // Scrub/normalize once and reuse the same text for the summary and the spill so a large
+          // payload is not scanned twice; when redact is off this is just normalizeText().
+          const ghSummarySource = scrub(combinedGh, redact, patterns);
+          const ghSummary = summarizeGhJsonOutput(ghSummarySource, { maxItems });
+          if (ghSummary && (ghSummary.prunedKeys > 0 || (ghSummary.omittedItems ?? 0) > 0)) {
+            const spill = spillFullOutput({ text: ghSummarySource, label: 'wrap', spillDir, redact, patterns, noSpill, preScrubbed: true });
+            return {
+              passthrough: false,
+              payload: {
+                ok: exitCode === 0,
+                recipe: 'wrap',
+                preset: 'gh',
+                command: label,
+                exitCode,
+                ...(outcome.signal ? { signal: outcome.signal } : {}),
+                ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+                bytes: totalBytes,
+                structuredSummary: ghSummary,
+                spill,
+                ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+              },
+              exitCode,
+            };
+          }
+        }
+      }
       // Do not normalize line endings in passthrough mode so output stays identical to direct execution.
       const safeStdout = redact ? redactText(rawOut, { patterns }).text : rawOut;
       const safeStderr = redact ? redactText(rawErr, { patterns }).text : rawErr;

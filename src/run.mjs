@@ -138,10 +138,11 @@ export const EXIT_CODES = Object.freeze({
 // `node` is intentionally excluded from `wrap` so `wrap node x.mjs` preserves its `--` hint.
 const RECIPE_IMPLICIT_COMMANDS = Object.freeze(new Set([
   'npm', 'pnpm', 'yarn', 'bun', 'bunx', 'npx',
-  'vitest', 'jest', 'mocha', 'ava', 'playwright', 'pytest', 'python', 'python3',
-  'cargo', 'go', 'tsc', 'vite', 'biome', 'eslint', 'ruff', 'mypy',
-  'fly', 'flyctl', 'docker', 'docker-compose', 'kubectl', 'journalctl', 'kiri',
-  'git', 'gh', 'terraform', 'curl', 'psql', 'mysql', 'sqlite3', 'rg',
+  'vitest', 'jest', 'mocha', 'ava', 'playwright', 'pytest', 'python', 'python3', 'uv', 'poetry', 'pip',
+  'cargo', 'go', 'dotnet', 'mvn', 'gradle', 'gradlew', 'bazel',
+  'tsc', 'vite', 'next', 'nuxt', 'astro', 'nx', 'turbo', 'biome', 'eslint', 'oxlint', 'ruff', 'mypy',
+  'fly', 'flyctl', 'wrangler', 'docker', 'docker-compose', 'kubectl', 'helm', 'journalctl', 'kiri',
+  'git', 'gh', 'terraform', 'aws', 'gcloud', 'az', 'curl', 'psql', 'mysql', 'sqlite3', 'rg',
   'make', 'just', 'deno',
 ]));
 
@@ -407,6 +408,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     recipeDiff: false,
     recipeRerunFailed: false,
     statsRequested: false,
+    helpTopic: null,
     statsFailures: false,
     statsSinceRaw: null,
     statsSinceExplicit: false,
@@ -770,9 +772,14 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       applyDenyServersFlag(arg.slice('--deny-servers='.length));
     } else if (arg === '--allow-destructive') {
       opts.allowDestructive = true;
-    } else if (arg === 'verify-audit' && opts.mode === null && positional.length === 0) {
+    } else if (arg === 'verify-audit' && (opts.mode === null || opts.mode === 'help') && positional.length === 0) {
+      if (opts.mode === 'help') {
+        opts.helpTopic = 'verify-audit';
+        continue;
+      }
       const next = argv[i + 1];
       if (next === '--help' || next === '-h' || next === '--help-all' || next === '--version' || next === '-v') {
+        if (next === '--help' || next === '-h') opts.helpTopic = 'verify-audit';
         continue;
       }
       if (i + 1 >= argv.length || next.trim() === '' || next.startsWith('-')) {
@@ -783,6 +790,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     } else if (arg === '--verify-audit') {
       const next = argv[i + 1];
       if (next === '--help' || next === '-h' || next === '--help-all' || next === '--version' || next === '-v') {
+        if (next === '--help' || next === '-h') opts.helpTopic = 'verify-audit';
         continue;
       }
       if (i + 1 >= argv.length || next.trim() === '' || next.startsWith('-')) {
@@ -1201,8 +1209,12 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     } else if (arg === '--json') {
       opts.json = true;
     } else if (arg === '--version' || arg === '-v') {
-      opts.mode = 'version';
+      // An explicit help request wins over a later --version in the same invocation.
+      if (opts.mode !== 'help') opts.mode = 'version';
     } else if (arg === '--help' || arg === '-h') {
+      if (opts.mode === 'init' || opts.mode === 'migrate' || opts.mode === 'spill-search' || opts.mode === 'verify-audit') {
+        opts.helpTopic = opts.mode;
+      }
       opts.mode = 'help';
     } else if (arg === '--help-all') {
       opts.mode = 'help-all';
@@ -1301,18 +1313,23 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
         throw new Error(`invalid --since value: ${e instanceof Error ? e.message : String(e)}`);
       }
     } else if (arg.startsWith('--')) {
+      // Help output must still print when trailing flags follow --help <topic>.
+      if (opts.mode === 'help') continue;
       const unknownErr = new Error(`unknown flag: ${arg}${suggestUnknownFlag(arg)}`);
       unknownErr.code = 'ERR_UNKNOWN_FLAG';
       throw unknownErr;
-    } else if (arg === 'init' && opts.mode === null && positional.length === 0 && opts.recipeName === null) {
-      opts.mode = 'init';
-    } else if (arg === 'migrate' && opts.mode === null && positional.length === 0 && opts.recipeName === null) {
-      opts.mode = 'migrate';
+    } else if (arg === 'init' && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
+      if (opts.mode === 'help') opts.helpTopic = 'init';
+      else opts.mode = 'init';
+    } else if (arg === 'migrate' && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
+      if (opts.mode === 'help') opts.helpTopic = 'migrate';
+      else opts.mode = 'migrate';
     } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg, opts.externalPlugins)) {
       opts.recipeName = arg;
       opts.mode = 'recipe';
-    } else if (arg === 'spill.search' && opts.mode === null && positional.length === 0 && opts.recipeName === null) {
-      opts.mode = 'spill-search';
+    } else if (arg === 'spill.search' && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
+      if (opts.mode === 'help') opts.helpTopic = 'spill-search';
+      else opts.mode = 'spill-search';
     } else if ((arg === 'stats' || arg === 'gain') && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
       if (opts.mode === 'help') {
         // `--help stats|gain`: keep help mode but route to the stats help text.
@@ -2063,6 +2080,34 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
   }
 }
 
+const HELP_TOPICS = Object.freeze({
+  'verify-audit': Object.freeze([
+    '  mcp-code-mode verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off] | mcp-code-mode --verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off]',
+    '      Verifies NDJSON audit log schema, per-receipt HMAC (receiptMac), and per-run callId completeness offline using MCP_AUDIT_HMAC_KEY (and optional comma-separated MCP_AUDIT_HMAC_KEYS for key rotation). Pass --summary for per-status/server/budget counters, and --check-profile <name> to enforce profile budgets. Exit codes: 0 verified, 1 tampered/invalid/non-compliant log, 2 missing key or bad CLI usage.',
+  ]),
+  'spill-search': Object.freeze([
+    '  mcp-code-mode spill.search <query> [--limit <n>] [--offset <n>] [--name <file> | --path <file>] [--json]',
+    '      Ranks spill lines by BM25 relevance (pure JS, deterministic, zero network; JSON schema { matches: [{ index, score, text, offset }], total, query }). Same containment as spill.read/spill.grep; also available in run_code as spill.search(query, { limit?, offset?, name?, path? }) and under --sandbox quickjs.',
+  ]),
+  init: Object.freeze([
+    '  mcp-code-mode init [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--enforce-mode <deny|rewrite>] [--no-enforce] [--dry-run] [--force] [--json]',
+    '      One command per host (claude, codex; gemini advisory only, no skill): writes the MCP entry, the slim skill to the --install-skill destination (claude/codex only), and merges the PreToolUse hook into the host settings JSON preserving unrelated keys (literal Bash matcher; CODEMODE_ENFORCE=0 bypasses).',
+    '      claude/codex hooks install in rewrite mode by default (mcp-code-mode --hook-eval <host> --enforce-mode rewrite); pass --enforce-mode deny to block noisy commands instead, or --no-enforce for the advisory-only hook (informational message, no rewrite or deny; conflicts with --enforce-mode).',
+    '      Runs the --doctor live hook probe and prints one summary line per host (<host>: mcp=<status> skill=<status> hook=<status> probe=<status>) plus init: ok|would require --force|failed (--dry-run reports would require --force when only --force-resolvable conflicts exist); --json prints only the report object.',
+    '      --hook-eval runs through the fast entry (src/cli.mjs short-circuits it before the heavy CLI module graph), and host matchers see tool names only, so enforce keeps the literal Bash matcher. Cold Node start is not sub-50 ms.',
+  ]),
+  migrate: Object.freeze([
+    '  mcp-code-mode migrate (--absorb-mcps | --restore <backup-id>) [--agents <csv|all>] [--keep-direct <csv>] [--upstreams-file <path>] [--backup-dir <dir>] [--apply | --dry-run] [--json]',
+    '      Moves direct MCP server entries from detected agent configs into a shared upstreams file and wires codemode --serve-mcp --mcp-config <file> in their place (dry-run by default; pass --apply to write with backups, or --restore <backup-id> to revert).',
+  ]),
+});
+
+function subcommandHelpText(topic) {
+  const lines = HELP_TOPICS[topic];
+  if (!lines) return usageShortText();
+  return ['usage:', ...lines].join('\n');
+}
+
 function statsHelpText() {
   return [
     'usage: mcp-code-mode stats|gain [--json] [--since <epochMs|ISO>] [--failures] [--audit-log <file>]',
@@ -2132,11 +2177,10 @@ function usageText() {
     `      Paginates by default (up to ${DEFAULT_CLI_LIST_TOOLS_LIMIT} tools / ~32 KB when unfiltered; pass --filter, --limit/--offset, or --all). Omits raw upstream outputSchema by default in favor of compact TypeScript signature; pass --raw-schemas to include raw outputSchema.`,
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
     '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.9k static schema tokens, 0 upstream spawns until first use).',
-    '      A --serve-mcp entry with no --mcp-config/--mcp/--plugins/--manifest prints one [codemode] no upstreams configured line on stderr at startup (CODEMODE_QUIET=1 silences it); --doctor reports a flag-less entry as AGENT_NO_UPSTREAMS, while an --mcp-config file that declares no servers only produces the runtime line.',
+    '      A --serve-mcp entry with no --mcp-config/--mcp/--plugins/--manifest/--plugin-dir/MCP_CODE_MODE_PLUGIN_DIRS prints one [codemode] no upstreams configured line on stderr at startup (CODEMODE_QUIET=1 silences it); --doctor reports a flag-less entry as AGENT_NO_UPSTREAMS, while an --mcp-config file that declares no servers only produces the runtime line.',
     '  mcp-code-mode --verify-plan <file> [--redact=on|off]',
     '      Validates WritePlan schema, TTL, and HMAC signature offline (no upstream calls; uses MCP_AUDIT_HMAC_KEY).',
-    '  mcp-code-mode verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off] | mcp-code-mode --verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off]',
-    '      Verifies NDJSON audit log schema, per-receipt HMAC (receiptMac), and per-run callId completeness offline using MCP_AUDIT_HMAC_KEY (and optional comma-separated MCP_AUDIT_HMAC_KEYS for key rotation). Pass --summary for per-status/server/budget counters, and --check-profile <name> to enforce profile budgets. Exit codes: 0 verified, 1 tampered/invalid/non-compliant log, 2 missing key or bad CLI usage.',
+    ...HELP_TOPICS['verify-audit'],
     '  mcp-code-mode --execute-plan <file> [--mcp-config <file>] [--mcp "alias=cmd|url"] [--replay-store <dir>] [--policy <default|readonly>] [--allow-destructive] [--deny-tools <csv>] [--deny-servers <csv>] [--audit-log <file>] [--audit-actor <id>] [--timeout-ms <n>] [--redact=on|off]',
     '      Revalidates readOnlyHint preconditions with noCache: true, enforces host policy + anti-replay (--replay-store), executes once, and emits an out-of-band host receipt.',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
@@ -2151,17 +2195,13 @@ function usageText() {
     '      Non-destructively inserts or updates the short shell-output rule block (<!-- mcp-code-mode:start --> ... <!-- mcp-code-mode:end -->) in AGENTS.md, a custom file, or detected global harness instruction files (claude, codex, gemini, antigravity, opencode), preserving all existing user/meta-harness content verbatim with atomic write + backup.',
     '  mcp-code-mode stats|gain [--json] [--since <epochMs|ISO>]',
     '      Prints the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 tokens at $3/1M input tokens). --json prints the same report without decoration; --since <epochMs|ISO> windows it to runs recorded at or after that instant (bounded per-run ledger, last 500 runs; older runs predate per-run timestamps and are not attributable, so an empty window reports samples 0 with a note); --no-telemetry or CODEMODE_NO_TELEMETRY=1 shows the disabled notice.',
-    '  mcp-code-mode spill.search <query> [--limit <n>] [--offset <n>] [--name <file> | --path <file>] [--json]',
-    '      Ranks spill lines by BM25 relevance (pure JS, deterministic, zero network; JSON schema { matches: [{ index, score, text, offset }], total, query }). Same containment as spill.read/spill.grep; also available in run_code as spill.search(query, { limit?, offset?, name?, path? }) and under --sandbox quickjs.',
+    ...HELP_TOPICS['spill-search'],
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
     '      Without --agents it touches only agents detected on this machine; every write is atomic, backs up the previous file, and never removes an entry it did not write.',
-    '  mcp-code-mode init [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--enforce-mode <deny|rewrite>] [--no-enforce] [--dry-run] [--force] [--json]',
-    '      One command per host (claude, codex; gemini advisory only, no skill): writes the MCP entry, the slim skill to the --install-skill destination (claude/codex only), and merges the PreToolUse hook into the host settings JSON preserving unrelated keys (literal Bash matcher; CODEMODE_ENFORCE=0 bypasses).',
-    '      claude/codex hooks install in rewrite mode by default (mcp-code-mode --hook-eval <host> --enforce-mode rewrite); pass --enforce-mode deny to block noisy commands instead, or --no-enforce for the advisory-only hook (informational message, no rewrite or deny; conflicts with --enforce-mode).',
-    '      Runs the --doctor live hook probe and prints one summary line per host (<host>: mcp=<status> skill=<status> hook=<status> probe=<status>) plus init: ok|failed; --json prints only the report object.',
-    '      --hook-eval runs through the fast entry (src/cli.mjs short-circuits it before the heavy CLI module graph), and host matchers see tool names only, so enforce keeps the literal Bash matcher. Cold Node start is not sub-50 ms.',
+    ...HELP_TOPICS.init,
+    ...HELP_TOPICS.migrate,
     '  mcp-code-mode --serve-mcp --http [--host <addr>] [--port <n>] [--allow-remote] [--http-token <tok|auto>] [--http-lock <path>] [same options as --serve-mcp]',
     '      Streamable HTTP at POST /mcp (default 127.0.0.1:8787). No authentication: put a reverse proxy with auth in front if you bind beyond loopback.',
     '  mcp-code-mode --version|-v',
@@ -2661,7 +2701,15 @@ async function main() {
   }
 
   if (opts.mode === 'help') {
-    console.log(opts.recipeName ? recipeHelpText(opts.recipeName, opts.externalPlugins) : opts.statsRequested ? statsHelpText() : usageShortText());
+    console.log(
+      opts.recipeName
+        ? recipeHelpText(opts.recipeName, opts.externalPlugins)
+        : opts.statsRequested
+          ? statsHelpText()
+          : opts.helpTopic
+            ? subcommandHelpText(opts.helpTopic)
+            : usageShortText(),
+    );
     return;
   }
 

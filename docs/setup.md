@@ -342,7 +342,7 @@ command the entry names, then read that host's own log. On Jan the confirming li
 
 ## Gateway entry with no upstreams
 
-A host entry that runs `mcp-code-mode --serve-mcp` without `--mcp-config`, `--mcp` or `--plugins`
+A host entry that runs `mcp-code-mode --serve-mcp` without `--mcp-config`, `--mcp`, `--plugins`, `--manifest`, `--plugin-dir`, or `MCP_CODE_MODE_PLUGIN_DIRS`
 starts correctly but leaves `tools.*` inside `run_code` empty: the gateway never reads the host's own
 `.mcp.json` for upstreams. Move the other servers into a separate file (for example
 `examples/upstreams.example.json`), pass its absolute path with `--mcp-config <file>`, and leave the

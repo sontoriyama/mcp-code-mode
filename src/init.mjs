@@ -119,6 +119,7 @@ function mapMcpResult(result) {
     ok,
     path: result.path ?? null,
     written: Boolean(result.written),
+    ...(result.status === 'conflict' ? { requiresForce: true } : {}),
     ...(result.backup ? { backup: result.backup } : {}),
     ...(result.preview ? { preview: result.preview } : {}),
     ...(result.message ? { message: result.message } : {}),
@@ -182,6 +183,7 @@ function writeSlimSkill({ target, homeDir, dir, force, dryRun }) {
       return {
         status: 'differs',
         ok: false,
+        requiresForce: true,
         path: destPath,
         written: false,
         message: `existing slim skill at ${destPath} differs from the packaged one; re-run with --force to overwrite`,
@@ -298,6 +300,7 @@ function mergeHostHook({ target, homeDir, env, enforceMode, noEnforce, force, dr
         status: 'differs',
         action: 'differs',
         ok: false,
+        requiresForce: true,
         path: filePath,
         written: false,
         message: `an existing mcp-code-mode hook entry in ${filePath} differs from the packaged one; re-run with --force to replace it`,
@@ -493,7 +496,11 @@ export function runInit({
   }
 
   const ok = results.every((r) => r.ok);
-  summary.push(`init: ${ok ? 'ok' : 'failed'}`);
+  const onlyForceConflicts = !ok && Boolean(dryRun) && results.every((r) => {
+    const parts = [r.mcp, r.skill, r.hook];
+    return parts.every((p) => !p || p.ok || (p.status === 'differs' && p.requiresForce === true));
+  });
+  summary.push(`init: ${ok ? 'ok' : (onlyForceConflicts ? 'would require --force' : 'failed')}`);
   // Only claude/codex can enforce; a gemini-only run never reports an enforce mode.
   const anyEnforcedHost = !noEnforce && results.some((r) => r.target === 'claude' || r.target === 'codex');
   return {

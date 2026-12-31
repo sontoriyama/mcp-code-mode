@@ -94,6 +94,7 @@ const KEY_PREFIX_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_SHA_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{96}|[0-9a-fA-F]{128})$/;
 const CHROME_EXT_ID_RE = /^[a-p]{32}$/;
+const TEST_IDENTIFIER_BASE_RE = /^(?:Test|Benchmark|Example|Fuzz)(?=[A-Z])(?=.*[a-z])[A-Za-z0-9_]+$/;
 const DIGEST_SPECS = { 256: { b64: 44, hex: 64 }, 384: { b64: 64, hex: 96 }, 512: { b64: 88, hex: 128 } };
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
@@ -165,6 +166,7 @@ function hasTwoWhitespaceSeparatedWords(text) {
 
 function isSafeNonSecretToken(token, offset = 0, fullText = '') {
   if (UUID_RE.test(token) || HEX_SHA_RE.test(token) || CHROME_EXT_ID_RE.test(token)) return true;
+  if (TEST_IDENTIFIER_BASE_RE.test(token)) return true;
   if (isIntegrityHashToken(token)) return true;
   if (fullText && offset > 0) {
     const prefix = /sha(256|384|512):$/i.exec(fullText.slice(Math.max(0, offset - 7), offset));
@@ -237,8 +239,19 @@ function isBenignGitRef(match, offset, fullText) {
 // `/my.repo/...`) contain `/` without `+`/`=`. Inspect each `/`-separated segment
 // for those so paths/URLs stay readable while standalone base64/compound secrets
 // containing `/` (including slash-prefixed AWS secret keys) are still scrubbed.
+// Only the slash structure is exempted here: the LONG_TOKEN_RE handler still checks every
+// segment for length and entropy and redacts a high-entropy subtest segment on its own.
+function isTestSubtestToken(match) {
+  if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
+  const segments = match.split('/');
+  if (segments.length < 2 || segments.some((s) => s.length === 0)) return false;
+  if (!TEST_IDENTIFIER_BASE_RE.test(segments[0])) return false;
+  return segments.slice(1).every((s) => /^[A-Za-z0-9_.-]+$/.test(s));
+}
+
 function isPathLikeSlashToken(match, offset, fullText) {
   if (!match.includes('/') || match.includes('+') || match.includes('=')) return false;
+  if (isTestSubtestToken(match)) return true;
   if (POSIX_ROOT_PATH_RE.test(match)) return true;
   if (isBenignRelativePath(match, offset, fullText)) return true;
   if (isBenignGitRef(match, offset, fullText)) return true;

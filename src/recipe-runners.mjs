@@ -281,6 +281,167 @@ function parseGoTestJson(stdout, stderr, scrubFn) {
   };
 }
 
+function parseGoTest(stdout, stderr, scrubFn) {
+  const text = stripAnsi(`${String(stdout ?? '')}\n${String(stderr ?? '')}`).replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  const failingTests = [];
+  const seen = new Set();
+  const runBuffers = new Map();
+  let activeRun = null;
+  let passed = 0;
+
+  const isGoMarker = (line) => /^(?:=== (?:RUN|PAUSE|CONT|NAME|FAIL)|--- (?:PASS|FAIL|SKIP):)/.test(line);
+  const isGoBoundary = (line) => /^(?:=== (?:RUN|PAUSE|CONT|NAME|FAIL)|--- (?:PASS|FAIL|SKIP):|PASS$|FAIL\b|ok\s+\S+|\?\s+\S+\s+\[no test files\])/.test(line);
+
+  const extractDetail = (rawLines) => {
+    const cleaned = rawLines
+      .map((l) => l.trim())
+      .filter((l) => l !== '');
+    if (cleaned.length === 0) return { file: null, line: null, message: null };
+    let file = null;
+    let lineNum = null;
+    for (const l of cleaned) {
+      const locM = /([A-Za-z0-9_./-]+\.go):(\d+)(?::\d+)?\b/.exec(l);
+      if (locM) {
+        file = locM[1].replace(/\\/g, '/');
+        lineNum = Number(locM[2]);
+        break;
+      }
+    }
+    const detailLines = [];
+    const prioritized = cleaned.filter((l) => /^(?:Error Trace:|Error:|Messages:|Test:|panic:|fatal:)/i.test(l));
+    const source = prioritized.length > 0 ? prioritized : cleaned;
+    for (const l of source) {
+      detailLines.push(l);
+      if (detailLines.length >= 5) break;
+    }
+    // Scrub with original newlines intact before clipping into a summary string.
+    const message = detailLines.length > 0
+      ? clip(scrubFn(detailLines.join('\n')).replace(/\s*\n\s*/g, ' | ').trim(), (t) => t)
+      : null;
+    return {
+      file: file ? clip(file, scrubFn) : null,
+      line: lineNum,
+      message,
+    };
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    // Package summary lines (including a bare FAIL) close the previous package block: the same
+    // test name can run in another package, so dedupe and buffered output are scoped per package.
+    if (/^(?:ok|FAIL)$/.test(trimmed) || /^(?:ok|FAIL)\s+\S+/.test(trimmed)) {
+      seen.clear();
+      runBuffers.clear();
+      activeRun = null;
+      continue;
+    }
+
+    const runM = /^=== RUN\s+(\S+)/.exec(trimmed);
+    if (runM) {
+      activeRun = runM[1];
+      runBuffers.set(activeRun, []);
+      continue;
+    }
+    const contM = /^=== CONT\s+(\S+)/.exec(trimmed);
+    if (contM) {
+      // Parallel tests resume after PAUSE; keep buffering log lines under their own name.
+      activeRun = contM[1];
+      if (!runBuffers.has(activeRun)) runBuffers.set(activeRun, []);
+      continue;
+    }
+    if (/^=== (?:PAUSE|NAME)\s+/.test(trimmed)) {
+      activeRun = null;
+      continue;
+    }
+    const passM = /^--- PASS:\s+(\S+)/.exec(trimmed);
+    if (passM) {
+      // Subtests share their top-level test's pass line; count only top-level tests.
+      if (!passM[1].includes('/')) passed += 1;
+      activeRun = null;
+      continue;
+    }
+    if (/^--- SKIP:\s+(\S+)/.test(trimmed)) {
+      activeRun = null;
+      continue;
+    }
+
+    const failDashM = /^--- FAIL:\s+(\S+)(?:\s+\([^)]+\))?$/.exec(trimmed);
+    const failEqM = !failDashM ? /^=== FAIL:\s+(?:\S+\s+)?(\S+)(?:\s+\([^)]+\))?$/.exec(trimmed) : null;
+    if (failDashM || failEqM) {
+      const rawName = (failDashM ?? failEqM)[1].trim();
+      activeRun = null;
+      if (seen.has(rawName)) continue;
+      seen.add(rawName);
+      const collected = [...(runBuffers.get(rawName) ?? [])];
+      let j = i + 1;
+      while (j < lines.length) {
+        const nextLine = lines[j];
+        const nextTrimmed = nextLine.trim();
+        // Indented log lines may start with words like FAIL/PASS; only test markers end a block.
+        if (nextTrimmed === '' || isGoMarker(nextTrimmed)) break;
+        if (!/^\s/.test(nextLine)) break;
+        collected.push(nextLine);
+        j += 1;
+      }
+      i = j - 1;
+      const detail = extractDetail(collected);
+      failingTests.push({
+        name: clip(rawName, scrubFn),
+        rawName,
+        file: detail.file,
+        line: detail.line,
+        message: detail.message,
+      });
+      continue;
+    }
+
+    // Compiler errors: `path/to/file.go:410:61: cannot use ...` (never indented test logs).
+    const compileM = /^([^\s:]+\.go):(\d+):(\d+):\s*(.+)$/.exec(rawLine);
+    if (compileM) {
+      const file = compileM[1].replace(/\\/g, '/');
+      const lineNum = Number(compileM[2]);
+      const col = Number(compileM[3]);
+      const rawName = `${file}:${lineNum}:${col}`;
+      if (!seen.has(rawName)) {
+        seen.add(rawName);
+        failingTests.push({
+          name: clip(rawName, scrubFn),
+          rawName,
+          file: clip(file, scrubFn),
+          line: lineNum,
+          message: clip(compileM[4].trim(), scrubFn),
+          suiteLevel: true,
+        });
+      }
+      continue;
+    }
+
+    if (activeRun && trimmed !== '' && !isGoBoundary(trimmed)) {
+      const buf = runBuffers.get(activeRun);
+      if (buf && buf.length < 200) buf.push(rawLine);
+    }
+  }
+
+  // A failing subtest also emits a parent --- FAIL line; keep the finer-grained subtest entries
+  // and drop the parent regardless of which line was emitted first (single post-pass, O(n)).
+  const failedRoots = new Set();
+  for (const t of failingTests) {
+    if (t.rawName.includes('/')) failedRoots.add(t.rawName.split('/')[0]);
+  }
+  const dedupedFailingTests = failingTests.filter((t) => t.rawName.includes('/') || !failedRoots.has(t.rawName));
+
+  const finalPassed = passed > 0 ? passed : null;
+  const failed = dedupedFailingTests.length;
+  const total = finalPassed !== null ? finalPassed + failed : null;
+  return {
+    counts: { passed: finalPassed, failed, total },
+    failingTests: dedupedFailingTests,
+  };
+}
+
 function readSafeTextFile(filePath) {
   const flags = constants.O_RDONLY
     | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0)
@@ -824,6 +985,7 @@ function parseBunTest(stdout, stderr, scrubFn) {
 export function parseRunnerOutput(runner, command, stdout, stderr, { cwd = process.cwd(), scrubFn = (t) => String(t ?? '') } = {}) {
   if (runner === 'node-test') return parseNodeTest(stdout, stderr, scrubFn);
   if (runner === 'go-test-json') return parseGoTestJson(stdout, stderr, scrubFn);
+  if (runner === 'go-test') return parseGoTest(stdout, stderr, scrubFn);
   if (runner === 'pytest') return parsePytest(command, stdout, stderr, cwd, scrubFn);
   if (runner === 'cargo-test') return parseCargoTest(stdout, stderr, scrubFn);
   if (runner === 'vitest') return parseVitest(stdout, stderr, scrubFn);
