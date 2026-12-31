@@ -348,7 +348,8 @@ starts correctly but leaves `tools.*` inside `run_code` empty: the gateway never
 `examples/upstreams.example.json`), pass its absolute path with `--mcp-config <file>`, and leave the
 `code-mode`/`codemode` entry out of that file so the gateway does not load itself. Since `v2.41.0` the
 gateway prints one `[codemode] no upstreams configured ...` line on stderr at startup
-(`CODEMODE_QUIET=1` silences it), and `--doctor` reports the same entry as `AGENT_NO_UPSTREAMS`.
+(`CODEMODE_QUIET=1` silences it); `--doctor` reports a flag-less entry as `AGENT_NO_UPSTREAMS`, while an
+`--mcp-config` file that exists but declares no servers is caught only by the runtime line.
 
 ## Checking without changing anything
 

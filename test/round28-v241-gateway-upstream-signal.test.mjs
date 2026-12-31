@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { resolve } from 'node:path';
 import test from 'node:test';
@@ -95,6 +98,38 @@ test('serve-mcp stays silent about upstreams when CODEMODE_QUIET=1', async () =>
     await srv.call('tools/list', {});
     await new Promise((r) => setTimeout(r, 200));
     assert.doesNotMatch(srv.stderr(), WARNING);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('serve-mcp warns when CODEMODE_PLUGINS=none leaves zero real plugins', async () => {
+  const srv = launch(['--catalog-limit', '0'], { CODEMODE_PLUGINS: 'none' });
+  try {
+    await initialize(srv);
+    await srv.call('tools/list', {});
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !WARNING.test(srv.stderr())) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.match(srv.stderr(), WARNING, 'CODEMODE_PLUGINS=none registers no plugin, so the gateway must warn');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('serve-mcp warns when --mcp-config points at a file with no servers', async () => {
+  const emptyConfig = join(mkdtempSync(join(tmpdir(), 'codemode-empty-upstreams-')), 'upstreams.json');
+  writeFileSync(emptyConfig, JSON.stringify({ mcpServers: {} }));
+  const srv = launch(['--catalog-limit', '0', '--mcp-config', emptyConfig]);
+  try {
+    await initialize(srv);
+    await srv.call('tools/list', {});
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !WARNING.test(srv.stderr())) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.match(srv.stderr(), WARNING, 'an empty upstreams file leaves tools.* empty and must warn');
   } finally {
     await srv.close();
   }

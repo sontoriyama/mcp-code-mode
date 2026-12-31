@@ -9,7 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `--serve-mcp` (stdio and `--http`) prints one `[codemode] no upstreams configured ...` line on stderr when it starts with no upstream source (`--mcp-config`, `--mcp`, `--plugins`, `--manifest`, `CODEMODE_MCP_CONFIG`, or `mcpConfig` in the config file), naming `--mcp-config <file>`, `examples/upstreams.example.json` and `--doctor`. `CODEMODE_QUIET=1` silences it; the same entry is already reported by `--doctor` as `AGENT_NO_UPSTREAMS`.
+- `--serve-mcp` (stdio and `--http`) prints one `[codemode] no upstreams configured ...` line on stderr when it starts with no upstream source (`--mcp-config`, `--mcp`, `--plugins`, `--manifest`, `CODEMODE_MCP_CONFIG`, or `mcpConfig` in the config file), naming `--mcp-config <file>`, `examples/upstreams.example.json` and `--doctor`. `CODEMODE_QUIET=1` silences it; `--doctor` reports a flag-less entry as `AGENT_NO_UPSTREAMS`, while an `--mcp-config` file that declares no servers is caught only by the runtime line. `CODEMODE_PLUGINS=none` (the empty-list sentinel) does not count as a configured upstream.
 - Docs (`README.md`, `docs/setup.md`, `--help`): troubleshooting note for a gateway entry with no upstreams — the gateway never reads the host's `.mcp.json`; move the servers into a separate file, pass `--mcp-config <absolute path>`, and keep the `code-mode` entry out of that upstream file.
 
 ## [2.40.2] - 2026-12-31

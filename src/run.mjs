@@ -2132,7 +2132,7 @@ function usageText() {
     `      Paginates by default (up to ${DEFAULT_CLI_LIST_TOOLS_LIMIT} tools / ~32 KB when unfiltered; pass --filter, --limit/--offset, or --all). Omits raw upstream outputSchema by default in favor of compact TypeScript signature; pass --raw-schemas to include raw outputSchema.`,
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--policy <default|readonly>] [--allow-destructive] [--call-trace-limit <n>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill|--no-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--audit-log <file>] [--audit-actor <id>] [--max-tool-calls <n>] [--max-upstream-bytes <n>] [--max-inflight <n>] [--subcall-timeout-ms <n>]',
     '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.9k static schema tokens, 0 upstream spawns until first use).',
-    '      A --serve-mcp entry with no --mcp-config/--mcp/--plugins/--manifest prints one [codemode] no upstreams configured line on stderr at startup (CODEMODE_QUIET=1 silences it; --doctor reports the same entry as AGENT_NO_UPSTREAMS).',
+    '      A --serve-mcp entry with no --mcp-config/--mcp/--plugins/--manifest prints one [codemode] no upstreams configured line on stderr at startup (CODEMODE_QUIET=1 silences it); --doctor reports a flag-less entry as AGENT_NO_UPSTREAMS, while an --mcp-config file that declares no servers only produces the runtime line.',
     '  mcp-code-mode --verify-plan <file> [--redact=on|off]',
     '      Validates WritePlan schema, TTL, and HMAC signature offline (no upstream calls; uses MCP_AUDIT_HMAC_KEY).',
     '  mcp-code-mode verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off] | mcp-code-mode --verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off]',
@@ -3327,9 +3327,13 @@ async function main() {
   // A --serve-mcp entry with no upstream source starts fine but exposes an empty tools.*
   // inside run_code (same condition --doctor reports as AGENT_NO_UPSTREAMS). Say it once on
   // stderr at startup instead of leaving the host to discover it on the first failed call.
+  // 'none' is the CLI sentinel for an empty list (createRegistry skips it), so it registers nothing
+  // and must not count as a configured upstream when it arrives through CODEMODE_PLUGINS.
+  const registeredPlugins = (list) => (Array.isArray(list) ? list : [])
+    .filter((name) => { const key = String(name).trim(); return key !== '' && key !== 'none'; });
   const hasConfiguredUpstreams = Boolean(mcpBridge)
-    || (Array.isArray(opts.plugins) && opts.plugins.length > 0)
-    || (Array.isArray(opts.externalPlugins) && opts.externalPlugins.length > 0)
+    || registeredPlugins(opts.plugins).length > 0
+    || registeredPlugins(opts.externalPlugins).length > 0
     || Boolean(opts.manifestPath)
     || (Array.isArray(opts.externalPacks?.manifests) && opts.externalPacks.manifests.length > 0);
   if (opts.mode === 'serve-mcp' && !hasConfiguredUpstreams && !parseQuietEnv()) {
