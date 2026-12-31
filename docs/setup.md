@@ -340,6 +340,17 @@ If you are unsure what a host received, do not trust our exit code: run `mcp-cod
 command the entry names, then read that host's own log. On Jan the confirming line is
 `Starting MCP server codemode`; a host that fails to spawn logs the reason itself.
 
+## Gateway entry with no upstreams
+
+A host entry that runs `mcp-code-mode --serve-mcp` without `--mcp-config`, `--mcp` or `--plugins`
+starts correctly but leaves `tools.*` inside `run_code` empty: the gateway never reads the host's own
+`.mcp.json` for upstreams. Move the other servers into a separate file (for example
+`examples/upstreams.example.json`), pass its absolute path with `--mcp-config <file>`, and leave the
+`code-mode`/`codemode` entry out of that file so the gateway does not load itself. Since `v2.41.0` the
+gateway prints one `[codemode] no upstreams configured ...` line on stderr at startup
+(`CODEMODE_QUIET=1` silences it); `--doctor` reports a flag-less entry as `AGENT_NO_UPSTREAMS`, while an
+`--mcp-config` file that exists but declares no servers is caught only by the runtime line.
+
 ## Checking without changing anything
 
 `mcp-code-mode --doctor` reports `mcpEntries`, one entry per known agent with `status`
