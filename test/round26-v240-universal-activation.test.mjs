@@ -25,10 +25,10 @@ import { CANONICAL_SKILL_VERSION, buildSkillContent, renderSlimSkill } from '../
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const RUN = join(ROOT, 'src', 'run.mjs');
 
-function withTempDir(fn) {
+async function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'cmc-v240-'));
   try {
-    return fn(dir);
+    return await fn(dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -175,15 +175,19 @@ test('v2.40.0 biome summarizer groups diagnostics by rule and top files', () => 
     '  ! This variable is unused.',
     'src/foo.ts:20:1 format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
     '  × Formatter would have printed the following content:',
-    'Checked 15 files in 42ms. Found 3 errors.',
+    'src/baz.ts format ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
+    '  × Formatter would have printed the following content:',
+    'Checked 15 files in 42ms. Found 4 errors.',
   ].join('\n');
   const summary = summarizeBiomeOutput(fixture);
   assert.ok(summary);
   assert.equal(summary.kind, 'biome');
-  assert.equal(summary.totalDiagnostics, 3);
-  assert.equal(summary.totalFiles, 2);
-  assert.equal(summary.byRule[0].rule, 'lint/correctness/noUnusedVariables');
+  assert.equal(summary.totalDiagnostics, 4);
+  assert.equal(summary.totalFiles, 3);
+  assert.equal(summary.byRule[0].rule, 'format');
   assert.equal(summary.byRule[0].count, 2);
+  assert.equal(summary.byRule[1].rule, 'lint/correctness/noUnusedVariables');
+  assert.equal(summary.byRule[1].count, 2);
   assert.equal(summary.topFiles[0].file, 'src/foo.ts');
   assert.equal(summary.topFiles[0].count, 2);
 });
@@ -195,19 +199,23 @@ test('v2.40.0 fly-logs summarizer collapses Pino info and healthchecks, keeps le
     '2026-12-31T01:00:02Z app[148ed11a6e9408] mad [info] GET /healthz 200 OK',
     '2026-12-31T01:00:03Z app[148ed11a6e9408] mad [info] {"level":40,"msg":"slow query","ms":1200}',
     '2026-12-31T01:00:04Z app[148ed11a6e9408] mad [error] {"level":50,"alloc_id":"148ed11a6e9408","msg":"db error"}',
+    '2026-12-31T01:00:04Z app[148ed11a6e9408] mad [error] db connection refused',
     '2026-12-31T01:00:05Z runner[148ed11a6e9408] mad [info] Out of memory: Killed process 42 (node)',
     '2026-12-31T01:00:06Z runner[148ed11a6e9408] mad [info] Main child exited normally with code: 137',
+    '2026-12-31T01:00:07Z app[148ed11a6e9408] mad [info] {"level":30,"msg":"Starting machine"}',
+    '2026-12-31T01:00:08Z app[148ed11a6e9408] mad [info] {"level":30,"msg":"Main child exited normally with code: 137"}',
+    '2026-12-31T01:00:09Z app[148ed11a6e9408] mad [info] {"level":30,"msg":"Out of memory detected"}',
   ].join('\n');
   const summary = summarizeFlyLogsOutput(fixture);
   assert.equal(summary.kind, 'fly-logs');
-  assert.equal(summary.totalLines, 7);
+  assert.equal(summary.totalLines, 11);
   assert.equal(summary.omittedPinoInfoLines, 2);
   assert.equal(summary.omittedHealthcheckLines, 1);
   assert.equal(summary.omittedNoiseLines, 3);
   assert.deepEqual(summary.allocIds, ['148ed11a6e9408']);
-  assert.equal(summary.ooms.length, 1);
-  assert.equal(summary.restarts.length, 1);
-  assert.equal(summary.events.length, 2);
+  assert.equal(summary.ooms.length, 2);
+  assert.equal(summary.restarts.length, 3);
+  assert.equal(summary.events.length, 3);
 });
 
 test('v2.40.0 executeRecipe wrap emits structuredSummary and preserves spill', async () => {
@@ -252,6 +260,18 @@ test('v2.40.0 redactText scrubs whsec_ and FlyV1/flyv1 while preserving Chrome e
 
   const r4 = redactText(`Bare ${flyHeader} token`);
   assert.equal(r4.text, 'Bare [redacted] token');
+
+  // Base64 webhook secrets with +, /, = must redact completely
+  const r5 = redactText('whsec_AbCdEfGhIjKlMnOp+QrStUvWxYz12345');
+  assert.equal(r5.text, '[redacted]');
+  const r6 = redactText('whsec_AbCdEfGhIjKlMnOp/QrStUvWxYz123==');
+  assert.equal(r6.text, '[redacted]');
+
+  // FlyV1 single and multi-member tokens must not consume trailing fields
+  const r7 = redactText('FlyV1 fm2_abcdefghijklmnop,status=failed');
+  assert.equal(r7.text, '[redacted],status=failed');
+  const r8 = redactText('FlyV1 fm2_abcdefghijklmnop==,fm1r_1234567890abcdef');
+  assert.equal(r8.text, '[redacted]');
 
   // Chrome extension IDs must NOT be redacted (32 lowercase chars a-p)
   const neg1 = redactText(chromeId);

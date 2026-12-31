@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Redaction (`src/redact.mjs`): include base64 `+`, `/`, and `=` in `whsec_` webhook secret redaction so secrets are never partially leaked, and bound `FlyV1` comma-separated token matching so trailing fields like `,status=failed` are preserved.
+- `biome` wrap preset (`src/wrap-presets.mjs`): accept location-free formatting headers (e.g. `src/foo.ts format ━━━`) without `:line:column`.
+- `fly-logs` wrap preset (`src/wrap-presets.mjs`): recognize lowercase Fly prefix severity labels (`[error]`, `[warn]`, etc.) and detect OOM/restart events on Pino `level: 30` records before discarding ordinary info logs.
+- Tests (`test/round26-v240-universal-activation.test.mjs`): make `withTempDir` async and await its callback before directory cleanup.
+
 ## [2.40.0] - 2026-12-31
 
 ### Added
