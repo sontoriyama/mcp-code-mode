@@ -1,0 +1,20 @@
+{
+  "$schema": "https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/schemas/config.schema.json",
+  "schemaVersion": 1,
+  "profile": "team-safe",
+  "catalogLimit": 0,
+  "compact": true,
+  "redact": true,
+  "redactPatterns": [
+    "corp_[A-Za-z0-9]{20,}"
+  ],
+  "denyServers": [
+    "admin-prod"
+  ],
+  "quotas": {
+    "maxToolCalls": 40,
+    "maxUpstreamBytes": 4194304,
+    "maxInflight": 4,
+    "subcallTimeoutMs": 20000
+  }
+}

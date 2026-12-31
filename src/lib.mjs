@@ -25,6 +25,26 @@ export {
   verifyAuditContent,
   verifyAuditLog,
 };
+import {
+  COMPLIANCE_CODES,
+  COMPLIANCE_PROFILES,
+  COMPLIANCE_PROFILE_NAMES,
+  ComplianceError,
+  applyComplianceProfile,
+  evaluateAuditCompliance,
+  listComplianceProfiles,
+  resolveComplianceProfile,
+} from './compliance.mjs';
+export {
+  COMPLIANCE_CODES,
+  COMPLIANCE_PROFILES,
+  COMPLIANCE_PROFILE_NAMES,
+  ComplianceError,
+  applyComplianceProfile,
+  evaluateAuditCompliance,
+  listComplianceProfiles,
+  resolveComplianceProfile,
+};
 import { createCallCache } from './cache.mjs';
 import { mergeSignals } from './core.mjs';
 import { loadDeclarativePacks } from './pack-loader.mjs';
@@ -109,7 +129,7 @@ function requireProgram({ code, file }) {
 export async function runProgram(options = {}) {
   const { code, file, args = {}, config = {} } = options ?? {};
   const { hasCode, hasFile } = requireProgram(options ?? {});
-  const cfg = config ?? {};
+  const cfg = { ...(config ?? {}) };
   if (cfg.compact !== undefined && typeof cfg.compact !== 'boolean') {
     throw new TypeError('config.compact must be a boolean');
   }
@@ -118,6 +138,56 @@ export async function runProgram(options = {}) {
   }
   if (cfg.compact === true && cfg.verbose === true) {
     throw new TypeError('config.compact: true cannot be combined with config.verbose: true');
+  }
+  if (cfg.profile !== undefined && cfg.profile !== null) {
+    const profileTarget = {
+      sandbox: cfg.sandbox !== undefined ? parseSandboxMode(cfg.sandbox, 'config.sandbox') : 'none',
+      sandboxMemoryMb: cfg.sandboxOptions?.memoryMb,
+      sandboxStackKb: cfg.sandboxOptions?.stackKb,
+      policy: cfg.policy !== undefined ? cfg.policy : 'default',
+      allowDestructive: cfg.allowDestructive === true,
+      allowCliPlugins: cfg.allowCliPlugins === true,
+      redact: cfg.redact !== false,
+      compact: cfg.compact,
+      fullExplicit: cfg.verbose === true,
+      compactExplicit: typeof cfg.compact === 'boolean',
+      noCache: cfg.noCache === true,
+      auditLog: cfg.auditLogPath ?? null,
+      maxToolCalls: cfg.maxToolCalls,
+      maxUpstreamBytes: cfg.maxUpstreamBytes,
+      maxInflight: cfg.maxInflight,
+      subcallTimeoutMs: cfg.subcallTimeoutMs,
+    };
+    applyComplianceProfile(profileTarget, cfg.profile, {
+      env: process.env,
+      hmacKey: cfg.auditHmacKey,
+      explicit: {
+        sandbox: cfg.sandbox !== undefined,
+        policy: cfg.policy !== undefined,
+        redact: cfg.redact !== undefined,
+        noCache: cfg.noCache !== undefined,
+        sandboxMemoryMb: cfg.sandboxOptions?.memoryMb !== undefined,
+        sandboxStackKb: cfg.sandboxOptions?.stackKb !== undefined,
+      },
+    });
+    cfg.sandbox = profileTarget.sandbox;
+    cfg.sandboxOptions = {
+      ...(cfg.sandboxOptions ?? {}),
+      memoryMb: profileTarget.sandboxMemoryMb,
+      stackKb: profileTarget.sandboxStackKb,
+    };
+    cfg.policy = profileTarget.policy;
+    cfg.allowDestructive = profileTarget.allowDestructive;
+    cfg.allowCliPlugins = profileTarget.allowCliPlugins;
+    cfg.redact = profileTarget.redact;
+    cfg.noCache = profileTarget.noCache;
+    if (cfg.verbose !== true && typeof profileTarget.compact === 'boolean') {
+      cfg.compact = profileTarget.compact;
+    }
+    cfg.maxToolCalls = profileTarget.maxToolCalls;
+    cfg.maxUpstreamBytes = profileTarget.maxUpstreamBytes;
+    cfg.maxInflight = profileTarget.maxInflight;
+    cfg.subcallTimeoutMs = profileTarget.subcallTimeoutMs;
   }
   const policyMode = validatePolicyConfig({
     policy: cfg.policy,

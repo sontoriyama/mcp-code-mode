@@ -40,6 +40,10 @@
       "minLength": 1,
       "maxLength": 64
     },
+    "profile": {
+      "type": "string",
+      "enum": ["ci-readonly", "team-safe", "audit-strict"]
+    },
     "sandbox": {
       "type": "string",
       "enum": ["none", "quickjs"]

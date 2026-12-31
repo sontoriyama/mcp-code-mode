@@ -1,0 +1,60 @@
+name: Audited Code-Mode Batch
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  audited-batch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pinned mcp-code-mode and QuickJS peers
+        env:
+          MCP_CODE_MODE_VERSION: "2.39.0"
+          QUICKJS_VERSION: "0.31.0"
+        run: |
+          npm install --no-save \
+            "@sontoriyama/mcp-code-mode@${MCP_CODE_MODE_VERSION}" \
+            "quickjs-emscripten-core@${QUICKJS_VERSION}" \
+            "@jitl/quickjs-ng-wasmfile-release-sync@${QUICKJS_VERSION}"
+
+      - name: Run batch under ci-readonly compliance profile
+        env:
+          MCP_AUDIT_HMAC_KEY: ${{ secrets.MCP_AUDIT_HMAC_KEY }}
+        run: |
+          npx mcp-code-mode \
+            --profile ci-readonly \
+            --audit-log "${{ runner.temp }}/codemode-audit.ndjson" \
+            --audit-actor "ci:${{ github.actor }}" \
+            examples/ci/autonomous-batch-audit.program.mjs '{"items":[{"id":"item-1","payload":"ok"}]}'
+
+      - name: Verify HMAC audit log and profile budgets offline
+        if: always()
+        env:
+          MCP_AUDIT_HMAC_KEY: ${{ secrets.MCP_AUDIT_HMAC_KEY }}
+        run: |
+          npx mcp-code-mode verify-audit \
+            "${{ runner.temp }}/codemode-audit.ndjson" \
+            --summary \
+            --check-profile ci-readonly
+
+      - name: Upload audit receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codemode-audit-log
+          path: ${{ runner.temp }}/codemode-audit.ndjson
+          if-no-files-found: error
+          retention-days: 30

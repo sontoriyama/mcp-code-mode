@@ -12,6 +12,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
 import { findClosestMatch, mergeSignals } from './core.mjs';
 import { createAuditor, createRunDispatch, resolveAuditKey, stripInheritedAuditKey, verifyAuditLog } from './audit.mjs';
+import {
+  ComplianceError,
+  applyComplianceProfile,
+  evaluateAuditCompliance,
+  listComplianceProfiles,
+  resolveComplianceProfile,
+} from './compliance.mjs';
 import { parseRedactPatterns, redactDeep } from './redact.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { cacheKey, createCallCache } from './cache.mjs';
@@ -132,15 +139,15 @@ export const DEFAULT_CLI_LIST_TOOLS_LIMIT = 50;
 const SUPPORTED_CLI_FLAGS = [
   '--absorb-mcps', '--agents', '--agents-rule', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
   '--always-spill', '--apply', '--args-file', '--audit-actor', '--audit-log', '--backup', '--backup-dir', '--body-file', '--cache', '--cache-ttl',
-  '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--config', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
+  '--call-trace-limit', '--catalog-limit', '--check-profile', '--code', '--compact', '--config', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
   '--direct-node', '--doctor', '--dry-run', '--estimate-cost', '--execute-plan', '--filter', '--force', '--full', '--global', '--grep', '--head', '--help',
   '--help-all', '--host', '--http', '--http-lock', '--http-token', '--include-stack', '--install-skill', '--json', '--keep-direct', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
   '--no-config', '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--pack', '--path',
-  '--plugin-dir', '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
+  '--plugin-dir', '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-profile', '--print-skill', '--profile', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
   '--replay-store', '--restore', '--sandbox', '--sandbox-memory-mb', '--sandbox-stack-kb', '--savings', '--serve-mcp',
   '--setup', '--since', '--skill-path', '--skills', '--slim', '--spill-dir', '--spill-index', '--stdin',
-  '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms', '--upstreams-file', '--validate', '--verify-audit', '--verify-plan', '--version',
+  '--subcall-timeout-ms', '--summary', '--tail', '--target', '--threshold', '--timeout-ms', '--upstreams-file', '--validate', '--verify-audit', '--verify-plan', '--version',
   '-e', '-h', '-v',
 ];
 
@@ -335,18 +342,28 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     allowExec: [],
     denyExec: [],
     policy: 'default',
+    hasCliPolicy: false,
     allowDestructive: false,
     callTraceLimit: DEFAULT_CALL_TRACE_LIMIT,
     sandbox: parseSandboxMode(env.CODEMODE_SANDBOX, 'CODEMODE_SANDBOX'),
     sandboxExplicit: false,
     sandboxMemoryMb: parseSandboxMemoryMb(env.CODEMODE_SANDBOX_MEMORY_MB, 'CODEMODE_SANDBOX_MEMORY_MB'),
+    hasCliSandboxMemoryMb: false,
     sandboxStackKb: parseSandboxStackKb(env.CODEMODE_SANDBOX_STACK_KB, 'CODEMODE_SANDBOX_STACK_KB'),
+    hasCliSandboxStackKb: false,
     allowCliPlugins: false,
+    hasCliRedact: false,
     cacheDir: (env.CODEMODE_CACHE_DIR ?? '').trim() || null,
     cacheTtlMs: 0,
     noCache: false,
-    auditLog: null,
+    hasCliNoCache: false,
+    auditLog: (env.CODEMODE_AUDIT_LOG ?? '').trim() || null,
     auditActor: null,
+    profile: (env.CODEMODE_PROFILE ?? '').trim() || null,
+    hasCliProfile: false,
+    printProfileName: null,
+    auditSummary: false,
+    auditCheckProfile: null,
     maxToolCalls: undefined,
     maxUpstreamBytes: undefined,
     maxInflight: undefined,
@@ -576,11 +593,13 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       }
     } else if (arg === '--redact') {
       opts.redact = true;
+      opts.hasCliRedact = true;
     } else if (arg.startsWith('--redact=')) {
       const value = arg.slice('--redact='.length).trim().toLowerCase();
       if (value === 'on' || value === '1' || value === 'true') opts.redact = true;
       else if (value === 'off' || value === '0' || value === 'false') opts.redact = false;
       else throw new Error('--redact requires on or off');
+      opts.hasCliRedact = true;
     } else if (arg === '--redact-pattern' || arg.startsWith('--redact-pattern=')) {
       let raw;
       if (arg === '--redact-pattern') {
@@ -654,6 +673,39 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       opts.subcallTimeoutMs = parsePositiveIntFlag('--subcall-timeout-ms', arg.slice('--subcall-timeout-ms='.length));
     } else if (arg === '--no-cache') {
       opts.noCache = true;
+      opts.hasCliNoCache = true;
+    } else if (arg === '--profile') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--profile requires a profile name (ci-readonly, team-safe, audit-strict)');
+      }
+      opts.profile = argv[++i].trim();
+      opts.hasCliProfile = true;
+    } else if (arg.startsWith('--profile=')) {
+      const p = arg.slice('--profile='.length).trim();
+      if (!p) throw new Error('--profile requires a profile name (ci-readonly, team-safe, audit-strict)');
+      opts.profile = p;
+      opts.hasCliProfile = true;
+    } else if (arg === '--print-profile') {
+      opts.mode = 'print-profile';
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('-') && argv[i + 1].trim() !== '') {
+        opts.printProfileName = argv[++i].trim();
+      }
+    } else if (arg.startsWith('--print-profile=')) {
+      opts.mode = 'print-profile';
+      const p = arg.slice('--print-profile='.length).trim();
+      if (!p) throw new Error('--print-profile= requires a profile name');
+      opts.printProfileName = p;
+    } else if (arg === '--summary') {
+      opts.auditSummary = true;
+    } else if (arg === '--check-profile') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--check-profile requires a profile name (ci-readonly, team-safe, audit-strict)');
+      }
+      opts.auditCheckProfile = argv[++i].trim();
+    } else if (arg.startsWith('--check-profile=')) {
+      const p = arg.slice('--check-profile='.length).trim();
+      if (!p) throw new Error('--check-profile requires a profile name (ci-readonly, team-safe, audit-strict)');
+      opts.auditCheckProfile = p;
     } else if (arg === '--include-stack') {
       opts.includeStack = true;
     } else if (arg === '--validate' || arg === '--dry-run') {
@@ -767,8 +819,10 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
         throw new Error('--policy requires one of: default, readonly');
       }
       opts.policy = parsePolicyMode(argv[++i], '--policy');
+      opts.hasCliPolicy = true;
     } else if (arg.startsWith('--policy=')) {
       opts.policy = parsePolicyMode(arg.slice('--policy='.length), '--policy');
+      opts.hasCliPolicy = true;
     } else if (arg === '--readonly-tools') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--readonly-tools requires a spec (e.g. alias:tool1,tool2 or alias:*)');
@@ -824,13 +878,17 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     } else if (arg === '--sandbox-memory-mb') {
       if (i + 1 >= argv.length) throw new Error('--sandbox-memory-mb requires an integer (8..1024)');
       opts.sandboxMemoryMb = parseSandboxMemoryMb(argv[++i], '--sandbox-memory-mb');
+      opts.hasCliSandboxMemoryMb = true;
     } else if (arg.startsWith('--sandbox-memory-mb=')) {
       opts.sandboxMemoryMb = parseSandboxMemoryMb(arg.slice('--sandbox-memory-mb='.length), '--sandbox-memory-mb');
+      opts.hasCliSandboxMemoryMb = true;
     } else if (arg === '--sandbox-stack-kb') {
       if (i + 1 >= argv.length) throw new Error('--sandbox-stack-kb requires an integer (64..8192)');
       opts.sandboxStackKb = parseSandboxStackKb(argv[++i], '--sandbox-stack-kb');
+      opts.hasCliSandboxStackKb = true;
     } else if (arg.startsWith('--sandbox-stack-kb=')) {
       opts.sandboxStackKb = parseSandboxStackKb(arg.slice('--sandbox-stack-kb='.length), '--sandbox-stack-kb');
+      opts.hasCliSandboxStackKb = true;
     } else if (arg === '--allow-cli-plugins') {
       opts.allowCliPlugins = true;
     } else if (arg === '--timeout-ms') {
@@ -1369,6 +1427,12 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
   }
   if (opts.replayStore !== null && opts.mode !== 'execute-plan') {
     throw new Error('--replay-store requires --execute-plan');
+  }
+  if (opts.mode === 'print-profile') {
+    if (positional.length > 0) {
+      throw new Error('--print-profile takes at most one profile name');
+    }
+    return opts;
   }
   if (opts.auditVerifyFile !== null && opts.mode !== 'verify-audit') {
     throw new Error('verify-audit cannot be combined with other modes');
@@ -2006,33 +2070,28 @@ function statsHelpText() {
 function usageShortText() {
   return [
     'usage:',
-    '  mcp-code-mode -e <jsBody> [jsonArgs] [options]  Run inline JS body (`-` stdin, `--body-file <file>`, `<program.mjs>`)',
-    '  mcp-code-mode --list-tools [filter] [options]  List compact MCP + CLI tool signatures (paginated)',
+    '  mcp-code-mode -e <jsBody> [jsonArgs] [options]  Run JS (`-` stdin, `--body-file <file>`, `<program.mjs>`)',
+    '  mcp-code-mode --list-tools [filter] [options]  List MCP + CLI signatures (paginated)',
     '  mcp-code-mode --serve-mcp [--catalog-limit 0] [...]  Run as stdio MCP proxy (5 static tools, ~1.9k tok, 0 spawns until use)',
-    '  mcp-code-mode --serve-mcp --http [--port 8787] [...]  Run Streamable HTTP gateway (127.0.0.1 default)',
+    '  mcp-code-mode --serve-mcp --http [--port 8787] [...]  Streamable HTTP gateway (127.0.0.1)',
     '  mcp-code-mode --verify-plan <file> | --execute-plan <file> [--replay-store <dir>]  Verify/execute signed WritePlan',
-    '  mcp-code-mode verify-audit <file>  Verify --audit-log HMACs offline',
+    '  mcp-code-mode verify-audit <file> [--summary|--check-profile <p>]  Verify HMAC audit log',
     '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run]  Wire codemode MCP into detected agents',
-    '  mcp-code-mode init [--agents <csv|all>] [--enforce-mode deny|rewrite] [--no-enforce]  MCP+skill+hook per host (rewrite default)',
+    '  mcp-code-mode init [--agents <csv|all>] [--enforce-mode deny|rewrite] [--no-enforce]  MCP+skill+hook (rewrite default)',
     '  mcp-code-mode stats|gain [--json]  Local savings summary',
     '  mcp-code-mode spill.search <query> [options] [--json]  BM25-ranked spill search',
-    '  mcp-code-mode --install-skill <target|all> [--force]  Install/sync SKILL.md (antigravity, commandcode, pig, muse)',
+    '  mcp-code-mode --install-skill <target|all> [--force]  Sync SKILL.md (antigravity, commandcode, pig, muse)',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--compact]  Verify environment, node command, skill drift',
     ...recipeUsageLines(),
     '  mcp-code-mode --version|-v | --help|-h | --help-all',
     '',
     'key options:',
-    '  --mcp-config <file> | --mcp "alias=cmd|url"  Connect stdio or HTTP/SSE MCP servers',
-    '  --plugins <csv>|--manifest <file>|--plugin-dir <dir>  Plugins (gh,engram,moli,obscura), manifest, dir',
-    '  --always-spill | --spill-dir <dir>  Spill output to 0600 for spill.grep()/read()',
-    '  --compact / --full / --preset read  Compact JSON, full envelope, read preset',
-    '  --cache <dir> [--cache-ttl <s>] | --no-cache  Reuse readOnlyHint results',
-    '  --policy <default|readonly> | --deny-tools|--deny-servers <csv>  Block destructive tools (default) or readonly',
-    '  --sandbox <none|quickjs>  Optional QuickJS-WASM sandbox (fail-closed)',
-    '  --audit-log <file> | --max-tool-calls <n>  HMAC NDJSON receipts and pre-dispatch quotas',
-    '  --validate | --dry-run  Check syntax/flags without running',
+    '  --mcp-config <f> | --mcp "alias=cmd|url" | --plugins <csv> (gh,engram,moli,obscura) | --manifest <f> | --plugin-dir <d>',
+    '  --always-spill | --spill-dir <d> | --compact | --full | --preset read | --cache <d> [--cache-ttl <s>] | --no-cache',
+    '  --policy <default|readonly> | --deny-tools|--deny-servers <csv> | --profile <ci-readonly|team-safe|audit-strict> | --print-profile',
+    '  --sandbox <none|quickjs> | --audit-log <f> | --max-tool-calls <n> | --validate | --dry-run',
     '',
-    'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]). Stats/gain print a text summary unless --json.',
+    'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]). Stats/gain print text unless --json.',
     'Run "mcp-code-mode --help-all" for all 50+ flags, guardrails, and runtime details.',
   ].join('\n');
 }
@@ -2050,8 +2109,8 @@ function usageText() {
     '      Pass --catalog-limit 0 for zero-skill mode (5 static tools, ~1.9k static schema tokens, 0 upstream spawns until first use).',
     '  mcp-code-mode --verify-plan <file> [--redact=on|off]',
     '      Validates WritePlan schema, TTL, and HMAC signature offline (no upstream calls; uses MCP_AUDIT_HMAC_KEY).',
-    '  mcp-code-mode verify-audit <file> [--redact=on|off] | mcp-code-mode --verify-audit <file> [--redact=on|off]',
-    '      Verifies NDJSON audit log schema, per-receipt HMAC (receiptMac), and per-run callId completeness offline using MCP_AUDIT_HMAC_KEY (and optional comma-separated MCP_AUDIT_HMAC_KEYS for key rotation). Exit codes: 0 verified, 1 tampered/invalid log, 2 missing key or bad CLI usage.',
+    '  mcp-code-mode verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off] | mcp-code-mode --verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off]',
+    '      Verifies NDJSON audit log schema, per-receipt HMAC (receiptMac), and per-run callId completeness offline using MCP_AUDIT_HMAC_KEY (and optional comma-separated MCP_AUDIT_HMAC_KEYS for key rotation). Pass --summary for per-status/server/budget counters, and --check-profile <name> to enforce profile budgets. Exit codes: 0 verified, 1 tampered/invalid/non-compliant log, 2 missing key or bad CLI usage.',
     '  mcp-code-mode --execute-plan <file> [--mcp-config <file>] [--mcp "alias=cmd|url"] [--replay-store <dir>] [--policy <default|readonly>] [--allow-destructive] [--deny-tools <csv>] [--deny-servers <csv>] [--audit-log <file>] [--audit-actor <id>] [--timeout-ms <n>] [--redact=on|off]',
     '      Revalidates readOnlyHint preconditions with noCache: true, enforces host policy + anti-replay (--replay-store), executes once, and emits an out-of-band host receipt.',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}|generic] [--slim]`,
@@ -2214,7 +2273,7 @@ function writeAndFlush(stream, writer, text) {
 // (the recipe name) when deciding whether --help needs external plugins loaded.
 const VALUE_TAKING_OPTIONS = new Set([
   '--plugin-dir', '--plugins', '--manifest', '--mcp', '--mcp-config', '--sandbox', '--preset',
-  '--cache', '--cache-ttl', '--max-items', '--spill-dir',
+  '--cache', '--cache-ttl', '--max-items', '--spill-dir', '--profile', '--check-profile',
   '--allow-exec', '--deny-exec', '-R', '--repo', '--hostname', '-e', '--code',
   '--agents', '--allow-tools', '--deny-tools', '--deny-servers', '--args-file', '--audit-actor',
   '--audit-log', '--body-file', '--call-trace-limit', '--catalog-limit', '--dir', '--enforce-mode',
@@ -2245,7 +2304,7 @@ function argvHasAnyFlag(argv, options) {
   return false;
 }
 
-const OPTIONAL_VALUE_OPTIONS = new Set(['--list-tools']);
+const OPTIONAL_VALUE_OPTIONS = new Set(['--list-tools', '--print-profile']);
 
 function argvFirstPositional(argv) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -2263,17 +2322,28 @@ function argvFirstPositional(argv) {
   return null;
 }
 
-function resolveEffectiveSandbox(argv, env, configSandbox) {
+function resolveEffectiveSandbox(argv, env, configSandbox, configProfile) {
   // Reuse parseSandboxMode so pre-load decisions stay aligned with parseCliArgs, and fail closed
   // on an invalid or missing value before importing plugins or registering manifests.
   // Precedence mirrors the config loader: last --sandbox flag (scanning stops at --) >
-  // CODEMODE_SANDBOX > codemode.config.json sandbox.
+  // CODEMODE_SANDBOX > codemode.config.json sandbox; an active compliance profile requiring
+  // quickjs also forces quickjs before any external plugin import.
   let raw = env?.CODEMODE_SANDBOX;
   let source = 'CODEMODE_SANDBOX';
   let fromCli = false;
+  let rawProfile = (env?.CODEMODE_PROFILE ?? '').trim() || (typeof configProfile === 'string' ? configProfile.trim() : '');
   for (let i = 0; i < argv.length; i += 1) {
     const arg = String(argv[i]);
     if (arg === '--') break;
+    if (arg === '--profile' && i + 1 < argv.length) {
+      rawProfile = String(argv[i + 1]).trim();
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--profile=')) {
+      rawProfile = arg.slice('--profile='.length).trim();
+      continue;
+    }
     if (arg === '--sandbox') {
       raw = argv[i + 1];
       source = '--sandbox';
@@ -2284,6 +2354,13 @@ function resolveEffectiveSandbox(argv, env, configSandbox) {
       raw = arg.slice('--sandbox='.length);
       source = '--sandbox';
       fromCli = true;
+    }
+  }
+  if (rawProfile) {
+    try {
+      if (resolveComplianceProfile(rawProfile).sandbox === 'quickjs') return 'quickjs';
+    } catch {
+      return 'quickjs';
     }
   }
   if (!fromCli && raw === undefined && typeof configSandbox === 'string') {
@@ -2331,7 +2408,7 @@ async function main() {
     }
   }
   // Effective sandbox shared by the pre-import plugin guard and the pack manifest guard.
-  const effectiveSandbox = resolveEffectiveSandbox(argv, process.env, effectiveConfig.config?.sandbox);
+  const effectiveSandbox = resolveEffectiveSandbox(argv, process.env, effectiveConfig.config?.sandbox, effectiveConfig.config?.profile);
   const allowCliPluginsRequested = argvHasFlag(argv, '--allow-cli-plugins') || effectiveConfig.config?.allowCliPlugins === true;
 
   let requestedPluginDirs = [];
@@ -2490,6 +2567,61 @@ async function main() {
     if (typeof cfg.project === 'boolean') {
       opts.projectFromConfig = cfg.project;
     }
+    if (!opts.hasCliProfile && !opts.profile && typeof cfg.profile === 'string' && cfg.profile.trim() !== '') {
+      opts.profile = cfg.profile.trim();
+    }
+    if (!opts.hasCliSandboxMemoryMb && process.env.CODEMODE_SANDBOX_MEMORY_MB === undefined && Number.isInteger(cfg.sandboxMemoryMb)) {
+      opts.sandboxMemoryMb = parseSandboxMemoryMb(cfg.sandboxMemoryMb, 'config.sandboxMemoryMb');
+    }
+    if (!opts.hasCliSandboxStackKb && process.env.CODEMODE_SANDBOX_STACK_KB === undefined && Number.isInteger(cfg.sandboxStackKb)) {
+      opts.sandboxStackKb = parseSandboxStackKb(cfg.sandboxStackKb, 'config.sandboxStackKb');
+    }
+    if (!argvHasAnyFlag(argv, ['--readonly-tools']) && Array.isArray(cfg.readOnlyTools) && cfg.readOnlyTools.length > 0) {
+      opts.readOnlyTools = [...opts.readOnlyTools, ...cfg.readOnlyTools.map((s) => String(s).trim()).filter(Boolean)];
+    }
+    if (cfg.quotas && typeof cfg.quotas === 'object' && !Array.isArray(cfg.quotas)) {
+      const cfgQuotas = normalizeQuotaLimits(cfg.quotas);
+      if (cfgQuotas) {
+        if (opts.maxToolCalls === undefined && cfgQuotas.maxToolCalls !== undefined) opts.maxToolCalls = cfgQuotas.maxToolCalls;
+        if (opts.maxUpstreamBytes === undefined && cfgQuotas.maxUpstreamBytes !== undefined) opts.maxUpstreamBytes = cfgQuotas.maxUpstreamBytes;
+        if (opts.maxInflight === undefined && cfgQuotas.maxInflight !== undefined) opts.maxInflight = cfgQuotas.maxInflight;
+        if (opts.subcallTimeoutMs === undefined && cfgQuotas.subcallTimeoutMs !== undefined) opts.subcallTimeoutMs = cfgQuotas.subcallTimeoutMs;
+      }
+    }
+  }
+
+  if (opts.mode === 'print-profile') {
+    try {
+      const out = opts.printProfileName
+        ? resolveComplianceProfile(opts.printProfileName)
+        : { profiles: listComplianceProfiles() };
+      console.log(safeJsonStringify(out, 2));
+    } catch (e) {
+      console.error(`[codemode] ${e instanceof ComplianceError ? `${e.code}: ` : ''}${e instanceof Error ? e.message : String(e)}`);
+      process.exit(EXIT_CODES.USAGE_ERROR);
+    }
+    return;
+  }
+
+  const profileApplies = opts.profile && ['file', 'body-file', 'code', 'stdin', 'serve-mcp', 'recipe', 'execute-plan'].includes(opts.mode);
+  if (profileApplies) {
+    try {
+      applyComplianceProfile(opts, opts.profile, {
+        env: process.env,
+        skipAuditPresenceCheck: Boolean(opts.validate),
+        explicit: {
+          sandbox: opts.sandboxExplicit || process.env.CODEMODE_SANDBOX !== undefined,
+          policy: opts.hasCliPolicy || opts.preset === 'read',
+          redact: opts.hasCliRedact,
+          noCache: opts.hasCliNoCache,
+          sandboxMemoryMb: opts.hasCliSandboxMemoryMb || process.env.CODEMODE_SANDBOX_MEMORY_MB !== undefined,
+          sandboxStackKb: opts.hasCliSandboxStackKb || process.env.CODEMODE_SANDBOX_STACK_KB !== undefined,
+        },
+      });
+    } catch (e) {
+      console.error(`[codemode] ${e instanceof ComplianceError ? `${e.code}: ` : ''}${e instanceof Error ? e.message : String(e)}`);
+      process.exit(EXIT_CODES.USAGE_ERROR);
+    }
   }
 
   if (opts.cacheTtlMs > 0 && !opts.cacheDir && !opts.noCache) {
@@ -2593,14 +2725,34 @@ async function main() {
   if (opts.mode === 'verify-audit') {
     let result;
     try {
-      result = verifyAuditLog(opts.auditVerifyFile, { env: process.env });
+      result = verifyAuditLog(opts.auditVerifyFile, {
+        env: process.env,
+        summary: Boolean(opts.auditSummary || opts.auditCheckProfile),
+      });
     } catch (e) {
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
       process.exit(EXIT_CODES.USAGE_ERROR);
     }
-    const finalPayload = opts.redact ? redactDeep(result, { patterns: opts.redactPatterns }).value : result;
+    let outputObj = result;
+    let complianceFailed = false;
+    if (opts.auditCheckProfile || opts.maxToolCalls !== undefined || opts.maxUpstreamBytes !== undefined) {
+      let compliance;
+      try {
+        compliance = evaluateAuditCompliance(result, {
+          profile: opts.auditCheckProfile,
+          maxToolCalls: opts.maxToolCalls ?? null,
+          maxUpstreamBytes: opts.maxUpstreamBytes ?? null,
+        });
+      } catch (e) {
+        console.error(`[codemode] ${e instanceof ComplianceError ? `${e.code}: ` : ''}${e instanceof Error ? e.message : String(e)}`);
+        process.exit(EXIT_CODES.USAGE_ERROR);
+      }
+      outputObj = { ...result, compliance };
+      complianceFailed = !compliance.compliant;
+    }
+    const finalPayload = opts.redact ? redactDeep(outputObj, { patterns: opts.redactPatterns }).value : outputObj;
     console.log(safeJsonStringify(finalPayload));
-    if (!result.ok) {
+    if (!result.ok || complianceFailed) {
       process.exitCode = EXIT_CODES.PROGRAM_ERROR;
     }
     return;

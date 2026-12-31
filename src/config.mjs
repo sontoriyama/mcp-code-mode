@@ -23,6 +23,7 @@ export const REPO_CONFIG_ALLOWED_KEYS = Object.freeze([
 
 // Security and execution keys blocked in repo configs (and stripped from group/world-writable user configs on POSIX).
 export const SECURITY_AND_EXEC_KEYS = Object.freeze([
+  'profile',
   'sandbox',
   'sandboxMemoryMb',
   'sandboxStackKb',
