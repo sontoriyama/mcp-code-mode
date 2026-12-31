@@ -727,18 +727,33 @@ function validateReceiptSchema(obj) {
   return null;
 }
 
-function verifyAuditContentWithKeyring(ndjsonText, keyring) {
+function verifyAuditContentWithKeyring(ndjsonText, keyring, { summary = false } = {}) {
   if (typeof ndjsonText !== 'string') {
     throw new TypeError('verifyAuditContent requires an NDJSON string');
   }
   if (ndjsonText === '') {
-    return {
+    const empty = {
       ok: true,
       schemaVersion: AUDIT_SCHEMA_VERSION,
       receipts: 0,
       runs: 0,
       keyIds: [],
     };
+    if (summary) {
+      empty.summary = {
+        receipts: 0,
+        runs: 0,
+        byStatus: {},
+        byDecision: {},
+        byServer: {},
+        totalResponseBytes: 0,
+        maxCallsPerRun: 0,
+        maxBytesPerRun: 0,
+        deniedCount: 0,
+        deniedTools: [],
+      };
+    }
+    return empty;
   }
   const rawLines = ndjsonText.split(/\r?\n/);
   if (rawLines[rawLines.length - 1] === '') rawLines.pop();
@@ -746,6 +761,13 @@ function verifyAuditContentWithKeyring(ndjsonText, keyring) {
   const runs = new Map();
   const usedKeyIds = [];
   const usedKeyIdSet = new Set();
+  const byStatus = Object.create(null);
+  const byDecision = Object.create(null);
+  const byServer = Object.create(null);
+  const deniedToolSet = new Set();
+  let deniedToolsTruncated = false;
+  let totalResponseBytes = 0;
+  let deniedCount = 0;
   let verifiedReceipts = 0;
 
   const fail = (code, line, message, extra = {}) => ({
@@ -816,7 +838,7 @@ function verifyAuditContentWithKeyring(ndjsonText, keyring) {
 
     let runState = runs.get(obj.runId);
     if (!runState) {
-      runState = { seen: new Map(), maxCallId: 0, firstLine: lineNo };
+      runState = { seen: new Map(), maxCallId: 0, firstLine: lineNo, calls: 0, bytes: 0, denied: 0 };
       runs.set(obj.runId, runState);
     }
     if (runState.seen.has(obj.callId)) {
@@ -828,7 +850,28 @@ function verifyAuditContentWithKeyring(ndjsonText, keyring) {
       );
     }
     runState.seen.set(obj.callId, lineNo);
+    runState.calls += 1;
+    runState.bytes += obj.responseBytes;
     if (obj.callId > runState.maxCallId) runState.maxCallId = obj.callId;
+
+    if (summary) {
+      byStatus[obj.status] = (byStatus[obj.status] ?? 0) + 1;
+      byDecision[obj.decision] = (byDecision[obj.decision] ?? 0) + 1;
+      const srvKey = obj.server ?? '_local';
+      byServer[srvKey] = (byServer[srvKey] ?? 0) + 1;
+      totalResponseBytes += obj.responseBytes;
+      if (obj.decision === 'denied' || obj.status === 'denied') {
+        deniedCount += 1;
+        runState.denied += 1;
+        if (deniedToolSet.has(obj.toolName)) {
+          // already recorded
+        } else if (deniedToolSet.size < 64) {
+          deniedToolSet.add(obj.toolName);
+        } else {
+          deniedToolsTruncated = true;
+        }
+      }
+    }
 
     if (!usedKeyIdSet.has(obj.keyId)) {
       usedKeyIdSet.add(obj.keyId);
@@ -837,6 +880,9 @@ function verifyAuditContentWithKeyring(ndjsonText, keyring) {
     verifiedReceipts += 1;
   }
 
+  let maxCallsPerRun = 0;
+  let maxBytesPerRun = 0;
+  let maxDeniedPerRun = 0;
   for (const [runId, state] of runs.entries()) {
     for (let c = 1; c <= state.maxCallId; c += 1) {
       if (!state.seen.has(c)) {
@@ -848,15 +894,35 @@ function verifyAuditContentWithKeyring(ndjsonText, keyring) {
         );
       }
     }
+    if (state.calls > maxCallsPerRun) maxCallsPerRun = state.calls;
+    if (state.bytes > maxBytesPerRun) maxBytesPerRun = state.bytes;
+    if (state.denied > maxDeniedPerRun) maxDeniedPerRun = state.denied;
   }
 
-  return {
+  const out = {
     ok: true,
     schemaVersion: AUDIT_SCHEMA_VERSION,
     receipts: verifiedReceipts,
     runs: runs.size,
     keyIds: usedKeyIds,
   };
+  if (summary) {
+    out.summary = {
+      receipts: verifiedReceipts,
+      runs: runs.size,
+      byStatus: { ...byStatus },
+      byDecision: { ...byDecision },
+      byServer: { ...byServer },
+      totalResponseBytes,
+      maxCallsPerRun,
+      maxBytesPerRun,
+      maxDeniedPerRun,
+      deniedCount,
+      deniedTools: [...deniedToolSet],
+      ...(deniedToolsTruncated ? { deniedToolsTruncated: true } : {}),
+    };
+  }
+  return out;
 }
 
 function readPrivateAuditFile(filePath, maxBytes = DEFAULT_MAX_AUDIT_VERIFY_BYTES) {
@@ -916,14 +982,14 @@ export function verifyAuditContent(ndjsonText, options = {}) {
     throw new TypeError('verifyAuditContent requires an NDJSON string');
   }
   const keyring = resolveVerifyAuditKeyring(options);
-  return verifyAuditContentWithKeyring(ndjsonText, keyring);
+  return verifyAuditContentWithKeyring(ndjsonText, keyring, { summary: Boolean(options?.summary) });
 }
 
 export function verifyAuditLog(filePath, options = {}) {
   // Validate HMAC key(s) once so missing/invalid key configuration fails fast before file I/O.
   const keyring = resolveVerifyAuditKeyring(options);
-  const { maxBytes = DEFAULT_MAX_AUDIT_VERIFY_BYTES } = options ?? {};
+  const { maxBytes = DEFAULT_MAX_AUDIT_VERIFY_BYTES, summary = false } = options ?? {};
   const { resolved, text } = readPrivateAuditFile(filePath, maxBytes);
-  const res = verifyAuditContentWithKeyring(text, keyring);
+  const res = verifyAuditContentWithKeyring(text, keyring, { summary: Boolean(summary) });
   return { file: resolved, ...res };
 }

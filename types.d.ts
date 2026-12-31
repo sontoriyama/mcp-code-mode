@@ -12,6 +12,7 @@ export interface McpServerConfig {
 
 export type SandboxMode = 'none' | 'quickjs';
 export type PolicyMode = 'default' | 'readonly';
+export type ComplianceProfileName = 'ci-readonly' | 'team-safe' | 'audit-strict';
 
 export interface MapBoundedOptions {
   /** Optional external AbortSignal; aborting it immediately cancels the batch even when `settle` is `true`. */
@@ -173,6 +174,8 @@ export interface RunProgramConfig {
   allowCliPlugins?: boolean;
   /** Fold ARIA snapshots in the LLM-facing envelope result. Library default: `false` (opt-in). */
   project?: boolean;
+  /** Monotonic compliance profile floor (`--profile`). */
+  profile?: ComplianceProfileName;
 }
 
 export interface CacheStats {
@@ -647,3 +650,95 @@ export interface HttpGatewayOptions {
 
 /** Unavailable alias error code map returned by `list_tools` / `search_tools`. */
 export type UnavailableCodesMap = Record<string, 'NOT_AVAILABLE'>;
+
+/** Compliance profile definition returned by `resolveComplianceProfile` / `listComplianceProfiles`. */
+export interface ComplianceProfile {
+  name: ComplianceProfileName;
+  description: string;
+  sandbox: SandboxMode;
+  sandboxMemoryMb: number;
+  sandboxStackKb: number;
+  policy: PolicyMode;
+  allowDestructive: boolean;
+  allowCliPlugins: boolean;
+  redact: boolean;
+  compact: boolean;
+  noCache: boolean;
+  requireAuditLog: boolean;
+  requirePersistentAuditKey: boolean;
+  quotas: {
+    maxToolCalls: number;
+    maxUpstreamBytes: number;
+    maxInflight: number;
+    subcallTimeoutMs: number;
+  };
+  maxSessionDenied: number | null;
+}
+
+export interface AuditSummary {
+  receipts: number;
+  runs: number;
+  byStatus: Record<string, number>;
+  byDecision: Record<string, number>;
+  byServer: Record<string, number>;
+  totalResponseBytes: number;
+  maxCallsPerRun: number;
+  maxBytesPerRun: number;
+  maxDeniedPerRun: number;
+  deniedCount: number;
+  deniedTools: string[];
+  deniedToolsTruncated?: boolean;
+}
+
+export interface AuditComplianceResult {
+  compliant: boolean;
+  profile: ComplianceProfileName | null;
+  thresholds: {
+    maxToolCalls: number | null;
+    maxUpstreamBytes: number | null;
+    maxDenied: number | null;
+  };
+  violations: Array<{
+    code: string;
+    message: string;
+    actual?: number;
+    limit?: number;
+  }>;
+}
+
+export declare const COMPLIANCE_PROFILE_NAMES: readonly ComplianceProfileName[];
+export declare const COMPLIANCE_CODES: Readonly<{
+  UNKNOWN_PROFILE: 'COMPLIANCE_UNKNOWN_PROFILE';
+  VIOLATION: 'COMPLIANCE_VIOLATION';
+  AUDIT_REQUIRED: 'COMPLIANCE_AUDIT_REQUIRED';
+  BUDGET_EXCEEDED: 'COMPLIANCE_BUDGET_EXCEEDED';
+}>;
+export declare const COMPLIANCE_PROFILES: Readonly<Record<ComplianceProfileName, Readonly<ComplianceProfile>>>;
+
+export declare class ComplianceError extends Error {
+  code: string;
+  details?: unknown;
+  constructor(code: string, message: string, details?: unknown);
+}
+
+export declare function resolveComplianceProfile(name: string): Readonly<ComplianceProfile>;
+export declare function listComplianceProfiles(): ComplianceProfile[];
+export declare function applyComplianceProfile(
+  target: Record<string, unknown>,
+  profileName: string,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    explicit?: Record<string, boolean>;
+    hmacKey?: Uint8Array;
+    skipAuditPresenceCheck?: boolean;
+  },
+): Readonly<ComplianceProfile>;
+export declare function evaluateAuditCompliance(
+  verifyResult: { ok: boolean; error?: { code?: string; message?: string }; summary?: AuditSummary },
+  options?: {
+    profile?: ComplianceProfileName | { name: ComplianceProfileName } | null;
+    maxToolCalls?: number | null;
+    maxUpstreamBytes?: number | null;
+    maxDenied?: number | null;
+  },
+): AuditComplianceResult;
