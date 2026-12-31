@@ -4,6 +4,8 @@
 import { execFile } from 'node:child_process';
 import { basename } from 'node:path';
 
+export const apiVersion = 1;
+export const capabilities = Object.freeze({ requiresExec: true, requiresNetwork: false });
 export const name = 'git';
 
 const MAX_REFS = 2;
@@ -726,4 +728,4 @@ export const piRules = [
   },
 ];
 
-export default { name, tools, recipes, rules, piRules };
+export default { apiVersion, capabilities, name, tools, recipes, rules, piRules };

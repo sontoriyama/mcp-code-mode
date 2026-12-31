@@ -51,7 +51,7 @@ import { parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { parseSandboxMode, SandboxConfigError } from './sandbox/index.mjs';
 import { BUILTIN_PLUGIN_NAMES, CACHEABLE_TOOLS_SYM, createRegistry, createScopedTools, isAliasFullyDenied, makeAllowMatcher, makeDenyMatcher, ToolCallError, ToolDeniedError } from './tools.mjs';
-import { collectRequestedPluginDirs, loadExternalPlugins } from './plugin-loader.mjs';
+import { collectPluginProjectors, collectRequestedPluginDirs, loadExternalPlugins } from './plugin-loader.mjs';
 import { createCallTrace } from './call-trace.mjs';
 import {
   createPolicyState,
@@ -263,6 +263,7 @@ export async function runProgram(options = {}) {
   const projectionProfiles = Array.isArray(cfg.projectionProfiles)
     ? [...loadedPacks.projections, ...cfg.projectionProfiles]
     : loadedPacks.projections;
+  const pluginProjectors = collectPluginProjectors(externalPlugins);
 
   const registry = createRegistry({
     plugins,
@@ -422,6 +423,7 @@ export async function runProgram(options = {}) {
       redactPatterns,
       project: cfg.project === true,
       projectionProfiles,
+      pluginProjectors,
       includeStack: Boolean(cfg.includeStack),
       label,
       spillStem,

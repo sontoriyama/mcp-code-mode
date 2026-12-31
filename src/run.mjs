@@ -29,7 +29,7 @@ import {
 } from './hook-enforce.mjs';
 import { resolveEffectiveConfig } from './config.mjs';
 import { collectRequestedPackPaths, loadDeclarativePacks, parsePackPathList } from './pack-loader.mjs';
-import { collectExtraRules, collectRequestedPluginDirs, loadExternalPlugins, parsePluginDirList } from './plugin-loader.mjs';
+import { collectExtraRules, collectPluginProjectors, collectRequestedPluginDirs, loadExternalPlugins, parsePluginDirList } from './plugin-loader.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } from './mcp-client.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, parseExecPolicyList, parsePolicyMode, parseReadOnlyToolSpecs, validatePolicyConfig } from './policy.mjs';
@@ -134,7 +134,7 @@ const SUPPORTED_CLI_FLAGS = [
   '--always-spill', '--apply', '--args-file', '--audit-actor', '--audit-log', '--backup', '--backup-dir', '--body-file', '--cache', '--cache-ttl',
   '--call-trace-limit', '--catalog-limit', '--code', '--compact', '--config', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
   '--direct-node', '--doctor', '--dry-run', '--estimate-cost', '--execute-plan', '--filter', '--force', '--full', '--global', '--grep', '--head', '--help',
-  '--help-all', '--host', '--http', '--include-stack', '--install-skill', '--json', '--keep-direct', '--limit', '--list-tools', '--manifest',
+  '--help-all', '--host', '--http', '--http-lock', '--http-token', '--include-stack', '--install-skill', '--json', '--keep-direct', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
   '--no-config', '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--pack', '--path',
   '--plugin-dir', '--plugins', '--policy', '--port', '--preset', '--print-hook', '--print-skill', '--raw-schemas', '--readonly-tools', '--redact', '--redact-pattern',
@@ -301,6 +301,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     httpHost: null,
     httpPort: null,
     allowRemote: false,
+    httpToken: null,
+    httpLock: null,
     includeStack: parseIncludeStackEnv(env.CODEMODE_INCLUDE_STACK),
     listFilter: null,
     listLimit: null,
@@ -673,6 +675,16 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       opts.httpPort = parsePortFlag(arg.slice('--port='.length));
     } else if (arg === '--allow-remote') {
       opts.allowRemote = true;
+    } else if (arg === '--http-token') {
+      if (i + 1 >= argv.length) throw new Error('--http-token requires a token or "auto"');
+      opts.httpToken = argv[++i];
+    } else if (arg.startsWith('--http-token=')) {
+      opts.httpToken = arg.slice('--http-token='.length);
+    } else if (arg === '--http-lock') {
+      if (i + 1 >= argv.length) throw new Error('--http-lock requires a file path');
+      opts.httpLock = argv[++i];
+    } else if (arg.startsWith('--http-lock=')) {
+      opts.httpLock = arg.slice('--http-lock='.length);
     } else if (arg === '--allow-tools') {
       if (i + 1 >= argv.length) throw new Error('--allow-tools requires a comma-separated list');
       opts.allowTools = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
@@ -1705,8 +1717,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     return opts;
   }
 
-  if (opts.mode !== 'serve-mcp' && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
-    throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http)');
+  if (opts.mode !== 'serve-mcp' && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote || opts.httpToken !== null || opts.httpLock !== null)) {
+    throw new Error('--host / --port / --allow-remote / --http-token / --http-lock require --http (or --serve-mcp --http)');
   }
   if (opts.mode !== 'list-tools' && opts.sandbox === 'quickjs' && opts.plugins.length > 0 && !opts.allowCliPlugins) {
     throw new Error(
@@ -1725,8 +1737,11 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     );
   }
   if (opts.mode === 'serve-mcp') {
-    if (!opts.http && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
-      throw new Error('--host / --port / --allow-remote require --http');
+    if (!opts.http && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote || opts.httpToken !== null || opts.httpLock !== null)) {
+      throw new Error('--host / --port / --allow-remote / --http-token / --http-lock require --http');
+    }
+    if (opts.httpToken === null && typeof env.CODEMODE_HTTP_TOKEN === 'string' && env.CODEMODE_HTTP_TOKEN.length > 0) {
+      opts.httpToken = env.CODEMODE_HTTP_TOKEN;
     }
     if (opts.validate) {
       throw new Error('--validate / --dry-run cannot be combined with --serve-mcp');
@@ -2062,7 +2077,7 @@ function usageText() {
     '      claude/codex hooks install in rewrite mode by default (mcp-code-mode --hook-eval <host> --enforce-mode rewrite); pass --enforce-mode deny to block noisy commands instead, or --no-enforce for the advisory-only hook (informational message, no rewrite or deny; conflicts with --enforce-mode).',
     '      Runs the --doctor live hook probe and prints one summary line per host (<host>: mcp=<status> skill=<status> hook=<status> probe=<status>) plus init: ok|failed; --json prints only the report object.',
     '      --hook-eval runs through the fast entry (src/cli.mjs short-circuits it before the heavy CLI module graph), and host matchers see tool names only, so enforce keeps the literal Bash matcher. Cold Node start is not sub-50 ms.',
-    '  mcp-code-mode --serve-mcp --http [--host <addr>] [--port <n>] [--allow-remote] [same options as --serve-mcp]',
+    '  mcp-code-mode --serve-mcp --http [--host <addr>] [--port <n>] [--allow-remote] [--http-token <tok|auto>] [--http-lock <path>] [same options as --serve-mcp]',
     '      Streamable HTTP at POST /mcp (default 127.0.0.1:8787). No authentication: put a reverse proxy with auth in front if you bind beyond loopback.',
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
@@ -3138,6 +3153,8 @@ async function main() {
         host: opts.httpHost ?? DEFAULT_HTTP_HOST,
         port: opts.httpPort ?? DEFAULT_HTTP_PORT,
         allowRemote: opts.allowRemote,
+        authToken: opts.httpToken,
+        lockFile: opts.httpLock,
         version: VERSION,
         registry,
         mcpBridge,
@@ -3148,6 +3165,7 @@ async function main() {
         redact: opts.redact,
         redactPatterns: opts.redactPatterns,
         projectionProfiles: opts.externalPacks?.projections ?? [],
+        pluginProjectors: collectPluginProjectors(opts.externalPlugins),
         includeStack: opts.includeStack,
         allowTools: opts.allowTools,
         denyTools: opts.denyTools,
@@ -3222,6 +3240,7 @@ async function main() {
       auditor,
       quotas: quotaLimits,
       projectionProfiles: opts.externalPacks?.projections ?? [],
+      pluginProjectors: collectPluginProjectors(opts.externalPlugins),
     });
     return;
   }
@@ -3560,6 +3579,7 @@ async function main() {
         redactPatterns: opts.redactPatterns,
         project: opts.projectFromConfig ?? true,
         projectionProfiles: opts.externalPacks?.projections ?? [],
+        pluginProjectors: collectPluginProjectors(opts.externalPlugins),
         includeStack: opts.includeStack,
         label: programLabel,
         spillStem,

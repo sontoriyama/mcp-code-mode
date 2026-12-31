@@ -9,13 +9,17 @@ import { BUILTIN_PLUGIN_NAMES, BUILTIN_RECIPE_NAMES } from './builtin-plugins.mj
 
 export const PLUGIN_DIRS_ENV = 'MCP_CODE_MODE_PLUGIN_DIRS';
 export const PI_RULES_FILE_ENV = 'MCP_CODE_MODE_PI_RULES_FILE';
+export const SUPPORTED_PLUGIN_API_VERSION = 1;
 
 // Names that cannot be used by an external plugin: built-ins (passed by the caller) plus
 // registry members the MCP surface owns.
 export const RESERVED_PLUGIN_NAMES = new Set(['describe', 'call', 'mcp', 'tools']);
 const PLUGIN_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
+const PROJECTOR_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 const RECIPE_NAME_RE = /^[a-z][a-z0-9-]*$/i;
 const TOOL_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const ALLOWED_CAPABILITY_KEYS = new Set(['requiresExec', 'requiresNetwork']);
+const MAX_PLUGIN_PROJECTORS = 32;
 
 // Rejects the classic catastrophic-backtracking shapes: a greedy unbounded quantifier applied
 // to a group that already contains an unbounded quantifier (e.g. (a+)+, (\w+)*), and chained
@@ -310,9 +314,100 @@ function normalizeRecipes(pluginName, recipes, reservedRecipeNames) {
   return out;
 }
 
+function createPluginError(message, code = 'PLUGIN_INVALID') {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function normalizeApiVersion(pluginName, rawVersion) {
+  if (rawVersion === undefined) return SUPPORTED_PLUGIN_API_VERSION;
+  if (!Number.isInteger(rawVersion) || rawVersion !== SUPPORTED_PLUGIN_API_VERSION) {
+    throw createPluginError(
+      `plugin ${pluginName}: unsupported apiVersion "${String(rawVersion)}" (supported: ${SUPPORTED_PLUGIN_API_VERSION})`,
+      'PLUGIN_API_VERSION_UNSUPPORTED',
+    );
+  }
+  return rawVersion;
+}
+
+function normalizeCapabilities(pluginName, rawCaps) {
+  if (rawCaps === undefined || rawCaps === null) {
+    return Object.freeze({ requiresExec: false, requiresNetwork: false });
+  }
+  if (typeof rawCaps !== 'object' || Array.isArray(rawCaps)) {
+    throw createPluginError(
+      `plugin ${pluginName}: capabilities must be a plain object`,
+      'PLUGIN_INVALID_CAPABILITIES',
+    );
+  }
+  for (const key of Object.keys(rawCaps)) {
+    if (!ALLOWED_CAPABILITY_KEYS.has(key)) {
+      throw createPluginError(
+        `plugin ${pluginName}: unknown capability "${key}" (allowed: requiresExec, requiresNetwork)`,
+        'PLUGIN_INVALID_CAPABILITIES',
+      );
+    }
+    if (typeof rawCaps[key] !== 'boolean') {
+      throw createPluginError(
+        `plugin ${pluginName}: capability "${key}" must be a boolean`,
+        'PLUGIN_INVALID_CAPABILITIES',
+      );
+    }
+  }
+  return Object.freeze({
+    requiresExec: rawCaps.requiresExec === true,
+    requiresNetwork: rawCaps.requiresNetwork === true,
+  });
+}
+
+function normalizeProjectors(pluginName, rawProjectors) {
+  if (rawProjectors === undefined || rawProjectors === null) return Object.freeze([]);
+  if (!Array.isArray(rawProjectors)) {
+    throw createPluginError(`plugin ${pluginName}: projectors must be an array`);
+  }
+  if (rawProjectors.length > MAX_PLUGIN_PROJECTORS) {
+    throw createPluginError(`plugin ${pluginName}: too many projectors (max ${MAX_PLUGIN_PROJECTORS})`);
+  }
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < rawProjectors.length; i += 1) {
+    const entry = rawProjectors[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw createPluginError(`plugin ${pluginName}: projector ${i} must be an object { name, match, project }`);
+    }
+    const pName = typeof entry.name === 'string' ? entry.name.trim() : '';
+    if (!PROJECTOR_NAME_RE.test(pName)) {
+      throw createPluginError(`plugin ${pluginName}: projector ${i} has invalid name "${pName}"`);
+    }
+    if (seen.has(pName)) {
+      throw createPluginError(`plugin ${pluginName}: duplicate projector name "${pName}"`);
+    }
+    if (typeof entry.match !== 'function') {
+      throw createPluginError(`plugin ${pluginName}: projector "${pName}" must define a match() function`);
+    }
+    if (typeof entry.project !== 'function') {
+      throw createPluginError(`plugin ${pluginName}: projector "${pName}" must define a project() function`);
+    }
+    seen.add(pName);
+    out.push(Object.freeze({
+      name: pName,
+      plugin: pluginName,
+      match: entry.match,
+      project: entry.project,
+    }));
+  }
+  return Object.freeze(out);
+}
+
 function resolveContract(mod) {
   if (mod && typeof mod.default === 'object' && mod.default !== null
-    && (typeof mod.default.name === 'string' || mod.default.tools !== undefined || mod.default.recipes !== undefined)) {
+    && (typeof mod.default.name === 'string'
+      || mod.default.tools !== undefined
+      || mod.default.recipes !== undefined
+      || mod.default.projectors !== undefined
+      || mod.default.capabilities !== undefined
+      || mod.default.apiVersion !== undefined)) {
     return mod.default;
   }
   return mod ?? {};
@@ -331,14 +426,25 @@ export function normalizeExternalPlugin(mod, {
   if (RESERVED_PLUGIN_NAMES.has(name) || builtinNames.includes(name)) {
     throw new Error(`plugin name "${name}" is reserved (built-in or MCP namespace)`);
   }
+  const apiVersion = normalizeApiVersion(name, contract.apiVersion);
+  const capabilities = normalizeCapabilities(name, contract.capabilities);
+  const projectors = normalizeProjectors(name, contract.projectors);
   return {
+    apiVersion,
     name,
     path: sourcePath,
+    capabilities,
     tools: normalizeTools(name, contract.tools),
     recipes: normalizeRecipes(name, contract.recipes, reservedRecipeNames),
     rules: normalizeRules(name, contract.rules),
     piRules: normalizePiRules(name, contract.piRules),
+    projectors,
   };
+}
+
+export function validatePluginContract(mod, opts = {}) {
+  const plugin = normalizeExternalPlugin(mod, opts);
+  return { ok: true, plugin };
 }
 
 export async function loadExternalPlugins({
@@ -409,4 +515,18 @@ export function collectPiRules(plugins = []) {
     if (Array.isArray(plugin?.piRules)) rules.push(...plugin.piRules.map((rule) => ({ ...rule })));
   }
   return rules;
+}
+
+export function collectPluginProjectors(plugins = []) {
+  const projectors = [];
+  for (const plugin of Array.isArray(plugins) ? plugins : []) {
+    if (Array.isArray(plugin?.projectors)) {
+      for (const proj of plugin.projectors) {
+        if (proj && typeof proj.match === 'function' && typeof proj.project === 'function') {
+          projectors.push(proj);
+        }
+      }
+    }
+  }
+  return Object.freeze(projectors);
 }
