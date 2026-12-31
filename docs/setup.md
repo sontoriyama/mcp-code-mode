@@ -351,6 +351,22 @@ gateway prints one `[codemode] no upstreams configured ...` line on stderr at st
 (`CODEMODE_QUIET=1` silences it); `--doctor` reports a flag-less entry as `AGENT_NO_UPSTREAMS`, while an
 `--mcp-config` file that exists but declares no servers is caught only by the runtime line.
 
+## Environment references in `--mcp-config`
+
+Upstream entries in an `--mcp-config` file may reference environment variables as `${env:VAR}`,
+`${VAR}`, or `$VAR` (the whole value). They are resolved at use time against the gateway's own
+process environment (a server's `env` entries are passed to the child but are not consulted as
+sources for these references): `env` values and HTTP `headers` were always resolved (a header such as
+`"Authorization": "Bearer ${env:GITHUB_TOKEN}"` works), and since `v2.42.1` a stdio server's
+`command`, every `args[]` entry (including embedded references such as
+`"${OPENROUTER_BILL_DIFF_PATH}/bin/mcp.mjs"`) and `cwd` are resolved the same way when the upstream
+is spawned. An unset variable fails closed with `MCP server "<alias>" args[0] references unset
+environment variable: <NAME>` instead of spawning a server with a literal `${...}` path; the config
+file on disk is never rewritten and resolved values are never persisted. Move only compatible
+upstreams into this file: stdio servers, or HTTP/SSE servers whose provider authenticates with
+environment-backed headers. Servers that rely on the host's interactive OAuth flow stay in that
+host's own MCP configuration.
+
 ## Checking without changing anything
 
 `mcp-code-mode --doctor` reports `mcpEntries`, one entry per known agent with `status`

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { mapBounded, ToolCallError } from '../src/core.mjs';
@@ -10,6 +10,7 @@ import {
   compactInputSchema,
   createMcpBridge,
   loadMcpConfig,
+  McpHttpClient,
   parseMcpInlineSpec,
   quoteCmdArg,
 } from '../src/mcp-client.mjs';
@@ -314,5 +315,137 @@ test('D3: McpStdioClient and createMcpBridge handle notifications/tools/list_cha
     assert.equal(bridge.annotationsFor('mcp.dyn.beta_search'), undefined);
   } finally {
     await bridge.closeAll();
+  }
+});
+
+test('stdio command, args and cwd expand ${env:VAR}, ${VAR} and $VAR at spawn time', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-mcp-env-'));
+  const cfgPath = join(dir, 'mcp.json');
+  writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      mcpServers: {
+        mock: {
+          command: '${env:MCM_TEST_NODE}',
+          args: ['${MCM_TEST_SCRIPT_DIR}/mock-mcp-server.mjs'],
+          cwd: '$MCM_TEST_CWD',
+        },
+      },
+    }),
+  );
+  const saved = {
+    node: process.env.MCM_TEST_NODE,
+    scriptDir: process.env.MCM_TEST_SCRIPT_DIR,
+    cwd: process.env.MCM_TEST_CWD,
+  };
+  process.env.MCM_TEST_NODE = process.execPath;
+  process.env.MCM_TEST_SCRIPT_DIR = dirname(MOCK_SERVER);
+  process.env.MCM_TEST_CWD = dir;
+  // The config on disk keeps the raw references; resolution happens only when spawning.
+  const loaded = loadMcpConfig(cfgPath);
+  assert.equal(loaded.mock.command, '${env:MCM_TEST_NODE}');
+  assert.equal(loaded.mock.cwd, '$MCM_TEST_CWD');
+  const bridge = createMcpBridge(loaded);
+  try {
+    const listed = await bridge.listAll('mock');
+    assert.equal(listed.length, 3);
+    const echoed = await bridge.namespace.mock.echo_item({ id: 7 }, {});
+    assert.equal(echoed.echoed, 7);
+  } finally {
+    await bridge.closeAll();
+    for (const [key, value] of [
+      ['MCM_TEST_NODE', saved.node],
+      ['MCM_TEST_SCRIPT_DIR', saved.scriptDir],
+      ['MCM_TEST_CWD', saved.cwd],
+    ]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stdio command, args and cwd fail closed when a referenced variable is unset', async () => {
+  const previous = process.env.MCM_MISSING_VAR;
+  delete process.env.MCM_MISSING_VAR;
+  const cases = [
+    {
+      config: { command: '${env:MCM_MISSING_VAR}', args: [MOCK_SERVER] },
+      pattern: /MCP server "mock" command references unset environment variable: MCM_MISSING_VAR/,
+    },
+    {
+      config: { command: process.execPath, args: ['${MCM_MISSING_VAR}/bin/mcp.mjs'] },
+      pattern: /MCP server "mock" args\[0\] references unset environment variable: MCM_MISSING_VAR/,
+    },
+    {
+      config: { command: process.execPath, args: [MOCK_SERVER], cwd: '$MCM_MISSING_VAR' },
+      pattern: /MCP server "mock" cwd references unset environment variable: MCM_MISSING_VAR/,
+    },
+  ];
+  try {
+    for (const { config, pattern } of cases) {
+      const bridge = createMcpBridge({ mock: config });
+      try {
+        await assert.rejects(
+          () => bridge.namespace.mock.echo_item({ id: 1 }),
+          (err) => err instanceof ToolCallError && pattern.test(err.message),
+        );
+        assert.equal(bridge.getClient('mock').child, null);
+      } finally {
+        await bridge.closeAll();
+      }
+    }
+    delete process.env.MCM_MISSING_VAR;
+  } finally {
+    if (previous !== undefined) process.env.MCM_MISSING_VAR = previous;
+  }
+});
+
+test('stdio env and HTTP headers keep resolving environment placeholders', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-mcp-env2-'));
+  const cfgPath = join(dir, 'mcp.json');
+  writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      mcpServers: {
+        mock: {
+          command: process.execPath,
+          args: [MOCK_SERVER],
+          env: { MCM_ENV_TOKEN: '${env:MCM_TEST_TOKEN}' },
+        },
+        remote: {
+          url: 'https://example.test/mcp',
+          headers: { Authorization: 'Bearer ${env:MCM_TEST_TOKEN}' },
+        },
+      },
+    }),
+  );
+  const previousToken = process.env.MCM_TEST_TOKEN;
+  const bridge = createMcpBridge(loadMcpConfig(cfgPath));
+  try {
+    process.env.MCM_TEST_TOKEN = 'tok-from-env';
+    const listed = await bridge.listAll('mock');
+    assert.equal(listed.length, 3);
+    const remote = new McpHttpClient('remote', {
+      url: 'https://example.test/mcp',
+      headers: { Authorization: 'Bearer ${env:MCM_TEST_TOKEN}' },
+    });
+    assert.equal(remote._baseHeaders().get('authorization'), 'Bearer tok-from-env');
+
+    // A missing variable still fails closed for headers.
+    delete process.env.MCM_TEST_TOKEN;
+    const remoteUnset = new McpHttpClient('remote', {
+      url: 'https://example.test/mcp',
+      headers: { Authorization: 'Bearer ${env:MCM_TEST_TOKEN}' },
+    });
+    assert.throws(
+      () => remoteUnset._baseHeaders(),
+      /MCP server "remote" header "Authorization" references unset environment variable: MCM_TEST_TOKEN/,
+    );
+  } finally {
+    await bridge.closeAll();
+    if (previousToken === undefined) delete process.env.MCM_TEST_TOKEN;
+    else process.env.MCM_TEST_TOKEN = previousToken;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

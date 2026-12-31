@@ -476,10 +476,22 @@ export class McpStdioClient {
     const env = configEnv ? { ...baseEnv, ...configEnv } : baseEnv;
     // Propagate hop count so a recursively configured mcp-code-mode upstream aborts immediately.
     env.MCP_CODE_MODE_HOP_COUNT = String((Number.isFinite(hopCount) && hopCount >= 0 ? hopCount : 0) + 1);
-    const spec = buildSpawnSpec(this.config.command, this.config.args ?? [], env, this.config.cwd);
+    let spawnCommand;
+    let spawnArgs;
+    let spawnCwd;
+    try {
+      spawnCommand = resolveEnvPlaceholders(this.config.command, `MCP server "${this.alias}" command`);
+      spawnArgs = (this.config.args ?? []).map((arg, index) =>
+        resolveEnvPlaceholders(arg, `MCP server "${this.alias}" args[${index}]`),
+      );
+      spawnCwd = resolveEnvPlaceholders(this.config.cwd, `MCP server "${this.alias}" cwd`);
+    } catch (err) {
+      throw new ToolCallError(`mcp.${this.alias}`, err instanceof Error ? err.message : String(err));
+    }
+    const spec = buildSpawnSpec(spawnCommand, spawnArgs, env, spawnCwd);
 
     const child = spawn(spec.cmd, spec.args, {
-      cwd: this.config.cwd,
+      cwd: spawnCwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
