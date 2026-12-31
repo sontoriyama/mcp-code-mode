@@ -1,7 +1,7 @@
 {
   "name": "mcp-code-mode",
   "displayName": "MCP Code Mode",
-  "version": "2.39.1",
+  "version": "2.40.0",
   "description": "Zero-dependency MCP Code Mode bridge (stdio + Streamable HTTP/SSE, Node.js >=20 & Bun) to cut tool bloat and context tokens: batch N MCP or CLI calls in 1 turn, or collapse upstream MCP servers into run_code + read_spill via --serve-mcp.",
   "author": {
     "name": "sontoriyama",
@@ -21,7 +21,7 @@
   "mcpServers": {
     "codemode": {
       "command": "npx",
-      "args": ["-y", "@sontoriyama/mcp-code-mode@2.39.1", "--serve-mcp"]
+      "args": ["-y", "@sontoriyama/mcp-code-mode@2.40.0", "--serve-mcp"]
     }
   }
 }
