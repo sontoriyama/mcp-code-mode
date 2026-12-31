@@ -158,7 +158,9 @@ export function summarizeBiomeOutput(text, {
   maxLineChars = DEFAULT_MAX_LINE_CHARS,
 } = {}) {
   const lines = String(text ?? '').split('\n');
-  const headerRe = /^([^\s:]+)(?::(\d+):(\d+))?\s+((?:lint\/[A-Za-z0-9_/-]+|assist\/[A-Za-z0-9_/-]+|format|parse|organizeImports|suppressions\/[A-Za-z0-9_/-]+))(?:\s|$)/;
+  const ruleGroup = '(?:lint\\/[A-Za-z0-9_/-]+|assist\\/[A-Za-z0-9_/-]+|format|parse|organizeImports|suppressions\\/[A-Za-z0-9_/-]+)';
+  const locatedHeaderRe = new RegExp(`^([^\\s:]+):(\\d+):(\\d+)\\s+(${ruleGroup})(?:\\s|$)`);
+  const unlocatedHeaderRe = new RegExp(`^([^\\s:]+)\\s+(${ruleGroup})\\s+(?:FIXABLE\\s+)?[━─=]{3,}`);
   const byRule = new Map();
   const byFile = new Map();
   let totalDiagnostics = 0;
@@ -166,10 +168,11 @@ export function summarizeBiomeOutput(text, {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i].trim();
     if (!line) continue;
-    const m = headerRe.exec(line);
-    if (!m) continue;
-    const file = m[1].replace(/\\/g, '/');
-    const rule = m[4];
+    const located = locatedHeaderRe.exec(line);
+    const unlocated = located ? null : unlocatedHeaderRe.exec(line);
+    if (!located && !unlocated) continue;
+    const file = (located ? located[1] : unlocated[1]).replace(/\\/g, '/');
+    const rule = located ? located[4] : unlocated[2];
     totalDiagnostics += 1;
 
     let sample = '';
@@ -180,7 +183,7 @@ export function summarizeBiomeOutput(text, {
         sample = clip(next.replace(/^[×!ℹ✖]\s+/, ''), maxLineChars);
         break;
       }
-      if (headerRe.test(next)) break;
+      if (locatedHeaderRe.test(next) || unlocatedHeaderRe.test(next)) break;
     }
 
     const ruleEntry = byRule.get(rule) || { rule, count: 0, sample };
@@ -230,7 +233,7 @@ export function summarizeFlyLogsOutput(text, {
   const healthcheckRe = /(?:\bGET\s+\/healthz?\b|"url"\s*:\s*"\/healthz?"|"path"\s*:\s*"\/healthz?"|\bhealth\s*check\b.*\b(?:ok|passed|200|healthy)\b)/i;
   const oomRe = /\b(?:OOM|out of memory|oom-kill(?:ed)?|killed process)\b/i;
   const restartRe = /\b(?:restarting|Main child exited|Starting machine|Stopping machine|exit code)\b/i;
-  const levelTextRe = /\b(?:ERROR|FATAL|WARN(?:ING)?|PANIC|CRITICAL)\b|\[(?:error|fatal|warn(?:ing)?|panic|critical)\]/i;
+  const levelTextRe = /\b(?:ERROR|FATAL|WARN(?:ING)?|PANIC|CRITICAL)\b|\[(?:error|ERROR|fatal|FATAL|warn|WARN|warning|WARNING|panic|PANIC|critical|CRITICAL)\]/;
 
   const allocSet = new Set();
   const ooms = [];
