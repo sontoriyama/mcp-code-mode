@@ -158,7 +158,9 @@ export function summarizeBiomeOutput(text, {
   maxLineChars = DEFAULT_MAX_LINE_CHARS,
 } = {}) {
   const lines = String(text ?? '').split('\n');
-  const headerRe = /^([^\s:]+):(\d+):(\d+)\s+((?:lint\/[A-Za-z0-9_/-]+|assist\/[A-Za-z0-9_/-]+|format|parse|organizeImports|suppressions\/[A-Za-z0-9_/-]+))(?:\s|$)/;
+  const ruleGroup = '(?:lint\\/[A-Za-z0-9_/-]+|assist\\/[A-Za-z0-9_/-]+|format|parse|organizeImports|suppressions\\/[A-Za-z0-9_/-]+)';
+  const locatedHeaderRe = new RegExp(`^([^\\s:]+):(\\d+):(\\d+)\\s+(${ruleGroup})(?:\\s|$)`);
+  const unlocatedHeaderRe = new RegExp(`^([^\\s:]+)\\s+(${ruleGroup})\\s+(?:FIXABLE\\s+)?[━─=]{3,}`);
   const byRule = new Map();
   const byFile = new Map();
   let totalDiagnostics = 0;
@@ -166,10 +168,11 @@ export function summarizeBiomeOutput(text, {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i].trim();
     if (!line) continue;
-    const m = headerRe.exec(line);
-    if (!m) continue;
-    const file = m[1].replace(/\\/g, '/');
-    const rule = m[4];
+    const located = locatedHeaderRe.exec(line);
+    const unlocated = located ? null : unlocatedHeaderRe.exec(line);
+    if (!located && !unlocated) continue;
+    const file = (located ? located[1] : unlocated[1]).replace(/\\/g, '/');
+    const rule = located ? located[4] : unlocated[2];
     totalDiagnostics += 1;
 
     let sample = '';
@@ -180,7 +183,7 @@ export function summarizeBiomeOutput(text, {
         sample = clip(next.replace(/^[×!ℹ✖]\s+/, ''), maxLineChars);
         break;
       }
-      if (headerRe.test(next)) break;
+      if (locatedHeaderRe.test(next) || unlocatedHeaderRe.test(next)) break;
     }
 
     const ruleEntry = byRule.get(rule) || { rule, count: 0, sample };
@@ -226,11 +229,11 @@ export function summarizeFlyLogsOutput(text, {
   const lines = String(text ?? '').split('\n').filter((l) => l.trim() !== '');
   if (lines.length === 0) return null;
   const allocRe = /\[([0-9a-f]{8,})\]/i;
-  const flyPrefixRe = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+\S+\[([^\]]+)\]\s+\S+\s+\[[^\]]+\]\s*(.*)$/;
+  const flyPrefixRe = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+\S+\[([^\]]+)\]\s+\S+\s+\[([^\]]+)\]\s*(.*)$/;
   const healthcheckRe = /(?:\bGET\s+\/healthz?\b|"url"\s*:\s*"\/healthz?"|"path"\s*:\s*"\/healthz?"|\bhealth\s*check\b.*\b(?:ok|passed|200|healthy)\b)/i;
   const oomRe = /\b(?:OOM|out of memory|oom-kill(?:ed)?|killed process)\b/i;
   const restartRe = /\b(?:restarting|Main child exited|Starting machine|Stopping machine|exit code)\b/i;
-  const levelTextRe = /\b(?:ERROR|FATAL|WARN(?:ING)?|PANIC|CRITICAL)\b/;
+  const levelTextRe = /\b(?:ERROR|FATAL|WARN(?:ING)?|PANIC|CRITICAL)\b|\[(?:error|ERROR|fatal|FATAL|warn|WARN|warning|WARNING|panic|PANIC|critical|CRITICAL)\]/;
 
   const allocSet = new Set();
   const ooms = [];
@@ -242,7 +245,10 @@ export function summarizeFlyLogsOutput(text, {
   for (const raw of lines) {
     const line = raw.trim();
     const prefixM = flyPrefixRe.exec(line);
-    const body = prefixM ? prefixM[2].trim() : line;
+    const prefixLevel = prefixM ? prefixM[2].trim().toLowerCase() : '';
+    const body = prefixM ? prefixM[3].trim() : line;
+    const isPrefixAlert = /^(?:error|fatal|warn(?:ing)?|panic|critical)$/.test(prefixLevel);
+    const hasAlertLevel = isPrefixAlert || levelTextRe.test(line);
     const allocM = prefixM ? [null, prefixM[1]] : allocRe.exec(line);
     if (allocM && allocM[1]) allocSet.add(allocM[1]);
 
@@ -259,13 +265,19 @@ export function summarizeFlyLogsOutput(text, {
     }
 
     if (parsed && typeof parsed.level === 'number' && Number.isFinite(parsed.level)) {
+      if (oomRe.test(body)) {
+        ooms.push(clip(line, maxLineChars));
+        continue;
+      }
+      if (restartRe.test(body)) {
+        restarts.push(clip(line, maxLineChars));
+        continue;
+      }
       if (parsed.level < 40) {
         omittedPinoInfoLines += 1;
         continue;
       }
-      if (oomRe.test(body)) ooms.push(clip(line, maxLineChars));
-      else if (restartRe.test(body)) restarts.push(clip(line, maxLineChars));
-      else events.push(clip(line, maxLineChars));
+      events.push(clip(line, maxLineChars));
       continue;
     }
 
@@ -277,11 +289,11 @@ export function summarizeFlyLogsOutput(text, {
       restarts.push(clip(line, maxLineChars));
       continue;
     }
-    if (healthcheckRe.test(line) && !levelTextRe.test(line)) {
+    if (healthcheckRe.test(line) && !hasAlertLevel) {
       omittedHealthcheckLines += 1;
       continue;
     }
-    if (levelTextRe.test(line)) {
+    if (hasAlertLevel) {
       events.push(clip(line, maxLineChars));
     }
   }
