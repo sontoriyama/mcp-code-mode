@@ -399,6 +399,7 @@ export function runDoctor({
   cwd = process.cwd(),
   env = process.env,
   telemetryDisabled = isTelemetryDisabled(env),
+  nowMs = undefined,
 } = {}) {
   if (!VALID_SKILLS_POLICIES.includes(skillsPolicy)) {
     throw new Error(`invalid --skills policy: ${skillsPolicy} (supported: ${VALID_SKILLS_POLICIES.join(', ')})`);
@@ -571,7 +572,13 @@ export function runDoctor({
   const shellHooks = probeShellHookGuards({ homeDir, env });
   const globalMismatch = detectGlobalVersionMismatch(version, env);
   const pathShadowing = detectPathShadowing(version, env);
-  const savings = readLocalSavingsSummary({ outDir, env, disabled: Boolean(telemetryDisabled) });
+  const savings = readLocalSavingsSummary({
+    outDir,
+    cwd,
+    env,
+    disabled: Boolean(telemetryDisabled),
+    ...(nowMs !== undefined ? { nowMs } : {}),
+  });
 
   const warnings = [];
   if (sandbox?.quickjs?.status !== 'available') {
@@ -753,9 +760,11 @@ export function projectCompactDoctor(report) {
     pathShadowed: Boolean(report.pathShadowing?.shadowed),
     savings: savings?.enabled
       ? {
+        startedAt: savings.startedAt ?? null,
         runs: savings.runs,
         collapsedCalls: savings.collapsedCalls,
         compactBytesSaved: Math.max(0, (savings.compact?.bytesBefore ?? 0) - (savings.compact?.bytesAfter ?? 0)),
+        last24h: savings.last24h ?? { runs: 0, collapsedCalls: 0, compactBytesSaved: 0, windowTruncated: false },
       }
       : { enabled: false },
     agents: agentCounts,

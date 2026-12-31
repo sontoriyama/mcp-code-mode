@@ -25,6 +25,7 @@ export const TELEMETRY_FILENAME = 'savings-summary.json';
 export const TELEMETRY_RUNS_LOG_MAX = 500;
 export const TELEMETRY_MAX_SOURCES = 64;
 export const TELEMETRY_MAX_FAILURES = 100;
+const LAST_24H_MS = 86_400_000;
 
 const BUILTIN_PLUGIN_SET = new Set(BUILTIN_PLUGIN_NAMES);
 const SAFE_SOURCE_ID_RE = /[^a-zA-Z0-9._-]/g;
@@ -291,6 +292,7 @@ export function parseSinceEpochMs(raw) {
 function emptyStore() {
   return {
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
+    startedAt: null,
     updatedAt: null,
     runs: 0,
     toolCalls: 0,
@@ -452,8 +454,12 @@ function sanitizeStore(raw) {
   if (Object.keys(failureEvents).length === 0 && failures.length > 0) {
     for (const failure of failures) addFailureEvent(failureEvents, failure);
   }
+  const startedAt = typeof raw.startedAt === 'string' && raw.startedAt.trim() !== '' && Number.isFinite(Date.parse(raw.startedAt))
+    ? raw.startedAt
+    : null;
   return {
     schemaVersion: TELEMETRY_SCHEMA_VERSION,
+    startedAt,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
     runs: nonNegInt(raw.runs),
     toolCalls: nonNegInt(raw.toolCalls),
@@ -658,8 +664,10 @@ export function recordLocalSavings(runSavings, {
   if (!target || !runSavings) return { recorded: false, reason: 'no-path' };
 
   return withAdvisoryLock(target, () => {
-    const prev = readStoreFile(target) ?? emptyStore();
+    const existing = readStoreFile(target);
+    const prev = existing ?? emptyStore();
     const updatedAt = now();
+    const startedAt = existing ? prev.startedAt : updatedAt;
     const parsedAt = Date.parse(updatedAt);
     // Keep the ledger chronological even if the clock jumps backwards (NTP, injected now()).
     // Take the maximum, not just the last entry, so an externally edited ledger stays ordered.
@@ -691,6 +699,7 @@ export function recordLocalSavings(runSavings, {
       : prev.failureEvents;
     const next = {
       schemaVersion: TELEMETRY_SCHEMA_VERSION,
+      startedAt,
       updatedAt,
       runs: prev.runs + 1,
       toolCalls: prev.toolCalls + nonNegInt(runSavings.toolCalls),
@@ -714,6 +723,33 @@ export function recordLocalSavings(runSavings, {
   });
 }
 
+function computeLast24hSummary(store, nowMs = Date.now()) {
+  const resolvedNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const cutoff = resolvedNow - LAST_24H_MS;
+  let runs = 0;
+  let collapsedCalls = 0;
+  let compactBytesBefore = 0;
+  let compactBytesAfter = 0;
+  let oldestAt = Infinity;
+  for (const entry of store.runsLog) {
+    if (entry.at < oldestAt) oldestAt = entry.at;
+    if (entry.at < cutoff) continue;
+    runs += 1;
+    collapsedCalls += entry.collapsedCalls;
+    compactBytesBefore += entry.compactBytesBefore;
+    compactBytesAfter += entry.compactBytesAfter;
+  }
+  const compactBytesSaved = Math.max(0, compactBytesBefore - compactBytesAfter);
+  const evicted = nonNegInt(store.runsLogged) > store.runsLog.length;
+  const windowTruncated = Boolean(evicted && (store.runsLog.length === 0 || oldestAt > cutoff));
+  return {
+    runs,
+    collapsedCalls,
+    compactBytesSaved,
+    windowTruncated,
+  };
+}
+
 export function readLocalSavingsSummary({
   outDir = null,
   env = process.env,
@@ -722,6 +758,7 @@ export function readLocalSavingsSummary({
   dir = null,
   disabled = false,
   sinceMs = null,
+  nowMs = Date.now(),
 } = {}) {
   if (isTelemetryDisabled(env, disabled)) {
     return {
@@ -839,6 +876,7 @@ export function readLocalSavingsSummary({
     scope: 'local',
     ...(target ? { file: target } : {}),
     ...(windowMeta ?? {}),
+    startedAt: store.startedAt,
     updatedAt: store.updatedAt,
     runs: totals.runs,
     toolCalls: totals.toolCalls,
@@ -863,6 +901,7 @@ export function readLocalSavingsSummary({
       currentBytes: currentSpillBytes,
       ...(currentSpillsTruncated ? { truncated: true } : {}),
     },
+    last24h: computeLast24hSummary(store, nowMs),
     ...(resolvedSources.length > 0 ? { sources: resolvedSources } : {}),
     ...(failureSummary ? { failures: failureSummary } : {}),
   };

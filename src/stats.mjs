@@ -19,6 +19,7 @@ import { resolveOutDirConfig } from './spill.mjs';
 export const BYTES_PER_TOKEN = 4;
 export const USD_PER_MILLION_TOKENS = 3;
 export const MAX_AUDIT_FAILURES_BYTES = 16 * 1024 * 1024;
+const SAVINGS_HONESTY_NOTE = 'Estimates bytes kept out of context (upper bound at 4 B/tok), not actual provider billing or harness truncation deductions.';
 const LARGE_SERVER_TOOLS_THRESHOLD = 15;
 const AUDIT_FAILURE_EVENT_COUNTS = Symbol.for('mcp-code-mode.auditFailureEventCounts');
 
@@ -58,6 +59,7 @@ export function estimateSavings({ compactBytesSaved = 0, spillBytes = 0 } = {}) 
     // figure is published as an explicit upper bound instead of claiming a net saving.
     bytesUpperBound: bytes,
     basis: 'compact.bytesSaved + spill.totalBytesWritten: upper bound (a run that both compacted and spilled counts in both)',
+    note: SAVINGS_HONESTY_NOTE,
     estimatedTokens: tokens,
     estimatedUsd: usd,
     usdPerMillionTokens: USD_PER_MILLION_TOKENS,
@@ -445,6 +447,7 @@ export function buildStatsReport({
       samples: summary.samples,
       note: summary.note,
     }),
+    startedAt: summary.startedAt ?? null,
     updatedAt: summary.updatedAt,
     runs: summary.runs ?? 0,
     toolCalls: summary.toolCalls ?? 0,
@@ -486,6 +489,7 @@ export function formatStatsHuman(report) {
     lines.push(`Since      ${sinceIso}`);
     lines.push(`Samples    ${formatCount(report.samples ?? 0)} runs recorded since then`);
   }
+  lines.push(`Started    ${report.startedAt ?? 'unknown'}`);
   lines.push(`Updated    ${report.updatedAt ?? 'never'}`);
   lines.push('');
   lines.push(`Runs           ${formatCount(report.runs)}`);
@@ -501,6 +505,7 @@ export function formatStatsHuman(report) {
     ? ` (~${formatCount(savings.estimatedTokens)} tokens, ~$${savings.estimatedUsd.toFixed(2)} est. at $${savings.usdPerMillionTokens.toFixed(2)}/1M input tokens; compact + spill)`
     : '';
   lines.push(`Tracked savings (upper bound)  ${formatBytes(savings.bytesUpperBound)}${usd}`);
+  lines.push(`  Note: ${savings.note ?? SAVINGS_HONESTY_NOTE}`);
 
   if (Array.isArray(report.sources) && report.sources.length > 0) {
     lines.push('');
