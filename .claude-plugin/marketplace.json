@@ -10,7 +10,7 @@
       "name": "mcp-code-mode",
       "source": "./",
       "description": "Zero-dependency MCP Code Mode bridge (stdio + Streamable HTTP/SSE, Node.js >=20 & Bun) to cut tool bloat and context tokens.",
-      "version": "2.40.2"
+      "version": "2.41.0"
     }
   ]
 }
