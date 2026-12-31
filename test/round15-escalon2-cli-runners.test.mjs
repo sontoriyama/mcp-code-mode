@@ -194,7 +194,7 @@ describe('Escalón 2 Block 1: wrap --preset auto, docker-build, lint, and guard 
     assert.equal(resolveAutoWrapPreset(['docker', 'logs', 'app']).name, 'docker-logs');
     assert.equal(resolveAutoWrapPreset(['npx', 'eslint', 'src']).name, 'lint');
     assert.equal(resolveAutoWrapPreset(['pnpm', '--filter', 'app', 'exec', 'eslint', '.']).name, 'lint');
-    assert.equal(resolveAutoWrapPreset(['biome', 'check', '.']).name, 'lint');
+    assert.equal(resolveAutoWrapPreset(['biome', 'check', '.']).name, 'biome');
     assert.equal(resolveAutoWrapPreset(['ruff', 'check', '.']).name, 'lint');
     assert.equal(resolveAutoWrapPreset(['mypy', 'src']).name, 'lint');
     assert.equal(resolveAutoWrapPreset(['curl', '-v', 'https://example.com']).name, 'curl-v');

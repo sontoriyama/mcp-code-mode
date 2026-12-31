@@ -45,6 +45,9 @@ const KNOWN_PREFIX_RES = [
   /\bpypi-[A-Za-z0-9_-]{20,}/g,
   /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g,
   /\bsk-[A-Za-z0-9_-]{8,}/g,
+  /\bwhsec_[A-Za-z0-9_-]{16,}/g,
+  /\bflyv1[ \t]+[A-Za-z0-9+/=_,.-]{16,}/gi,
+  /\bflyv1_[A-Za-z0-9+/=_-]{16,}/gi,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\btvly-[A-Za-z0-9_-]{16,}/g,
   /\bgsk_[A-Za-z0-9]{20,}/g,
@@ -89,6 +92,7 @@ const WINDOWS_DRIVE_PREFIX_RE = /(?:^|[\s"'`=(,;[{])[A-Za-z]:$/;
 const KEY_PREFIX_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_SHA_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{96}|[0-9a-fA-F]{128})$/;
+const CHROME_EXT_ID_RE = /^[a-p]{32}$/;
 const DIGEST_SPECS = { 256: { b64: 44, hex: 64 }, 384: { b64: 64, hex: 96 }, 512: { b64: 88, hex: 128 } };
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
@@ -159,7 +163,7 @@ function hasTwoWhitespaceSeparatedWords(text) {
 }
 
 function isSafeNonSecretToken(token, offset = 0, fullText = '') {
-  if (UUID_RE.test(token) || HEX_SHA_RE.test(token)) return true;
+  if (UUID_RE.test(token) || HEX_SHA_RE.test(token) || CHROME_EXT_ID_RE.test(token)) return true;
   if (isIntegrityHashToken(token)) return true;
   if (fullText && offset > 0) {
     const prefix = /sha(256|384|512):$/i.exec(fullText.slice(Math.max(0, offset - 7), offset));

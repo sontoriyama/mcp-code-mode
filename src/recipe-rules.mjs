@@ -29,9 +29,13 @@ export const NOISY_RULES = Object.freeze([
   Object.freeze({ recipe: 'build', re: /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?:\s|$)/ }),
   Object.freeze({ recipe: 'build', re: /^cargo\s+build(?:\s|$)/ }),
   Object.freeze({ recipe: 'build', re: /^go\s+build(?:\s|$)/ }),
-  Object.freeze({ recipe: 'build', re: /^(?:npx\s+)?tsc(?!\s+(?:--version|-v|--help|-h)\b)(?:\s|$)/ }),
+  Object.freeze({ recipe: 'build', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?tsc(?!\s+(?:--version|-v|--help|-h)\b)(?:\s|$)/ }),
+  Object.freeze({ recipe: 'wrap', preset: 'typecheck', re: /^bun\s+(?:run\s+)?check(?:\s|$)/ }),
+  Object.freeze({ recipe: 'wrap', preset: 'vite-build', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?vite\s+build(?:\s|$)/ }),
+  Object.freeze({ recipe: 'wrap', preset: 'biome', re: /^(?:(?:npx|bunx|pnpm\s+exec)\s+)?biome\s+(?:check|lint|ci)(?:\s|$)/ }),
 
   // Verbose log streamers/dumps -> mcp-code-mode wrap -- <cmd>
+  Object.freeze({ recipe: 'wrap', preset: 'fly-logs', re: /^(?:fly|flyctl)\s+logs(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', re: /^docker\s+logs(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', re: /^kubectl\s+logs(?:\s|$)/ }),
   Object.freeze({ recipe: 'wrap', re: /^journalctl(?:\s|$)/ }),
@@ -190,8 +194,12 @@ export function findFirstUnquotedCompoundIndex(str) {
 }
 
 // Builds the canonical rewrite target, e.g. `mcp-code-mode test -- npm test`.
-export function buildWrapperCommand(recipe, rawCommand) {
-  return `mcp-code-mode ${recipe} -- ${String(rawCommand ?? '').trim()}`;
+export function buildWrapperCommand(recipe, rawCommand, preset = null) {
+  const cmd = String(rawCommand ?? '').trim();
+  if (preset && recipe === 'wrap') {
+    return `mcp-code-mode wrap --preset ${preset} -- ${cmd}`;
+  }
+  return `mcp-code-mode ${recipe} -- ${cmd}`;
 }
 
 export function buildGhCiSuggestion(rawCommand) {
@@ -289,7 +297,7 @@ export function classifyNoisyCommand(rawCommand, options = {}) {
     if (rule.re.test(firstSegment)) {
       return {
         recipe: rule.recipe,
-        suggestedCommand: buildWrapperCommand(rule.recipe, trimmed),
+        suggestedCommand: buildWrapperCommand(rule.recipe, trimmed, rule.preset ?? null),
         canRewrite: rule.canRewrite === false ? false : canRewrite,
       };
     }

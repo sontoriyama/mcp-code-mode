@@ -133,6 +133,18 @@ export const EXIT_CODES = Object.freeze({
   TIMEOUT: 124,
 });
 
+// Known CLI executables allowed immediately after `test`, `build`, or `wrap` without `--`
+// (improves DX in Windows PowerShell where npm's .ps1 shim swallows a bare `--`).
+// `node` is intentionally excluded from `wrap` so `wrap node x.mjs` preserves its `--` hint.
+const RECIPE_IMPLICIT_COMMANDS = Object.freeze(new Set([
+  'npm', 'pnpm', 'yarn', 'bun', 'bunx', 'npx',
+  'vitest', 'jest', 'mocha', 'ava', 'playwright', 'pytest', 'python', 'python3',
+  'cargo', 'go', 'tsc', 'vite', 'biome', 'eslint', 'ruff', 'mypy',
+  'fly', 'flyctl', 'docker', 'docker-compose', 'kubectl', 'journalctl', 'kiri',
+  'git', 'gh', 'terraform', 'curl', 'psql', 'mysql', 'sqlite3', 'rg',
+  'make', 'just', 'deno',
+]));
+
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 export const DEFAULT_CLI_LIST_TOOLS_LIMIT = 50;
@@ -1197,6 +1209,19 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     } else if (arg === '--' && opts.mode === 'recipe') {
       opts.recipeCommand = argv.slice(i + 1);
       break;
+    } else if (
+      opts.mode === 'recipe'
+      && (opts.recipeName === 'test' || opts.recipeName === 'build' || opts.recipeName === 'wrap')
+      && opts.recipeCommand.length === 0
+      && positional.length === 0
+      && !arg.startsWith('-')
+      && (() => {
+        const cmdBase = basename(arg).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '');
+        return RECIPE_IMPLICIT_COMMANDS.has(cmdBase) || (cmdBase === 'node' && opts.recipeName === 'test');
+      })()
+    ) {
+      opts.recipeCommand = argv.slice(i);
+      break;
     } else if (arg === '--max-items') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
         throw new Error('--max-items requires a positive integer');
@@ -2154,7 +2179,7 @@ function usageText() {
     'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
     'compact: --compact emits minified single-line JSON on stdout (default in read mode via --policy readonly / --preset read, and default in --serve-mcp run_code; pass --full or run_code({ verbose: true }) for the full canonical debug envelope; --doctor --compact prints a < 1.5 KB summary; otherwise --compact/--preset exit 2 on non-program modes or --validate; --help and --version take precedence and exit 0). Keeps ok, result/error, single-line recovery hint on error/truncation, spill.path, non-empty logs/unavailable, timedOut, cancelled, quota, sandbox (when non-none), truncation fields, and redacted count when secrets were scrubbed; omits version, program, startedAt, finishedAt, empty logs, and stats. Disk spills and read_spill remain full canonical JSON.',
-    'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, AKIA/ASIA, tvly-, gsk_, hf_, BSA), PEM private keys, URL user:pass@, sensitive field names (apiKey/api_key/token/secret/password/passwd/authorization/cookie/client_secret in objects and key=value or key: value text) and high-entropy long tokens to [redacted] while leaving paths, UUIDs, 40/64-char hex SHAs, SRI sha256-/sha512- hashes, printable base64 and hyphen/underscore identifiers intact; counted in stats.redaction.count. Add custom patterns with repeatable --redact-pattern <regex> (or config.redactPatterns in the library; invalid regexes, >200-char patterns or patterns outside the safe subset (groups, alternation, wildcard dot, backrefs, nested quantifiers, >1 unbounded quantifier, bounds >1000) exit 2); pass --redact=off to disable.',
+    'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, whsec_, FlyV1/flyv1, AKIA/ASIA, tvly-, gsk_, hf_, BSA), PEM private keys, URL user:pass@, sensitive field names (apiKey/api_key/token/secret/password/passwd/authorization/cookie/client_secret in objects and key=value or key: value text) and high-entropy long tokens to [redacted] while leaving paths, UUIDs, 32-char Chrome extension IDs, 40/64-char hex SHAs, SRI sha256-/sha512- hashes, printable base64 and hyphen/underscore identifiers intact; counted in stats.redaction.count. Add custom patterns with repeatable --redact-pattern <regex> (or config.redactPatterns in the library; invalid regexes, >200-char patterns or patterns outside the safe subset (groups, alternation, wildcard dot, backrefs, nested quantifiers, >1 unbounded quantifier, bounds >1000) exit 2); pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
     'savings: strictly local-only (zero network, no payloads). Runs silently record numeric counters (collapsed calls, --compact bytes before/after, readOnlyHint cache hit rate, spill bytes) to a dedicated local telemetry file outside the spill directory (override with CODEMODE_TELEMETRY_DIR or CODEMODE_TELEMETRY_FILE), surfaced in --doctor. Pass --savings (or CODEMODE_SAVINGS_SUMMARY=1) to print a 1-line summary to stderr after a batch; pass --no-telemetry (or CODEMODE_NO_TELEMETRY=1) to disable recording and display completely.',
     'runtime: inside -e / - (stdin) / --body-file plain JavaScript async bodies (no TypeScript annotations), helpers are globals: await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args (from jsonArgs or --args-file <file>), await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } for per-item { ok, value|error } without aborting siblings), state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never written to disk; persists per MCP session in --serve-mcp/--http), await execTool(toolName, cmd, args: string[], opts?) (async — resolves to raw stdout string, NOT { stdout }; opts: { timeout?, signal?, cwd? }), await execJson(toolName, cmd, args: string[], opts?) (async — resolves to parsed JSON; opts: { timeout?, signal?, cwd? }), signal (AbortSignal), spill.read(pathOrName) (always pass spill.path from the current envelope; returns parsed envelope object) / spill.read({ path, offset?, maxChars? }), spill.grep({ pattern, path, all?, flags?, maxMatches?, limit?, contextChars?, offsetsOnly? }) (use offsetsOnly: true or contextChars: 0 for compact agent output), spill.search(query, { limit?, offset?, path?|name? }) (BM25-ranked spill search: { matches: [{ index, score, text, offset }], total, query }), await listTools(), await callTool(name, input, opts?).',

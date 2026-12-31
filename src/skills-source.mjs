@@ -2,7 +2,7 @@
 // Generates SKILL.md, skills/commandcode/SKILL.md, skills/antigravity/SKILL.md, and skills/pig/SKILL.md.
 // Zero external dependencies.
 
-export const CANONICAL_SKILL_VERSION = '26';
+export const CANONICAL_SKILL_VERSION = '27';
 
 export const SKILL_TARGETS = Object.freeze(['default', 'commandcode', 'antigravity', 'pig']);
 
@@ -120,7 +120,7 @@ Shrink output at the source before any wrapper exists. Usage shares below are ro
 | \`psql\`/\`mysql\` | \`-t\`, \`--tuples-only\`, \`-Y\` | ~40% |
 | \`journalctl\` / \`systemctl\` | \`-q\`, \`--no-pager\`, \`-n 200\` | ~30% |
 
-When the quiet flags are not enough, wrap the command instead of reading it raw: \`mcp-code-mode wrap --preset <name> -- <command>\` with presets \`auto\` (detects the preset from the command), \`git-diff\`, \`git-log\`, \`git-status\`, \`gh-log\`, \`npm-build\`, \`lint\`, \`rg\`, \`docker-logs\`, \`kiri\`, \`kubectl\`, \`terraform\`, \`cloud-json\`, \`curl-v\`, \`sql\`, \`journal\` (each fixes a threshold, head/tail and line filter; explicit flags win). Before clipping, \`wrap\` normalizes the summary: ANSI SGR/OSC stripped, carriage-return progress collapsed, consecutive duplicate lines counted (\`×N\`), and repetitive \`node_modules\`/\`site-packages\` stack frames folded while keeping the root error, app frames and the first vendor frame; the spill keeps the full redacted raw output. The PreToolUse guard rewrites \`git diff\`, \`git log -p\`, \`docker logs\`, \`kubectl logs\`, \`journalctl\`, \`kiri diag logs\` and noisy test/build commands to the matching recipe. Kiri is a drop-in Docker engine: \`docker\` keeps working through its context, so the docker presets and guard rules apply unchanged.`;
+When the quiet flags are not enough, wrap the command instead of reading it raw: \`mcp-code-mode wrap --preset <name> -- <command>\` with presets \`auto\` (detects the preset from the command), \`git-diff\`, \`git-log\`, \`git-status\`, \`gh-log\`, \`npm-build\`, \`typecheck\`, \`bun-check\`, \`vite-build\`, \`biome\`, \`fly-logs\`, \`lint\`, \`rg\`, \`docker-logs\`, \`kiri\`, \`kubectl\`, \`terraform\`, \`cloud-json\`, \`curl-v\`, \`sql\`, \`journal\` (each fixes a threshold, head/tail and line filter; explicit flags win). Before clipping, \`wrap\` normalizes the summary: ANSI SGR/OSC stripped, carriage-return progress collapsed, consecutive duplicate lines counted (\`×N\`), and repetitive \`node_modules\`/\`site-packages\` stack frames folded while keeping the root error, app frames and the first vendor frame; the spill keeps the full redacted raw output. The PreToolUse guard rewrites \`git diff\`, \`git log -p\`, \`bun check\`, \`vite build\`, \`biome check/lint/ci\`, \`fly logs\`, \`docker logs\`, \`kubectl logs\`, \`journalctl\`, \`kiri diag logs\` and noisy test/build commands to the matching recipe. Kiri is a drop-in Docker engine: \`docker\` keeps working through its context, so the docker presets and guard rules apply unchanged.`;
 
 export const CANONICAL_RULES = `## Rules
 
@@ -144,10 +144,10 @@ function frontmatter({ name = 'mcp-code-mode', description }) {
 }
 
 const DESCRIPTIONS = {
-  default: 'Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in shell: route them through mcp-code-mode test -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native tools.',
-  commandcode: 'Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in shell: route them through mcp-code-mode test -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native tools.',
-  antigravity: 'Never run npm test, node --test, pnpm test, pytest, cargo test, git diff, git log, gh, or kubectl raw in run_command: route them through mcp-code-mode test -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native parallel tools.',
-  pig: 'Use on turn 1 whenever reading verbose CLI/MCP outputs, triaging noisy test/build runs (mcp-code-mode test -- <cmd>), mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG\'s native codemode tool for local harness logic when enabled; keep local file edits native.',
+  default: 'Never run npm test, node --test, pnpm test, yarn test, bun test, pytest, cargo test, bun check, tsc, bun run build, vite build, biome check/lint, fly logs, docker logs, kubectl logs, git diff, git log, gh, or kubectl raw in shell: route them through mcp-code-mode test -- <cmd>, build -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Applies to any verbose test, build, typecheck, lint, or log command even when not listed. Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native tools.',
+  commandcode: 'Never run npm test, node --test, pnpm test, yarn test, bun test, pytest, cargo test, bun check, tsc, bun run build, vite build, biome check/lint, fly logs, docker logs, kubectl logs, git diff, git log, gh, or kubectl raw in shell: route them through mcp-code-mode test -- <cmd>, build -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Applies to any verbose test, build, typecheck, lint, or log command even when not listed. Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native tools.',
+  antigravity: 'Never run npm test, node --test, pnpm test, yarn test, bun test, pytest, cargo test, bun check, tsc, bun run build, vite build, biome check/lint, fly logs, docker logs, kubectl logs, git diff, git log, gh, or kubectl raw in run_command: route them through mcp-code-mode test -- <cmd>, build -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep(). Applies to any verbose test, build, typecheck, lint, or log command even when not listed. Also use on turn 1 for CLI + MCP batching, spilled output filtering, or host guardrails. Keep local file edits, targeted single-file reads, and writes/side effects on native parallel tools.',
+  pig: 'Use on turn 1 whenever reading verbose CLI/MCP outputs, triaging noisy test/build/typecheck/lint/log runs (mcp-code-mode test -- <cmd>, build -- <cmd>, wrap --preset <p> -- <cmd>), mixing CLI + MCP, or needing host guardrails/spill.grep() on PiG. Use PiG\'s native codemode tool for local harness logic when enabled; keep local file edits native.',
 };
 
 export function buildSkillContent(target = 'default') {
@@ -402,23 +402,22 @@ export function renderSlimSkill(_target = 'default') {
   return [
     '# mcp-code-mode (slim)',
     '',
-    'Never run `npm test`, `node --test`, `pnpm test`, `pytest`, `cargo test`, `git diff`, `git log`, `gh`, or `kubectl` raw in shell: route them through `mcp-code-mode test -- <cmd>`, `mcp-code-mode wrap --preset <p> -- <cmd>`, or `run_code` + `spill.grep()` (`O(N²)` context-bloat defense).',
+    'Never run `npm test`, `node --test`, `pnpm test`, `yarn test`, `bun test`, `pytest`, `cargo test`, `bun check`, `tsc`, `bun run build`, `vite build`, `biome check`/`lint`, `fly logs`, `docker logs`, `kubectl logs`, `git diff`, `git log`, `gh`, or `kubectl` raw: use `mcp-code-mode test|build -- <cmd>`, `wrap --preset <p> -- <cmd>`, or `run_code` + `spill.grep()` (`O(N²)` defense). Applies to any verbose test, build, typecheck, lint, or log command.',
     '',
     '## Run',
     '- Inline: `mcp-code-mode --plugins gh,engram -e \'return await mapBounded(args.ids, 4, (id, _i, signal) => tools.gh.prStatus({ repo: args.repo, number: id }, { signal }));\' \'{"repo":"o/r","ids":[1,2]}\'`',
-    '- Multiline: stdin (`-`) or `--body-file <file.mjs>` (`.cmd` newline).',
-    '- Cache reads: `--cache <dir>` (60s TTL for `gh`/`engram`; `--cache-ttl <s>` overrides).',
-    '- Guardrails: `QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, `QUOTA_INFLIGHT`, `SUBCALL_TIMEOUT` reject pre-dispatch (report code, lower fan-out). Destructive tools fail with `DESTRUCTIVE_TOOL_BLOCKED` (`--allow-destructive` opts in); spills redact secrets (`--redact=off` disables); `--sandbox quickjs` escapes fail with `SANDBOX_ESCAPE_BLOCKED`.',
+    '- Multiline: `-` or `--body-file <f>`. Cache: `--cache <d> [--cache-ttl <s>]`.',
+    '- Guardrails: `QUOTA_TOOL_CALLS`, `QUOTA_UPSTREAM_BYTES`, `QUOTA_INFLIGHT`, `SUBCALL_TIMEOUT`; `DESTRUCTIVE_TOOL_BLOCKED` (`--allow-destructive`); `--redact=off`; `SANDBOX_ESCAPE_BLOCKED`.',
     '',
-    '## Helpers (inside program)',
-    '- `await tools.<ns>.<fn>(input, { signal })` / `await callTool(name, input, { signal })`',
-    '- `await mapBounded(items, concurrency, (item, i, signal) => ...)`',
-    '- `await execTool(toolName, cmd, args, { signal, cwd? })` / `await execJson(...)` / `await execResult(...)` (no throw on non-zero exit)',
-    '- `spill.read(path)` / `spill.read({ path, offset?, maxChars? })` / `spill.grep({ pattern, path, maxMatches?, offsetsOnly? })` (sync)',
+    '## Helpers',
+    '- `tools.<ns>.<fn>(in, { signal })` / `callTool(name, in, { signal })`',
+    '- `mapBounded(items, n, (item, i, signal) => ...)`',
+    '- `execTool|execJson|execResult(name, cmd, args, { signal, cwd? })`',
+    '- `spill.read(path|{ path, offset?, maxChars? })` / `spill.grep({ pattern, path, maxMatches?, offsetsOnly? })`',
     '',
-    '## Spill contract',
-    '- Oversized output: `truncated: true`, `resultShape`, `resultHead`, `spill.path` (`0600`), plus `truncation: { head, tail, omittedChars, omittedBytes }` when the budget permits. Recover with `spill.grep`/`spill.read`.',
-    '- Parallelize reads only; keep writes and side effects in explicit tool calls.',
+    '## Spill',
+    '- Oversized: `truncated: true`, `resultShape`, `resultHead`, `spill.path` (`0600`), `truncation`.',
+    '- Parallelize reads only; keep writes/side effects explicit.',
     '',
   ].join('\n');
 }

@@ -14,7 +14,7 @@ export function renderAgentsRuleBlock() {
     AGENTS_RULE_START,
     '## Shell output rule (mcp-code-mode)',
     '',
-    'Never run `npm test`, `node --test`, `pnpm test`, `pytest`, `cargo test`, `git diff`, `git log`, `gh`, or `kubectl` raw in shell. Route them through `mcp-code-mode test -- <cmd>`, `mcp-code-mode wrap --preset <p> -- <cmd>`, or `run_code` + `spill.grep()`. Raw shell is allowed only for single-file edits, `mkdir`/`mv` on owned paths, or `--help`/`--version`.',
+    'Never run `npm test`, `node --test`, `pnpm test`, `yarn test`, `bun test`, `pytest`, `cargo test`, `bun check`, `tsc`, `bun run build`, `vite build`, `biome check`/`lint`, `fly logs`, `docker logs`, `kubectl logs`, `git diff`, `git log`, `gh`, or `kubectl` raw in shell. Route them through `mcp-code-mode test -- <cmd>`, `mcp-code-mode build -- <cmd>`, `mcp-code-mode wrap --preset <p> -- <cmd>`, or `run_code` + `spill.grep()`. This rule applies to **any verbose test, build, typecheck, lint, or log command**, even if the exact command is not listed above. Raw shell is allowed only for single-file edits, `mkdir`/`mv` on owned paths, or `--help`/`--version`.',
     AGENTS_RULE_END,
   ].join('\n');
 }

@@ -10,6 +10,21 @@ import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeH
 import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput, unwrapPackageRunner } from './recipe-runners.mjs';
 import { findPluginRecipe } from './plugin-loader.mjs';
 import { normalizeOutput } from './wrap-normalize.mjs';
+import {
+  summarizeBiomeOutput,
+  summarizeFlyLogsOutput,
+  summarizeTypecheckOutput,
+  summarizeViteBuildOutput,
+  summarizeWrapPreset,
+} from './wrap-presets.mjs';
+
+export {
+  summarizeBiomeOutput,
+  summarizeFlyLogsOutput,
+  summarizeTypecheckOutput,
+  summarizeViteBuildOutput,
+  summarizeWrapPreset,
+};
 
 import { BUILTIN_RECIPE_NAMES as RECIPE_NAMES } from './builtin-plugins.mjs';
 export { RECIPE_NAMES };
@@ -42,6 +57,15 @@ export const WRAP_PRESETS = Object.freeze({
   kiri: Object.freeze({ thresholdBytes: 8192, headLines: 10, tailLines: 20, grep: 'error|fail|warn|panic|FATAL' }),
   // Linters and typecheckers (eslint, biome, ruff, mypy, tsc, rustc, csc): keep only diagnostics.
   lint: Object.freeze({ thresholdBytes: 8192, headLines: 15, tailLines: 15, grep: 'error|warning|warn|✖|TS[0-9]{2,5}|[EFW][0-9]{3,4}|CS[0-9]{4}|lint/|note:|panic|fatal' }),
+  // Structured typecheck/bun-check preset: groups TSxxxx diagnostics by code and file.
+  typecheck: Object.freeze({ thresholdBytes: 4096, headLines: 10, tailLines: 10, grep: 'error\\s+TS[0-9]{2,5}|warning\\s+TS[0-9]{2,5}|Found\\s+[0-9]+\\s+error' }),
+  'bun-check': Object.freeze({ thresholdBytes: 4096, headLines: 10, tailLines: 10, grep: 'error\\s+TS[0-9]{2,5}|warning\\s+TS[0-9]{2,5}|Found\\s+[0-9]+\\s+error' }),
+  // Structured Vite/Rollup build preset: duration, chunk count, top 5 largest chunks, warnings/errors.
+  'vite-build': Object.freeze({ thresholdBytes: 4096, headLines: 5, tailLines: 10, grep: 'built in |warning|error|RollupError|\\(!\\)|chunks are larger|failed|✗' }),
+  // Structured Biome check/lint/ci preset: groups diagnostics by rule and top files.
+  biome: Object.freeze({ thresholdBytes: 4096, headLines: 10, tailLines: 10, grep: 'lint/|assist/|format|parse|organizeImports|error|warning|Found\\s+[0-9]+' }),
+  // Structured Fly.io logs preset: collapses Pino info and healthchecks; keeps level >= 40, alloc_id, OOMs, restarts.
+  'fly-logs': Object.freeze({ thresholdBytes: 4096, headLines: 5, tailLines: 15, grep: 'OOM|out of memory|oom-kill|restarting|Main child exited|exit code|ERROR|FATAL|WARN|PANIC|CRITICAL|"level"\\s*:\\s*(?:40|50|60)' }),
   // Text search: matches only, no summary or context padding. Covers `path:line:match`,
   // `path:match` (piped ripgrep has no line numbers) and extension-less paths like
   // `LICENSE:1:needle`, while dropping timestamp-prefixed log lines; `rg:`/error lines are
@@ -84,6 +108,14 @@ export const WRAP_AUTO_RULES = Object.freeze([
   Object.freeze({ preset: 'sql', tokens: ['sqlite3'] }),
   Object.freeze({ preset: 'sql', tokens: ['mysql'] }),
   Object.freeze({ preset: 'rg', tokens: ['rg'] }),
+  Object.freeze({ preset: 'typecheck', tokens: ['bun', 'check'] }),
+  Object.freeze({ preset: 'typecheck', tokens: ['bun', 'run', 'check'] }),
+  Object.freeze({ preset: 'vite-build', tokens: ['vite', 'build'] }),
+  Object.freeze({ preset: 'biome', tokens: ['biome', 'check'] }),
+  Object.freeze({ preset: 'biome', tokens: ['biome', 'lint'] }),
+  Object.freeze({ preset: 'biome', tokens: ['biome', 'ci'] }),
+  Object.freeze({ preset: 'fly-logs', tokens: ['fly', 'logs'] }),
+  Object.freeze({ preset: 'fly-logs', tokens: ['flyctl', 'logs'] }),
   Object.freeze({ preset: 'lint', tokens: ['eslint'] }),
   Object.freeze({ preset: 'lint', tokens: ['biome'] }),
   Object.freeze({ preset: 'lint', tokens: ['ruff'] }),
@@ -162,6 +194,7 @@ const HELP = Object.freeze({
     '',
     'example:',
     '  mcp-code-mode test -- npm test',
+    '  mcp-code-mode test npm test          # "--" optional before known commands (PowerShell friendly)',
     '  mcp-code-mode test --rerun-failed -- node --test test/a.test.mjs',
     '  mcp-code-mode test --max-items 5 -- go test ./...',
   ].join('\n'),
@@ -173,6 +206,7 @@ const HELP = Object.freeze({
     '',
     'example:',
     '  mcp-code-mode build -- npm run build',
+    '  mcp-code-mode build vite build        # "--" optional before known commands (PowerShell friendly)',
   ].join('\n'),
   'gh-prs': [
     'usage: mcp-code-mode gh-prs [owner/repo] [--max-items <n>]',
@@ -229,6 +263,7 @@ const HELP = Object.freeze({
     '  mcp-code-mode wrap -- npm test',
     '  mcp-code-mode wrap --threshold 4096 --grep "timeout|retry" -- node script.mjs',
     '  mcp-code-mode wrap --preset git-diff -- git diff',
+    '  mcp-code-mode wrap --preset fly-logs fly logs -a app   # "--" optional before known commands',
   ].join('\n'),
 });
 
@@ -1377,6 +1412,9 @@ async function executeRecipeInner({
       maxMatches: maxItems,
       scrubFn: identity,
     });
+    const structuredSummary = resolvedPreset
+      ? summarizeWrapPreset(resolvedPreset, summarySource, { maxItems, maxLineChars })
+      : null;
     const key = historyKey(cwd, 'wrap', command);
     let historySaveFailed = false;
     const computeHistory = (prev, historyExisted, { persist = true } = {}) => {
@@ -1484,6 +1522,7 @@ async function executeRecipeInner({
           ...(historySaveFailed ? { historySaveFailed: true } : {}),
           identical: computed.identical,
           ...normalizationField,
+          ...(structuredSummary ? { structuredSummary } : {}),
           ...(computed.summary ? { summary: computed.summary } : {}),
           diff: diffPayload,
           counts: summary.counts,
@@ -1507,6 +1546,7 @@ async function executeRecipeInner({
         thresholdBytes,
         bytes: totalBytes,
         ...normalizationField,
+        ...(structuredSummary ? { structuredSummary } : {}),
         counts: summary.counts,
         head: summary.head,
         tail: summary.tail,

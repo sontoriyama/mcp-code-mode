@@ -170,7 +170,7 @@ test('serve-mcp exposes dual-era discovery and rejects era-less or version-less 
     assert.equal(discover.result.capabilities.tools !== undefined, true);
     assert.equal(discover.result._meta['io.modelcontextprotocol/serverInfo'].name, 'mcp-code-mode');
     assert.match(discover.result.instructions, /run_code/);
-    assert.match(discover.result.instructions, /mcp-code-mode test -- <cmd>, mcp-code-mode wrap --preset <p> -- <cmd>, or run_code \+ spill\.grep\(\)/);
+    assert.match(discover.result.instructions, /mcp-code-mode test -- <cmd>, build -- <cmd>, wrap --preset <p> -- <cmd>, or run_code \+ spill\.grep\(\)/);
     assert.match(discover.result.instructions, /read_spill/);
     assert.match(discover.result.instructions, /query/);
     assert.match(discover.result.instructions, /all: true/);
