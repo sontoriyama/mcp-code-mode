@@ -248,7 +248,9 @@ test('R30 A1: undetected runner (npm test) parses Node spec reporter failures', 
     mkdirSync(spillDir, { recursive: true });
     writeFileSync(
       join(root, 'package.json'),
-      JSON.stringify({ name: 'probe', private: true, scripts: { test: 'node --test' } }),
+      // Explicit spec reporter: Node 20.10 defaults to TAP when stdout is not a TTY, and the
+      // point of this e2e is the spec format.
+      JSON.stringify({ name: 'probe', private: true, scripts: { test: 'node --test --test-reporter=spec' } }),
       'utf8',
     );
     writeFileSync(join(root, 'fail.test.mjs'), [

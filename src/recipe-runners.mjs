@@ -179,7 +179,9 @@ export function looksLikeNodeTestOutput(text) {
 }
 
 function parseNodeTest(stdout, stderr, scrubFn) {
-  const text = `${String(stdout ?? '')}\n${String(stderr ?? '')}`.replace(/\r\n/g, '\n');
+  // Color codes (`FORCE_COLOR=1`, a TTY reporter) would break the `✖ failing tests:` header and
+  // the `ℹ pass/fail` counters; the spill still keeps the original colored output.
+  const text = stripAnsi(`${String(stdout ?? '')}\n${String(stderr ?? '')}`).replace(/\r\n/g, '\n');
   const lines = text.split('\n');
   const failingTests = [];
   for (let i = 0; i < lines.length; i += 1) {
