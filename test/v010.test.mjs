@@ -785,9 +785,10 @@ test('v0.10.4: spill.read() cross-CWD error prints active CODEMODE_OUT_DIR and h
 });
 
 test('v2.43 B1: spill.read/grep reads an absolute spill path from a sibling cwd under the user spill root', async () => {
-  // realpathSync: Windows runners hand out an 8.3 short tmpdir (RUNNER~1) while the
-  // spill root resolves the canonical long path, so the prefix check must compare canonicals.
-  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'codemode-spill-root-')));
+  // realpathSync.native: Windows runners hand out an 8.3 short tmpdir (RUNNER~1) that the
+  // JS realpathSync keeps, while the spill root resolves through native realpath to the
+  // canonical long path, so the prefix check must compare native canonicals.
+  const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), 'codemode-spill-root-')));
   const cwdA = join(scratch, 'project-a');
   const cwdB = join(scratch, 'project-b');
   mkdirSync(cwdA, { recursive: true });
