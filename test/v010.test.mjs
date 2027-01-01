@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { installAllSkills, installSkill, parseSkillVersion, redactUrl, renderSkill, runDoctor } from '../src/doctor.mjs';
@@ -781,6 +781,123 @@ test('v0.10.4: spill.read() cross-CWD error prints active CODEMODE_OUT_DIR and h
   } finally {
     rmSync(dirA, { recursive: true, force: true });
     rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('v2.43 B1: spill.read/grep reads an absolute spill path from a sibling cwd under the user spill root', async () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'codemode-spill-root-'));
+  const cwdA = join(scratch, 'project-a');
+  const cwdB = join(scratch, 'project-b');
+  mkdirSync(cwdA, { recursive: true });
+  mkdirSync(cwdB, { recursive: true });
+  const localAppData = join(scratch, 'localappdata');
+  mkdirSync(localAppData, { recursive: true });
+  // Isolate the default managed spill root: <LOCALAPPDATA>/mcp-code-mode/spills on Windows,
+  // <tmpdir>/mcp-code-mode[-<uid>] elsewhere.
+  const isolatedEnv = {
+    CODEMODE_OUT_DIR: '',
+    CODEMODE_SPILL_DIR: '',
+    ...(process.platform === 'win32'
+      ? { LOCALAPPDATA: localAppData }
+      : { TMPDIR: scratch, TMP: scratch, TEMP: scratch }),
+  };
+  const runIn = (cwd, args, env = {}) => new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [RUNNER, ...args], {
+      cwd,
+      env: { ...process.env, ...isolatedEnv, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.stdin.end();
+    child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+  });
+  const norm = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+  try {
+    const written = await runIn(cwdA, ['--always-spill', '-e', 'return { from: "A", pad: "x".repeat(40) };']);
+    assert.equal(written.code, EXIT_CODES.OK, written.stderr);
+    const spillPath = JSON.parse(written.stdout).spill.path;
+    assert.ok(
+      norm(spillPath).startsWith(norm(scratch)),
+      `expected spill under isolated root ${scratch}, got ${spillPath}`,
+    );
+
+    // A same-user spill written from project-a is readable from project-b by absolute path.
+    const readFromB = await runIn(cwdB, [
+      '-e',
+      'return { from: spill.read(args.p).result.from, hits: spill.grep({ pattern: "from", path: args.p }).matches.length };',
+      JSON.stringify({ p: spillPath }),
+    ]);
+    assert.equal(readFromB.code, EXIT_CODES.OK, readFromB.stdout);
+    const readResult = JSON.parse(readFromB.stdout).result;
+    assert.equal(readResult.from, 'A');
+    assert.ok(readResult.hits >= 1);
+
+    // Containment stays intact for relative paths, non-spill filenames, and files outside the spill root.
+    const relative = await runIn(cwdB, [
+      '-e',
+      'return spill.read(args.p);',
+      JSON.stringify({ p: join('..', 'project-a', basename(spillPath)) }),
+    ]);
+    assert.equal(relative.code, EXIT_CODES.PROGRAM_ERROR);
+    assert.match(JSON.parse(relative.stdout).error.message, /must stay inside CODEMODE_OUT_DIR/);
+
+    const outsideSpill = join(scratch, 'outside-2027-01-01T00-00-00-000Z-1-aaaaaaaa.json');
+    writeFileSync(outsideSpill, '{"ok":true,"result":"nope"}', 'utf8');
+    const outside = await runIn(cwdB, ['-e', 'return spill.read(args.p);', JSON.stringify({ p: outsideSpill })]);
+    assert.equal(outside.code, EXIT_CODES.PROGRAM_ERROR);
+    assert.match(JSON.parse(outside.stdout).error.message, /must stay inside CODEMODE_OUT_DIR/);
+
+    const notSpill = await runIn(cwdB, [
+      '-e',
+      'return spill.read(args.p);',
+      JSON.stringify({ p: join(cwdA, 'not-a-spill.json') }),
+    ]);
+    assert.equal(notSpill.code, EXIT_CODES.PROGRAM_ERROR);
+    assert.match(JSON.parse(notSpill.stdout).error.message, /must stay inside CODEMODE_OUT_DIR/);
+
+    // Security boundaries: extra nesting, non-12-hex hash dir, directory named like a spill, symlink.
+    const spillDir = dirname(resolve(spillPath));
+    const spillBase = basename(resolve(spillPath));
+    const rejectPath = async (p, label) => {
+      const res = await runIn(cwdB, ['-e', 'return spill.read(args.p);', JSON.stringify({ p })]);
+      assert.equal(res.code, EXIT_CODES.PROGRAM_ERROR, `${label}: expected rejection, got ${res.stdout}`);
+      assert.match(JSON.parse(res.stdout).error.message, /must stay inside CODEMODE_OUT_DIR/, label);
+    };
+
+    const nestedDir = join(spillDir, 'sub');
+    mkdirSync(nestedDir, { recursive: true });
+    const nestedSpill = join(nestedDir, spillBase);
+    writeFileSync(nestedSpill, '{"ok":true,"result":"nested"}', 'utf8');
+    await rejectPath(nestedSpill, 'extra nesting');
+
+    const badHashDir = join(dirname(spillDir), 'not-a-cwd-hash');
+    mkdirSync(badHashDir, { recursive: true });
+    const badHashSpill = join(badHashDir, spillBase);
+    writeFileSync(badHashSpill, '{"ok":true,"result":"hash"}', 'utf8');
+    await rejectPath(badHashSpill, 'non-12-hex hash dir');
+
+    const dirAsSpill = join(spillDir, 'dir-2027-01-01T00-00-00-000Z-1-bbbbbbbb.json');
+    mkdirSync(dirAsSpill, { recursive: true });
+    await rejectPath(dirAsSpill, 'directory named like a spill');
+
+    const linkPath = join(spillDir, 'link-2027-01-01T00-00-00-000Z-1-cccccccc.json');
+    let linked = false;
+    try {
+      symlinkSync(outsideSpill, linkPath, 'file');
+      linked = true;
+    } catch {
+      linked = false; // symlink creation may be denied on unprivileged Windows
+    }
+    if (linked) await rejectPath(linkPath, 'symlinked spill file');
+
+    // Rejected reads never modify the real spill bytes.
+    assert.equal(JSON.parse(readFileSync(spillPath, 'utf8')).result.from, 'A');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 });
 

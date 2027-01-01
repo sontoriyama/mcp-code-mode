@@ -42,7 +42,7 @@ function withFakeCliOnPath(fn) {
 }
 
 test('R30 P0/P3: SERVER_INSTRUCTIONS and packaged skills document execResult, < 4 KB summaries, and multi-check batching', () => {
-  assert.equal(CANONICAL_SKILL_VERSION, '28');
+  assert.equal(CANONICAL_SKILL_VERSION, '29');
 
   // SERVER_INSTRUCTIONS in src/mcp-server.mjs
   assert.match(MCP_SERVER_SRC, /await execResult/);

@@ -35,7 +35,7 @@ async function withTempDir(fn) {
 }
 
 test('v2.40.0 rule, skills v27, and slim skill cover universal stack and catch-all sentence', () => {
-  assert.equal(CANONICAL_SKILL_VERSION, '28');
+  assert.equal(CANONICAL_SKILL_VERSION, '29');
   const rule = renderAgentsRuleBlock();
   const required = ['bun test', 'bun check', 'bun run build', 'vite build', 'biome check', 'fly logs', 'yarn test', 'tsc', 'docker logs', 'kubectl logs'];
   for (const token of required) {
