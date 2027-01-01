@@ -48,7 +48,7 @@ description: "Use on turn 1 whenever reading verbose CLI/MCP outputs, triaging n
 6. **Keep state between scripts** with `store(key, value)` / `load(key)` — IDs, cursors, summaries.
    Never store image data.
 7. **Docs in the repo:** `pig docs path` → `codemode.md`.
-8. **Exploration threshold (any harness):** if a turn needs 4+ searches/reads (`rg`, `grep`, file reads) or you are about to inspect files longer than 400 lines, do it in one extractor program that returns only signatures and relevant blocks (`< 4-6 KB`) instead of N separate calls, capped with `// @options: {"max_output_tokens": 4000}` and paged from the spill; targeted single-file reads (`<= 3`) and local file edits stay native; when the `codemode` tool is connected prefer it (and `read_spill`) over spawning a shell (`run_command`, PowerShell) per call, otherwise run the same extractor through `mcp-code-mode -e`.
+8. **Exploration threshold (any harness):** if a turn needs 4+ searches/reads (`rg`, `grep`, file reads) or you are about to inspect files longer than 400 lines, do it in one extractor program that returns only signatures and relevant blocks (`< 4-6 KB`) instead of N separate calls: cap it with `// @options: {"max_output_tokens": 4000}` on native PiG, where the directive is honored (this runner reads `CODEMODE_MAX_OUTPUT_CHARS` and treats the directive as a comment), and page the rest with `tools.read({ path })` for native PiG's temp output or `read_spill` for this runner's MCP server. Targeted single-file reads (`<= 3`) and local file edits stay native; when the `codemode` tool is connected prefer it over spawning a shell (`run_command`, PowerShell) per call, otherwise run the same extractor through `mcp-code-mode -e`.
 
 ## Do not
 
