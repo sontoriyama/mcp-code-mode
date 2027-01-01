@@ -48,7 +48,7 @@ Tracked savings (upper bound)  110.1 KB (~28,176 tokens, ~$0.08 est. at $3.00/1M
 - **Mix MCP + local CLIs in 1 turn:** Collapse upstream stdio/HTTP/SSE MCP catalogs into 5 static tools (`run_code`, `read_spill`, `list_tools`, `search_tools`, `describe_tool`) at ~1.9k tokens (`--catalog-limit 0`, 0 upstream spawns until first use), and combine them with `execTool`/`execJson`, built-in plugins (`gh`, `engram`), or declarative CLI manifests (`--manifest`) in the same script.
 - **Less noise at both ends of the turn (v2.34.0):** the `wrap` recipe runs a zero-dep streaming normalizer (ANSI, `\r` progress bars, dedup with `×N`, folded vendor frames) before clipping, while the ARIA/Playwright projector folds static branches only at the LLM boundary — `tools.mcp.*` inside `run_code` still returns the raw redacted payload, and spills/cache keep the raw redacted snapshot.
 - **Native JS/TS runners, `wrap --preset auto` and transactional MCP migration (v2.35.0):** `mcp-code-mode test` now parses `vitest`, `jest`, `playwright` and `bun test` output into native counts and `failingTests` (`file:line`) alongside `node --test` / `go test` / `pytest` / `cargo test`, `wrap --preset auto` picks the wrap preset from the command, and `mcp-code-mode migrate --absorb-mcps` folds your other upstream MCP servers into codemode behind a dry-run-first, `0600`-backup, rollback-safe transaction (`--restore` undoes it, `--estimate-cost <config>` prices it offline).
-- **Compliance profiles, CI templates & deferred loading interop (v2.43.0):** monotonic `--profile <ci-readonly|team-safe|audit-strict>` security floors (`--print-profile [name]`, `CODEMODE_PROFILE`, blocked in repo configs), offline `verify-audit --summary --check-profile <name>` budget checks, [deferred loading coexistence guide](./docs/deferred-loading-interop.md) (Claude Code, Cursor, Codex CLI), and ready-to-use templates in [`examples/ci/`](./examples/ci/) ([compliance guide](./docs/compliance-and-ci.md)).
+- **Compliance profiles, CI templates & deferred loading interop (v2.43.1):** monotonic `--profile <ci-readonly|team-safe|audit-strict>` security floors (`--print-profile [name]`, `CODEMODE_PROFILE`, blocked in repo configs), offline `verify-audit --summary --check-profile <name>` budget checks, [deferred loading coexistence guide](./docs/deferred-loading-interop.md) (Claude Code, Cursor, Codex CLI), and ready-to-use templates in [`examples/ci/`](./examples/ci/) ([compliance guide](./docs/compliance-and-ci.md)).
 - **Tabular/SQL & Fetch projectors, `stats --failures`, and offline task eval:** `src/project.mjs` now bounds homogeneous SQL/tabular arrays (`_projected: 'tabular'`) and trims long HTML/Markdown fetch documents to title, URL, lead sections, and key links (keeping the raw upstream payload inside `run_code` and raw redacted snapshots in spills; `--cache` never persists a value redaction would alter). `mcp-code-mode stats --failures [--audit-log <file>]` adds local sanitized source attribution, schema-token estimates (`est. chars/4`), aggregated failure diagnostics, and migration recommendations. Run `npm run bench:eval` (`bench/task-eval.mjs`) for a deterministic offline `pass@1` and median-turns check.
 - **Searchable disk spill:** Oversized program outputs spill to `0600` disk files outside the repo — a **searchable spill — the envelope is always parseable JSON, and truncation is never blind** — so the agent pages (`spill.read()`), regex-searches (`spill.grep()`), or BM25-ranks (`spill.search()`) exact offsets without re-running tools.
 - **Cross-run caching & shared HTTP gateway:** Cache `readOnlyHint: true` calls across runs (`--cache`, ~12x faster warm hits with 1 upstream call) or run one shared `--serve-mcp --http --cache` gateway for all local agents.
@@ -277,7 +277,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "2.43.0",
+  "version": "2.43.1",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -327,7 +327,7 @@ Host-side audit receipts: `--audit-log <file>` appends one NDJSON line per tool 
 >
 > **Do not declare the same upstream twice** (once at the host level and once inside `upstreams.json`): you will duplicate its tools, prompt tokens, and spawned processes.
 >
-> **A gateway entry with no upstream starts, but exposes no tools:** the gateway never reads the host's `.mcp.json` for you. Started without `--mcp-config`, `--mcp`, `--plugins` or `--manifest` (no `CODEMODE_MCP_CONFIG`, no `mcpConfig` in the config file), `run_code` sees an empty `tools.*`. Since `v2.43.0` it prints one `[codemode] no upstreams configured` line on stderr at startup (`CODEMODE_QUIET=1` silences it) and `--doctor` reports a flag-less entry as `AGENT_NO_UPSTREAMS` (an `--mcp-config` file that exists but declares no servers is caught only by the runtime line). Fix it by moving the other servers into a separate file, passing its absolute path with `--mcp-config <file>`, and keeping the `code-mode` entry itself out of that upstream file so the gateway does not load itself.
+> **A gateway entry with no upstream starts, but exposes no tools:** the gateway never reads the host's `.mcp.json` for you. Started without `--mcp-config`, `--mcp`, `--plugins` or `--manifest` (no `CODEMODE_MCP_CONFIG`, no `mcpConfig` in the config file), `run_code` sees an empty `tools.*`. Since `v2.43.1` it prints one `[codemode] no upstreams configured` line on stderr at startup (`CODEMODE_QUIET=1` silences it) and `--doctor` reports a flag-less entry as `AGENT_NO_UPSTREAMS` (an `--mcp-config` file that exists but declares no servers is caught only by the runtime line). Fix it by moving the other servers into a separate file, passing its absolute path with `--mcp-config <file>`, and keeping the `code-mode` entry itself out of that upstream file so the gateway does not load itself.
 
 ### Streamable HTTP (`--serve-mcp --http`)
 
@@ -500,7 +500,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "2.43.0",
+  "version": "2.43.1",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
