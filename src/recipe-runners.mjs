@@ -1,6 +1,7 @@
 // Native test-runner detection, structured failure parsing, and safe --rerun-failed argv builders.
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { basename, isAbsolute, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const JUNIT_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_LINE_LEN = 300;
@@ -178,7 +179,31 @@ export function looksLikeNodeTestOutput(text) {
   return specSummary || (tapTests && tapPass);
 }
 
-function parseNodeTest(stdout, stderr, scrubFn) {
+// Node 24 prints `test at fail.test.mjs:3:1`; Node 20 prints `test at file:/abs/dir/fail.test.mjs:3:1`.
+// Strip the `file:` scheme and make an absolute location relative to the runner cwd so the
+// failing test entry names the same file on every supported Node version.
+function normalizeSpecFile(file, cwd) {
+  if (!file) return file;
+  let out = String(file);
+  if (/^file:\/{2,3}/i.test(out)) {
+    try {
+      out = fileURLToPath(out);
+    } catch {
+      out = out.replace(/^file:/i, '');
+    }
+  } else if (/^file:/i.test(out)) {
+    out = out.replace(/^file:/i, '');
+  }
+  // `file:/C:/dir/x.test.mjs` (one slash, Windows drive) still carries a leading separator.
+  if (/^\/[A-Za-z]:\//.test(out)) out = out.slice(1);
+  if (isAbsolute(out) && cwd) {
+    const rel = relative(cwd, out);
+    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) out = rel;
+  }
+  return out.replace(/\\/g, '/');
+}
+
+function parseNodeTest(stdout, stderr, scrubFn, cwd = null) {
   // Color codes (`FORCE_COLOR=1`, a TTY reporter) would break the `✖ failing tests:` header and
   // the `ℹ pass/fail` counters; the spill still keeps the original colored output.
   const text = stripAnsi(`${String(stdout ?? '')}\n${String(stderr ?? '')}`).replace(/\r\n/g, '\n');
@@ -265,6 +290,7 @@ function parseNodeTest(stdout, stderr, scrubFn) {
         continue;
       }
       const parsedLoc = parseLocation(locM[1]);
+      parsedLoc.file = normalizeSpecFile(parsedLoc.file, cwd) || null;
       let j = i + 1;
       while (j < lines.length && lines[j].trim() === '') j += 1;
       if (j >= lines.length) break;
@@ -1063,7 +1089,7 @@ function parseBunTest(stdout, stderr, scrubFn) {
 }
 
 export function parseRunnerOutput(runner, command, stdout, stderr, { cwd = process.cwd(), scrubFn = (t) => String(t ?? '') } = {}) {
-  if (runner === 'node-test') return parseNodeTest(stdout, stderr, scrubFn);
+  if (runner === 'node-test') return parseNodeTest(stdout, stderr, scrubFn, cwd);
   if (runner === 'go-test-json') return parseGoTestJson(stdout, stderr, scrubFn);
   if (runner === 'go-test') return parseGoTest(stdout, stderr, scrubFn);
   if (runner === 'pytest') return parsePytest(command, stdout, stderr, cwd, scrubFn);

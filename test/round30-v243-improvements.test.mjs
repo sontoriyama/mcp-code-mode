@@ -232,6 +232,31 @@ test('R30 A1: parseNodeTest parses the spec reporter failing tests section', () 
   assert.match(crash.failingTests[0].message, /test failed/);
 });
 
+test('R30 A1: a Node 20 file: location is normalized to the cwd-relative file', () => {
+  // Node 20.10 prints `test at file:/abs/dir/fail.test.mjs:3:1` where Node 24 prints a
+  // cwd-relative path; both must yield the same failing test entry.
+  const sample = [
+    '✖ spec reporter failure is named (1.3ms)',
+    'ℹ tests 2',
+    'ℹ pass 1',
+    'ℹ fail 1',
+    '',
+    '✖ failing tests:',
+    '',
+    'test at file:/tmp/cm-r30-proj/fail.test.mjs:3:1',
+    '✖ spec reporter failure is named (1.3ms)',
+    '  AssertionError [ERR_ASSERTION]: boom',
+    '',
+  ].join('\n');
+  const parsed = parseRunnerOutput('node-test', ['npm', 'test'], sample, '', { cwd: '/tmp/cm-r30-proj' });
+  assert.deepEqual(parsed.counts, { passed: 1, failed: 1, total: 2 });
+  assert.equal(parsed.failingTests.length, 1);
+  assert.equal(parsed.failingTests[0].name, 'spec reporter failure is named');
+  assert.equal(parsed.failingTests[0].file, 'fail.test.mjs');
+  assert.equal(parsed.failingTests[0].line, 3);
+  assert.match(parsed.failingTests[0].message, /boom/);
+});
+
 test('R30 A1: looksLikeNodeTestOutput detects Node spec/TAP summaries only', () => {
   assert.equal(looksLikeNodeTestOutput(NODE_SPEC_FAILURE_SAMPLE), true);
   assert.equal(looksLikeNodeTestOutput('\u2139 tests 1\n\u2139 pass 1\n\u2139 fail 0\n'), true);
