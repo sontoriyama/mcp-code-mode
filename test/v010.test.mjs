@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -896,6 +896,39 @@ test('v2.43 B1: spill.read/grep reads an absolute spill path from a sibling cwd 
       linked = false; // symlink creation may be denied on unprivileged Windows
     }
     if (linked) await rejectPath(linkPath, 'symlinked spill file');
+
+    // A permissive hash directory is rejected instead of repaired: a read never chmods anything.
+    if (process.platform !== 'win32' && typeof process.getuid === 'function') {
+      chmodSync(spillDir, 0o777);
+      try {
+        await rejectPath(spillPath, 'permissive spill directory');
+        assert.equal(lstatSync(spillDir).mode & 0o777, 0o777, 'a rejected read must not chmod the directory');
+      } finally {
+        chmodSync(spillDir, 0o700);
+      }
+    }
+
+    // A managed root replaced by a symlink to another directory must never widen containment.
+    const spillRoot = dirname(spillDir);
+    const movedRoot = join(scratch, 'moved-spill-root');
+    const evilRoot = join(scratch, 'evil-spill-root');
+    mkdirSync(join(evilRoot, basename(spillDir)), { recursive: true });
+    const evilSpill = join(evilRoot, basename(spillDir), spillBase);
+    writeFileSync(evilSpill, '{"ok":true,"result":"evil"}', 'utf8');
+    renameSync(spillRoot, movedRoot);
+    let rootLinked = false;
+    try {
+      symlinkSync(evilRoot, spillRoot, 'dir');
+      rootLinked = true;
+    } catch {
+      rootLinked = false; // symlink creation may be denied on unprivileged Windows
+    }
+    try {
+      if (rootLinked) await rejectPath(join(spillRoot, basename(spillDir), spillBase), 'symlinked managed spill root');
+    } finally {
+      if (rootLinked) rmSync(spillRoot, { force: true });
+      renameSync(movedRoot, spillRoot);
+    }
 
     // Rejected reads never modify the real spill bytes.
     assert.equal(JSON.parse(readFileSync(spillPath, 'utf8')).result.from, 'A');

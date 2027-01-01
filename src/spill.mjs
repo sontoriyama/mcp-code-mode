@@ -340,26 +340,37 @@ function resolveCrossCwdSpillTarget(config, nameOrPath, realpathFn, lstatFn) {
   if (!CROSS_CWD_DIR_RE.test(basename(lexicalDir))) return null;
   const rootDir = defaultSpillRootDir(config);
   if (!rootDir) return null;
+  // Managed directories are accepted only when lstat sees a real directory owned by this user with
+  // no group/other bits. A read never repairs permissions, so a permissive directory is rejected
+  // instead of being chmodded, and a symlinked root or hash directory is never followed.
+  const isPrivateOwnedDir = (st) => {
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (process.platform === 'win32' || typeof process.getuid !== 'function') return true;
+    return st.uid === process.getuid() && (st.mode & 0o077) === 0;
+  };
+  const fold = (value) => (process.platform === 'win32' ? value.toLowerCase() : value);
   let rootReal;
   let dirReal;
   let fileReal;
   try {
+    if (!isPrivateOwnedDir(lstatFn(rootDir))) return null;
     rootReal = realpathFn(rootDir);
+    // The root itself must not be redirected through a symlinked root path either.
+    if (fold(rootReal) !== fold(resolve(rootDir))) return null;
     dirReal = realpathFn(lexicalDir);
     fileReal = realpathFn(lexical);
   } catch {
     return null;
   }
   if (!isInsideDir(rootReal, dirReal)) return null;
-  const fold = (value) => (process.platform === 'win32' ? value.toLowerCase() : value);
   // The spill directory must be a direct child of the user spill root, and the file must live
   // directly inside it under its own name (a symlink or reparse point would break either check).
   if (fold(dirname(dirReal)) !== fold(rootReal)) return null;
   if (fold(dirname(fileReal)) !== fold(dirReal)) return null;
   if (fold(basename(fileReal)) !== fold(lexicalName)) return null;
   try {
+    if (!isPrivateOwnedDir(lstatFn(dirReal))) return null;
     if (!lstatFn(fileReal).isFile()) return null;
-    assertOwnedPrivateDir(dirReal, { repairPermissions: false });
   } catch {
     return null;
   }
