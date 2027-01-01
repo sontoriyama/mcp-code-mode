@@ -12,6 +12,7 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -618,8 +619,32 @@ const LOCK_STALE_MS = 5000;
 const LOCK_MAX_ATTEMPTS = 24;
 const MAX_SPILL_SCAN = 500;
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function readLockOwner(lockPath) {
+  try {
+    const meta = JSON.parse(readFileSync(lockPath, 'utf8'));
+    if (meta && typeof meta === 'object') {
+      return {
+        legacy: false,
+        pid: Number.isInteger(meta.pid) ? meta.pid : null,
+        nonce: typeof meta.nonce === 'string' ? meta.nonce : null,
+      };
+    }
+  } catch { /* unreadable or legacy lock */ }
+  return { legacy: true, pid: null, nonce: null };
+}
+
 export function withAdvisoryLock(targetPath, fn, { onLockFailed } = {}) {
-  const fallbackOnFailure = () => (typeof onLockFailed === 'function' ? onLockFailed() : fn());
+  const fallbackOnFailure = () => (typeof onLockFailed === 'function' ? onLockFailed() : undefined);
   const dir = dirname(targetPath);
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -627,11 +652,20 @@ export function withAdvisoryLock(targetPath, fn, { onLockFailed } = {}) {
     return fallbackOnFailure();
   }
   const lockPath = `${targetPath}.lock`;
+  const nonce = randomBytes(12).toString('hex');
   let lockFd = null;
   for (let attempt = 0; attempt < LOCK_MAX_ATTEMPTS; attempt += 1) {
     try {
       const flags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0);
       lockFd = openSync(lockPath, flags, 0o600);
+      try {
+        writeSync(lockFd, JSON.stringify({ pid: process.pid, nonce, createdAt: Date.now() }));
+      } catch (writeErr) {
+        try { closeSync(lockFd); } catch { /* ignore */ }
+        lockFd = null;
+        try { unlinkSync(lockPath); } catch { /* ignore */ }
+        throw writeErr;
+      }
       break;
     } catch (err) {
       const retryable = err?.code === 'EEXIST'
@@ -639,8 +673,11 @@ export function withAdvisoryLock(targetPath, fn, { onLockFailed } = {}) {
       if (!retryable) break;
       if (err?.code === 'EEXIST') {
         try {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          const owner = readLockOwner(lockPath);
+          const stale = owner.pid !== null
+            ? !isPidAlive(owner.pid)
+            : Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS;
+          if (stale) {
             try { unlinkSync(lockPath); } catch { /* ignore */ }
             continue;
           }
@@ -658,7 +695,10 @@ export function withAdvisoryLock(targetPath, fn, { onLockFailed } = {}) {
     return fn();
   } finally {
     try { closeSync(lockFd); } catch { /* ignore */ }
-    try { unlinkSync(lockPath); } catch { /* ignore */ }
+    try {
+      const owner = readLockOwner(lockPath);
+      if (!owner.legacy && owner.nonce === nonce) unlinkSync(lockPath);
+    } catch { /* ignore */ }
   }
 }
 
@@ -734,6 +774,8 @@ export function recordLocalSavings(runSavings, {
 
     const ok = writeStoreFileAtomic(target, next);
     return ok ? { recorded: true, file: target, store: next } : { recorded: false, reason: 'write-failed' };
+  }, {
+    onLockFailed: () => ({ recorded: false, reason: 'lock-timeout' }),
   });
 }
 

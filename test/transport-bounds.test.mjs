@@ -219,7 +219,7 @@ test('CLI bidirectional flag precedence: --no-spill vs --always-spill', () => {
   }
 });
 
-test('pruneSpillDir hardMaxFiles evicts fresh (<15m) files once hard cap is exceeded', () => {
+test('pruneSpillDir hardMaxFiles keeps fresh (<15m) files even when the hard cap is exceeded', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cm-hardcap-'));
   try {
     const now = Date.now();
@@ -229,8 +229,8 @@ test('pruneSpillDir hardMaxFiles evicts fresh (<15m) files once hard cap is exce
       utimesSync(f, new Date(now - (4 - i) * 1000), new Date(now - (4 - i) * 1000));
     }
     const res = pruneSpillDir(dir, { maxFiles: 1, hardMaxFiles: 2, ttlMs: 0, minAgeMs: 15 * 60 * 1000, now });
-    assert.equal(res.removed, 2);
-    assert.equal(readdirSync(dir).length, 2);
+    assert.equal(res.removed, 0);
+    assert.equal(readdirSync(dir).length, 4);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

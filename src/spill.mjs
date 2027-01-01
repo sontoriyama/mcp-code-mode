@@ -850,7 +850,7 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, minAgeMs, hardM
     const overLimit = limit > 0 && kept >= limit;
     const overHardLimit = hardLimit > 0 && kept >= hardLimit;
     const eligibleForCountEviction = minAge === 0 || (now - file.mtime) >= minAge;
-    if (expired || overHardLimit || (overLimit && eligibleForCountEviction)) {
+    if (expired || ((overHardLimit || overLimit) && eligibleForCountEviction)) {
       try {
         unlinkSync(file.path);
         removed += 1;
