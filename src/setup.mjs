@@ -1140,9 +1140,17 @@ function entryFor(spec, { command = DEFAULT_COMMAND, args = DEFAULT_ARGS } = {})
 // Both shapes name the same server, so neither is a conflict. Targets that carry `nest` are compared
 // on the command and its arguments only, which is what every accepted shape has in common.
 function comparableEntry(spec, value) {
-  if (!spec.nest || !isPlainObject(value)) return value;
-  const inner = isPlainObject(value.transport) ? value.transport : value;
-  return { command: inner.command, args: inner.args };
+  if (!isPlainObject(value)) return value;
+  if (spec.nest) {
+    const inner = isPlainObject(value.transport) ? value.transport : value;
+    return { command: inner.command, args: inner.args };
+  }
+  if (!spec.defaultEnv) return value;
+  // Entries written before the default env existed (or carrying exactly the default env) are the
+  // same server: comparing the env too would report a false conflict on repeated --setup.
+  const rest = { ...value };
+  if (rest.env === undefined || sameJson(rest.env, spec.defaultEnv)) delete rest.env;
+  return rest;
 }
 
 function sameEntry(spec, stored, expected) {

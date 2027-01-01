@@ -2783,7 +2783,9 @@ async function main() {
             : (Number.isFinite(payload.spill?.bytes) ? payload.spill.bytes : 0);
           // Only a real spill artifact counts as "moved to disk": with --no-spill the
           // bytes never left the process, so reporting them would inflate `stats`.
-          const spillBytes = payload.spill?.path ? fullBytes : 0;
+          // The artifact size is the redacted byte count, not the raw output size.
+          const spillArtifactBytes = Number.isFinite(payload.spill?.bytes) ? payload.spill.bytes : fullBytes;
+          const spillBytes = payload.spill?.path ? spillArtifactBytes : 0;
           if (fullBytes > 0) {
             recordLocalSavings(computeRunSavings({
               toolCalls: 1,
