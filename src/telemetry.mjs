@@ -304,6 +304,8 @@ function emptyStore() {
     cacheMisses: 0,
     spillsWritten: 0,
     spillBytesWritten: 0,
+    filteredRuns: 0,
+    avoidedChars: 0,
     runsLogged: 0,
     runsLog: [],
     sources: [],
@@ -340,6 +342,7 @@ function sanitizeRunEntry(raw) {
     cacheMisses: nonNegInt(raw.cacheMisses),
     spillsWritten: nonNegInt(raw.spillsWritten),
     spillBytes: nonNegInt(raw.spillBytes),
+    avoidedChars: nonNegInt(raw.avoidedChars),
     ...(sources.length > 0 ? { sources } : {}),
     ...(failure ? { failure } : {}),
   };
@@ -471,6 +474,8 @@ function sanitizeStore(raw) {
     cacheMisses: nonNegInt(raw.cacheMisses),
     spillsWritten: nonNegInt(raw.spillsWritten),
     spillBytesWritten: nonNegInt(raw.spillBytesWritten),
+    filteredRuns: nonNegInt(raw.filteredRuns),
+    avoidedChars: nonNegInt(raw.avoidedChars),
     // Cumulative count of runs ever appended to the ledger (survives the 500-entry cap), so a
     // window note can tell pre-v2 runs apart from runs evicted by the cap.
     runsLogged: Math.max(nonNegInt(raw.runsLogged), runsLog.length),
@@ -545,6 +550,7 @@ export function computeRunSavings({
   shownBytes = 0,
   cacheStats = null,
   spillBytes = 0,
+  avoidedChars = 0,
   sources = null,
   failure = null,
 } = {}) {
@@ -564,6 +570,7 @@ export function computeRunSavings({
   const cacheHitRatePct = roundPct(cacheHits, cacheTotal);
 
   const spilledBytes = nonNegInt(spillBytes);
+  const filteredChars = nonNegInt(avoidedChars);
   const cleanSources = sanitizeSourceEntries(sources);
   const cleanFailure = sanitizeFailureEntry(failure);
 
@@ -580,6 +587,7 @@ export function computeRunSavings({
     cacheTotal,
     cacheHitRatePct,
     spillBytes: spilledBytes,
+    avoidedChars: filteredChars,
     ...(cleanSources.length > 0 ? { sources: cleanSources } : {}),
     ...(cleanFailure ? { failure: cleanFailure } : {}),
   };
@@ -599,6 +607,9 @@ export function formatRunSavingsLine(runSavings) {
   }
   if (runSavings.spillBytes > 0) {
     parts.push(`spill=${runSavings.spillBytes}B`);
+  }
+  if (runSavings.avoidedChars > 0) {
+    parts.push(`filtered=${runSavings.avoidedChars}ch`);
   }
   return `[codemode] savings: ${parts.join(' | ')}\n`;
 }
@@ -685,6 +696,7 @@ export function recordLocalSavings(runSavings, {
       cacheMisses: nonNegInt(runSavings.cacheMisses),
       spillsWritten: nonNegInt(runSavings.spillBytes) > 0 ? 1 : 0,
       spillBytes: nonNegInt(runSavings.spillBytes),
+      avoidedChars: nonNegInt(runSavings.avoidedChars),
       ...(runSources.length > 0 ? { sources: runSources } : {}),
       ...(runFailure ? { failure: runFailure } : {}),
     };
@@ -711,6 +723,8 @@ export function recordLocalSavings(runSavings, {
       cacheMisses: prev.cacheMisses + nonNegInt(runSavings.cacheMisses),
       spillsWritten: prev.spillsWritten + (nonNegInt(runSavings.spillBytes) > 0 ? 1 : 0),
       spillBytesWritten: prev.spillBytesWritten + nonNegInt(runSavings.spillBytes),
+      filteredRuns: prev.filteredRuns + (nonNegInt(runSavings.avoidedChars) > 0 ? 1 : 0),
+      avoidedChars: prev.avoidedChars + nonNegInt(runSavings.avoidedChars),
       runsLogged: prev.runsLogged + 1,
       runsLog,
       sources: nextSources,
@@ -807,6 +821,8 @@ export function readLocalSavingsSummary({
       cacheMisses: store.cacheMisses,
       spillsWritten: store.spillsWritten,
       spillBytesWritten: store.spillBytesWritten,
+      filteredRuns: store.filteredRuns,
+      avoidedChars: store.avoidedChars,
     };
     resolvedSources = store.sources;
     resolvedFailureEvents = store.failureEvents;
@@ -822,6 +838,8 @@ export function readLocalSavingsSummary({
       cacheMisses: 0,
       spillsWritten: 0,
       spillBytesWritten: 0,
+      filteredRuns: 0,
+      avoidedChars: 0,
     };
     let samples = 0;
     for (const entry of store.runsLog) {
@@ -837,6 +855,10 @@ export function readLocalSavingsSummary({
       totals.cacheMisses += entry.cacheMisses;
       totals.spillsWritten += entry.spillsWritten;
       totals.spillBytesWritten += entry.spillBytes;
+      if (entry.avoidedChars > 0) {
+        totals.filteredRuns += 1;
+        totals.avoidedChars += entry.avoidedChars;
+      }
       if (entry.sources) resolvedSources = mergeSources(resolvedSources, entry.sources);
       if (entry.failure) addFailureEvent(resolvedFailureEvents, entry.failure);
     }
@@ -901,6 +923,12 @@ export function readLocalSavingsSummary({
       currentBytes: currentSpillBytes,
       ...(currentSpillsTruncated ? { truncated: true } : {}),
     },
+    ...(totals.avoidedChars > 0 ? {
+      filtered: {
+        runs: totals.filteredRuns,
+        avoidedChars: totals.avoidedChars,
+      },
+    } : {}),
     last24h: computeLast24hSummary(store, nowMs),
     ...(resolvedSources.length > 0 ? { sources: resolvedSources } : {}),
     ...(failureSummary ? { failures: failureSummary } : {}),

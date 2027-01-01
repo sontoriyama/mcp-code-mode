@@ -3899,6 +3899,7 @@ async function main() {
       shownBytes,
       cacheStats: outcome.envelope?.stats?.cache ?? null,
       spillBytes: outPath ? outBytes : 0,
+      avoidedChars: outcome.envelope?.stats?.context?.avoidedChars ?? 0,
       sources: runSources,
       failure: runFailure,
     });
