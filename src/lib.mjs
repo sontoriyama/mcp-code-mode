@@ -62,6 +62,7 @@ import {
   executeProgram,
   ExecutionTimeoutError,
   formatBoundedEnvelope,
+  measurePayload,
   measurePayloadChars,
   parseMaxChars,
   resolveOutDirConfig,
@@ -408,6 +409,7 @@ export async function runProgram(options = {}) {
   const runUnavailable = new Set();
   let toolCalls = 0;
   let upstreamChars = 0;
+  let upstreamBytes = 0;
 
   const scopedRegistry = createScopedTools(registry, {
     signal,
@@ -419,7 +421,9 @@ export async function runProgram(options = {}) {
     ensureAnnotations,
     onToolCall: (name, input) => { toolCalls += 1; return callTrace.begin(name, input); },
     onToolResult: (name, value, token) => {
-      upstreamChars += measurePayloadChars(value);
+      const measured = measurePayload(value);
+      upstreamChars += measured.chars;
+      upstreamBytes += measured.bytes;
       callTrace.end(name, value, token);
     },
   });
@@ -466,7 +470,9 @@ export async function runProgram(options = {}) {
       return registry.call(toolName, inp, opts);
     };
     const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, signal) : invoke(input ?? {}));
-    upstreamChars += measurePayloadChars(res);
+    const measured = measurePayload(res);
+    upstreamChars += measured.chars;
+    upstreamBytes += measured.bytes;
     callTrace.end(toolName, res, traceToken);
     return res;
   };
@@ -508,6 +514,7 @@ export async function runProgram(options = {}) {
       getUnavailable: () => [...runUnavailable],
       getToolCallCount: () => toolCalls,
       getUpstreamChars: () => upstreamChars,
+      getUpstreamBytes: () => upstreamBytes,
       getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
       callTrace,
       getCallTrace: () => callTrace.snapshot(),

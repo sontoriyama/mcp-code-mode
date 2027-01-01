@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- Additive `savings: { rawBytes, sentBytes, avoided }` in real UTF-8 byte integers on program/`run_code` envelopes (CLI, `--serve-mcp run_code`, `lib.runProgram`, full and `--compact`) and `wrap` JSON payloads: `rawBytes` is upstream payload bytes (program) or captured raw output bytes (`wrap`), `sentBytes` is the delivered JSON byte length including `savings`, and `avoided = rawBytes - sentBytes`. Emitted only when `avoided > 0` (omitted for truncated/bounded envelopes and `wrap` passthrough), computed by `src/savings.mjs` (`computeEnvelopeSavings`), and independent of `stats.context`/`stats.tokens`.
+- Additive top-level `code` (string) and `next` (literal remedy string) on error JSON envelopes when the error code is known (timeouts use `TIMEOUT`; unknown/non-code errors omit both; `describe_tool` `NOT_AVAILABLE` errors carry them too). `SpillSecurityError` gains code `SPILL_OUTSIDE`. Error remedies and compact `hint` prose now derive from a single map in `src/error-next.mjs` (`ERROR_NEXT` / `errorNext`), fixing the ghost `STATE_MAX_KEYS`/`STATE_MAX_BYTES` hint mapping (now `STATE_LIMIT_EXCEEDED`); `WRITE_PLAN_*` codes are mapped and `--verify-plan`/`--execute-plan` JSON errors carry top-level `code`/`next`.
+- Docs, `--help`/`--help-all`, `schemas/compact-envelope.schema.json` and `types.d.ts` updated to match the additive envelope fields and point error-remedy prose to `src/error-next.mjs`; new tests in `test/p0-savings.test.mjs` and `test/p0-error-next.test.mjs`.
+
 ## [2.43.1] - 2027-01-01
 
 ### Changed

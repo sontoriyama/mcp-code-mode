@@ -61,6 +61,7 @@ import {
   resolveWrapPreset,
 } from './recipes.mjs';
 import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
+import { errorNext } from './error-next.mjs';
 import {
   classifyCallSource,
   computeRunSavings,
@@ -93,6 +94,7 @@ import {
   executeProgram,
   ExecutionTimeoutError,
   formatBoundedEnvelope,
+  measurePayload,
   measurePayloadChars,
   MIN_MAX_CHARS,
   parseIncludeStackEnv,
@@ -2162,6 +2164,7 @@ function usageShortText() {
     '  --sandbox <none|quickjs> | --audit-log <f> | --max-tool-calls <n> | --validate | --dry-run',
     '',
     'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]). Stats/gain print text unless --json.',
+    'envelope: additive savings: { rawBytes, sentBytes, avoided } (UTF-8 bytes, only when avoided > 0) and top-level code/next on error envelopes for known runner codes (remedies from src/error-next.mjs).',
     'Run "mcp-code-mode --help-all" for all 50+ flags, guardrails, and runtime details.',
   ].join('\n');
 }
@@ -2219,7 +2222,8 @@ function usageText() {
     'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED. --deny-servers <csv> excludes entire MCP server aliases (equivalent to --deny-tools mcp.<alias>.*); any 100%-denied MCP server is never spawned. Tools only: --deny-tools/--allow-tools match MCP/bridge tool names; execTool/execJson command labels are not gated by them (use --allow-exec/--deny-exec, --policy readonly, or --sandbox quickjs to restrict direct commands).',
     'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
-    'compact: --compact emits minified single-line JSON on stdout (default in read mode via --policy readonly / --preset read, and default in --serve-mcp run_code; pass --full or run_code({ verbose: true }) for the full canonical debug envelope; --doctor --compact prints a < 1.5 KB summary; otherwise --compact/--preset exit 2 on non-program modes or --validate; --help and --version take precedence and exit 0). Keeps ok, result/error, single-line recovery hint on error/truncation, spill.path, non-empty logs/unavailable, timedOut, cancelled, quota, sandbox (when non-none), truncation fields, and redacted count when secrets were scrubbed; omits version, program, startedAt, finishedAt, empty logs, and stats. Disk spills and read_spill remain full canonical JSON.',
+    'compact: --compact emits minified single-line JSON on stdout (default in read mode via --policy readonly / --preset read, and default in --serve-mcp run_code; pass --full or run_code({ verbose: true }) for the full canonical debug envelope; --doctor --compact prints a < 1.5 KB summary; otherwise --compact/--preset exit 2 on non-program modes or --validate; --help and --version take precedence and exit 0). Keeps ok, result/error, single-line recovery hint on error/truncation, spill.path, non-empty logs/unavailable, timedOut, cancelled, quota, sandbox (when non-none), truncation fields, redacted count when secrets were scrubbed, additive savings: { rawBytes, sentBytes, avoided } (UTF-8 bytes, only when avoided > 0), and top-level code/next on known error codes; omits version, program, startedAt, finishedAt, empty logs, and stats. Disk spills and read_spill remain full canonical JSON.',
+    'envelope: additive savings: { rawBytes, sentBytes, avoided } (real UTF-8 byte integers, emitted only when avoided > 0; also on wrap JSON payloads, omitted for truncated/bounded envelopes and wrap passthrough) and top-level code/next on error JSON envelopes for known runner codes (timeouts use TIMEOUT; unknown errors omit both). Error remedies and compact hints derive from the single map in src/error-next.mjs (ERROR_NEXT / errorNext); spill confinement errors carry code SPILL_OUTSIDE.',
     'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, whsec_, FlyV1/flyv1, AKIA/ASIA, tvly-, gsk_, hf_, BSA), PEM private keys, URL user:pass@, sensitive field names (apiKey/api_key/token/secret/password/passwd/authorization/cookie/client_secret in objects and key=value or key: value text) and high-entropy long tokens to [redacted] while leaving paths, UUIDs, 32-char Chrome extension IDs, 40/64-char hex SHAs, SRI sha256-/sha512- hashes, printable base64 and hyphen/underscore identifiers intact; counted in stats.redaction.count. Add custom patterns with repeatable --redact-pattern <regex> (or config.redactPatterns in the library; invalid regexes, >200-char patterns or patterns outside the safe subset (groups, alternation, wildcard dot, backrefs, nested quantifiers, >1 unbounded quantifier, bounds >1000) exit 2); pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
     'savings: strictly local-only (zero network, no payloads). Runs silently record numeric counters (collapsed calls, --compact bytes before/after, readOnlyHint cache hit rate, spill bytes) to a dedicated local telemetry file outside the spill directory (override with CODEMODE_TELEMETRY_DIR or CODEMODE_TELEMETRY_FILE), surfaced in --doctor. Pass --savings (or CODEMODE_SAVINGS_SUMMARY=1) to print a 1-line summary to stderr after a batch; pass --no-telemetry (or CODEMODE_NO_TELEMETRY=1) to disable recording and display completely.',
@@ -2867,15 +2871,21 @@ async function main() {
       const finalPayload = opts.redact ? redactDeep(payload, { patterns: opts.redactPatterns }).value : payload;
       console.log(safeJsonStringify(finalPayload));
     };
+    const planErrorFields = (code) => {
+      const next = errorNext(code);
+      return next ? { code, next } : {};
+    };
     if (opts.mode === 'verify-plan') {
       try {
         const info = validateWritePlan(plan);
         emitPlanJson({ ok: true, ...info });
         return;
       } catch (e) {
+        const code = e?.code ?? WRITE_PLAN_CODES.INVALID;
         emitPlanJson({
           ok: false,
-          error: { code: e?.code ?? WRITE_PLAN_CODES.INVALID, message: e instanceof Error ? e.message : String(e) },
+          ...planErrorFields(code),
+          error: { code, message: e instanceof Error ? e.message : String(e) },
         });
         process.exitCode = EXIT_CODES.PROGRAM_ERROR;
         return;
@@ -2947,10 +2957,12 @@ async function main() {
       emitPlanJson(outcome);
       return;
     } catch (e) {
+      const code = e?.code ?? WRITE_PLAN_CODES.DISPATCH_ERROR;
       emitPlanJson({
         ok: false,
+        ...planErrorFields(code),
         error: {
-          code: e?.code ?? WRITE_PLAN_CODES.DISPATCH_ERROR,
+          code,
           message: e instanceof Error ? e.message : String(e),
           ...(e?.details ? { details: e.details } : {}),
         },
@@ -3718,6 +3730,7 @@ async function main() {
   const cliController = new AbortController();
   let cliToolCalls = 0;
   let cliUpstreamChars = 0;
+  let cliUpstreamBytes = 0;
   const cliSourceCounter = createCallSourceCounter();
   const cliTrace = trackCallSources(createCallTrace({ limit: opts.callTraceLimit }), cliSourceCounter);
   const mergedReadOnlyTools = [
@@ -3769,7 +3782,9 @@ async function main() {
     ensureAnnotations,
     onToolCall: (name, input) => { cliToolCalls += 1; return cliTrace.begin(name, input); },
     onToolResult: (name, val, token) => {
-      cliUpstreamChars += measurePayloadChars(val);
+      const measured = measurePayload(val);
+      cliUpstreamChars += measured.chars;
+      cliUpstreamBytes += measured.bytes;
       cliTrace.end(name, val, token);
     },
   });
@@ -3815,7 +3830,9 @@ async function main() {
       return registry.call(toolName, inp, merged);
     };
     const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, cliController.signal) : invoke(input ?? {}));
-    cliUpstreamChars += measurePayloadChars(res);
+    const measured = measurePayload(res);
+    cliUpstreamChars += measured.chars;
+    cliUpstreamBytes += measured.bytes;
     cliTrace.end(toolName, res, traceToken);
     return res;
   };
@@ -3861,6 +3878,7 @@ async function main() {
         getUnavailable: () => [...runUnavailable],
         getToolCallCount: () => cliToolCalls,
         getUpstreamChars: () => cliUpstreamChars,
+        getUpstreamBytes: () => cliUpstreamBytes,
         getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
         getCacheStats,
         callTrace: cliTrace,

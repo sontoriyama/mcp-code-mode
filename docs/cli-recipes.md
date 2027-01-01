@@ -105,6 +105,10 @@ Runs any command and passes stdout/stderr through directly when combined output 
 captured bytes, including non-UTF-8 output). Above the threshold, writes the captured redacted
 output to the spill file and prints a compact JSON summary with `head`, `tail`, line count, matching
 lines for `--grep` (case-insensitive, default `error|fail|warn|\bnot ok\b`), and the spill path.
+When the JSON payload avoids bytes compared with the captured output it also carries the additive
+`savings: { rawBytes, sentBytes, avoided }` field (`rawBytes` = captured raw output bytes for `wrap`, including `--diff`, `sentBytes` =
+emitted JSON byte length, `avoided = rawBytes - sentBytes`), omitted when `avoided <= 0` and in
+passthrough mode (see `docs/recipes.md`).
 Before clipping, the summary is normalized by `src/wrap-normalize.mjs`: ANSI SGR/OSC sequences
 are stripped, carriage-return progress bars collapse to their final state, consecutive
 identical lines are deduplicated with an explicit `×N` counter, and repetitive vendor stack

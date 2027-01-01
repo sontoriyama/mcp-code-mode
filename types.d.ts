@@ -297,6 +297,15 @@ export interface ResultShape {
   truncatedItemKeys?: boolean;
 }
 
+export interface EnvelopeSavings {
+  /** Upstream payload bytes (program modes) or captured raw output bytes (`wrap`). */
+  rawBytes: number;
+  /** UTF-8 bytes of the delivered JSON payload including `savings`. */
+  sentBytes: number;
+  /** `rawBytes - sentBytes`, always > 0 when present. */
+  avoided: number;
+}
+
 export interface CodeModeEnvelope {
   ok: boolean;
   version: string;
@@ -314,6 +323,12 @@ export interface CodeModeEnvelope {
   /** Cheap deterministic shape of `result` when spilled and budget allows. */
   resultShape?: ResultShape;
   error?: EnvelopeError;
+  /** Additive mirror of `error.code` when the error carries a known runner code. */
+  code?: string;
+  /** Additive literal single-line remedy from `src/error-next.mjs` (`ERROR_NEXT`). */
+  next?: string;
+  /** Additive UTF-8 byte savings; present only when `avoided > 0`. */
+  savings?: EnvelopeSavings;
   timedOut?: boolean;
   cancelled?: boolean;
   /** Upstream aliases that could not be reached during this run. */
@@ -352,6 +367,12 @@ export interface CompactEnvelope {
   resultHeadIsPartial?: boolean;
   resultShape?: ResultShape;
   error?: EnvelopeError;
+  /** Additive mirror of `error.code` when the error carries a known runner code. */
+  code?: string;
+  /** Additive literal single-line remedy from `src/error-next.mjs` (`ERROR_NEXT`). */
+  next?: string;
+  /** Additive UTF-8 byte savings; present only when `avoided > 0`. */
+  savings?: EnvelopeSavings;
   /** Optional single-line actionable hint on error or truncation. */
   hint?: string;
   timedOut?: boolean;

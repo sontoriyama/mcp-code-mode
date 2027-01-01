@@ -901,7 +901,7 @@ test('P1.5 & P1.6: schemas/ packaged in package.json, runtime payloads conform t
     { ok: false, error: { kind: 'tool-call', toolName: 'mcp.x.y', code: 'READONLY_POLICY_BLOCKED', message: 'readonly' } },
     { ok: false, error: { kind: 'exception', code: 'QUOTA_TOOL_CALLS', message: 'quota' } },
     { ok: false, error: { kind: 'exception', code: 'SUBCALL_TIMEOUT', message: 'subcall' } },
-    { ok: false, error: { kind: 'exception', code: 'STATE_MAX_KEYS', message: 'state' } },
+    { ok: false, error: { kind: 'exception', code: 'STATE_LIMIT_EXCEEDED', message: 'state' } },
     { ok: false, error: { kind: 'sandbox', code: 'SANDBOX_UNAVAILABLE', message: 'quickjs missing' } },
     { ok: false, error: { kind: 'sandbox', code: 'SANDBOX_ESCAPE_BLOCKED', message: 'escape' } },
     { ok: false, error: { kind: 'process-exit', exitCode: 1, message: 'process.exit blocked' } },

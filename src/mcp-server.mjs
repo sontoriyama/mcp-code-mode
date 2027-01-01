@@ -9,9 +9,10 @@ import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
 import { createRunDispatch, extractMetaCorrelationId } from './audit.mjs';
 import { parseRedactPatterns, redactText } from './redact.mjs';
+import { errorNext } from './error-next.mjs';
 import { QUOTA_BUDGET, normalizeQuotaLimits } from './quota.mjs';
 import { runWithCacheStatsScope } from './cache.mjs';
-import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify, searchSpill } from './executor.mjs';
+import { applyEnvelopeRedaction, capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayload, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, parseNoSpillEnv, readSpillPage, resolveOutDirConfig, safeJsonStringify, searchSpill } from './executor.mjs';
 import { findClosestMatch, mergeSignals, tokenEstimate } from './core.mjs';
 import { formatEntrySignature } from './ts-types.mjs';
 import { DEFAULT_SEARCH_LIMIT, searchTools, sortToolsForFilter } from './tool-search.mjs';
@@ -969,6 +970,7 @@ export function createDispatcher({
         try {
           let runToolCalls = 0;
           let runUpstreamChars = 0;
+          let runUpstreamBytes = 0;
           const callTrace = trackCallSources(createCallTrace({ limit: callTraceLimit }), runSourceCounter);
           const runPolicy = createPolicyState({
             allowDestructive,
@@ -1025,7 +1027,9 @@ export function createDispatcher({
             checkAvailable,
             onToolCall: (name, input) => { runToolCalls += 1; return callTrace.begin(name, input); },
             onToolResult: (name, val, token) => {
-              runUpstreamChars += measurePayloadChars(val);
+              const measured = measurePayload(val);
+              runUpstreamChars += measured.chars;
+              runUpstreamBytes += measured.bytes;
               callTrace.end(name, val, token);
             },
           });
@@ -1064,6 +1068,7 @@ export function createDispatcher({
             getUnavailable: () => [...runUnavailable],
             getToolCallCount: () => runToolCalls,
             getUpstreamChars: () => runUpstreamChars,
+            getUpstreamBytes: () => runUpstreamBytes,
             getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
             getCacheStats: typeof getCacheStats === 'function' ? () => getCacheStats() : undefined,
             callTrace,
@@ -1139,7 +1144,9 @@ export function createDispatcher({
                 return registry.call(toolName, inp, merged);
               };
               const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, controller.signal) : invoke(input ?? {}));
-              runUpstreamChars += measurePayloadChars(res);
+              const measured = measurePayload(res);
+              runUpstreamChars += measured.chars;
+              runUpstreamBytes += measured.bytes;
               callTrace.end(toolName, res, traceToken);
               return res;
             },
@@ -1461,6 +1468,8 @@ export function createDispatcher({
               content: [{ type: 'text', text: message }],
               structuredContent: {
                 ok: false,
+                code: NOT_AVAILABLE,
+                next: errorNext(NOT_AVAILABLE),
                 error: {
                   code: NOT_AVAILABLE,
                   alias: failedAlias,

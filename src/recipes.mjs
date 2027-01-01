@@ -5,6 +5,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { buildSpawnSpec } from './core.mjs';
 import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
+import { computeEnvelopeSavingsWithText } from './savings.mjs';
 import { createSpillStreamWriter, writeSpillArtifact } from './spill.mjs';
 import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory, withRecipeHistoryLock } from './recipe-history.mjs';
 import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, looksLikeNodeTestOutput, parseRunnerOutput, unwrapPackageRunner } from './recipe-runners.mjs';
@@ -1441,6 +1442,20 @@ async function executeRecipeInner({
           const ghSummary = summarizeGhJsonOutput(ghSummarySource, { maxItems });
           if (ghSummary && (ghSummary.prunedKeys > 0 || (ghSummary.omittedItems ?? 0) > 0)) {
             const spill = spillFullOutput({ text: ghSummarySource, label: 'wrap', spillDir, redact, patterns, noSpill, preScrubbed: true });
+            const basePayload = {
+              ok: exitCode === 0,
+              recipe: 'wrap',
+              preset: 'gh',
+              command: label,
+              exitCode,
+              ...(outcome.signal ? { signal: outcome.signal } : {}),
+              ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+              bytes: totalBytes,
+              structuredSummary: ghSummary,
+              spill,
+              ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+            };
+            const savings = computeEnvelopeSavingsWithText(totalBytes, (cand) => safeJsonStringify(cand ? { ...basePayload, savings: cand } : basePayload))?.savings ?? null;
             return {
               passthrough: false,
               payload: {
@@ -1453,6 +1468,7 @@ async function executeRecipeInner({
                 ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
                 bytes: totalBytes,
                 structuredSummary: ghSummary,
+                ...(savings ? { savings } : {}),
                 spill,
                 ...(spillFailed(spill) ? { spillDegraded: true } : {}),
               },
@@ -1589,6 +1605,27 @@ async function executeRecipeInner({
         flaky: diffFlaky.items,
         ...(Object.values(diffOmitted).some((n) => n > 0) ? { omitted: diffOmitted } : {}),
       };
+      const basePayload = {
+        ok: exitCode === 0,
+        recipe: 'wrap',
+        ...(resolvedPreset ? { preset: resolvedPreset } : {}),
+        command: label,
+        exitCode,
+        ...(outcome.signal ? { signal: outcome.signal } : {}),
+        ...(outcome.truncated ? { outputTruncated: true } : {}),
+        ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+        ...(noSpill ? { historyUnavailable: true } : {}),
+        ...(historySaveFailed ? { historySaveFailed: true } : {}),
+        identical: computed.identical,
+        ...normalizationField,
+        ...(structuredSummary ? { structuredSummary } : {}),
+        ...(computed.summary ? { summary: computed.summary } : {}),
+        diff: diffPayload,
+        counts: summary.counts,
+        spill,
+        ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+      };
+      const savings = computeEnvelopeSavingsWithText(totalBytes, (cand) => safeJsonStringify(cand ? { ...basePayload, savings: cand } : basePayload))?.savings ?? null;
       return {
         passthrough: false,
         payload: {
@@ -1608,12 +1645,36 @@ async function executeRecipeInner({
           ...(computed.summary ? { summary: computed.summary } : {}),
           diff: diffPayload,
           counts: summary.counts,
+          ...(savings ? { savings } : {}),
           spill,
           ...(spillFailed(spill) ? { spillDegraded: true } : {}),
         },
         exitCode,
       };
     }
+    const basePayload = {
+      ok: exitCode === 0,
+      recipe: 'wrap',
+      ...(resolvedPreset ? { preset: resolvedPreset } : {}),
+      command: label,
+      exitCode,
+      ...(outcome.signal ? { signal: outcome.signal } : {}),
+      ...(outcome.truncated ? { outputTruncated: true } : {}),
+      ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+      thresholdBytes,
+      bytes: totalBytes,
+      ...normalizationField,
+      ...(structuredSummary ? { structuredSummary } : {}),
+      counts: summary.counts,
+      head: summary.head,
+      tail: summary.tail,
+      matches: summary.matches,
+      omittedMatches: summary.omittedMatches,
+      spill,
+      ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+      ...(historySaveFailed ? { historySaveFailed: true } : {}),
+    };
+    const savings = computeEnvelopeSavingsWithText(totalBytes, (cand) => safeJsonStringify(cand ? { ...basePayload, savings: cand } : basePayload))?.savings ?? null;
     return {
       passthrough: false,
       payload: {
@@ -1634,6 +1695,7 @@ async function executeRecipeInner({
         tail: summary.tail,
         matches: summary.matches,
         omittedMatches: summary.omittedMatches,
+        ...(savings ? { savings } : {}),
         spill,
         ...(spillFailed(spill) ? { spillDegraded: true } : {}),
         ...(historySaveFailed ? { historySaveFailed: true } : {}),
