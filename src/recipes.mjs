@@ -7,7 +7,7 @@ import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import { createSpillStreamWriter, writeSpillArtifact } from './spill.mjs';
 import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory, withRecipeHistoryLock } from './recipe-history.mjs';
-import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, parseRunnerOutput, unwrapPackageRunner } from './recipe-runners.mjs';
+import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, looksLikeNodeTestOutput, parseRunnerOutput, unwrapPackageRunner } from './recipe-runners.mjs';
 import { findPluginRecipe } from './plugin-loader.mjs';
 import { normalizeOutput } from './wrap-normalize.mjs';
 import {
@@ -1020,12 +1020,23 @@ async function executeRecipeInner({
     const summary = name === 'test'
       ? summarizeTestOutput(outcome.stdout, outcome.stderr)
       : summarizeBuildOutput(outcome.stdout, outcome.stderr);
-    const native = name === 'test' && runner
-      ? parseRunnerOutput(runner, execCommand, outcome.stdout, outcome.stderr, { cwd, scrubFn })
+    // An undetected runner (e.g. `npm test` -> `node --test`) still gets structured counts
+    // and failingTests when its output carries Node's spec/TAP summary lines. `runner` stays
+    // null so reporter flags and rerun rewriting behave exactly as for any generic command.
+    const undetectedNodeTest = name === 'test' && !runner
+      && looksLikeNodeTestOutput(`${outcome.stdout ?? ''}\n${outcome.stderr ?? ''}`);
+    const native = name === 'test' && (runner || undetectedNodeTest)
+      ? parseRunnerOutput(runner ?? 'node-test', execCommand, outcome.stdout, outcome.stderr, { cwd, scrubFn })
       : null;
     const raw = `${normalizeText(outcome.stdout)}${outcome.stderr ? `\n${normalizeText(outcome.stderr)}` : ''}`;
     const spill = spillFullOutput({ text: raw, label: name, spillDir, redact, patterns, noSpill });
-    const boundedList = bounded(summary[name === 'test' ? 'failures' : 'issues'].map((l) => scrubFn(l)), maxItems);
+    const summaryIssueLines = summary[name === 'test' ? 'failures' : 'issues'];
+    // For an undetected Node runner the line-based summary does not recognize `\u2716` result
+    // lines, so surface the parsed failing test names instead of an empty failures list.
+    const specFailureFallback = name === 'test' && !runner && native && summaryIssueLines.length === 0
+      ? native.failingTests.map((t) => `${t.name}${t.file ? ` (${t.file}${t.line ? `:${t.line}` : ''})` : ''}`)
+      : [];
+    const boundedList = bounded([...summaryIssueLines, ...specFailureFallback].map((l) => scrubFn(l)), maxItems);
 
     const nativeFailing = native
       ? native.failingTests.map(({ rawName: _raw, ...rest }) => rest)
@@ -1110,7 +1121,7 @@ async function executeRecipeInner({
       ...(outcome.truncated ? { outputTruncated: true } : {}),
       ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
       ...(rerunMeta ?? {}),
-      ...(native ? { runner } : {}),
+      ...(native && runner ? { runner } : {}),
       counts,
       [name === 'test' ? 'failures' : 'issues']: boundedList.items,
       ...(boundedNative ? { failingTests: boundedNative.items } : {}),

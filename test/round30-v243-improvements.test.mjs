@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -13,9 +13,53 @@ import {
 } from '../src/telemetry.mjs';
 import { buildStatsReport, formatStatsHuman } from '../src/stats.mjs';
 import { describeMcpEntry, setupMcpEntries } from '../src/setup.mjs';
+import { looksLikeNodeTestOutput, parseRunnerOutput } from '../src/recipe-runners.mjs';
 
 const RUN_MJS = resolve('src/run.mjs');
 const MCP_SERVER_SRC = readFileSync(resolve('src/mcp-server.mjs'), 'utf8');
+
+const NODE_SPEC_FAILURE_SAMPLE = [
+  '\u2716 spec reporter failure is named (1.3193ms)',
+  '\u2714 passing sibling (0.2079ms)',
+  '\u2139 tests 2',
+  '\u2139 suites 0',
+  '\u2139 pass 1',
+  '\u2139 fail 1',
+  '\u2139 cancelled 0',
+  '\u2139 skipped 0',
+  '\u2139 todo 0',
+  '\u2139 duration_ms 80.9179',
+  '',
+  '\u2716 failing tests:',
+  '',
+  'test at fail.test.mjs:3:1',
+  '\u2716 spec reporter failure is named (1.3193ms)',
+  '  AssertionError [ERR_ASSERTION]: boom',
+  '  ',
+  '  1 !== 2',
+  '  ',
+  '      at TestContext.<anonymous> (file:///tmp/probe/fail.test.mjs:3:55)',
+  '',
+].join('\n');
+
+const NODE_SPEC_MODULE_CRASH_SAMPLE = [
+  '\u2716 throw.test.mjs (59.2309ms)',
+  '\u2139 tests 1',
+  '\u2139 suites 0',
+  '\u2139 pass 0',
+  '\u2139 fail 1',
+  '\u2139 cancelled 0',
+  '\u2139 skipped 0',
+  '\u2139 todo 0',
+  '\u2139 duration_ms 60.1',
+  '',
+  '\u2716 failing tests:',
+  '',
+  'test at throw.test.mjs:1:1',
+  '\u2716 throw.test.mjs (59.2309ms)',
+  "  'test failed'",
+  '',
+].join('\n');
 
 function withFakeCliOnPath(fn) {
   const binDir = mkdtempSync(join(tmpdir(), 'cm-r30-bin-'));
@@ -165,6 +209,98 @@ test('R30 P1: real CLI run with execResult records avoidedChars > 0 in local tel
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
+});
+
+test('R30 A1: parseNodeTest parses the spec reporter failing tests section', () => {
+  const parsed = parseRunnerOutput('node-test', ['npm', 'test'], NODE_SPEC_FAILURE_SAMPLE, '');
+  assert.deepEqual(parsed.counts, { passed: 1, failed: 1, total: 2 });
+  assert.equal(parsed.failingTests.length, 1);
+  const failure = parsed.failingTests[0];
+  assert.equal(failure.name, 'spec reporter failure is named');
+  assert.equal(failure.file, 'fail.test.mjs');
+  assert.equal(failure.line, 3);
+  assert.match(failure.message, /AssertionError/);
+  assert.match(failure.message, /boom/);
+  assert.equal(failure.message.includes('\n'), false);
+
+  const crash = parseRunnerOutput('node-test', ['npm', 'test'], NODE_SPEC_MODULE_CRASH_SAMPLE, '');
+  assert.deepEqual(crash.counts, { passed: 0, failed: 1, total: 1 });
+  assert.equal(crash.failingTests.length, 1);
+  assert.equal(crash.failingTests[0].name, 'throw.test.mjs');
+  assert.equal(crash.failingTests[0].file, 'throw.test.mjs');
+  assert.equal(crash.failingTests[0].line, 1);
+  assert.match(crash.failingTests[0].message, /test failed/);
+});
+
+test('R30 A1: looksLikeNodeTestOutput detects Node spec/TAP summaries only', () => {
+  assert.equal(looksLikeNodeTestOutput(NODE_SPEC_FAILURE_SAMPLE), true);
+  assert.equal(looksLikeNodeTestOutput('\u2139 tests 1\n\u2139 pass 1\n\u2139 fail 0\n'), true);
+  assert.equal(looksLikeNodeTestOutput('TAP version 13\nok 1 - works\n# tests 1\n# pass 1\n# fail 0\n'), true);
+  assert.equal(looksLikeNodeTestOutput('FAIL src/a.test.ts\nTests: 1 failed, 1 passed, 2 total\n'), false);
+  assert.equal(looksLikeNodeTestOutput('Test Files  1 failed (1)\nTests  1 failed | 1 passed (2)\n'), false);
+  assert.equal(looksLikeNodeTestOutput('not ok 1 - works\n'), false);
+});
+
+test('R30 A1: undetected runner (npm test) parses Node spec reporter failures', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cm-r30-node-spec-'));
+  try {
+    const spillDir = join(root, 'spills');
+    mkdirSync(spillDir, { recursive: true });
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({ name: 'probe', private: true, scripts: { test: 'node --test' } }),
+      'utf8',
+    );
+    writeFileSync(join(root, 'fail.test.mjs'), [
+      "import test from 'node:test';",
+      "import assert from 'node:assert/strict';",
+      "test('spec reporter failure is named', () => { assert.equal(1, 2, 'boom'); });",
+      "test('passing sibling', () => {});",
+      '',
+    ].join('\n'), 'utf8');
+    const env = {
+      ...process.env,
+      CODEMODE_QUIET: '1',
+      CODEMODE_TELEMETRY_DIR: join(root, 'tel'),
+      CODEMODE_OUT_DIR: spillDir,
+    };
+    delete env.CODEMODE_NO_TELEMETRY;
+    delete env.CODEMODE_TELEMETRY;
+    // The outer `node --test` sets NODE_TEST_CONTEXT; a nested `node --test` would treat itself
+    // as a reporter child and exit 0 without running the temp project's tests.
+    delete env.NODE_TEST_CONTEXT;
+    const res = spawnSync(process.execPath, [RUN_MJS, 'test', '--spill-dir', spillDir, '--', 'npm', 'test'], {
+      cwd: root,
+      env,
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 1, res.stderr);
+    const payload = JSON.parse(res.stdout);
+    assert.equal(payload.ok, false);
+    assert.equal(payload.counts.passed, 1);
+    assert.equal(payload.counts.failed, 1);
+    assert.equal(payload.counts.total, 2);
+    assert.equal(payload.failures.length, 1);
+    assert.match(payload.failures[0], /spec reporter failure is named/);
+    assert.equal(payload.failingTests.length, 1);
+    assert.equal(payload.failingTests[0].name, 'spec reporter failure is named');
+    assert.equal(payload.failingTests[0].file, 'fail.test.mjs');
+    assert.equal(payload.failingTests[0].line, 3);
+    assert.equal(Object.hasOwn(payload, 'runner'), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('R30 A1: parseNodeTest keeps TAP not ok parsing intact', () => {
+  const tap = 'TAP version 13\nok 1 - multiplies\nnot ok 2 - adds numbers\n  ---\n  location: \'test/a.test.mjs:12:3\'\n  error: \'expected 3 to equal 4\'\n  ...\n# tests 2\n# pass 1\n# fail 1\n';
+  const parsed = parseRunnerOutput('node-test', ['node', '--test'], tap, '');
+  assert.deepEqual(parsed.counts, { passed: 1, failed: 1, total: 2 });
+  assert.equal(parsed.failingTests.length, 1);
+  assert.equal(parsed.failingTests[0].name, 'adds numbers');
+  assert.equal(parsed.failingTests[0].file, 'test/a.test.mjs');
+  assert.equal(parsed.failingTests[0].line, 12);
+  assert.equal(parsed.failingTests[0].message, 'expected 3 to equal 4');
 });
 
 test('R30 P2: setup sets CODEMODE_MAX_OUTPUT_CHARS=7500 only for Antigravity targets and describeMcpEntry handles default, passthrough, legacy, and tampered env', () => {

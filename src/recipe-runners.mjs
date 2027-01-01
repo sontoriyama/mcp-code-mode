@@ -160,6 +160,24 @@ function summaryCount(lines, key) {
   return tap !== null ? tap : specCount(lines, key);
 }
 
+export function looksLikeNodeTestOutput(text) {
+  const cleaned = stripAnsi(String(text ?? '')).replace(/\r\n/g, '\n');
+  const lines = cleaned.split('\n');
+  let specSummary = false;
+  let tapTests = false;
+  let tapPass = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (/^\u2139\s+(?:tests|pass|fail)\s+\d+\s*$/.test(line)) {
+      specSummary = true;
+      continue;
+    }
+    if (/^#\s*tests\s+\d+\s*$/.test(line)) tapTests = true;
+    else if (/^#\s*pass\s+\d+\s*$/.test(line)) tapPass = true;
+  }
+  return specSummary || (tapTests && tapPass);
+}
+
 function parseNodeTest(stdout, stderr, scrubFn) {
   const text = `${String(stdout ?? '')}\n${String(stderr ?? '')}`.replace(/\r\n/g, '\n');
   const lines = text.split('\n');
@@ -220,6 +238,66 @@ function parseNodeTest(stdout, stderr, scrubFn) {
       line,
       message: message ? clip(message, scrubFn) : null,
     });
+  }
+  // Node's default spec reporter prints a `\u2716 failing tests:` section after the summary:
+  // a `test at <file>:<line>:<col>` line (or `suite at ...`), then `\u2716 <name> (<ms>ms)`,
+  // then the indented error block. Parse it without touching TAP `not ok` handling above.
+  const failingHeaderIdx = lines.findIndex((l) => l.trim() === '\u2716 failing tests:');
+  if (failingHeaderIdx >= 0) {
+    let i = failingHeaderIdx + 1;
+    while (i < lines.length) {
+      const rawLine = lines[i];
+      const trimmed = rawLine.trim();
+      if (trimmed === '') {
+        i += 1;
+        continue;
+      }
+      // Block headers live at column 0; indented lines belong to the previous block.
+      if (rawLine !== trimmed) {
+        i += 1;
+        continue;
+      }
+      const locM = /^(?:test|suite) at\s+(.+)$/.exec(trimmed);
+      if (!locM) {
+        i += 1;
+        continue;
+      }
+      const parsedLoc = parseLocation(locM[1]);
+      let j = i + 1;
+      while (j < lines.length && lines[j].trim() === '') j += 1;
+      if (j >= lines.length) break;
+      const nameM = /^\u2716\s+(.+)$/.exec(lines[j].trim());
+      if (!nameM) {
+        i = j + 1;
+        continue;
+      }
+      const rawName = nameM[1].trim().replace(/\s+\(\d+(?:\.\d+)?\s*m?s\)$/, '');
+      const bodyLines = [];
+      let k = j + 1;
+      while (k < lines.length) {
+        const bodyRaw = lines[k];
+        const bodyTrimmed = bodyRaw.trim();
+        if (bodyTrimmed === '') {
+          k += 1;
+          continue;
+        }
+        const indent = bodyRaw.length - bodyRaw.trimStart().length;
+        if (indent === 0) break;
+        bodyLines.push(bodyTrimmed);
+        k += 1;
+      }
+      const message = bodyLines.length
+        ? scrubFn(bodyLines.join('\n')).replace(/\s*\n\s*/g, ' ').trim()
+        : '';
+      failingTests.push({
+        name: clip(rawName, scrubFn),
+        rawName,
+        file: parsedLoc.file ? clip(parsedLoc.file, scrubFn) : null,
+        line: parsedLoc.line,
+        message: message ? clip(message, scrubFn) : null,
+      });
+      i = k;
+    }
   }
   const passed = summaryCount(lines, 'pass');
   const failed = summaryCount(lines, 'fail');
