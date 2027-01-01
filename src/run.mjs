@@ -2772,7 +2772,30 @@ async function main() {
         else if (result.stderr) process.stderr.write(result.stderr);
       } else {
         // executeRecipe already scrubs every text field, so no second redaction pass here.
-        console.log(safeJsonStringify(result.payload));
+        const emitted = safeJsonStringify(result.payload);
+        console.log(emitted);
+        if (!opts.noTelemetry) {
+          // Recipe savings were invisible to `stats`: mirror the program path by recording
+          // the bytes that went to the spill instead of the context.
+          const payload = result.payload ?? {};
+          const fullBytes = Number.isFinite(payload.bytes)
+            ? payload.bytes
+            : (Number.isFinite(payload.spill?.bytes) ? payload.spill.bytes : 0);
+          // Only a real spill artifact counts as "moved to disk": with --no-spill the
+          // bytes never left the process, so reporting them would inflate `stats`.
+          // The artifact size is the redacted byte count, not the raw output size.
+          const spillArtifactBytes = Number.isFinite(payload.spill?.bytes) ? payload.spill.bytes : fullBytes;
+          const spillBytes = payload.spill?.path ? spillArtifactBytes : 0;
+          if (fullBytes > 0) {
+            recordLocalSavings(computeRunSavings({
+              toolCalls: 1,
+              compact: false,
+              fullBytes,
+              shownBytes: Buffer.byteLength(emitted, 'utf8'),
+              spillBytes,
+            }), { env: process.env, cwd: process.cwd() });
+          }
+        }
         if (result.payload?.spillDegraded) {
           console.error(`[codemode] spill write failed: ${result.payload.spill?.error ?? 'unknown error'}`);
         }
@@ -3899,6 +3922,7 @@ async function main() {
       shownBytes,
       cacheStats: outcome.envelope?.stats?.cache ?? null,
       spillBytes: outPath ? outBytes : 0,
+      avoidedChars: outcome.envelope?.stats?.context?.avoidedChars ?? 0,
       sources: runSources,
       failure: runFailure,
     });

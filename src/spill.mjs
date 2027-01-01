@@ -21,7 +21,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 import { DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, searchSpillText } from './spill-search.mjs';
 
 export function safeRealpath(targetPath, { realpathNative = realpathSync.native, realpathFallback = realpathSync } = {}) {
@@ -310,12 +310,70 @@ function isFailedSpillHeader(filePath) {
   }
 }
 
+const CROSS_CWD_DIR_RE = /^[0-9a-f]{12}$/;
+
+// The user-wide spill root that holds one 12-hex cwd-hash directory per working directory. Explicit
+// CODEMODE_OUT_DIR/CODEMODE_SPILL_DIR overrides never widen this root; they only define the active
+// output directory. Returns null when the managed root cannot be derived.
+function defaultSpillRootDir(config) {
+  if (config.isManagedTemp && config.rootDir) return config.rootDir;
+  try {
+    const clearedEnv = { ...process.env, CODEMODE_OUT_DIR: '', CODEMODE_SPILL_DIR: '' };
+    const base = resolveOutDirConfig(clearedEnv, process.cwd(), null, process.platform);
+    return base.isManagedTemp && base.rootDir ? base.rootDir : null;
+  } catch {
+    return null;
+  }
+}
+
+// Cross-cwd read: an absolute path to an existing spill file inside the same user's spill root
+// (<root>/<12-hex cwd hash>/<name matching SPILL_FILENAME_RE>) is readable even when the active
+// CODEMODE_OUT_DIR belongs to a different working directory. Relative paths, other directories,
+// symlink redirections and non-spill filenames keep failing closed.
+function resolveCrossCwdSpillTarget(config, nameOrPath, realpathFn, lstatFn) {
+  const raw = String(nameOrPath);
+  if (!isAbsolute(raw)) return null;
+  const lexical = resolve(raw);
+  const lexicalDir = dirname(lexical);
+  const lexicalName = basename(lexical);
+  if (!SPILL_FILENAME_RE.test(lexicalName)) return null;
+  if (!CROSS_CWD_DIR_RE.test(basename(lexicalDir))) return null;
+  const rootDir = defaultSpillRootDir(config);
+  if (!rootDir) return null;
+  let rootReal;
+  let dirReal;
+  let fileReal;
+  try {
+    rootReal = realpathFn(rootDir);
+    dirReal = realpathFn(lexicalDir);
+    fileReal = realpathFn(lexical);
+  } catch {
+    return null;
+  }
+  if (!isInsideDir(rootReal, dirReal)) return null;
+  const fold = (value) => (process.platform === 'win32' ? value.toLowerCase() : value);
+  // The spill directory must be a direct child of the user spill root, and the file must live
+  // directly inside it under its own name (a symlink or reparse point would break either check).
+  if (fold(dirname(dirReal)) !== fold(rootReal)) return null;
+  if (fold(dirname(fileReal)) !== fold(dirReal)) return null;
+  if (fold(basename(fileReal)) !== fold(lexicalName)) return null;
+  try {
+    if (!lstatFn(fileReal).isFile()) return null;
+    assertOwnedPrivateDir(dirReal, { repairPermissions: false });
+  } catch {
+    return null;
+  }
+  return fileReal;
+}
+
 export function resolveSpillTarget(outDirOrConfig, nameOrPath, { realpathFn = realpath, lstatFn = lstatSync } = {}) {
   const config = normalizeOutConfig(outDirOrConfig);
-  const outDirHint = `spill.read path must stay inside CODEMODE_OUT_DIR (${config.outDir}); set CODEMODE_OUT_DIR to read spills generated from another working directory`;
+  const outDirHint = `spill.read path must stay inside CODEMODE_OUT_DIR (${config.outDir}); set CODEMODE_OUT_DIR to read spills generated from another working directory, or pass the absolute spill.path of an existing spill under the user spill root (mcp-code-mode/spills/<12-hex cwd hash>/<spill>.json)`;
 
   if (!existsSync(config.outDir)) {
     if (nameOrPath) {
+      const cross = resolveCrossCwdSpillTarget(config, nameOrPath, realpathFn, lstatFn);
+      if (cross) return cross;
       const baseLexical = resolve(config.outDir);
       const lexical = isAbsolute(String(nameOrPath))
         ? resolve(String(nameOrPath))
@@ -388,6 +446,8 @@ export function resolveSpillTarget(outDirOrConfig, nameOrPath, { realpathFn = re
     ? resolve(String(nameOrPath))
     : resolve(baseLexical, String(nameOrPath));
   if (!isInsideDir(baseLexical, lexical) && !isInsideDir(baseReal, lexical)) {
+    const cross = resolveCrossCwdSpillTarget(config, nameOrPath, realpathFn, lstatFn);
+    if (cross) return cross;
     throw new Error(outDirHint);
   }
   let real;

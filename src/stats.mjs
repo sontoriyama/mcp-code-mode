@@ -456,6 +456,13 @@ export function buildStatsReport({
     compact,
     cache,
     spill,
+    ...(summary.filtered && summary.filtered.avoidedChars > 0 ? {
+      filtered: {
+        runs: summary.filtered.runs,
+        avoidedChars: summary.filtered.avoidedChars,
+        estimatedTokens: Math.round(summary.filtered.avoidedChars / BYTES_PER_TOKEN),
+      },
+    } : {}),
     savings: estimateSavings({
       compactBytesSaved: compact.bytesSaved,
       spillBytes: spill.totalBytesWritten,
@@ -500,6 +507,9 @@ export function formatStatsHuman(report) {
   const liveLowerBound = spill.truncated ? ' (lower bound: spill scan capped at 500 files)' : '';
   lines.push(`Spill          ${formatBytes(spill.totalBytesWritten)} moved to disk | runs ${formatCount(spill.runsSpilled)} | ${formatCount(spill.currentFiles)} files, ${formatBytes(spill.currentBytes)} live${liveLowerBound}`);
   lines.push(`Cache          ${cache.total > 0 ? `${formatCount(cache.hits)}/${formatCount(cache.total)} hits (${formatPct(cache.hitRatePct)})` : 'no cache lookups yet'}`);
+  if (report.filtered && report.filtered.avoidedChars > 0) {
+    lines.push(`Filtered       ${formatCount(report.filtered.avoidedChars)} chars avoided in-program (~${formatCount(report.filtered.estimatedTokens)} tokens est.) | runs ${formatCount(report.filtered.runs)}`);
+  }
   lines.push('');
   const usd = savings.estimatedTokens > 0
     ? ` (~${formatCount(savings.estimatedTokens)} tokens, ~$${savings.estimatedUsd.toFixed(2)} est. at $${savings.usdPerMillionTokens.toFixed(2)}/1M input tokens; compact + spill)`

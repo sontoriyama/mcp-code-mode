@@ -50,7 +50,9 @@ const SERVER_INSTRUCTIONS = [
   'Code-mode runner: call run_code with { code, args? } to execute plain JavaScript (no TypeScript annotations) in a local Node process',
   '(not a sandbox). Never run npm test, node --test, pnpm test, yarn test, bun test, pytest, cargo test, bun check, tsc, bun run build, vite build, biome check/lint, fly logs, docker logs, kubectl logs, git diff, git log, gh, or kubectl raw in shell; route any verbose test, build, typecheck, lint, diff, or log command through mcp-code-mode test -- <cmd>, build -- <cmd>, wrap --preset <p> -- <cmd>, or run_code + spill.grep().',
   'Inside the program use await tools.mcp.<alias>.<tool>(input, opts) (or tools.<plugin>.<tool>), args, await mapBounded(items, limit, (item, i, signal) => ...) (pass { settle: true } to return per-item { ok, value|error } without aborting siblings),',
-  'state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never persisted to disk), await execTool, await execJson, await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep()/spill.search() on a spill.path.',
+  'state.get/set/delete/keys/clear (bounded in-RAM session scratchpad: 64 keys, 2 MiB, JSON-cloned, never persisted to disk), await execTool, await execJson, await execResult (always returns { ok, exitCode, signal, stdout, stderr, durationMs, truncated } without throwing on non-zero exit; counted in stats.toolCalls and directExecChars), await listTools(filter) and await callTool(name, args); use spill.read()/spill.grep()/spill.search() on a spill.path.',
+  'Batch multi-check verification runs (typecheck + lint + build + test) and multi-source initial diagnostics into one run_code call using execResult (sequentially when commands share dist/ or locks, in parallel when independent), returning compact summaries (< 4 KB) and saving raw details with spill.save().',
+  'If a turn needs 4 or more searches/reads (rg, grep, file reads) or you are about to inspect files longer than 400 lines, do it in one run_code extractor that returns only signatures and relevant blocks (< 4-6 KB), capped with // @options: {"max_output_tokens": 4000} and paged from the spill; targeted single-file reads (<= 3) and local file edits stay on native tools; prefer codemode:run_code / codemode:read_spill when connected, otherwise run the same extractor through mcp-code-mode -e instead of spawning a shell (run_command, PowerShell) per call.',
   'Return a value and log with console.log; the envelope carries result, logs and, when too large, spill.path.',
   'Use read_spill to page spilled text ({ offset, maxChars }) or regex-search it ({ query, all: true } searches every spill in the project) without re-running tools.',
   'Spills and bounded previews are redacted by default ([redacted], counted in stats.redaction.count); the server operator can disable scrubbing with --redact=off (startup flag, never a run_code argument).',
@@ -1172,6 +1174,7 @@ export function createDispatcher({
           shownBytes,
           cacheStats: outcome.envelope?.stats?.cache ?? null,
           spillBytes: outcome.spillPath ? fullBytes : 0,
+          avoidedChars: outcome.envelope?.stats?.context?.avoidedChars ?? 0,
           sources: runSources,
           failure: runFailure,
         }), { env: process.env, cwd: process.cwd() });

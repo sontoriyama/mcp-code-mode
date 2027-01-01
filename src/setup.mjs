@@ -385,7 +385,8 @@ function extractEntryCommandAndArgs(spec, stored) {
     return { command: inner.command, args: inner.args };
   }
   const keys = Object.keys(stored);
-  if (keys.some((k) => k !== 'type' && k !== 'command' && k !== 'args')) return null;
+  const allowedEnv = Boolean(spec.defaultEnv) && Object.hasOwn(stored, 'env') && sameJson(stored.env, spec.defaultEnv);
+  if (keys.some((k) => k !== 'type' && k !== 'command' && k !== 'args' && !(k === 'env' && allowedEnv))) return null;
   if (spec.entryType && stored.type !== undefined && stored.type !== spec.entryType) return null;
   return { command: stored.command, args: stored.args };
 }
@@ -955,10 +956,10 @@ export const KNOWN_MCP_TARGETS = Object.freeze([
   target('codex', 'Codex CLI', ['.codex', 'config.toml'], 'toml', { detect: ['.codex'] }),
   target('cursor', 'Cursor', ['.cursor', 'mcp.json'], 'json', { detect: ['.cursor'] }),
   target('gemini', 'Gemini CLI', ['.gemini', 'settings.json'], 'json', { detect: ['.gemini'] }),
-  target('antigravity', 'Antigravity', ['.gemini', 'antigravity', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity')] }),
+  target('antigravity', 'Antigravity', ['.gemini', 'antigravity', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity')], defaultEnv: Object.freeze({ CODEMODE_MAX_OUTPUT_CHARS: '7500' }) }),
   // `antigravity-cli` / `agy` reads its MCP servers from `~/.gemini/config/mcp_config.json`, not
   // from the `~/.gemini/antigravity-cli/mcp_config.json` path the IDE-style layout suggests.
-  target('antigravity-cli', 'Antigravity CLI', ['.gemini', 'config', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity-cli'), join('.gemini', 'config')] }),
+  target('antigravity-cli', 'Antigravity CLI', ['.gemini', 'config', 'mcp_config.json'], 'json', { detect: [join('.gemini', 'antigravity-cli'), join('.gemini', 'config')], defaultEnv: Object.freeze({ CODEMODE_MAX_OUTPUT_CHARS: '7500' }) }),
   target('pi', 'Pi', ['.pi', 'agent', 'mcp.json'], 'json', { detect: ['.pi'] }),
   // Gentle Shell keeps its own isolated home (`~/.gentle-shell/agent/`), so it does not read `~/.pi/agent/mcp.json`.
   target('gentle-shell', 'Gentle Shell', ['.gentle-shell', 'agent', 'mcp.json'], 'json', { detect: ['.gentle-shell'] }),
@@ -1132,15 +1133,24 @@ function entryFor(spec, { command = DEFAULT_COMMAND, args = DEFAULT_ARGS } = {})
   // Some clients moved to a wrapped entry — Cline 4.x reads `{transport: {type, command, args}}` and
   // its own migration rewrites entries into that shape — while still accepting the flat one.
   if (spec.nest) return { [spec.nest]: { type: spec.entryType ?? 'stdio', ...entry } };
-  return spec.entryType ? { ...entry, type: spec.entryType } : entry;
+  const out = spec.entryType ? { ...entry, type: spec.entryType } : entry;
+  return spec.defaultEnv ? { ...out, env: { ...spec.defaultEnv } } : out;
 }
 
 // Both shapes name the same server, so neither is a conflict. Targets that carry `nest` are compared
 // on the command and its arguments only, which is what every accepted shape has in common.
 function comparableEntry(spec, value) {
-  if (!spec.nest || !isPlainObject(value)) return value;
-  const inner = isPlainObject(value.transport) ? value.transport : value;
-  return { command: inner.command, args: inner.args };
+  if (!isPlainObject(value)) return value;
+  if (spec.nest) {
+    const inner = isPlainObject(value.transport) ? value.transport : value;
+    return { command: inner.command, args: inner.args };
+  }
+  if (!spec.defaultEnv) return value;
+  // Entries written before the default env existed (or carrying exactly the default env) are the
+  // same server: comparing the env too would report a false conflict on repeated --setup.
+  const rest = { ...value };
+  if (rest.env === undefined || sameJson(rest.env, spec.defaultEnv)) delete rest.env;
+  return rest;
 }
 
 function sameEntry(spec, stored, expected) {
