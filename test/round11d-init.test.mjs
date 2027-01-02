@@ -668,7 +668,7 @@ test('R11d S1/S7 regression: short --help stays <= 2400 chars and documents init
   assert.ok(res.stdout.length <= 2400, `--help output is ${res.stdout.length} chars (limit 2400)`);
   assert.match(res.stdout, /mcp-code-mode init/);
   assert.match(res.stdout, /Run as stdio MCP proxy \(5 static tools, ~1\.9k tok, 0 spawns until use\)/);
-  assert.match(res.stdout, /Wire codemode MCP into detected agents/);
+  assert.match(res.stdout, /--setup \[--agents <csv\|all>\] \[--guards-only\] \[--dry-run\]  Wire MCP \(or guards only\)/);
   assert.match(res.stdout, /Verify environment, node command, skill drift/);
   assert.match(res.stdout, /defaults: stdout is pure JSON; stderr carries \[codemode\] summary; secrets are redacted \(\[redacted\]\)\./);
   assert.match(res.stdout, /Run "mcp-code-mode --help-all" for all 50\+ flags, guardrails, and runtime details\./);
