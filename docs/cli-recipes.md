@@ -20,7 +20,14 @@ and `--redact` / `--redact-pattern` exactly like a normal program run. Every rec
 Runs a test command and prints only the failures, the counts, and the spill path. The exit code of
 the command is preserved. When the command is `node --test`, `go test -json`, `pytest` (including
 `--junitxml`), or `cargo test`, the summary also reports `runner`, native `passed`/`failed`/`total`
-counts, and `failingTests` entries with `file`, `line`, and redacted `message`. Unrecognized
+counts, and `failingTests` entries with `file`, `line`, and redacted `message`. `failingTests` is
+bounded by count (12 entries) and hard-capped at 4096 UTF-8 bytes of serialized JSON, measured as
+`JSON.stringify(payload.failingTests)` — brackets, commas and field keys included, so the cap is on
+the emitted array itself. Entries are kept in order: one that would overflow gets its `message`
+trimmed with an ellipsis (never inside a surrogate pair), and entries that no longer fit are dropped
+and counted in `omittedFailingTests`; if not even the first entry's skeleton fits, `failingTests` is
+`[]` and the whole count lands in `omittedFailingTests`. The spill always keeps the full output. The
+`test` payload carries no `savings` field, so the cap is independent of `wrap` telemetry. Unrecognized
 commands keep the existing envelope (`counts`, `failures`, `omitted`, `spill`).
 
 Pass `--rerun-failed` (`mcp-code-mode test --rerun-failed -- <cmd>` or `mcp-code-mode test -- --rerun-failed`)
@@ -105,6 +112,19 @@ Runs any command and passes stdout/stderr through directly when combined output 
 captured bytes, including non-UTF-8 output). Above the threshold, writes the captured redacted
 output to the spill file and prints a compact JSON summary with `head`, `tail`, line count, matching
 lines for `--grep` (case-insensitive, default `error|fail|warn|\bnot ok\b`), and the spill path.
+Passthrough rejects `JSON.parse` by design: pass `--format json` to emit it
+as one JSON envelope `{ ok, envelope: "passthrough", passthrough: true, recipe: "wrap", command, exitCode, bytes, stdoutBytes, stderrBytes, stdout, stderr }`
+with the wrapped exit code preserved and nothing written raw to our stdout/stderr (the wrapper is
+emitted only when the JSON-escaped envelope still fits `--threshold`, otherwise the bounded summary
+plus spill is used; `bytes = stdoutBytes + stderrBytes` are the raw captured byte counts,
+`stdout`/`stderr` are redacted UTF-8 strings, `redacted: <n>` appears when secrets were scrubbed,
+`lossyUtf8: true` marks non-UTF-8 raw streams and no `savings` is added). Every JSON
+payload (this summary, `test`, `build`, `gh-prs`, `gh-ci`, `mcp-batch`) also carries `envelope: "json"`
+right after `ok`.
+When the JSON payload avoids bytes compared with the captured output it also carries the additive
+`savings: { rawBytes, sentBytes, avoided }` field (`rawBytes` = captured raw output bytes for `wrap`, including `--diff`, `sentBytes` =
+emitted JSON byte length, `avoided = rawBytes - sentBytes`), omitted when `avoided <= 0` and in
+passthrough mode (see `docs/recipes.md`).
 Before clipping, the summary is normalized by `src/wrap-normalize.mjs`: ANSI SGR/OSC sequences
 are stripped, carriage-return progress bars collapse to their final state, consecutive
 identical lines are deduplicated with an explicit `×N` counter, and repetitive vendor stack
@@ -189,6 +209,41 @@ Real output on a 62 KB spill (6 relevant lines planted among 900 noise lines):
 Compare before claiming a saving: `npm run bench:search` prints top-5 relevance and context
 tokens for `spill.grep` vs `spill.search` (grep 0/5 relevant top-5 hits, ~361 tokens; search
 5/5, ~273 tokens on the fixture spill).
+```
+
+## Digest one file with `digest <file>`
+
+`digest` answers "what is in this file?" in one command instead of four search round trips: exported
+symbols, top-level signatures, approximate cyclomatic complexity and the line ranges worth reading,
+all inside one JSON envelope (`ok`, `envelope: "json"`, `file`, `language`, `bytes`, `lines`,
+`exports`, `signatures`, `complexity`, `blocks`, `digestBytes`, `omitted`).
+
+```bash
+mcp-code-mode digest src/recipes.mjs
+```
+
+Schema:
+
+- `exports`: public symbols `{ name, kind, line }` (`function|class|const|let|var|type|interface|enum|struct|trait|reexport`).
+- `signatures`: top-level function declarations `{ name, line, signature, complexity, exported }`; `complexity` is `1 + decision points` counted over the masked body, with exactly these tokens per language: javascript `if`, `for`, `while`, `case`, `catch`, `&&`, `||`, `??`, ternary `?` (not `?.`, `??`, `?[`); python `if`, `elif`, `for`, `while`, `except`, `and`, `or`; go `if`, `for`, `case`, `select`, `&&`, `||`; rust `if`, `while`, `for`, `match`, `&&`, `||`, `=>` (match arms).
+- `complexity`: `{ total, max }` over the signatures actually emitted (recomputed whenever the count bound or the byte cap drops entries, so it always reconciles with `signatures`).
+- `blocks`: line ranges worth reading — up to 20 `TODO`/`FIXME`/`HACK`/`XXX` markers first (kind `marker`), then the 12 highest-ranked top-level declarations (by complexity, then span size, then line), each `{ name, kind, line, endLine }`; the byte cap trims from the end of the list.
+- `omitted`: entries left out by the bounds and the byte cap (`{ exports, signatures, blocks, markers }`, with markers counted apart from declarations so each category stays traceable). For every category `emitted + omitted` equals the file total exactly once; `blocks` and `signatures` are independent lists, so the cap may keep a block line range whose signature entry was dropped.
+- **Synchronous by design:** the read is a single bounded `openSync`/`fstatSync`/`readSync`/`closeSync` sequence of at most 2 MiB per CLI invocation (the `fd` is closed in `finally`); import `buildDigest` instead if you need a pure function inside a long-lived process.
+- **Linear scan:** each declaration's brace match stops at its own closing `}`, so every line is visited a constant number of times (no rescan of the rest of the file per declaration). Measured: a 2.00 MiB file with 14,574 top-level functions digests in ~357 ms end to end including Node startup, `truncated: true`, `digestBytes: 4021`.
+
+Contract details:
+
+- **Hard 4096-byte cap** (`DIGEST_DEFAULT_MAX_BYTES`), measured on the serialized JSON of the whole payload (`digestBytes` is that exact number). Entries keep file order and are dropped from the lowest-priority list first — `blocks`, then `signatures`, then `exports` — and every dropped entry increments `omitted`. There is no `--budget` flag: the cap is the promise.
+- **Line scanner, not a parser.** Comments and string/char literals are masked to spaces first (offsets and newlines preserved), so decision keywords inside them never inflate a complexity number and a declaration that only exists inside a comment or docstring is never reported; rust raw strings (`r#"..."#`, any number of `#`) are recognised, and JavaScript template literal interpolations (`${...}`) count as string content, so the numbers stay approximate and only top-level declarations (column 0; python indent 0) are reported.
+- **Languages:** `javascript` (`.js/.mjs/.cjs/.jsx/.ts/.tsx/.mts/.cts`), `python` (`.py`), `go` (`.go`), `rust` (`.rs`); any other file degrades to `language: "text"` with empty `exports`/`signatures` and only marker blocks.
+- **Bounded read:** only regular files are accepted; files larger than 2 MiB are read up to that limit and marked `truncated: true` (`bytes` still reports the full file size), and a cut that lands inside a multi-byte UTF-8 character steps back to the previous boundary so the text never gains a replacement character.
+- **Errors:** `file` is always emitted exactly as given (never trimmed or shortened); a budget that cannot hold the real path fails. A missing argument, extra positionals, an unreadable file (`[codemode] digest: cannot read <file>: ENOENT` — the path is used verbatim, never trimmed), a directory/FIFO/device (`... : ENOTFILE`; the file is opened with `O_NONBLOCK`, so a POSIX FIFO is rejected instead of blocking the open), or flags belonging to other commands exit `2` with nothing on stdout. `--json` (stdout is always one JSON envelope) and `--no-telemetry` are accepted as explicit no-ops. A programmatic `maxBytes` too small for the payload skeleton surfaces as a `RangeError`, never as an ENOENT-style read error.
+
+Real output on a 21-line module (path shortened):
+
+```json
+{"ok":true,"envelope":"json","file":"sample.mjs","language":"javascript","bytes":296,"lines":21,"exports":[{"name":"alpha","kind":"function","line":2},{"name":"Gamma","kind":"class","line":15},{"name":"BETA","kind":"const","line":21}],"signatures":[{"name":"alpha","line":2,"signature":"export function alpha(x, y)","complexity":3,"exported":true},{"name":"helper","line":11,"signature":"function helper(value)","complexity":2,"exported":false}],"complexity":{"total":5,"max":3},"blocks":[{"name":"alpha","kind":"function","line":2,"endLine":9},{"name":"helper","kind":"function","line":11,"endLine":13},{"name":"Gamma","kind":"class","line":15,"endLine":19},{"name":"BETA","kind":"const","line":21,"endLine":21}],"digestBytes":855,"omitted":{"exports":0,"signatures":0,"blocks":0,"markers":0}}
 ```
 
 ## Guardrails shared by every recipe

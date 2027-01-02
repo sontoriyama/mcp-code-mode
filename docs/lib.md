@@ -110,7 +110,7 @@ Inviolable contracts:
 | Surface | Promise |
 | --- | --- |
 | `runProgram(options)` — the function name, its two required inputs (`code`/`file`), and the `{ envelope }` shape | **Stable.** Breaking changes ship only in a major version. |
-| The envelope fields documented in `types.d.ts` (`ok`, `version`, `program`, `startedAt`, `finishedAt`, `logs`, `result`, `error`, `stats`, `spill`, `truncated`, `truncation`, `hint`, `projection`) | **Stable.** New optional fields may appear in a minor version; none are removed in a minor. |
+| The envelope fields documented in `types.d.ts` (`ok`, `envelope`, `version`, `program`, `startedAt`, `finishedAt`, `logs`, `result`, `error`, `stats`, `spill`, `truncated`, `truncation`, `hint`, `projection`) | **Stable.** New optional fields may appear in a minor version; none are removed in a minor. |
 | `config` keys listed above | **Stable** names; a key may gain behaviour, never lose it, outside a major. |
 | Anything not exported from `src/lib.mjs`, the exact wording of error messages, `stats.durationMs`, and the spill file naming | **Experimental.** Do not depend on it. |
 

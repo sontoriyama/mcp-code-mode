@@ -5,6 +5,8 @@ import { StringDecoder } from 'node:string_decoder';
 import { buildSpawnSpec } from './core.mjs';
 import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
+import { JSON_ENVELOPE_MARKER } from './envelope-marker.mjs';
+import { computeEnvelopeSavingsWithText } from './savings.mjs';
 import { createSpillStreamWriter, writeSpillArtifact } from './spill.mjs';
 import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory, withRecipeHistoryLock } from './recipe-history.mjs';
 import { buildRerunCommand, detectTestRunner, ensureNodeTapReporter, looksLikeNodeTestOutput, parseRunnerOutput, unwrapPackageRunner } from './recipe-runners.mjs';
@@ -32,6 +34,9 @@ import { BUILTIN_RECIPE_NAMES as RECIPE_NAMES } from './builtin-plugins.mjs';
 export { RECIPE_NAMES };
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
 const TEST_SHORT_FAILURE_BYTES = 2048;
+// Hard cap for the serialized `failingTests` array of the `test` payload: twelve entries with a
+// 300-char message each would be ~5 KB, so a count-only bound is not a size bound.
+const TEST_FAILING_TESTS_MAX_BYTES = 4096;
 export const WRAP_DEFAULT_THRESHOLD_BYTES = 8 * 1024;
 export const WRAP_DEFAULT_GREP = 'error|fail|warn|\\bnot ok\\b';
 export const WRAP_HEAD_LINES = 10;
@@ -828,6 +833,62 @@ function bounded(list, maxItems) {
 }
 
 /**
+ * Bounds the `failingTests` array by count and by the UTF-8 byte length of its JSON form.
+ * Entries are kept in order; an entry that does not fit has its message trimmed first and is
+ * dropped only when even the trimmed form cannot fit, so the first failure always survives when
+ * there is room for its skeleton. Anything left out is reported in `omitted`.
+ */
+function boundedFailing(list, maxItems, maxBytes) {
+  const items = [];
+  let omitted = 0;
+  let used = 2; // the `[` and `]` of the serialized array
+  for (const entry of list) {
+    if (items.length >= maxItems) {
+      omitted += 1;
+      continue;
+    }
+    const sep = items.length > 0 ? 1 : 0; // the `,` between entries
+    let candidate = entry;
+    let cost = Buffer.byteLength(JSON.stringify(candidate), 'utf8') + sep;
+    if (used + cost > maxBytes && typeof entry.message === 'string' && entry.message.length > 0) {
+      const skeleton = { ...entry, message: '' };
+      if (used + Buffer.byteLength(JSON.stringify(skeleton), 'utf8') + sep <= maxBytes) {
+        let lo = 0;
+        let hi = entry.message.length;
+        let best = null;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          // Never cut between a high and a low surrogate: a lone surrogate would serialize as an
+          // escape sequence and corrupt the last character of the message.
+          const cut = mid > 0 && entry.message.charCodeAt(mid - 1) >= 0xd800 && entry.message.charCodeAt(mid - 1) <= 0xdbff
+            ? mid - 1
+            : mid;
+          const probe = { ...entry, message: `${entry.message.slice(0, cut)}\u2026` };
+          const probeCost = Buffer.byteLength(JSON.stringify(probe), 'utf8') + sep;
+          if (used + probeCost <= maxBytes) {
+            best = { probe, probeCost };
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (best) {
+          candidate = best.probe;
+          cost = best.probeCost;
+        }
+      }
+    }
+    if (used + cost > maxBytes) {
+      omitted += 1;
+      continue;
+    }
+    items.push(candidate);
+    used += cost;
+  }
+  return { items, omitted };
+}
+
+/**
  * Runs one recipe and returns the compact payload plus the process exit code.
  * Every recipe redacts its output and writes the full text to the spill dir,
  * so a caller can inspect everything with spill.read()/spill.grep().
@@ -884,6 +945,7 @@ async function executeRecipeInner({
   maxResultChars = RECIPE_MAX_RESULT_CHARS,
   maxSpillChars = RECIPE_MAX_SPILL_CHARS,
   externalPlugins = [],
+  format = 'auto',
 } = {}, state) {
   const externalRecipe = findPluginRecipe(externalPlugins, name);
   if (!externalRecipe && !isRecipeName(name)) throw new Error(`unknown recipe: ${name}`);
@@ -965,6 +1027,7 @@ async function executeRecipeInner({
         return {
           payload: {
             ok: false,
+            ...JSON_ENVELOPE_MARKER,
             recipe: 'test',
             command: scrubFn(baseCommand.join(' ')).slice(0, 120),
             exitCode: 1,
@@ -982,6 +1045,7 @@ async function executeRecipeInner({
         return {
           payload: {
             ok: true,
+            ...JSON_ENVELOPE_MARKER,
             recipe: 'test',
             command: scrubFn(baseCommand.join(' ')).slice(0, 120),
             exitCode: 0,
@@ -1041,7 +1105,7 @@ async function executeRecipeInner({
     const nativeFailing = native
       ? native.failingTests.map(({ rawName: _raw, ...rest }) => rest)
       : null;
-    const boundedNative = nativeFailing ? bounded(nativeFailing, maxItems) : null;
+    const boundedNative = nativeFailing ? boundedFailing(nativeFailing, maxItems, TEST_FAILING_TESTS_MAX_BYTES) : null;
 
     if (name === 'test' && !noSpill) {
       const historyFailures = native
@@ -1114,6 +1178,7 @@ async function executeRecipeInner({
 
     const payload = {
       ok: outcome.exitCode === 0,
+      ...JSON_ENVELOPE_MARKER,
       recipe: name,
       command: label,
       exitCode: outcome.exitCode,
@@ -1149,6 +1214,7 @@ async function executeRecipeInner({
       return {
         payload: {
           ok: false,
+          ...JSON_ENVELOPE_MARKER,
           recipe: name,
           repo: repoOut,
           exitCode: outcome.exitCode,
@@ -1163,11 +1229,11 @@ async function executeRecipeInner({
     try {
       parsed = JSON.parse(outcome.stdout);
     } catch (e) {
-      return { payload: { ok: false, recipe: name, repo: repoOut, error: 'gh returned invalid JSON' }, exitCode: 1 };
+      return { payload: { ok: false, ...JSON_ENVELOPE_MARKER, recipe: name, repo: repoOut, error: 'gh returned invalid JSON' }, exitCode: 1 };
     }
     if (!Array.isArray(parsed)) {
       return {
-        payload: { ok: false, recipe: name, repo: repoOut, error: 'gh returned an unexpected payload (expected a list)' },
+        payload: { ok: false, ...JSON_ENVELOPE_MARKER, recipe: name, repo: repoOut, error: 'gh returned an unexpected payload (expected a list)' },
         exitCode: 1,
       };
     }
@@ -1215,6 +1281,7 @@ async function executeRecipeInner({
     return {
       payload: {
         ok: true,
+        ...JSON_ENVELOPE_MARKER,
         recipe: name,
         repo: repoOut,
         ...summary,
@@ -1396,6 +1463,7 @@ async function executeRecipeInner({
     return {
       payload: {
         ok: okCount === lines.length && !stopped,
+        ...JSON_ENVELOPE_MARKER,
         recipe: 'mcp-batch',
         tool: qName,
         counts: {
@@ -1441,10 +1509,26 @@ async function executeRecipeInner({
           const ghSummary = summarizeGhJsonOutput(ghSummarySource, { maxItems });
           if (ghSummary && (ghSummary.prunedKeys > 0 || (ghSummary.omittedItems ?? 0) > 0)) {
             const spill = spillFullOutput({ text: ghSummarySource, label: 'wrap', spillDir, redact, patterns, noSpill, preScrubbed: true });
+            const basePayload = {
+              ok: exitCode === 0,
+              ...JSON_ENVELOPE_MARKER,
+              recipe: 'wrap',
+              preset: 'gh',
+              command: label,
+              exitCode,
+              ...(outcome.signal ? { signal: outcome.signal } : {}),
+              ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+              bytes: totalBytes,
+              structuredSummary: ghSummary,
+              spill,
+              ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+            };
+            const savings = computeEnvelopeSavingsWithText(totalBytes, (cand) => safeJsonStringify(cand ? { ...basePayload, savings: cand } : basePayload))?.savings ?? null;
             return {
               passthrough: false,
               payload: {
                 ok: exitCode === 0,
+                ...JSON_ENVELOPE_MARKER,
                 recipe: 'wrap',
                 preset: 'gh',
                 command: label,
@@ -1453,6 +1537,7 @@ async function executeRecipeInner({
                 ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
                 bytes: totalBytes,
                 structuredSummary: ghSummary,
+                ...(savings ? { savings } : {}),
                 spill,
                 ...(spillFailed(spill) ? { spillDegraded: true } : {}),
               },
@@ -1462,15 +1547,52 @@ async function executeRecipeInner({
         }
       }
       // Do not normalize line endings in passthrough mode so output stays identical to direct execution.
-      const safeStdout = redact ? redactText(rawOut, { patterns }).text : rawOut;
-      const safeStderr = redact ? redactText(rawErr, { patterns }).text : rawErr;
-      return {
-        passthrough: true,
-        stdout: safeStdout,
-        stderr: safeStderr,
-        ...(redact ? {} : { stdoutBytes: rawOutBytes, stderrBytes: rawErrBytes }),
-        exitCode,
-      };
+      const redactedOut = redact ? redactText(rawOut, { patterns }) : null;
+      const redactedErr = redact ? redactText(rawErr, { patterns }) : null;
+      const safeStdout = redactedOut ? redactedOut.text : rawOut;
+      const safeStderr = redactedErr ? redactedErr.text : rawErr;
+      if (format === 'json') {
+        // Fidelity notes: `stdout`/`stderr` are UTF-8 strings (JSON cannot carry arbitrary bytes),
+        // so `stdoutBytes`/`stderrBytes` keep the raw captured byte counts (`bytes` is their sum)
+        // and `lossyUtf8` marks raw streams that were not valid UTF-8. `redacted` counts the
+        // secrets scrubbed from the wrapped streams, like the compact envelope's count.
+        const redactedCount = (redactedOut ? redactedOut.count : 0) + (redactedErr ? redactedErr.count : 0);
+        const lossyUtf8 = !Buffer.from(rawOutBytes.toString('utf8'), 'utf8').equals(rawOutBytes)
+          || !Buffer.from(rawErrBytes.toString('utf8'), 'utf8').equals(rawErrBytes);
+        const wrapper = {
+          ok: exitCode === 0,
+          envelope: 'passthrough',
+          passthrough: true,
+          recipe: 'wrap',
+          command: label,
+          exitCode,
+          ...(outcome.signal ? { signal: outcome.signal } : {}),
+          ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+          bytes: totalBytes,
+          stdoutBytes: rawOutBytes.length,
+          stderrBytes: rawErrBytes.length,
+          ...(redactedCount > 0 ? { redacted: redactedCount } : {}),
+          ...(lossyUtf8 ? { lossyUtf8: true } : {}),
+          stdout: safeStdout,
+          stderr: safeStderr,
+        };
+        // JSON escaping (\n, control chars) can grow well past the raw byte threshold; only emit
+        // the wrapper when the serialized envelope still fits the same `--threshold` budget,
+        // otherwise fall through to the bounded JSON summary plus spill below.
+        const wrapperText = safeJsonStringify(wrapper);
+        if (typeof wrapperText === 'string' && Buffer.byteLength(wrapperText, 'utf8') <= thresholdBytes) {
+          return { passthrough: false, payload: wrapper, exitCode };
+        }
+      } else {
+        return {
+          passthrough: true,
+          stdout: safeStdout,
+          stderr: safeStderr,
+          ...(redact ? {} : { stdoutBytes: rawOutBytes, stderrBytes: rawErrBytes }),
+          exitCode,
+        };
+      }
+      // fall through: wrapper too large once escaped -> bounded JSON summary + spill
     }
     const combined = combineOutput(rawOut, rawErr);
     const spill = spillFullOutput({ text: combined, label: 'wrap', spillDir, redact, patterns, noSpill });
@@ -1589,10 +1711,33 @@ async function executeRecipeInner({
         flaky: diffFlaky.items,
         ...(Object.values(diffOmitted).some((n) => n > 0) ? { omitted: diffOmitted } : {}),
       };
+      const basePayload = {
+        ok: exitCode === 0,
+        ...JSON_ENVELOPE_MARKER,
+        recipe: 'wrap',
+        ...(resolvedPreset ? { preset: resolvedPreset } : {}),
+        command: label,
+        exitCode,
+        ...(outcome.signal ? { signal: outcome.signal } : {}),
+        ...(outcome.truncated ? { outputTruncated: true } : {}),
+        ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+        ...(noSpill ? { historyUnavailable: true } : {}),
+        ...(historySaveFailed ? { historySaveFailed: true } : {}),
+        identical: computed.identical,
+        ...normalizationField,
+        ...(structuredSummary ? { structuredSummary } : {}),
+        ...(computed.summary ? { summary: computed.summary } : {}),
+        diff: diffPayload,
+        counts: summary.counts,
+        spill,
+        ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+      };
+      const savings = computeEnvelopeSavingsWithText(totalBytes, (cand) => safeJsonStringify(cand ? { ...basePayload, savings: cand } : basePayload))?.savings ?? null;
       return {
         passthrough: false,
         payload: {
           ok: exitCode === 0,
+          ...JSON_ENVELOPE_MARKER,
           recipe: 'wrap',
           ...(resolvedPreset ? { preset: resolvedPreset } : {}),
           command: label,
@@ -1608,16 +1753,42 @@ async function executeRecipeInner({
           ...(computed.summary ? { summary: computed.summary } : {}),
           diff: diffPayload,
           counts: summary.counts,
+          ...(savings ? { savings } : {}),
           spill,
           ...(spillFailed(spill) ? { spillDegraded: true } : {}),
         },
         exitCode,
       };
     }
+    const basePayload = {
+      ok: exitCode === 0,
+      ...JSON_ENVELOPE_MARKER,
+      recipe: 'wrap',
+      ...(resolvedPreset ? { preset: resolvedPreset } : {}),
+      command: label,
+      exitCode,
+      ...(outcome.signal ? { signal: outcome.signal } : {}),
+      ...(outcome.truncated ? { outputTruncated: true } : {}),
+      ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+      thresholdBytes,
+      bytes: totalBytes,
+      ...normalizationField,
+      ...(structuredSummary ? { structuredSummary } : {}),
+      counts: summary.counts,
+      head: summary.head,
+      tail: summary.tail,
+      matches: summary.matches,
+      omittedMatches: summary.omittedMatches,
+      spill,
+      ...(spillFailed(spill) ? { spillDegraded: true } : {}),
+      ...(historySaveFailed ? { historySaveFailed: true } : {}),
+    };
+    const savings = computeEnvelopeSavingsWithText(totalBytes, (cand) => safeJsonStringify(cand ? { ...basePayload, savings: cand } : basePayload))?.savings ?? null;
     return {
       passthrough: false,
       payload: {
         ok: exitCode === 0,
+        ...JSON_ENVELOPE_MARKER,
         recipe: 'wrap',
         ...(resolvedPreset ? { preset: resolvedPreset } : {}),
         command: label,
@@ -1634,6 +1805,7 @@ async function executeRecipeInner({
         tail: summary.tail,
         matches: summary.matches,
         omittedMatches: summary.omittedMatches,
+        ...(savings ? { savings } : {}),
         spill,
         ...(spillFailed(spill) ? { spillDegraded: true } : {}),
         ...(historySaveFailed ? { historySaveFailed: true } : {}),

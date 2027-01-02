@@ -62,10 +62,10 @@ test('--compact small success emits single-line minified JSON without verbose te
 
   const trimmed = compactRes.stdout.trim();
   assert.equal(trimmed.includes('\n'), false, `expected single-line JSON, got: ${trimmed}`);
-  assert.equal(trimmed, '{"ok":true,"result":{"a":1}}');
+  assert.equal(trimmed, '{"ok":true,"envelope":"json","result":{"a":1}}');
 
   const parsed = JSON.parse(trimmed);
-  assert.deepEqual(parsed, { ok: true, result: { a: 1 } });
+  assert.deepEqual(parsed, { ok: true, envelope: 'json', result: { a: 1 } });
   assertNoVerboseTelemetry(parsed);
   assert.equal(Object.hasOwn(parsed, 'logs'), false);
   assert.equal(Object.hasOwn(parsed, 'redacted'), false);
@@ -116,7 +116,7 @@ test('--compact works across -e, --body-file, program.mjs, and stdin modes', asy
       assert.equal(res.code, 0, res.stderr);
       assert.equal(res.stdout.trim().includes('\n'), false);
       const parsed = JSON.parse(res.stdout.trim());
-      assert.deepEqual(parsed, { ok: true, result: expected });
+      assert.deepEqual(parsed, { ok: true, envelope: 'json', result: expected });
       assertNoVerboseTelemetry(parsed);
     }
   } finally {
@@ -160,7 +160,7 @@ test('--compact preserves non-empty logs and omits empty logs', async () => {
   assert.equal(withLogs.code, 0, withLogs.stderr);
   assert.equal(withLogs.stdout.trim().includes('\n'), false);
   const parsedWith = JSON.parse(withLogs.stdout.trim());
-  assert.deepEqual(parsedWith, { ok: true, logs: ['line-1'], result: 42 });
+  assert.deepEqual(parsedWith, { ok: true, envelope: 'json', logs: ['line-1'], result: 42 });
   assertNoVerboseTelemetry(parsedWith);
 
   const withoutLogs = await runCli(['--compact', '-e', 'return 42;'], {
@@ -431,13 +431,13 @@ test('--compact truncation spills full canonical envelope and emits compact boun
 });
 
 test('--compact --no-spill avoids unnecessary truncation when compact JSON fits maxChars', async () => {
-  // Canonical pretty envelope for `return { a: 1 }` is >240 chars, compact is 27 chars.
+  // Canonical pretty envelope for `return { a: 1 }` is >240 chars, compact is 46 chars.
   const fitRes = await runCli(
     ['--compact', '--no-spill', '-e', 'return { a: 1 };'],
     { env: { CODEMODE_MAX_OUTPUT_CHARS: '240' } },
   );
   assert.equal(fitRes.code, 0, fitRes.stderr);
-  assert.equal(fitRes.stdout.trim(), '{"ok":true,"result":{"a":1}}');
+  assert.equal(fitRes.stdout.trim(), '{"ok":true,"envelope":"json","result":{"a":1}}');
   assert.equal(fitRes.stderr.includes('output-limit:'), false, `unexpected output-limit warning: ${fitRes.stderr}`);
 
   // When even compact projection exceeds maxChars with --no-spill, stdout must still be valid single-line JSON.
@@ -901,7 +901,7 @@ test('P1.5 & P1.6: schemas/ packaged in package.json, runtime payloads conform t
     { ok: false, error: { kind: 'tool-call', toolName: 'mcp.x.y', code: 'READONLY_POLICY_BLOCKED', message: 'readonly' } },
     { ok: false, error: { kind: 'exception', code: 'QUOTA_TOOL_CALLS', message: 'quota' } },
     { ok: false, error: { kind: 'exception', code: 'SUBCALL_TIMEOUT', message: 'subcall' } },
-    { ok: false, error: { kind: 'exception', code: 'STATE_MAX_KEYS', message: 'state' } },
+    { ok: false, error: { kind: 'exception', code: 'STATE_LIMIT_EXCEEDED', message: 'state' } },
     { ok: false, error: { kind: 'sandbox', code: 'SANDBOX_UNAVAILABLE', message: 'quickjs missing' } },
     { ok: false, error: { kind: 'sandbox', code: 'SANDBOX_ESCAPE_BLOCKED', message: 'escape' } },
     { ok: false, error: { kind: 'process-exit', exitCode: 1, message: 'process.exit blocked' } },

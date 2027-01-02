@@ -19,6 +19,9 @@ import { EXEC_POLICY_DENIED, READONLY_POLICY_BLOCKED } from './policy.mjs';
 import { parseRedactPatterns, redactDeep } from './redact.mjs';
 import { projectEnvelopeResult } from './project.mjs';
 import { safeJsonStringify } from './serializer.mjs';
+import { errorNext } from './error-next.mjs';
+import { computeEnvelopeSavingsWithText } from './savings.mjs';
+import { JSON_ENVELOPE_MARKER } from './envelope-marker.mjs';
 import {
   buildSyntaxProbeProgram,
   buildUserProgramBody,
@@ -702,7 +705,7 @@ export function compactErrorHint(envelope) {
     return null;
   }
   if (envelope.timedOut || envelope.error?.kind === 'timeout') {
-    return 'Raise --timeout-ms or reduce batch fan-out/concurrency.';
+    return errorNext('TIMEOUT');
   }
   if (envelope.cancelled) {
     return 'Run was cancelled; retry if still needed.';
@@ -727,20 +730,9 @@ export function compactErrorHint(envelope) {
   if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || /\b(?:ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT)\b/.test(msg)) {
     return 'Network connection timed out; check upstream availability or timeout settings.';
   }
-  if (code === 'TOOL_DENIED') return 'Tool blocked by allow/deny policy; check --allow-tools/--deny-tools.';
-  if (code === 'DESTRUCTIVE_TOOL_BLOCKED') return 'Destructive tool blocked; invoke as a native MCP tool or pass --allow-destructive.';
-  if (code === 'DESTRUCTIVE_POLICY_UNVERIFIED') return 'Upstream catalog unreadable; fix MCP server tools/list before calling its tools.';
-  if (code === 'READONLY_POLICY_BLOCKED') return 'Blocked by --policy readonly; drop --preset read/--policy readonly for writes.';
-  if (code === 'QUOTA_TOOL_CALLS' || code === 'QUOTA_UPSTREAM_BYTES' || code === 'QUOTA_INFLIGHT') {
-    return 'Host quota exceeded; lower fan-out or raise --max-* flags.';
-  }
-  if (code === 'SUBCALL_TIMEOUT') return 'Sub-call timed out; raise --subcall-timeout-ms or narrow the query.';
-  if (code === 'STATE_MAX_KEYS' || code === 'STATE_MAX_BYTES') {
-    return 'Session state limit reached; delete unused keys or spill large payloads.';
-  }
-  if (code === 'SANDBOX_UNAVAILABLE') return 'QuickJS sandbox peers missing; install them or run without --sandbox quickjs.';
-  if (code === 'SANDBOX_ESCAPE_BLOCKED') return 'Sandbox escape blocked; use only tools.* and allowed helpers inside QuickJS.';
-  if (code === 'SANDBOX_CONFIG_ERROR' || code === 'SANDBOX_IMPORT_ERROR' || envelope.error?.kind === 'sandbox') {
+  const mapped = errorNext(code);
+  if (mapped) return mapped;
+  if (envelope.error?.kind === 'sandbox') {
     return 'Sandbox configuration/import rejected; check --sandbox flags and remove host imports.';
   }
   if (envelope.error?.kind === 'process-exit') {
@@ -767,6 +759,7 @@ export function projectCompactEnvelope(envelope) {
   return {
     ...(envelope.spill ? { spill: envelope.spill } : {}),
     ok,
+    ...(envelope.envelope ? { envelope: envelope.envelope } : {}),
     ...(envelope.sandbox && envelope.sandbox !== 'none' ? { sandbox: envelope.sandbox } : {}),
     ...(Array.isArray(envelope.logs) && envelope.logs.length > 0 ? { logs: envelope.logs } : {}),
     ...(ok
@@ -838,23 +831,104 @@ function buildTruncationVariants(outcome, source = truncationPreviewSource(outco
   return budgets.map((budget) => ({ truncation: buildTruncationPreview(source, totalBytes, budget) }));
 }
 
-function pickBoundedCandidateText(outcome, candidates, truncationVariants) {
+function pickBoundedCandidateText(outcome, candidates, truncationVariants, seen = new Set()) {
   for (const candidate of candidates) {
     if (!candidate) continue;
     for (const field of truncationVariants) {
       const text = safeJsonStringify({ ...candidate, ...field }, 0);
+      if (seen.has(text)) continue;
+      seen.add(text);
       if (!exceedsOutputLimit(text, outcome.maxChars, outcome.maxBytes)) return text;
     }
   }
   return null;
 }
 
-function pickPlainCandidateText(outcome, candidates) {
+function pickPlainCandidateText(outcome, candidates, seen = new Set()) {
   // Preserve the pre-2.12 field priority on very tight budgets when the preview cannot fit.
   for (const candidate of candidates) {
     if (!candidate) continue;
     const text = safeJsonStringify(candidate, 0);
+    if (seen.has(text)) continue;
+    seen.add(text);
     if (!exceedsOutputLimit(text, outcome.maxChars, outcome.maxBytes)) return text;
+  }
+  return null;
+}
+
+function errorEnvelopeFields(outcome) {
+  if (!outcome || outcome.ok) return null;
+  const envelopeCode = outcome.envelope?.error?.code;
+  const rawCode = typeof envelopeCode === 'string' && envelopeCode.length > 0
+    ? envelopeCode
+    : (outcome.timedOut ? 'TIMEOUT' : null);
+  if (typeof rawCode !== 'string' || rawCode.length === 0) return null;
+  const next = errorNext(rawCode);
+  return next ? { code: rawCode, next } : null;
+}
+
+// Monotonic candidate order for an unbounded compact envelope: additive fields are added only
+// when the resulting envelope still fits the configured limits, so they can never turn a
+// fitting baseline response into a truncated one. Shared with executeProgram so truncation,
+// spill decisions and stats measure exactly what formatBoundedEnvelope will emit.
+function compactUnboundedCandidates(envelope, upstreamBytes, maxChars, maxBytes) {
+  const projected = projectCompactEnvelope(envelope);
+  const errorFields = errorEnvelopeFields({
+    ok: Boolean(envelope?.ok),
+    timedOut: Boolean(envelope?.timedOut),
+    envelope,
+  });
+  const enriched = errorFields ? { ...projected, ...errorFields } : projected;
+  const baseText = safeJsonStringify(enriched, 0);
+  const projectedText = errorFields ? safeJsonStringify(projected, 0) : baseText;
+  const candidates = [];
+  const push = (text) => {
+    if (!candidates.includes(text)) candidates.push(text);
+  };
+  if (!exceedsOutputLimit(baseText, maxChars, maxBytes)) {
+    const result = computeEnvelopeSavingsWithText(upstreamBytes, (cand) => (
+      cand ? safeJsonStringify({ ...enriched, savings: cand }, 0) : baseText
+    ));
+    if (result) push(result.text);
+  }
+  if (errorFields) push(baseText);
+  push(projectedText);
+  return candidates;
+}
+
+function selectCompactUnboundedText(envelope, upstreamBytes, maxChars, maxBytes) {
+  for (const text of compactUnboundedCandidates(envelope, upstreamBytes, maxChars, maxBytes)) {
+    if (!exceedsOutputLimit(text, maxChars, maxBytes)) return text;
+  }
+  return null;
+}
+
+// Monotonic candidate order for a non-compact envelope: additive top-level error `code`/`next`
+// and `savings` are delivered only when the resulting JSON still fits the configured limits.
+// Shared with executeProgram's measureEnvelopeText so truncation and spill decisions measure
+// exactly the bytes that formatBoundedEnvelope will emit.
+function nonCompactUnboundedCandidates({ envelope, text, ok, timedOut, upstreamBytes, maxChars, maxBytes }) {
+  const errorFields = errorEnvelopeFields({ ok, timedOut, envelope });
+  const baseEnvelope = errorFields ? { ...envelope, ...errorFields } : envelope;
+  const baseText = errorFields ? safeJsonStringify(baseEnvelope, 2) : text;
+  const candidates = [];
+  const push = (value) => {
+    if (typeof value === 'string' && !candidates.includes(value)) candidates.push(value);
+  };
+  if (!exceedsOutputLimit(baseText, maxChars, maxBytes)) {
+    const result = computeEnvelopeSavingsWithText(upstreamBytes, (cand) => (
+      cand ? safeJsonStringify({ ...baseEnvelope, savings: cand }, 2) : baseText
+    ));
+    if (result) push(result.text);
+  }
+  if (errorFields) push(baseText);
+  push(text);
+  return candidates;
+}
+
+function selectNonCompactUnboundedText(outcome) {
+  for (const candidate of nonCompactUnboundedCandidates(outcome)) {
+    if (!exceedsOutputLimit(candidate, outcome.maxChars, outcome.maxBytes)) return candidate;
   }
   return null;
 }
@@ -864,9 +938,9 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     const sourceEnvelope = outcome.spillPath && outcome.envelope && !outcome.envelope.spill
       ? { ...outcome.envelope, spill: { path: outcome.spillPath } }
       : outcome.envelope;
-    const projected = projectCompactEnvelope(sourceEnvelope);
-    const compactText = safeJsonStringify(projected, 0);
-    if (!exceedsOutputLimit(compactText, outcome.maxChars, outcome.maxBytes)) {
+    const errorFields = errorEnvelopeFields(outcome);
+    const compactText = selectCompactUnboundedText(sourceEnvelope, outcome.upstreamBytes, outcome.maxChars, outcome.maxBytes);
+    if (compactText !== null) {
       return { text: compactText, truncated: false };
     }
 
@@ -916,6 +990,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     const bare = {
       ...spillField,
       ok: outcome.ok,
+      ...JSON_ENVELOPE_MARKER,
       ...(outcome.ok ? {} : { error: bareError }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
       ...(envelope.cancelled ? { cancelled: true } : {}),
@@ -926,6 +1001,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     const coreMinimal = {
       ...spillField,
       ok: outcome.ok,
+      ...JSON_ENVELOPE_MARKER,
       ...(outcome.ok ? {} : { error: errorSummary }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
       ...(envelope.cancelled ? { cancelled: true } : {}),
@@ -936,6 +1012,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     const core = {
       ...spillField,
       ok: outcome.ok,
+      ...JSON_ENVELOPE_MARKER,
       ...(outcome.ok ? {} : { error: errorSummary }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
       ...(envelope.cancelled ? { cancelled: true } : {}),
@@ -947,9 +1024,26 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       totalChars: outcome.text.length,
     };
     const coreWithHint = effectiveHint ? { ...core, hint: effectiveHint } : null;
+    // Success envelopes: when a tight budget or a long spill path leaves no room for the
+    // additive marker plus `totalChars`, keep the recovery hint (the path an agent needs to
+    // read the spill) instead of dropping it. Error envelopes keep their existing precedence
+    // (error + code/next come first) so this slim shape is success-only.
+    const coreWithHintMinimal = effectiveHint && outcome.ok
+      ? {
+        ...spillField,
+        ok: outcome.ok,
+        ...JSON_ENVELOPE_MARKER,
+        ...unavailableCountField,
+        ...projectionField,
+        ...redactedField,
+        truncated: true,
+        hint: effectiveHint,
+      }
+      : null;
     const compactNoLogs = {
       ...spillField,
       ok: outcome.ok,
+      ...JSON_ENVELOPE_MARKER,
       ...sandboxField,
       ...(outcome.ok ? {} : { error: errorSummary }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
@@ -968,6 +1062,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ? {
         ...spillField,
         ok: outcome.ok,
+        ...JSON_ENVELOPE_MARKER,
         ...sandboxField,
         ...logsField,
         ...(outcome.ok ? {} : { error: errorSummary }),
@@ -1020,6 +1115,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ? {
         ...spillField,
         ok: true,
+        ...JSON_ENVELOPE_MARKER,
         ...sandboxField,
         result: envelope.result,
         ...unavailableField,
@@ -1034,6 +1130,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ? {
         ...spillField,
         ok: true,
+        ...JSON_ENVELOPE_MARKER,
         result: envelope.result,
         ...unavailableCountField,
         truncated: true,
@@ -1041,7 +1138,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       }
       : null;
 
-    const compactCandidates = [
+    const boundedCompactBase = [
       compactResultNoLogs,
       compactResultNoLogsCore,
       compactFullWithPreview,
@@ -1051,32 +1148,53 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       compactNoLogsWithShape,
       compactNoLogs,
       coreWithHint,
+      coreWithHintMinimal,
       core,
       coreMinimal,
     ];
-    const chosenCompact = pickBoundedCandidateText(outcome, compactCandidates, truncationVariants)
-      ?? pickPlainCandidateText(outcome, [...compactCandidates, bare]);
+    const compactBase = boundedCompactBase.filter(Boolean);
+    // Interleave per candidate: enriched first, then its plain form, so a tiny enriched bare
+    // object cannot win over a richer plain variant (logs/preview) at tight budgets.
+    const compactCandidates = compactBase.flatMap((candidate) => (
+      errorFields ? [{ ...candidate, ...errorFields }, candidate] : [candidate]
+    ));
+    const enrichedCompactBare = errorFields ? { ...bare, ...errorFields } : null;
+    if (enrichedCompactBare) compactCandidates.push(enrichedCompactBare);
+    const compactPlainCandidates = [...compactCandidates, bare];
+    const seenCompactTexts = new Set();
+    const chosenCompact = pickBoundedCandidateText(outcome, compactCandidates, truncationVariants, seenCompactTexts)
+      ?? pickPlainCandidateText(outcome, compactPlainCandidates, seenCompactTexts);
     if (chosenCompact !== null) return { text: chosenCompact, truncated: true };
     // In --compact mode, valid single-line JSON and an intact spill.path take precedence over
     // hard slicing: maxChars/maxBytes act as a target if bare still exceeds them (e.g. long Windows path).
+    const minimalField = truncationVariants[truncationVariants.length - 1];
+    if (errorFields) {
+      const bareWithErrorText = safeJsonStringify({ ...bare, ...errorFields, ...minimalField }, 0);
+      if (!exceedsOutputLimit(bareWithErrorText, outcome.maxChars, outcome.maxBytes)) {
+        return { text: bareWithErrorText, truncated: true };
+      }
+    }
     return {
-      text: safeJsonStringify({ ...bare, ...truncationVariants[truncationVariants.length - 1] }, 0),
+      text: safeJsonStringify({ ...bare, ...minimalField }, 0),
       truncated: true,
     };
   }
 
-  if (!exceedsOutputLimit(outcome.text, outcome.maxChars, outcome.maxBytes)) {
-    return { text: outcome.text, truncated: false };
-  }
+  const unboundedText = selectNonCompactUnboundedText(outcome);
+  if (unboundedText !== null) return { text: unboundedText, truncated: false };
   if (!outcome.spillPath) {
     return boundOutput(outcome.text, outcome.maxChars, outcome.maxBytes);
   }
 
+  const nonCompactErrorFields = errorEnvelopeFields(outcome);
   const previewSource = truncationPreviewSource(outcome);
   const truncationVariants = buildTruncationVariants(outcome, previewSource);
   const { envelope } = outcome;
   const unavailableField = Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
     ? { unavailable: envelope.unavailable }
+    : {};
+  const unavailableCountField = Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
+    ? { unavailableCount: envelope.unavailable.length }
     : {};
   const statsField = envelope.stats && typeof envelope.stats === 'object'
     ? { stats: envelope.stats }
@@ -1098,6 +1216,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const bare = {
     spill: { path: outcome.spillPath },
     ok: outcome.ok,
+    ...JSON_ENVELOPE_MARKER,
     ...(outcome.ok ? {} : { error: bareError }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
     ...(envelope.cancelled ? { cancelled: true } : {}),
@@ -1108,6 +1227,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const core = {
     spill: { path: outcome.spillPath },
     ok: outcome.ok,
+    ...JSON_ENVELOPE_MARKER,
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
     ...(envelope.cancelled ? { cancelled: true } : {}),
@@ -1117,9 +1237,20 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   };
   // Success only: core plus the actionable hint (errors prioritize the real message).
   const coreWithHint = outcome.ok && hint ? { ...core, hint } : null;
+  const coreWithHintMinimal = outcome.ok && hint
+    ? {
+      spill: { path: outcome.spillPath },
+      ok: outcome.ok,
+      ...JSON_ENVELOPE_MARKER,
+      ...unavailableCountField,
+      truncated: true,
+      hint,
+    }
+    : null;
   const compact = {
     spill: { path: outcome.spillPath },
     ok: outcome.ok,
+    ...JSON_ENVELOPE_MARKER,
     version: envelope.version,
     program: envelope.program,
     ...(outcome.ok ? {} : { error: errorSummary }),
@@ -1137,6 +1268,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const full = {
     spill: { path: outcome.spillPath },
     ok: outcome.ok,
+    ...JSON_ENVELOPE_MARKER,
     version: envelope.version,
     program: envelope.program,
     startedAt: envelope.startedAt,
@@ -1166,21 +1298,59 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const compactWithPreview = (resultShape || headInfo) ? { ...compact, ...shapeField, ...headFields } : null;
   const compactWithShape = (resultShape && headInfo) ? { ...compact, ...shapeField } : null;
 
-  const primaryCandidates = [fullWithPreview, fullWithShape, full, compactWithPreview, compactWithShape, compact, coreWithHint, core];
+  const enrichedBare = nonCompactErrorFields ? { ...bare, ...nonCompactErrorFields } : null;
+  const interleaveWithErrorFields = (candidates) => candidates.flatMap((candidate) => (
+    nonCompactErrorFields ? [{ ...candidate, ...nonCompactErrorFields }, candidate] : [candidate]
+  ));
+  // Rich candidates (full/compact) are paired with their enriched form so plain logs/preview
+  // beat an enriched bare fallback; minimal core candidates stay behind the enriched bare object
+  // so top-level code/next are preserved when only a minimal shape fits.
+  const richBase = [
+    fullWithPreview,
+    fullWithShape,
+    full,
+    compactWithPreview,
+    compactWithShape,
+    compact,
+  ].filter(Boolean);
+  const minimalBase = [coreWithHint, coreWithHintMinimal, core].filter(Boolean);
+  const primaryCandidates = [
+    ...interleaveWithErrorFields(richBase),
+    ...(enrichedBare ? [enrichedBare] : []),
+    ...interleaveWithErrorFields(minimalBase),
+  ];
+  const plainCandidates = [
+    ...interleaveWithErrorFields(richBase),
+    ...(enrichedBare ? [enrichedBare] : []),
+    ...interleaveWithErrorFields(minimalBase),
+    ...(nonCompactErrorFields ? [bare] : []),
+  ];
   const chosen = pickBoundedCandidateText(outcome, primaryCandidates, truncationVariants)
-    ?? pickPlainCandidateText(outcome, [...primaryCandidates, bare]);
+    ?? pickPlainCandidateText(outcome, plainCandidates);
   if (chosen !== null) return { text: chosen, truncated: true };
   // Last resort: never cut JSON mid-token, so strict JSON.parse consumers stay safe even
   // under an ultra-tight byte cap (prefer the smallest valid JSON over raw sliced text).
   const minimalField = truncationVariants[truncationVariants.length - 1];
-  const barePreviewText = safeJsonStringify({ ...bare, ...minimalField });
-  const bareText = safeJsonStringify(bare);
-  const minimalEnvelopeText = safeJsonStringify({
+  const bareWithError = nonCompactErrorFields ? { ...bare, ...nonCompactErrorFields } : null;
+  const minimalEnvelope = {
     ...(outcome.spillPath ? { spill: { path: outcome.spillPath } } : {}),
     ok: outcome.ok,
+    ...JSON_ENVELOPE_MARKER,
     truncated: true,
-  });
-  const lastResort = [barePreviewText, bareText, minimalEnvelopeText];
+  };
+  const minimalEnvelopeText = safeJsonStringify(minimalEnvelope);
+  const minimalEnvelopeWithErrorText = nonCompactErrorFields
+    ? safeJsonStringify({ ...minimalEnvelope, ...nonCompactErrorFields })
+    : null;
+  const barePreviewText = safeJsonStringify({ ...bare, ...minimalField });
+  const lastResort = [
+    bareWithError ? safeJsonStringify({ ...bareWithError, ...minimalField }) : null,
+    barePreviewText,
+    ...(bareWithError ? [safeJsonStringify(bareWithError)] : []),
+    safeJsonStringify(bare),
+    ...(minimalEnvelopeWithErrorText ? [minimalEnvelopeWithErrorText] : []),
+    minimalEnvelopeText,
+  ].filter((candidate) => typeof candidate === 'string');
   if (Number.isFinite(outcome.maxBytes) && outcome.maxBytes > 0) {
     for (const candidate of lastResort) {
       if (Buffer.byteLength(candidate, 'utf8') <= outcome.maxBytes) {
@@ -1662,6 +1832,7 @@ export function normalizeError(err, { includeStack = false } = {}) {
       || isStateLimitErrorCode(err.code)
       || err.code === READONLY_POLICY_BLOCKED
       || err.code === EXEC_POLICY_DENIED
+      || err.code === 'SPILL_OUTSIDE'
     )
       ? { code: err.code }
       : {};
@@ -2713,14 +2884,20 @@ function reviveInlineWorkerError(payload, label, revive) {
   return revive ? revive(err, payload, (p) => reviveInlineWorkerError(p, label, revive)) : err;
 }
 
-export function measurePayloadChars(value) {
-  if (value === undefined || value === null) return 0;
-  if (typeof value === 'string') return value.length;
+export function measurePayload(value) {
+  if (value === undefined || value === null) return { chars: 0, bytes: 0 };
+  if (typeof value === 'string') return { chars: value.length, bytes: Buffer.byteLength(value, 'utf8') };
   try {
-    return safeJsonStringify(value)?.length ?? 0;
+    const text = safeJsonStringify(value);
+    if (typeof text !== 'string') return { chars: 0, bytes: 0 };
+    return { chars: text.length, bytes: Buffer.byteLength(text, 'utf8') };
   } catch {
-    return 0;
+    return { chars: 0, bytes: 0 };
   }
+}
+
+export function measurePayloadChars(value) {
+  return measurePayload(value).chars;
 }
 
 export async function executeProgram({
@@ -2756,6 +2933,7 @@ export async function executeProgram({
   getUnavailable,
   getToolCallCount,
   getUpstreamChars,
+  getUpstreamBytes,
   projectSessionStats,
   commitSessionStats,
   getCacheStats,
@@ -2788,6 +2966,7 @@ export async function executeProgram({
   let errorPayload;
   let directExecCalls = 0;
   let directExecChars = 0;
+  let directExecBytes = 0;
 
   const ctx = {
     logs,
@@ -2876,7 +3055,9 @@ export async function executeProgram({
       throw err;
     }
     callTrace?.end?.(name, out, traceToken);
-    directExecChars += measurePayloadChars(out);
+    const measuredOut = measurePayload(out);
+    directExecChars += measuredOut.chars;
+    directExecBytes += measuredOut.bytes;
     return out;
   };
   const scopedExecTool = async (toolName, cmd, cmdArgs, opts) => scopedDirectExec(execTool, toolName, cmd, cmdArgs, opts);
@@ -3133,6 +3314,10 @@ export async function executeProgram({
     0,
     (typeof getUpstreamChars === 'function' ? Number(getUpstreamChars()) || 0 : 0) + directExecChars,
   );
+  const upstreamBytes = Math.max(
+    0,
+    (typeof getUpstreamBytes === 'function' ? Number(getUpstreamBytes()) || 0 : 0) + directExecBytes,
+  );
   const canProjectSession = typeof projectSessionStats === 'function';
   let sessionSnapshot = canProjectSession
     ? projectSessionStats({ toolCalls, turnsSaved, avoidedChars: 0, avoidedCharsBound: false })
@@ -3201,6 +3386,7 @@ export async function executeProgram({
     const envelope = {
       ...(spillPath ? { spill: { path: spillPath } } : {}),
       ok: !failed,
+      ...JSON_ENVELOPE_MARKER,
       version,
       program: label,
       ...(sandboxMode !== 'none' ? { sandbox: sandboxMode } : {}),
@@ -3229,6 +3415,7 @@ export async function executeProgram({
       const fallback = {
         ...(spillPath ? { spill: { path: spillPath } } : {}),
         ok: false,
+        ...JSON_ENVELOPE_MARKER,
         version,
         program: label,
         ...(sandboxMode !== 'none' ? { sandbox: sandboxMode } : {}),
@@ -3251,9 +3438,21 @@ export async function executeProgram({
     }
   };
 
-  const measureEnvelopeText = (entry) => (
-    compact ? safeJsonStringify(projectCompactEnvelope(entry.envelope), 0) : entry.text
-  );
+  const measureEnvelopeText = (entry) => {
+    if (!compact) {
+      return selectNonCompactUnboundedText({
+        envelope: entry.envelope,
+        text: entry.text,
+        ok: entry.envelope?.ok,
+        timedOut: Boolean(entry.envelope?.timedOut),
+        upstreamBytes,
+        maxChars,
+        maxBytes: normalizedMaxBytes,
+      }) ?? entry.text;
+    }
+    return selectCompactUnboundedText(entry.envelope, upstreamBytes, maxChars, normalizedMaxBytes)
+      ?? safeJsonStringify(projectCompactEnvelope(entry.envelope), 0);
+  };
   const forceSpill = !isNoSpill && Boolean(alwaysSpill);
   let serialized = forceSpill ? null : serialize(null);
   let measuredText = serialized ? measureEnvelopeText(serialized) : null;
@@ -3415,6 +3614,7 @@ export async function executeProgram({
     truncated,
     maxChars,
     maxBytes: normalizedMaxBytes,
+    upstreamBytes,
     startedAt,
     finishedAt,
   };

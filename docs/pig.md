@@ -64,7 +64,7 @@ Limits worth knowing: 256 MB per VM, at most two live VMs per `pig` process
 
 The runner's `test -- <cmd>` (`node --test`, `go test`, `pytest`, `cargo test`, `vitest`, `jest`, `playwright`, `bun test`), `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]`, `mcp-batch`, `wrap --preset <name|auto> -- <cmd>` (with streaming ANSI/OSC/CR/dedup/vendor-frame normalization before clipping) and
 `migrate --absorb-mcps [--apply]` / `migrate --restore` (plus the offline `--estimate-cost <config>`) recipes (`docs/cli-recipes.md`) are subcommands of this Node runner, not of PiG's native `codemode`.
-At the MCP/CLI envelope boundary, Playwright ARIA snapshots are projected by default only after the raw redacted payload has been spilled to disk (never under `--no-spill` or when the spill write fails); inside `run_code`, `tools.mcp.*` always returns the raw payload.
+At the MCP/CLI envelope boundary, Playwright ARIA snapshots are projected by default only after the raw redacted payload has been spilled to disk (never under `--no-spill` or when the spill write fails); inside `run_code`, `tools.mcp.*` always returns the raw payload. Envelopes also carry additive `savings: { rawBytes, sentBytes, avoided }` (UTF-8 bytes, only when `avoided > 0`) and error envelopes add top-level `code`/`next` for known runner codes; remedies come from the single map in `src/error-next.mjs` (`ERROR_NEXT` / `errorNext`).
 With `codemode` on, do the same triage in the script via `tools.bash` + a `// @options` output
 budget; with `codemode` off, run the recipe through the fallback CLI.
 

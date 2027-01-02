@@ -61,6 +61,7 @@ import {
   resolveWrapPreset,
 } from './recipes.mjs';
 import { createReplayGuard, executeWritePlan, validateWritePlan, WRITE_PLAN_CODES } from './write-plan.mjs';
+import { errorNext } from './error-next.mjs';
 import {
   classifyCallSource,
   computeRunSavings,
@@ -93,6 +94,7 @@ import {
   executeProgram,
   ExecutionTimeoutError,
   formatBoundedEnvelope,
+  measurePayload,
   measurePayloadChars,
   MIN_MAX_CHARS,
   parseIncludeStackEnv,
@@ -153,7 +155,7 @@ const SUPPORTED_CLI_FLAGS = [
   '--absorb-mcps', '--agents', '--agents-rule', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
   '--always-spill', '--apply', '--args-file', '--audit-actor', '--audit-log', '--backup', '--backup-dir', '--body-file', '--cache', '--cache-ttl',
   '--call-trace-limit', '--catalog-limit', '--check-profile', '--code', '--compact', '--config', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
-  '--direct-node', '--doctor', '--dry-run', '--estimate-cost', '--execute-plan', '--filter', '--force', '--full', '--global', '--grep', '--head', '--help',
+  '--direct-node', '--doctor', '--dry-run', '--estimate-cost', '--execute-plan', '--filter', '--force', '--format', '--full', '--global', '--grep', '--head', '--help',
   '--help-all', '--host', '--http', '--http-lock', '--http-token', '--include-stack', '--install-skill', '--json', '--keep-direct', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
   '--no-config', '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--pack', '--path',
@@ -283,6 +285,11 @@ export function parseCacheTtlSeconds(raw) {
   return Number(text) * 1000;
 }
 
+export function parseOutputFormat(raw) {
+  if (raw === 'json' || raw === 'auto') return raw;
+  throw new Error(`invalid --format value: ${raw} (expected: json, auto)`);
+}
+
 export function parseCliArgs(argv, env = process.env, { externalPlugins = [], externalPacks = null } = {}) {
   const hasEnvPlugins = env.CODEMODE_PLUGINS !== undefined && env.CODEMODE_PLUGINS !== null;
   const rawEnvCatalogLimit = env.CODEMODE_CATALOG_LIMIT;
@@ -310,6 +317,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     compact: false,
     compactExplicit: false,
     fullExplicit: false,
+    format: 'auto',
     showSavings: isSavingsSummaryRequested(env, false),
     noTelemetry: isTelemetryDisabled(env, false),
     preset: null,
@@ -397,6 +405,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     recipeOperands: [],
     recipeMaxItems: null,
     spillSearchQuery: null,
+    digestFile: null,
     spillSearchName: null,
     spillSearchPath: null,
     recipeGrep: null,
@@ -583,6 +592,10 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       opts.compact = false;
       opts.fullExplicit = true;
       opts.compactExplicit = false;
+    } else if (arg === '--format' || arg.startsWith('--format=')) {
+      const raw = arg === '--format' ? argv[++i] : arg.slice('--format='.length);
+      if (raw === undefined || raw === '' || raw.startsWith('--')) throw new Error('--format requires a value: json or auto');
+      opts.format = parseOutputFormat(raw);
     } else if (arg === '--savings') {
       opts.showSavings = true;
     } else if (arg === '--no-telemetry' || arg === '--no-savings') {
@@ -1212,7 +1225,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       // An explicit help request wins over a later --version in the same invocation.
       if (opts.mode !== 'help') opts.mode = 'version';
     } else if (arg === '--help' || arg === '-h') {
-      if (opts.mode === 'init' || opts.mode === 'migrate' || opts.mode === 'spill-search' || opts.mode === 'verify-audit') {
+      if (opts.mode === 'init' || opts.mode === 'migrate' || opts.mode === 'spill-search' || opts.mode === 'verify-audit' || opts.mode === 'digest') {
         opts.helpTopic = opts.mode;
       }
       opts.mode = 'help';
@@ -1327,6 +1340,9 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg, opts.externalPlugins)) {
       opts.recipeName = arg;
       opts.mode = 'recipe';
+    } else if (arg === 'digest' && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
+      if (opts.mode === 'help') opts.helpTopic = 'digest';
+      else opts.mode = 'digest';
     } else if (arg === 'spill.search' && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
       if (opts.mode === 'help') opts.helpTopic = 'spill-search';
       else opts.mode = 'spill-search';
@@ -1418,8 +1434,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
   if (opts.dir !== null && opts.mode !== 'setup' && opts.mode !== 'init' && opts.mode !== 'install-skill') {
     throw new Error('--dir requires --setup or --install-skill');
   }
-  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats' && opts.mode !== 'spill-search' && opts.mode !== 'migrate' && opts.mode !== 'estimate-cost') {
-    throw new Error('--json is only supported with init, stats, spill.search, migrate, and --estimate-cost');
+  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats' && opts.mode !== 'spill-search' && opts.mode !== 'digest' && opts.mode !== 'migrate' && opts.mode !== 'estimate-cost') {
+    throw new Error('--json is only supported with init, stats, spill.search, digest, migrate, and --estimate-cost');
   }
   if ((opts.spillSearchName !== null || opts.spillSearchPath !== null) && opts.mode !== 'spill-search') {
     throw new Error('--name / --path require spill.search');
@@ -1445,6 +1461,9 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
   }
   if (opts.listAll && opts.listLimit !== null) {
     throw new Error('--all cannot be combined with --limit');
+  }
+  if (opts.format !== 'auto' && !['recipe', 'code', 'stdin', 'body-file', 'file', 'help', 'help-all', 'version', null].includes(opts.mode)) {
+    throw new Error('--format is only supported for programs and recipes');
   }
   if (opts.argsFile !== null && opts.mode !== null && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode)) {
     throw new Error('--args-file requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
@@ -1722,6 +1741,51 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       throw new Error('--validate / --dry-run cannot be combined with spill.search');
     }
     opts.spillSearchQuery = positional[0];
+    return opts;
+  }
+
+  if (opts.mode === 'digest') {
+    if (positional.length === 0 || positional[0].trim() === '') {
+      throw new Error('digest requires a file path argument');
+    }
+    if (positional.length > 1) {
+      throw new Error('digest takes a single file path argument');
+    }
+    if (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote) {
+      throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http), not digest');
+    }
+    if (opts.hasCliMcpConfig || opts.mcpSpecs.length > 0) {
+      throw new Error('--mcp-config / --mcp cannot be combined with digest');
+    }
+    if (opts.policy !== 'default') {
+      throw new Error('--policy cannot be combined with digest');
+    }
+    if (opts.sandboxExplicit) {
+      throw new Error('--sandbox cannot be combined with digest');
+    }
+    if (opts.auditLog !== null) {
+      throw new Error('--audit-log cannot be combined with digest');
+    }
+    if (opts.alwaysSpill) {
+      throw new Error('--always-spill cannot be combined with digest');
+    }
+    if (opts.spillIndex) {
+      throw new Error('--spill-index cannot be combined with digest');
+    }
+    if (opts.cacheTtlMs > 0 || opts.noCache) {
+      throw new Error('--cache / --no-cache cannot be combined with digest');
+    }
+    if (opts.allowTools !== null || opts.denyTools !== null || opts.denyServers !== null) {
+      throw new Error('--allow-tools / --deny-tools / --deny-servers cannot be combined with digest');
+    }
+    if (opts.compactExplicit || opts.fullExplicit) {
+      throw new Error('--compact / --full cannot be combined with digest');
+    }
+    if (opts.validate) {
+      // --validate and --dry-run both set opts.validate (see flag parsing above).
+      throw new Error('--validate / --dry-run cannot be combined with digest');
+    }
+    opts.digestFile = positional[0];
     return opts;
   }
 
@@ -2085,6 +2149,10 @@ const HELP_TOPICS = Object.freeze({
     '  mcp-code-mode verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off] | mcp-code-mode --verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off]',
     '      Verifies NDJSON audit log schema, per-receipt HMAC (receiptMac), and per-run callId completeness offline using MCP_AUDIT_HMAC_KEY (and optional comma-separated MCP_AUDIT_HMAC_KEYS for key rotation). Pass --summary for per-status/server/budget counters, and --check-profile <name> to enforce profile budgets. Exit codes: 0 verified, 1 tampered/invalid/non-compliant log, 2 missing key or bad CLI usage.',
   ]),
+  digest: Object.freeze([
+    '  mcp-code-mode digest <file>',
+    '      Heuristic source digest of one file: exports, top-level signatures, approximate cyclomatic complexity and the line ranges worth reading, in one JSON envelope (envelope: "json") of at most 4096 serialized UTF-8 bytes (DIGEST_DEFAULT_MAX_BYTES); entries that do not fit are dropped blocks -> signatures -> exports and counted in omitted. Language comes from the extension (javascript, python, go, rust); anything else degrades to language: "text" with only TODO/FIXME/HACK/XXX markers. It is a line scanner, not a parser: comments and string literals are masked before complexity is counted, so the numbers are approximate. Files larger than 2 MiB are read up to that limit and marked truncated: true. Errors (missing argument, unreadable file, flags of other subcommands) exit 2 with a [codemode] line on stderr and nothing on stdout; --json is accepted as an explicit no-op because stdout is always one JSON envelope.',
+  ]),
   'spill-search': Object.freeze([
     '  mcp-code-mode spill.search <query> [--limit <n>] [--offset <n>] [--name <file> | --path <file>] [--json]',
     '      Ranks spill lines by BM25 relevance (pure JS, deterministic, zero network; JSON schema { matches: [{ index, score, text, offset }], total, query }). Same containment as spill.read/spill.grep; also available in run_code as spill.search(query, { limit?, offset?, name?, path? }) and under --sandbox quickjs.',
@@ -2150,6 +2218,7 @@ function usageShortText() {
     '  mcp-code-mode init [--agents <csv|all>] [--enforce-mode deny|rewrite] [--no-enforce]  MCP+skill+hook (rewrite default)',
     '  mcp-code-mode stats|gain [--json]  Local savings summary',
     '  mcp-code-mode spill.search <query> [options] [--json]  BM25-ranked spill search',
+    '  mcp-code-mode digest <file>  Source digest',
     '  mcp-code-mode --install-skill <target|all> [--force]  Sync SKILL.md (antigravity, commandcode, pig, muse)',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--compact]  Verify environment, node command, skill drift',
     ...recipeUsageLines(),
@@ -2157,11 +2226,12 @@ function usageShortText() {
     '',
     'key options:',
     '  --mcp-config <f> | --mcp "alias=cmd|url" | --plugins <csv> (gh,engram,moli,obscura) | --manifest <f> | --plugin-dir <d>',
-    '  --always-spill | --spill-dir <d> | --compact | --full | --preset read | --cache <d> [--cache-ttl <s>] | --no-cache',
+    '  --always-spill | --spill-dir <d> | --compact | --full | --format <json|auto> | --preset read | --cache <d> [--cache-ttl <s>] | --no-cache',
     '  --policy <default|readonly> | --deny-tools|--deny-servers <csv> | --profile <ci-readonly|team-safe|audit-strict> | --print-profile',
     '  --sandbox <none|quickjs> | --audit-log <f> | --max-tool-calls <n> | --validate | --dry-run',
     '',
     'defaults: stdout is pure JSON; stderr carries [codemode] summary; secrets are redacted ([redacted]). Stats/gain print text unless --json.',
+    'envelope: additive envelope: "json" on every JSON response (programs; recipes), "passthrough" for --format json wrap output; savings: { rawBytes, sentBytes, avoided } (UTF-8 bytes, only when avoided > 0) and top-level code/next on error envelopes for known runner codes.',
     'Run "mcp-code-mode --help-all" for all 50+ flags, guardrails, and runtime details.',
   ].join('\n');
 }
@@ -2196,6 +2266,7 @@ function usageText() {
     '  mcp-code-mode stats|gain [--json] [--since <epochMs|ISO>]',
     '      Prints the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 tokens at $3/1M input tokens). --json prints the same report without decoration; --since <epochMs|ISO> windows it to runs recorded at or after that instant (bounded per-run ledger, last 500 runs; older runs predate per-run timestamps and are not attributable, so an empty window reports samples 0 with a note); --no-telemetry or CODEMODE_NO_TELEMETRY=1 shows the disabled notice.',
     ...HELP_TOPICS['spill-search'],
+    ...HELP_TOPICS.digest,
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
@@ -2208,6 +2279,7 @@ function usageText() {
     '  mcp-code-mode --help|-h',
     '',
     'exit codes: 0 ok | 1 program/runtime error | 2 CLI/config error | 3 process.exit() blocked | 124 timeout',
+    'format: --format <json|auto>. auto (default) keeps wrap passthrough output raw byte-for-byte; json wraps wrap passthrough into one JSON envelope { ok, envelope: "passthrough", passthrough: true, recipe: "wrap", command, exitCode, bytes, stdoutBytes, stderrBytes, stdout, stderr } (emitted only when the JSON-escaped envelope still fits --threshold, otherwise the bounded JSON summary plus spill is used; bytes = stdoutBytes + stderrBytes are raw captured byte counts, stdout/stderr are redacted UTF-8 strings, [redacted] count when secrets were scrubbed, lossyUtf8: true marks non-UTF-8 raw streams, no savings) so stdout is always one JSON envelope; invalid values, a missing value or other subcommands are rejected (exit 2); --help, --help-all and --version take precedence and accept --format as an explicit no-op (exit 0).',
     'plugins: opt-in since 0.5.0 via --plugins gh,engram,moli,obscura or CODEMODE_PLUGINS=gh,engram,moli,obscura (--no-default-plugins is a deprecated alias for --plugins=).',
     'external plugins: --plugin-dir <dir> (repeatable) or MCP_CODE_MODE_PLUGIN_DIRS=<dir list>; each explicit existing dir loads index.mjs exporting { name, tools, recipes, rules, piRules } (built-in plugins unchanged).',
     'sandbox: --sandbox none (default) runs in host Node.js/Bun with full OS access (NOT a sandbox). --sandbox quickjs (or CODEMODE_SANDBOX=quickjs) is the recommended default for hosts letting the model write code without review: QuickJS-WASM with no fs/network/imports (escape attempts fail with SANDBOX_ESCAPE_BLOCKED; execTool/execJson are blocked by default and opt-in only via host-enforced --allow-exec; missing peers fail closed with SANDBOX_UNAVAILABLE), --sandbox-memory-mb <8..1024> (default 64), --sandbox-stack-kb <64..8192> (default 512), --allow-cli-plugins. Peers: npm install quickjs-emscripten-core @jitl/quickjs-ng-wasmfile-release-sync.',
@@ -2219,7 +2291,8 @@ function usageText() {
     'deny: --deny-tools <csv> (exact, prefix*, *suffix, *substr*; patterns without "." also match the short tool name after the last ".") always overrides --allow-tools, hides denied tools from discovery, and rejects direct calls with TOOL_DENIED. --deny-servers <csv> excludes entire MCP server aliases (equivalent to --deny-tools mcp.<alias>.*); any 100%-denied MCP server is never spawned. Tools only: --deny-tools/--allow-tools match MCP/bridge tool names; execTool/execJson command labels are not gated by them (use --allow-exec/--deny-exec, --policy readonly, or --sandbox quickjs to restrict direct commands).',
     'trace: stats.calls lists the slowest nested tool calls (alias, tool, durationMs, bytesIn, bytesOut, spilled) and stats.callsSummary carries the run aggregates (total, omitted, limit, durationMs, bytesIn, bytesOut, spilled); --call-trace-limit <n> caps the rows (default 20; 0 disables stats.calls/stats.callsSummary).',
     'spill: --spill-dir <dir> (or CODEMODE_SPILL_DIR / CODEMODE_OUT_DIR) sets the spill directory; defaults to %LOCALAPPDATA%\\mcp-code-mode\\spills on Windows and os.tmpdir() on POSIX.',
-    'compact: --compact emits minified single-line JSON on stdout (default in read mode via --policy readonly / --preset read, and default in --serve-mcp run_code; pass --full or run_code({ verbose: true }) for the full canonical debug envelope; --doctor --compact prints a < 1.5 KB summary; otherwise --compact/--preset exit 2 on non-program modes or --validate; --help and --version take precedence and exit 0). Keeps ok, result/error, single-line recovery hint on error/truncation, spill.path, non-empty logs/unavailable, timedOut, cancelled, quota, sandbox (when non-none), truncation fields, and redacted count when secrets were scrubbed; omits version, program, startedAt, finishedAt, empty logs, and stats. Disk spills and read_spill remain full canonical JSON.',
+    'compact: --compact emits minified single-line JSON on stdout (default in read mode via --policy readonly / --preset read, and default in --serve-mcp run_code; pass --full or run_code({ verbose: true }) for the full canonical debug envelope; --doctor --compact prints a < 1.5 KB summary; otherwise --compact/--preset exit 2 on non-program modes or --validate; --help and --version take precedence and exit 0). Keeps ok, result/error, single-line recovery hint on error/truncation, spill.path, non-empty logs/unavailable, timedOut, cancelled, quota, sandbox (when non-none), truncation fields, redacted count when secrets were scrubbed, additive savings: { rawBytes, sentBytes, avoided } (UTF-8 bytes, only when avoided > 0), and top-level code/next on known error codes; omits version, program, startedAt, finishedAt, empty logs, and stats. Disk spills and read_spill remain full canonical JSON.',
+    'envelope: every JSON envelope (program full/compact/truncated, run_code, recipe payloads) carries additive top-level envelope: "json" right after ok. additive savings: { rawBytes, sentBytes, avoided } (real UTF-8 byte integers, emitted only when avoided > 0; also on wrap JSON payloads, omitted for truncated/bounded envelopes and wrap passthrough) and top-level code/next on error JSON envelopes for known runner codes (timeouts use TIMEOUT; unknown errors omit both). Error remedies and compact hints derive from the single map in src/error-next.mjs (ERROR_NEXT / errorNext); spill confinement errors carry code SPILL_OUTSIDE.',
     'redaction: on by default for spills, bounded previews, and run_code errors; scrubs Authorization Bearer/Basic headers, JWTs, known prefixes (github_pat_, gh[pousr]_, glpat-, xox[baprs]-, AIza, npm_, pypi-, sk_live_/rk_test_, sk-, whsec_, FlyV1/flyv1, AKIA/ASIA, tvly-, gsk_, hf_, BSA), PEM private keys, URL user:pass@, sensitive field names (apiKey/api_key/token/secret/password/passwd/authorization/cookie/client_secret in objects and key=value or key: value text) and high-entropy long tokens to [redacted] while leaving paths, UUIDs, 32-char Chrome extension IDs, 40/64-char hex SHAs, SRI sha256-/sha512- hashes, printable base64 and hyphen/underscore identifiers intact; counted in stats.redaction.count. Add custom patterns with repeatable --redact-pattern <regex> (or config.redactPatterns in the library; invalid regexes, >200-char patterns or patterns outside the safe subset (groups, alternation, wildcard dot, backrefs, nested quantifiers, >1 unbounded quantifier, bounds >1000) exit 2); pass --redact=off to disable.',
     'streams: stdout is always valid JSON; stderr carries the [codemode] summary line (do not mix 2>&1 before JSON.parse, or set CODEMODE_QUIET=1).',
     'savings: strictly local-only (zero network, no payloads). Runs silently record numeric counters (collapsed calls, --compact bytes before/after, readOnlyHint cache hit rate, spill bytes) to a dedicated local telemetry file outside the spill directory (override with CODEMODE_TELEMETRY_DIR or CODEMODE_TELEMETRY_FILE), surfaced in --doctor. Pass --savings (or CODEMODE_SAVINGS_SUMMARY=1) to print a 1-line summary to stderr after a batch; pass --no-telemetry (or CODEMODE_NO_TELEMETRY=1) to disable recording and display completely.',
@@ -2763,6 +2836,7 @@ async function main() {
         diff: opts.recipeDiff,
         rerunFailed: opts.recipeRerunFailed,
         externalPlugins: opts.externalPlugins ?? [],
+        format: opts.format,
       });
       if (result.passthrough) {
         // Unredacted passthrough writes the original captured bytes so binary output survives.
@@ -2867,15 +2941,21 @@ async function main() {
       const finalPayload = opts.redact ? redactDeep(payload, { patterns: opts.redactPatterns }).value : payload;
       console.log(safeJsonStringify(finalPayload));
     };
+    const planErrorFields = (code) => {
+      const next = errorNext(code);
+      return next ? { code, next } : {};
+    };
     if (opts.mode === 'verify-plan') {
       try {
         const info = validateWritePlan(plan);
         emitPlanJson({ ok: true, ...info });
         return;
       } catch (e) {
+        const code = e?.code ?? WRITE_PLAN_CODES.INVALID;
         emitPlanJson({
           ok: false,
-          error: { code: e?.code ?? WRITE_PLAN_CODES.INVALID, message: e instanceof Error ? e.message : String(e) },
+          ...planErrorFields(code),
+          error: { code, message: e instanceof Error ? e.message : String(e) },
         });
         process.exitCode = EXIT_CODES.PROGRAM_ERROR;
         return;
@@ -2947,10 +3027,12 @@ async function main() {
       emitPlanJson(outcome);
       return;
     } catch (e) {
+      const code = e?.code ?? WRITE_PLAN_CODES.DISPATCH_ERROR;
       emitPlanJson({
         ok: false,
+        ...planErrorFields(code),
         error: {
-          code: e?.code ?? WRITE_PLAN_CODES.DISPATCH_ERROR,
+          code,
           message: e instanceof Error ? e.message : String(e),
           ...(e?.details ? { details: e.details } : {}),
         },
@@ -3050,6 +3132,21 @@ async function main() {
     }
     console.log(safeJsonStringify(report, 2));
     process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
+    return;
+  }
+
+  if (opts.mode === 'digest') {
+    try {
+      const { digestFile } = await import('./digest.mjs');
+      const payload = digestFile(opts.digestFile);
+      console.log(JSON.stringify(payload));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error(`[codemode] ${msg}`);
+      process.exitCode = EXIT_CODES.USAGE_ERROR;
+      return;
+    }
+    process.exitCode = EXIT_CODES.OK;
     return;
   }
 
@@ -3718,6 +3815,7 @@ async function main() {
   const cliController = new AbortController();
   let cliToolCalls = 0;
   let cliUpstreamChars = 0;
+  let cliUpstreamBytes = 0;
   const cliSourceCounter = createCallSourceCounter();
   const cliTrace = trackCallSources(createCallTrace({ limit: opts.callTraceLimit }), cliSourceCounter);
   const mergedReadOnlyTools = [
@@ -3769,7 +3867,9 @@ async function main() {
     ensureAnnotations,
     onToolCall: (name, input) => { cliToolCalls += 1; return cliTrace.begin(name, input); },
     onToolResult: (name, val, token) => {
-      cliUpstreamChars += measurePayloadChars(val);
+      const measured = measurePayload(val);
+      cliUpstreamChars += measured.chars;
+      cliUpstreamBytes += measured.bytes;
       cliTrace.end(name, val, token);
     },
   });
@@ -3815,7 +3915,9 @@ async function main() {
       return registry.call(toolName, inp, merged);
     };
     const res = await (dispatch ? dispatch.call(toolName, input ?? {}, invoke, cliController.signal) : invoke(input ?? {}));
-    cliUpstreamChars += measurePayloadChars(res);
+    const measured = measurePayload(res);
+    cliUpstreamChars += measured.chars;
+    cliUpstreamBytes += measured.bytes;
     cliTrace.end(toolName, res, traceToken);
     return res;
   };
@@ -3861,6 +3963,7 @@ async function main() {
         getUnavailable: () => [...runUnavailable],
         getToolCallCount: () => cliToolCalls,
         getUpstreamChars: () => cliUpstreamChars,
+        getUpstreamBytes: () => cliUpstreamBytes,
         getQuotaStats: () => dispatch?.quotaStats?.() ?? null,
         getCacheStats,
         callTrace: cliTrace,

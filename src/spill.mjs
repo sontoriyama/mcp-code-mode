@@ -98,7 +98,16 @@ export class SpillSecurityError extends Error {
   constructor(message) {
     super(message);
     this.name = 'SpillSecurityError';
+    this.code = 'SPILL_OUTSIDE';
   }
+}
+
+// Preserves the pre-2.44 Error name while still carrying the stable runner code on spill
+// confinement failures raised by resolveSpillTarget.
+function spillOutsideError(message) {
+  const err = new SpillSecurityError(message);
+  err.name = 'Error';
+  return err;
 }
 
 function canonicalCwd(cwd = process.cwd()) {
@@ -390,7 +399,7 @@ export function resolveSpillTarget(outDirOrConfig, nameOrPath, { realpathFn = re
         ? resolve(String(nameOrPath))
         : resolve(baseLexical, String(nameOrPath));
       if (!isInsideDir(baseLexical, lexical)) {
-        throw new Error(outDirHint);
+        throw spillOutsideError(outDirHint);
       }
     }
     throw new Error(
@@ -459,7 +468,7 @@ export function resolveSpillTarget(outDirOrConfig, nameOrPath, { realpathFn = re
   if (!isInsideDir(baseLexical, lexical) && !isInsideDir(baseReal, lexical)) {
     const cross = resolveCrossCwdSpillTarget(config, nameOrPath, realpathFn, lstatFn);
     if (cross) return cross;
-    throw new Error(outDirHint);
+    throw spillOutsideError(outDirHint);
   }
   let real;
   try {
@@ -474,12 +483,12 @@ export function resolveSpillTarget(outDirOrConfig, nameOrPath, { realpathFn = re
       isSymlink = false;
     }
     if (isSymlink) {
-      throw new Error(outDirHint);
+      throw spillOutsideError(outDirHint);
     }
     throw err;
   }
   if (!isInsideDir(baseReal, real)) {
-    throw new Error(outDirHint);
+    throw spillOutsideError(outDirHint);
   }
   if (!lstatFn(real).isFile()) {
     throw new Error('spill.read target must be a regular file');

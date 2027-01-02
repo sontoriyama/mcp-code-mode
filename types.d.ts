@@ -297,8 +297,19 @@ export interface ResultShape {
   truncatedItemKeys?: boolean;
 }
 
+export interface EnvelopeSavings {
+  /** Upstream payload bytes (program modes) or captured raw output bytes (`wrap`). */
+  rawBytes: number;
+  /** UTF-8 bytes of the delivered JSON payload including `savings`. */
+  sentBytes: number;
+  /** `rawBytes - sentBytes`, always > 0 when present. */
+  avoided: number;
+}
+
 export interface CodeModeEnvelope {
   ok: boolean;
+  /** Additive response-envelope marker; program envelopes always carry `'json'` (the `'passthrough'` wrapper is `WrapPassthroughEnvelope`). */
+  envelope?: 'json';
   version: string;
   program: string;
   /** Present when executed inside an optional sandbox (e.g. `'quickjs'`). */
@@ -314,6 +325,12 @@ export interface CodeModeEnvelope {
   /** Cheap deterministic shape of `result` when spilled and budget allows. */
   resultShape?: ResultShape;
   error?: EnvelopeError;
+  /** Additive mirror of `error.code` when the error carries a known runner code. */
+  code?: string;
+  /** Additive literal single-line remedy from `src/error-next.mjs` (`ERROR_NEXT`). */
+  next?: string;
+  /** Additive UTF-8 byte savings; present only when `avoided > 0`. */
+  savings?: EnvelopeSavings;
   timedOut?: boolean;
   cancelled?: boolean;
   /** Upstream aliases that could not be reached during this run. */
@@ -345,6 +362,8 @@ export interface CodeModeEnvelope {
 
 export interface CompactEnvelope {
   ok: boolean;
+  /** Additive response-envelope marker; compact envelopes always carry `'json'` (the `'passthrough'` wrapper is `WrapPassthroughEnvelope`). */
+  envelope?: 'json';
   sandbox?: SandboxMode;
   logs?: string[];
   result?: unknown;
@@ -352,6 +371,12 @@ export interface CompactEnvelope {
   resultHeadIsPartial?: boolean;
   resultShape?: ResultShape;
   error?: EnvelopeError;
+  /** Additive mirror of `error.code` when the error carries a known runner code. */
+  code?: string;
+  /** Additive literal single-line remedy from `src/error-next.mjs` (`ERROR_NEXT`). */
+  next?: string;
+  /** Additive UTF-8 byte savings; present only when `avoided > 0`. */
+  savings?: EnvelopeSavings;
   /** Optional single-line actionable hint on error or truncation. */
   hint?: string;
   timedOut?: boolean;
@@ -368,6 +393,55 @@ export interface CompactEnvelope {
   maxChars?: number;
   totalBytes?: number;
   maxBytes?: number;
+}
+
+/** JSON envelope emitted by `--format json` around wrap passthrough output. */
+export interface WrapPassthroughEnvelope {
+  ok: boolean;
+  envelope: 'passthrough';
+  /** Always true: the wrapped command's streams travel inside `stdout`/`stderr`. */
+  passthrough: true;
+  recipe: 'wrap';
+  /** Scrubbed, truncated command label of the wrapped process. */
+  command: string;
+  exitCode: number;
+  /** Signal that terminated the wrapped process, when any. */
+  signal?: string;
+  /** Present when the wrapped process timed out. */
+  timedOut?: boolean;
+  /** Raw byte length of the wrapped command's combined stdout and stderr (`stdoutBytes + stderrBytes`). */
+  bytes: number;
+  /** Raw captured stdout byte count (before UTF-8 decoding or redaction). */
+  stdoutBytes: number;
+  /** Raw captured stderr byte count (before UTF-8 decoding or redaction). */
+  stderrBytes: number;
+  /** Number of secrets scrubbed from the wrapped streams; present only when > 0. */
+  redacted?: number;
+  /** True when the captured raw bytes were not valid UTF-8 and `stdout`/`stderr` are lossy. */
+  lossyUtf8?: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+/** JSON envelope emitted by `mcp-code-mode digest <file>` (always one envelope, <= 4096 serialized bytes). */
+export interface DigestEnvelope {
+  ok: true;
+  envelope: 'json';
+  /** File path exactly as passed on the command line. */
+  file: string;
+  language: 'javascript' | 'python' | 'go' | 'rust' | 'text';
+  /** Full file size in bytes (even when the read was bounded). */
+  bytes: number;
+  lines: number;
+  /** Present when the file was larger than DIGEST_MAX_INPUT_BYTES (2 MiB) and only the head was read. */
+  truncated?: true;
+  exports: { name: string; kind: string; line: number }[];
+  signatures: { name: string; line: number; signature: string; complexity: number; exported: boolean }[];
+  complexity: { total: number; max: number };
+  blocks: { name: string; kind: string; line: number; endLine: number }[];
+  /** Exact UTF-8 byte length of this payload's serialized JSON (always <= 4096). */
+  digestBytes: number;
+  omitted: { exports: number; signatures: number; blocks: number; markers: number };
 }
 
 export interface SpillReadResult {

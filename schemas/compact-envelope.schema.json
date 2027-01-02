@@ -7,6 +7,11 @@
   "required": ["ok"],
   "properties": {
     "ok": { "type": "boolean" },
+    "envelope": {
+      "type": "string",
+      "enum": ["json"],
+      "description": "Additive response-type marker on compact program envelopes (always \"json\"). The wrap recipe passthrough wrapper (envelope \"passthrough\", --format json) is a recipe payload documented by WrapPassthroughEnvelope in types.d.ts, not a CompactEnvelope."
+    },
     "result": { "description": "Program return value when ok is true and output fits budget." },
     "resultHead": {
       "type": "string",
@@ -124,6 +129,25 @@
       "additionalProperties": false
     },
     "redacted": { "type": "integer", "minimum": 1 },
+    "savings": {
+      "type": "object",
+      "description": "Additive UTF-8 byte savings; present only when avoided > 0.",
+      "required": ["rawBytes", "sentBytes", "avoided"],
+      "properties": {
+        "rawBytes": { "type": "integer", "minimum": 0 },
+        "sentBytes": { "type": "integer", "minimum": 0 },
+        "avoided": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "code": {
+      "type": "string",
+      "description": "Additive top-level mirror of error.code for known runner error codes."
+    },
+    "next": {
+      "type": "string",
+      "description": "Additive literal single-line remedy derived from src/error-next.mjs (ERROR_NEXT)."
+    },
     "truncated": { "type": "boolean" },
     "totalChars": { "type": "integer", "minimum": 0 },
     "maxChars": { "type": "integer", "minimum": 1 },

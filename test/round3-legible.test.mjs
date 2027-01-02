@@ -507,14 +507,15 @@ test('S3: last-resort non-compact truncation keeps valid JSON and respects maxBy
     spillPath,
     truncated: true,
   };
-  const minimal = JSON.stringify({ spill: { path: spillPath }, ok: true, truncated: true });
-  const bare = JSON.stringify({ spill: { path: spillPath }, ok: true, truncated: true, totalChars: 4000 });
+  const minimal = JSON.stringify({ spill: { path: spillPath }, ok: true, envelope: 'json', truncated: true });
+  const bare = JSON.stringify({ spill: { path: spillPath }, ok: true, envelope: 'json', truncated: true, totalChars: 4000 });
   const tight = Buffer.byteLength(minimal, 'utf8') + 1;
   assert.ok(tight < Buffer.byteLength(bare, 'utf8'));
   const res = formatBoundedEnvelope({ ...base, maxBytes: tight });
   assert.equal(res.truncated, true);
   assert.ok(Buffer.byteLength(res.text, 'utf8') <= tight);
   assert.equal(JSON.parse(res.text).spill.path, spillPath);
+  assert.equal(JSON.parse(res.text).envelope, 'json');
   // Ultra-tight cap below the minimal envelope: valid JSON with the intact spill.path wins.
   const tooTight = formatBoundedEnvelope({ ...base, maxBytes: 10 });
   assert.equal(JSON.parse(tooTight.text).spill.path, spillPath);

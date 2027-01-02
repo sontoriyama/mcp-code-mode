@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import test from 'node:test';
 import { tokenEstimate } from '../src/core.mjs';
+import { ERROR_NEXT } from '../src/error-next.mjs';
 import { createMcpBridge } from '../src/mcp-client.mjs';
 
 import { createDispatcher, DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from '../src/mcp-server.mjs';
@@ -2091,6 +2092,41 @@ test('D3: refreshCatalog records alias failure safely when getClient returns nul
     const payload = res.result.structuredContent;
     assert.deepEqual(payload.unavailable, ['ghost']);
     assert.match(payload.unavailableReasons.ghost, /timed out/);
+  } finally {
+    dispatcher.close('cleanup');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('D3/p0 S2: describe_tool unavailable upstream mirrors NOT_AVAILABLE code/next in structuredContent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-describe-unavailable-'));
+  const fakeBridge = {
+    aliases: ['ghost'],
+    getClient: () => null,
+    listTools: async () => { throw new Error('MCP request timed out'); },
+    annotationsFor: () => undefined,
+  };
+  const dispatcher = createDispatcher({
+    version: '2.0.1-test',
+    registry: { describe: () => [] },
+    mcpBridge: fakeBridge,
+    outDir: dir,
+    catalogLimit: 0,
+    stderrWrite: () => {},
+  });
+  try {
+    const res = await dispatcher.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { _meta: meta(), name: 'describe_tool', arguments: { name: 'mcp.ghost.some_tool' } },
+    });
+    const payload = res.result.structuredContent;
+    assert.equal(payload.ok, false);
+    assert.equal(payload.code, 'NOT_AVAILABLE');
+    assert.equal(payload.next, ERROR_NEXT.NOT_AVAILABLE);
+    assert.equal(payload.error.code, 'NOT_AVAILABLE');
+    assert.match(res.result.content[0].text, /upstream MCP server "ghost" is unavailable/);
   } finally {
     dispatcher.close('cleanup');
     rmSync(dir, { recursive: true, force: true });
