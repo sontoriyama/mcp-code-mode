@@ -18,6 +18,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Docs/help/skills/`types.d.ts`/`schemas/compact-envelope.schema.json` document the `envelope` marker and `--format <json|auto>`; new test in `test/p1-envelope.test.mjs`.
 - New first-class `mcp-code-mode digest <file>` subcommand: one-file source digest in a single JSON envelope (`envelope: "json"`) of at most 4096 serialized UTF-8 bytes (`DIGEST_DEFAULT_MAX_BYTES`), reporting `exports`, top-level `signatures` with approximate cyclomatic `complexity`, `complexity: { total, max }` and `blocks` (marker lines plus the top-level declarations ranked by complexity, with `line`/`endLine` ranges to read); entries dropped by the cap are counted in `omitted` and `digestBytes` reports the exact serialized size. Language comes from the extension (`javascript`, `python`, `go`, `rust`, else `text`), comments and string literals are masked before decisions are counted (line scanner, not a parser), files over 2 MiB are read up to that limit with `truncated: true`, and usage/read errors exit `2` with `[codemode] digest: ...` on stderr. New module `src/digest.mjs`, tests in `test/p2-digest.test.mjs`, docs in `docs/cli-recipes.md`, `README.md`, the four `SKILL.md` files and `DigestEnvelope` in `types.d.ts`.
 
+## [2.44.0] - 2027-01-02
+
+### Changed
+
+- Version release.
+
 ## [2.43.1] - 2027-01-01
 
 ### Changed
