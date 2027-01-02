@@ -34,6 +34,9 @@ import { BUILTIN_RECIPE_NAMES as RECIPE_NAMES } from './builtin-plugins.mjs';
 export { RECIPE_NAMES };
 export const RECIPE_DEFAULT_MAX_ITEMS = 12;
 const TEST_SHORT_FAILURE_BYTES = 2048;
+// Hard cap for the serialized `failingTests` array of the `test` payload: twelve entries with a
+// 300-char message each would be ~5 KB, so a count-only bound is not a size bound.
+const TEST_FAILING_TESTS_MAX_BYTES = 4096;
 export const WRAP_DEFAULT_THRESHOLD_BYTES = 8 * 1024;
 export const WRAP_DEFAULT_GREP = 'error|fail|warn|\\bnot ok\\b';
 export const WRAP_HEAD_LINES = 10;
@@ -830,6 +833,62 @@ function bounded(list, maxItems) {
 }
 
 /**
+ * Bounds the `failingTests` array by count and by the UTF-8 byte length of its JSON form.
+ * Entries are kept in order; an entry that does not fit has its message trimmed first and is
+ * dropped only when even the trimmed form cannot fit, so the first failure always survives when
+ * there is room for its skeleton. Anything left out is reported in `omitted`.
+ */
+function boundedFailing(list, maxItems, maxBytes) {
+  const items = [];
+  let omitted = 0;
+  let used = 2; // the `[` and `]` of the serialized array
+  for (const entry of list) {
+    if (items.length >= maxItems) {
+      omitted += 1;
+      continue;
+    }
+    const sep = items.length > 0 ? 1 : 0; // the `,` between entries
+    let candidate = entry;
+    let cost = Buffer.byteLength(JSON.stringify(candidate), 'utf8') + sep;
+    if (used + cost > maxBytes && typeof entry.message === 'string' && entry.message.length > 0) {
+      const skeleton = { ...entry, message: '' };
+      if (used + Buffer.byteLength(JSON.stringify(skeleton), 'utf8') + sep <= maxBytes) {
+        let lo = 0;
+        let hi = entry.message.length;
+        let best = null;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          // Never cut between a high and a low surrogate: a lone surrogate would serialize as an
+          // escape sequence and corrupt the last character of the message.
+          const cut = mid > 0 && entry.message.charCodeAt(mid - 1) >= 0xd800 && entry.message.charCodeAt(mid - 1) <= 0xdbff
+            ? mid - 1
+            : mid;
+          const probe = { ...entry, message: `${entry.message.slice(0, cut)}\u2026` };
+          const probeCost = Buffer.byteLength(JSON.stringify(probe), 'utf8') + sep;
+          if (used + probeCost <= maxBytes) {
+            best = { probe, probeCost };
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (best) {
+          candidate = best.probe;
+          cost = best.probeCost;
+        }
+      }
+    }
+    if (used + cost > maxBytes) {
+      omitted += 1;
+      continue;
+    }
+    items.push(candidate);
+    used += cost;
+  }
+  return { items, omitted };
+}
+
+/**
  * Runs one recipe and returns the compact payload plus the process exit code.
  * Every recipe redacts its output and writes the full text to the spill dir,
  * so a caller can inspect everything with spill.read()/spill.grep().
@@ -1046,7 +1105,7 @@ async function executeRecipeInner({
     const nativeFailing = native
       ? native.failingTests.map(({ rawName: _raw, ...rest }) => rest)
       : null;
-    const boundedNative = nativeFailing ? bounded(nativeFailing, maxItems) : null;
+    const boundedNative = nativeFailing ? boundedFailing(nativeFailing, maxItems, TEST_FAILING_TESTS_MAX_BYTES) : null;
 
     if (name === 'test' && !noSpill) {
       const historyFailures = native

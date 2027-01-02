@@ -20,7 +20,14 @@ and `--redact` / `--redact-pattern` exactly like a normal program run. Every rec
 Runs a test command and prints only the failures, the counts, and the spill path. The exit code of
 the command is preserved. When the command is `node --test`, `go test -json`, `pytest` (including
 `--junitxml`), or `cargo test`, the summary also reports `runner`, native `passed`/`failed`/`total`
-counts, and `failingTests` entries with `file`, `line`, and redacted `message`. Unrecognized
+counts, and `failingTests` entries with `file`, `line`, and redacted `message`. `failingTests` is
+bounded by count (12 entries) and hard-capped at 4096 UTF-8 bytes of serialized JSON, measured as
+`JSON.stringify(payload.failingTests)` — brackets, commas and field keys included, so the cap is on
+the emitted array itself. Entries are kept in order: one that would overflow gets its `message`
+trimmed with an ellipsis (never inside a surrogate pair), and entries that no longer fit are dropped
+and counted in `omittedFailingTests`; if not even the first entry's skeleton fits, `failingTests` is
+`[]` and the whole count lands in `omittedFailingTests`. The spill always keeps the full output. The
+`test` payload carries no `savings` field, so the cap is independent of `wrap` telemetry. Unrecognized
 commands keep the existing envelope (`counts`, `failures`, `omitted`, `spill`).
 
 Pass `--rerun-failed` (`mcp-code-mode test --rerun-failed -- <cmd>` or `mcp-code-mode test -- --rerun-failed`)
