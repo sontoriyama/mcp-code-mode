@@ -155,7 +155,7 @@ const SUPPORTED_CLI_FLAGS = [
   '--absorb-mcps', '--agents', '--agents-rule', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
   '--always-spill', '--apply', '--args-file', '--audit-actor', '--audit-log', '--backup', '--backup-dir', '--body-file', '--cache', '--cache-ttl',
   '--call-trace-limit', '--catalog-limit', '--check-profile', '--code', '--compact', '--config', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
-  '--direct-node', '--doctor', '--dry-run', '--estimate-cost', '--execute-plan', '--filter', '--force', '--format', '--full', '--global', '--grep', '--head', '--help',
+  '--direct-node', '--doctor', '--dry-run', '--estimate-cost', '--execute-plan', '--filter', '--force', '--format', '--full', '--global', '--grep', '--guards-only', '--head', '--help',
   '--help-all', '--host', '--http', '--http-lock', '--http-token', '--include-stack', '--install-skill', '--json', '--keep-direct', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
   '--no-config', '--no-default-plugins', '--no-direct-node', '--no-enforce', '--no-savings', '--no-spill', '--no-telemetry', '--offset', '--pack', '--path',
@@ -352,6 +352,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     skillsPolicy: 'warn',
     skillsPolicyExplicit: false,
     force: false,
+    guardsOnly: false,
     setupAgents: null,
     setupTarget: null,
     directNode: undefined,
@@ -1144,6 +1145,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       opts.agentsRuleGlobal = true;
     } else if (arg === '--setup') {
       opts.mode = 'setup';
+    } else if (arg === '--guards-only') {
+      opts.guardsOnly = true;
     } else if (arg === '--absorb-mcps') {
       opts.migrateAction = 'absorb';
     } else if (arg === '--restore') {
@@ -1427,6 +1430,9 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
   }
   if (opts.setupTarget !== null && opts.mode !== 'setup' && opts.mode !== 'init') {
     throw new Error('--target requires --setup');
+  }
+  if (opts.guardsOnly && opts.mode !== 'setup') {
+    throw new Error('--guards-only requires --setup');
   }
   if (opts.directNodeExplicit && opts.mode !== 'setup' && opts.mode !== 'init') {
     throw new Error('--direct-node / --no-direct-node requires --setup');
@@ -2214,7 +2220,7 @@ function usageShortText() {
     '  mcp-code-mode --serve-mcp --http [--port 8787] [...]  Streamable HTTP gateway (127.0.0.1)',
     '  mcp-code-mode --verify-plan <file> | --execute-plan <file> [--replay-store <dir>]  Verify/execute signed WritePlan',
     '  mcp-code-mode verify-audit <file> [--summary|--check-profile <p>]  Verify HMAC audit log',
-    '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run]  Wire codemode MCP into detected agents',
+    '  mcp-code-mode --setup [--agents <csv|all>] [--guards-only] [--dry-run]  Wire MCP (or guards only)',
     '  mcp-code-mode init [--agents <csv|all>] [--enforce-mode deny|rewrite] [--no-enforce]  MCP+skill+hook (rewrite default)',
     '  mcp-code-mode stats|gain [--json]  Local savings summary',
     '  mcp-code-mode spill.search <query> [options] [--json]  BM25-ranked spill search',
@@ -2267,8 +2273,9 @@ function usageText() {
     '      Prints the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 tokens at $3/1M input tokens). --json prints the same report without decoration; --since <epochMs|ISO> windows it to runs recorded at or after that instant (bounded per-run ledger, last 500 runs; older runs predate per-run timestamps and are not attributable, so an empty window reports samples 0 with a note); --no-telemetry or CODEMODE_NO_TELEMETRY=1 shows the disabled notice.',
     ...HELP_TOPICS['spill-search'],
     ...HELP_TOPICS.digest,
-    '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
+    '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--guards-only] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
+    '      Pass --guards-only to install or repair only the Pi/Gentle Shell guard extensions without reading or modifying any MCP config entry.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
     '      Without --agents it touches only agents detected on this machine; every write is atomic, backs up the previous file, and never removes an entry it did not write.',
     ...HELP_TOPICS.init,
@@ -3118,6 +3125,7 @@ async function main() {
         directNode: opts.directNode,
         force: opts.force,
         dryRun: opts.validate,
+        guardsOnly: opts.guardsOnly,
       });
     } catch (e) {
       // Only a caller mistake is a usage error; an unexpected failure must not print the usage

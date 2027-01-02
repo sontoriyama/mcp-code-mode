@@ -178,7 +178,7 @@ test('git plugin: rules and piRules match noisy git diff only and avoid false po
   assert.equal(m2?.canRewrite, true);
 
   const nonNoisy = [
-    'git status',
+    'git status --short',
     'git log --oneline -5',
     'git diff --stat',
     'git diff --shortstat',

@@ -268,19 +268,21 @@ byte-for-byte identical for `claude` and `gemini`.
   *content* before those caps: failing tests with `file:line`, `--diff` against the previous run,
   `--rerun-failed`, and a redacted searchable spill.
 - **Limits:** narrow, conservative list of noisy commands (test, build, and verbose log commands
-  such as `npm test`, `node --test`, `go test`, `pytest`, `cargo test`, `tsc`, `docker logs`,
-  `kubectl logs`, `journalctl`, and `gh run view --log` / `--log-failed` routed to `gh-ci`, always
-  denied rather than rewritten because `gh-ci` does not accept `-- <cmd>`; `gh-ci` matching reads
-  parsed tokens, accepts `-R`/`--repo`/`--hostname` before or after `run view`, and keeps a
-  `[HOST/]OWNER/REPO` value in the suggestion, while `--template`/`--jq` values are not treated as
-  log flags). It never intercepts
-  all Bash (ordinary `cat` of log files is intentionally left alone), skips already-wrapped
-  `mcp-code-mode` commands, and is deterministic only while the hook is active and healthy — not an
-  absolute guarantee. Escape hatch: `CODEMODE_ENFORCE=0` (also accepts `off`, `false`, `no`).
+  such as `npm test`, `npm run test:fast`/`build:prod`/other `name:*` scripts, `node --test`,
+  `go test`, `pytest`, `cargo test`, `tsc`, `git diff`/long `git log`/long `git status`,
+  recursive `grep -r`, `gh`, `docker logs`, `kubectl logs`, `journalctl`, and
+  `gh run view --log` / `--log-failed` routed to `gh-ci`, always denied rather than rewritten
+  because `gh-ci` does not accept `-- <cmd>`; `gh-ci` matching reads parsed tokens, accepts
+  `-R`/`--repo`/`--hostname` before or after `run view`, and keeps a `[HOST/]OWNER/REPO` value in
+  the suggestion, while `--template`/`--jq` values are not treated as log flags). Already-quiet
+  forms (`git diff --stat`, `git log --oneline -n 20`, `git status --short`) stay untouched, as
+  does ordinary `cat` of log files. It skips already-wrapped `mcp-code-mode` commands and is
+  deterministic only while the hook is active and healthy — not an absolute guarantee. Escape
+  hatch: `CODEMODE_ENFORCE=0` (also accepts `off`, `false`, `no`).
 - **Modes:** `--enforce-mode deny` (default) blocks with a copy-paste recipe suggestion;
-  `--enforce-mode rewrite` returns `allow` + `updatedInput.command` for simple commands and falls
-  back to `deny` when compound shell operators (`&&`, `||`, `;`, `|`, redirects, `$(...)`) are
-  present.
+  `--enforce-mode rewrite` returns `allow` + `updatedInput.command` for simple commands and blocks
+  compound shell operators (`&&`, `||`, `;`, `|`, redirects, `$(...)`) instead of leaving them
+  unclassified — a noisy segment anywhere in the compound triggers the block.
 - **Claude Code:** hook errors and timeouts fail open by default; set `onFailure: "block"`
   (Claude Code v2.1.295+) to harden to fail-closed.
 - **Codex:** configure in `$CODEX_HOME/hooks.json`, `~/.codex/hooks.json`, or `.codex/hooks.json`.
@@ -290,3 +292,42 @@ byte-for-byte identical for `claude` and `gemini`.
   hooks (manual install only).
 - **Verify live:** installed does not mean active. Run `mcp-code-mode --doctor` to execute a live
   probe against both `claude` and `codex` hook configs and confirm `status: "verified"`.
+
+## Pi and Gentle Shell guard extension (`init --agents pi` / `gentle-shell`)
+
+Pi and Gentle Shell load extensions from `<agentDir>/extensions/` at session start, with no
+settings registration needed. `mcp-code-mode init --agents pi` (or `gentle-shell`, or a detected
+`init`) writes the self-contained guard extension to **both**
+`~/.pi/agent/extensions/mcp-code-mode-guard.js` and
+`~/.gentle-shell/agent/extensions/mcp-code-mode-guard.js`, so a fresh Pi or Gentle Shell session
+rewrites noisy shell calls immediately. Choosing either `pi` or `gentle-shell` installs the guard
+for both agent directories on purpose (Spec S2), so a single `init --agents pi` (or
+`--agents gentle-shell`) covers both harnesses; `--dry-run` lists both guard targets with their
+planned status. If the sibling target cannot be written, the requested host still succeeds and the
+report carries a separate `guardSibling` warning (`GUARD_SIBLING_FAILED`). Restart the session (or run `/reload` in Pi) after
+installing; `--setup --agents pi|gentle-shell` also installs the guard for the selected host, and
+`--setup --guards-only --agents pi|gentle-shell [--force]` installs or repairs only the guard
+extension without reading or modifying MCP config entries (forced updates write a `.bak-*` backup
+before replacing the file).
+
+```bash
+mcp-code-mode init --agents pi --json
+mcp-code-mode --doctor   # guards.pi / guards['gentle-shell']: installed, enabled, path/expectedPath
+```
+
+The generated extension is self-contained (no imports from this package) and has two layers:
+
+- **Coverage:** test/build runners (`npm|pnpm|yarn` `test`, `test:*`, `build`, `build:*` and other
+  `name:*` scripts map to `test`/`build`/`wrap`), `node --test`, `go test`, `pytest`, `cargo test`,
+  `tsc`, `bun check`, `vite build`, `biome`, `git diff`, long `git log`/`git status`, recursive
+  `grep -r` (wrapped with the `rg` preset), `gh` (bounded by the `gh`/`gh-log` presets), `docker
+  logs`, `kubectl logs`, `journalctl`, `fly logs`, `kiri` logs, and `gh run view --log` (denied with
+  the exact `mcp-code-mode gh-ci` command). Already-quiet forms (`git diff --stat`, `git log
+  --oneline -n 20`, `git status --short`) and commands with `--no-*` flags pass through untouched.
+- **Compound commands:** anything with an unquoted `|`, `||`, `&&`, `;`, newline, redirect,
+  backtick or `$(` is classified from every segment and **blocked** in `rewrite` mode with the exact
+  recipe suggestion (never rewritten in place), while internal errors fail open.
+- **Modes and bypass:** `init` writes `enforce: true, enforceMode: "rewrite"` by default; pass
+  `--enforce-mode deny` or `--no-enforce` (advisory). `CODEMODE_ENFORCE=0` disables the guard. The
+  config marker and integrity hash let `--doctor` report `verified`, `advisory-only`, `modified`,
+  `outdated` or `not-installed`, with `installed`/`enabled` booleans per agent.

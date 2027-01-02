@@ -68,9 +68,13 @@ test('R12 guard rules: git diff, git log -p, docker logs and journalctl are rewr
     assert.ok(res, `expected "${cmd}" to be classified`);
     assert.equal(res.recipe, 'wrap', `wrong recipe for "${cmd}"`);
   }
-  // Ordinary git commands stay untouched.
-  for (const cmd of ['git log --oneline -n 20', 'git status', 'git diff --stat']) {
+  // Already-quiet git commands stay untouched.
+  for (const cmd of ['git log --oneline -n 20', 'git status --short', 'git diff --stat']) {
     const res = classifyNoisyCommand(cmd);
     if (res) assert.notEqual(res.recipe, 'wrap', `"${cmd}" must not be rewritten`);
+  }
+  // Long forms of git log/status are covered by the same wrap recipe.
+  for (const cmd of ['git log', 'git status']) {
+    assert.equal(classifyNoisyCommand(cmd)?.recipe, 'wrap', `expected "${cmd}" to be rewritten to wrap`);
   }
 });

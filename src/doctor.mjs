@@ -646,14 +646,35 @@ export function runDoctor({
         code: 'GUARD_NOT_INSTALLED',
         target,
         message: `No recipe guard extension installed for "${target}": noisy test/build commands are not rewritten`,
-        fix: `mcp-code-mode --setup --agents ${target}`,
+        fix: `mcp-code-mode --setup --guards-only --agents ${target}`,
       });
     } else if (guard.status === 'advisory-only') {
       warnings.push({
         code: 'GUARD_ADVISORY_ONLY',
         target,
         message: `The recipe guard for "${target}" is installed in advisory mode (it neither rewrites nor blocks)`,
-        fix: `mcp-code-mode --setup --agents ${target}`,
+        fix: `mcp-code-mode --setup --guards-only --agents ${target} --force`,
+      });
+    } else if (guard.status === 'modified') {
+      warnings.push({
+        code: 'GUARD_MODIFIED',
+        target,
+        message: `The recipe guard for "${target}" does not match its generated source/integrity hash`,
+        fix: `mcp-code-mode --setup --guards-only --agents ${target} --force`,
+      });
+    } else if (guard.status === 'outdated') {
+      warnings.push({
+        code: 'GUARD_OUTDATED',
+        target,
+        message: `The recipe guard for "${target}" is from an older package version (rules changed)`,
+        fix: `mcp-code-mode --setup --guards-only --agents ${target} --force`,
+      });
+    } else if (guard.status === 'unreadable') {
+      warnings.push({
+        code: 'GUARD_UNREADABLE',
+        target,
+        message: `The recipe guard for "${target}" could not be read: ${guard.message ?? 'unknown error'}`,
+        fix: `mcp-code-mode --setup --guards-only --agents ${target} --force`,
       });
     }
   }
