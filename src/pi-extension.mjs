@@ -337,6 +337,9 @@ export function setupGuardExtensions({
       try {
         fileStat = lstatSync(filePath);
       } catch (e) {
+        if (e?.code === 'ENOTDIR') {
+          return { ok: false, target: targetId, path: filePath, status: 'failed', written: false, message: 'parent path is not a directory: ' + filePath + ': ' + (e instanceof Error ? e.message : String(e)) };
+        }
         if (e?.code !== 'ENOENT') {
           return { ok: false, target: targetId, path: filePath, status: 'unreadable', written: false, message: 'could not inspect ' + filePath + ': ' + (e instanceof Error ? e.message : String(e)) };
         }
