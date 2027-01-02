@@ -105,6 +105,15 @@ Runs any command and passes stdout/stderr through directly when combined output 
 captured bytes, including non-UTF-8 output). Above the threshold, writes the captured redacted
 output to the spill file and prints a compact JSON summary with `head`, `tail`, line count, matching
 lines for `--grep` (case-insensitive, default `error|fail|warn|\bnot ok\b`), and the spill path.
+Passthrough rejects `JSON.parse` by design: pass `--format json` to emit it
+as one JSON envelope `{ ok, envelope: "passthrough", passthrough: true, recipe: "wrap", command, exitCode, bytes, stdoutBytes, stderrBytes, stdout, stderr }`
+with the wrapped exit code preserved and nothing written raw to our stdout/stderr (the wrapper is
+emitted only when the JSON-escaped envelope still fits `--threshold`, otherwise the bounded summary
+plus spill is used; `bytes = stdoutBytes + stderrBytes` are the raw captured byte counts,
+`stdout`/`stderr` are redacted UTF-8 strings, `redacted: <n>` appears when secrets were scrubbed,
+`lossyUtf8: true` marks non-UTF-8 raw streams and no `savings` is added). Every JSON
+payload (this summary, `test`, `build`, `gh-prs`, `gh-ci`, `mcp-batch`) also carries `envelope: "json"`
+right after `ok`.
 When the JSON payload avoids bytes compared with the captured output it also carries the additive
 `savings: { rawBytes, sentBytes, avoided }` field (`rawBytes` = captured raw output bytes for `wrap`, including `--diff`, `sentBytes` =
 emitted JSON byte length, `avoided = rawBytes - sentBytes`), omitted when `avoided <= 0` and in

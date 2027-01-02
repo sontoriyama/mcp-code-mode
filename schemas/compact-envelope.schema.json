@@ -7,6 +7,11 @@
   "required": ["ok"],
   "properties": {
     "ok": { "type": "boolean" },
+    "envelope": {
+      "type": "string",
+      "enum": ["json"],
+      "description": "Additive response-type marker on compact program envelopes (always \"json\"). The wrap recipe passthrough wrapper (envelope \"passthrough\", --format json) is a recipe payload documented by WrapPassthroughEnvelope in types.d.ts, not a CompactEnvelope."
+    },
     "result": { "description": "Program return value when ok is true and output fits budget." },
     "resultHead": {
       "type": "string",

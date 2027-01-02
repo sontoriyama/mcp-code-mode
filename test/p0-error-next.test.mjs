@@ -134,7 +134,7 @@ test('CLI --compact unknown/non-code error omits code, next and hint', () => wit
   assert.equal(res.stderr, '');
   const text = res.stdout.endsWith('\n') ? res.stdout.slice(0, -1) : res.stdout;
   const envelope = JSON.parse(text);
-  assert.deepEqual(Object.keys(envelope).sort(), ['error', 'ok']);
+  assert.deepEqual(Object.keys(envelope).sort(), ['envelope', 'error', 'ok']);
   assert.equal(Object.hasOwn(envelope, 'code'), false);
   assert.equal(Object.hasOwn(envelope, 'next'), false);
   assert.equal(Object.hasOwn(envelope, 'hint'), false);
@@ -277,14 +277,14 @@ test('p0 S2: bounded rich plain candidate wins over enriched bare when the enric
     ok: false,
     envelope,
     text: JSON.stringify(envelope, null, 2),
-    maxChars: 850,
+    maxChars: 870,
     maxBytes: null,
     spillPath: '/tmp/p0-spill.json',
     upstreamBytes: 0,
     truncated: true,
   });
   assert.equal(formatted.truncated, true);
-  assert.ok(formatted.text.length <= 850, `expected <=850 chars, got ${formatted.text.length}`);
+  assert.ok(formatted.text.length <= 870, `expected <=870 chars, got ${formatted.text.length}`);
   const parsed = JSON.parse(formatted.text);
   assert.deepEqual(parsed.logs, ['needle-log']);
 });

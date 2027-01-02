@@ -1297,8 +1297,9 @@ test('formatBoundedEnvelope degradation chain: hint on success, error message pr
   };
   const hint = 'Truncated; page with read_spill({ name: "a.json" }).';
   const longPath = '/p/' + 'd'.repeat(120) + '/a.json';
-  // success + long path + tight budget: hint survives via coreWithHint
-  for (const max of [350, 500]) {
+  // success + long path + tight budget: hint survives via coreWithHint (budget includes the
+  // additive envelope:"json" marker, so 380 leaves room for coreWithHint but not for richer forms)
+  for (const max of [380, 500]) {
     const ok = formatBoundedEnvelope(mk(true, max, longPath), { hint });
     const parsed = JSON.parse(ok.text);
     assert.ok(ok.text.length <= max, `len ${ok.text.length} > ${max}`);

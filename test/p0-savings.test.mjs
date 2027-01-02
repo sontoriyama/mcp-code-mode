@@ -119,7 +119,7 @@ test('compact run_code without upstream savings stays exact', () => withTempDir(
   assert.equal(res.status, 0, res.stderr);
   assert.equal(res.stderr, '');
   const stdoutWithoutTrailingNewline = res.stdout.endsWith('\n') ? res.stdout.slice(0, -1) : res.stdout;
-  assert.deepEqual(JSON.parse(stdoutWithoutTrailingNewline), { ok: true, result: 1 });
+  assert.deepEqual(JSON.parse(stdoutWithoutTrailingNewline), { ok: true, envelope: 'json', result: 1 });
 }));
 
 test('p0 S1: savings must not truncate/drop a result that fits the budget', () => withTempDir((dir) => {
@@ -141,7 +141,9 @@ test('p0 S1: savings must not truncate/drop a result that fits the budget', () =
     "await tools.p0budget.big(); return 'x'.repeat(160);",
   ], {
     cwd: dir,
-    env: cliEnv({ CODEMODE_MAX_OUTPUT_CHARS: '200' }),
+    // Base compact envelope is 202 bytes once the additive envelope:"json" marker is included;
+    // 220 leaves room for the base envelope but never for additive savings.
+    env: cliEnv({ CODEMODE_MAX_OUTPUT_CHARS: '220' }),
     encoding: 'utf8',
     timeout: 30000,
   });
@@ -152,7 +154,7 @@ test('p0 S1: savings must not truncate/drop a result that fits the budget', () =
   assert.equal(env.error, undefined);
   assert.equal(env.truncated, undefined);
   assert.equal(env.result, 'x'.repeat(160));
-  assert.ok(Buffer.byteLength(text, 'utf8') <= 200);
+  assert.ok(Buffer.byteLength(text, 'utf8') <= 220);
 }));
 
 test('p0 S1: full-path additive savings/code/next never turn a fitting response into a bounded one', () => {

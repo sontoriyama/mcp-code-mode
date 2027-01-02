@@ -21,6 +21,7 @@ import { assertKnownMcpAlias, createScopedTools, isAliasFullyDenied, makeAllowMa
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, makeExecMatcher, makeReadOnlyToolMatcher, mcpAliasOf, policyFlagsFor, validatePolicyConfig } from './policy.mjs';
 import { createSessionState } from './session-state.mjs';
+import { JSON_ENVELOPE_MARKER } from './envelope-marker.mjs';
 import { classifyCallSource, computeRunSavings, createCallSourceCounter, isTelemetryDisabled, recordLocalSavings, trackCallSources } from './telemetry.mjs';
 
 export { createScopedTools, makeAllowMatcher, makeDenyMatcher };
@@ -934,6 +935,7 @@ export function createDispatcher({
           const now = new Date().toISOString();
           const envelope = applyEnvelopeRedaction({
             ok: false,
+            ...JSON_ENVELOPE_MARKER,
             version,
             program: 'run_code',
             startedAt: now,

@@ -308,6 +308,8 @@ export interface EnvelopeSavings {
 
 export interface CodeModeEnvelope {
   ok: boolean;
+  /** Additive response-envelope marker; program envelopes always carry `'json'` (the `'passthrough'` wrapper is `WrapPassthroughEnvelope`). */
+  envelope?: 'json';
   version: string;
   program: string;
   /** Present when executed inside an optional sandbox (e.g. `'quickjs'`). */
@@ -360,6 +362,8 @@ export interface CodeModeEnvelope {
 
 export interface CompactEnvelope {
   ok: boolean;
+  /** Additive response-envelope marker; compact envelopes always carry `'json'` (the `'passthrough'` wrapper is `WrapPassthroughEnvelope`). */
+  envelope?: 'json';
   sandbox?: SandboxMode;
   logs?: string[];
   result?: unknown;
@@ -389,6 +393,34 @@ export interface CompactEnvelope {
   maxChars?: number;
   totalBytes?: number;
   maxBytes?: number;
+}
+
+/** JSON envelope emitted by `--format json` around wrap passthrough output. */
+export interface WrapPassthroughEnvelope {
+  ok: boolean;
+  envelope: 'passthrough';
+  /** Always true: the wrapped command's streams travel inside `stdout`/`stderr`. */
+  passthrough: true;
+  recipe: 'wrap';
+  /** Scrubbed, truncated command label of the wrapped process. */
+  command: string;
+  exitCode: number;
+  /** Signal that terminated the wrapped process, when any. */
+  signal?: string;
+  /** Present when the wrapped process timed out. */
+  timedOut?: boolean;
+  /** Raw byte length of the wrapped command's combined stdout and stderr (`stdoutBytes + stderrBytes`). */
+  bytes: number;
+  /** Raw captured stdout byte count (before UTF-8 decoding or redaction). */
+  stdoutBytes: number;
+  /** Raw captured stderr byte count (before UTF-8 decoding or redaction). */
+  stderrBytes: number;
+  /** Number of secrets scrubbed from the wrapped streams; present only when > 0. */
+  redacted?: number;
+  /** True when the captured raw bytes were not valid UTF-8 and `stdout`/`stderr` are lossy. */
+  lossyUtf8?: boolean;
+  stdout: string;
+  stderr: string;
 }
 
 export interface SpillReadResult {

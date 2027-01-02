@@ -21,6 +21,7 @@ import { projectEnvelopeResult } from './project.mjs';
 import { safeJsonStringify } from './serializer.mjs';
 import { errorNext } from './error-next.mjs';
 import { computeEnvelopeSavingsWithText } from './savings.mjs';
+import { JSON_ENVELOPE_MARKER } from './envelope-marker.mjs';
 import {
   buildSyntaxProbeProgram,
   buildUserProgramBody,
@@ -758,6 +759,7 @@ export function projectCompactEnvelope(envelope) {
   return {
     ...(envelope.spill ? { spill: envelope.spill } : {}),
     ok,
+    ...(envelope.envelope ? { envelope: envelope.envelope } : {}),
     ...(envelope.sandbox && envelope.sandbox !== 'none' ? { sandbox: envelope.sandbox } : {}),
     ...(Array.isArray(envelope.logs) && envelope.logs.length > 0 ? { logs: envelope.logs } : {}),
     ...(ok
@@ -988,6 +990,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     const bare = {
       ...spillField,
       ok: outcome.ok,
+      ...JSON_ENVELOPE_MARKER,
       ...(outcome.ok ? {} : { error: bareError }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
       ...(envelope.cancelled ? { cancelled: true } : {}),
@@ -998,6 +1001,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     const coreMinimal = {
       ...spillField,
       ok: outcome.ok,
+      ...JSON_ENVELOPE_MARKER,
       ...(outcome.ok ? {} : { error: errorSummary }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
       ...(envelope.cancelled ? { cancelled: true } : {}),
@@ -1008,6 +1012,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     const core = {
       ...spillField,
       ok: outcome.ok,
+      ...JSON_ENVELOPE_MARKER,
       ...(outcome.ok ? {} : { error: errorSummary }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
       ...(envelope.cancelled ? { cancelled: true } : {}),
@@ -1019,9 +1024,26 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       totalChars: outcome.text.length,
     };
     const coreWithHint = effectiveHint ? { ...core, hint: effectiveHint } : null;
+    // Success envelopes: when a tight budget or a long spill path leaves no room for the
+    // additive marker plus `totalChars`, keep the recovery hint (the path an agent needs to
+    // read the spill) instead of dropping it. Error envelopes keep their existing precedence
+    // (error + code/next come first) so this slim shape is success-only.
+    const coreWithHintMinimal = effectiveHint && outcome.ok
+      ? {
+        ...spillField,
+        ok: outcome.ok,
+        ...JSON_ENVELOPE_MARKER,
+        ...unavailableCountField,
+        ...projectionField,
+        ...redactedField,
+        truncated: true,
+        hint: effectiveHint,
+      }
+      : null;
     const compactNoLogs = {
       ...spillField,
       ok: outcome.ok,
+      ...JSON_ENVELOPE_MARKER,
       ...sandboxField,
       ...(outcome.ok ? {} : { error: errorSummary }),
       ...(envelope.timedOut ? { timedOut: true } : {}),
@@ -1040,6 +1062,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ? {
         ...spillField,
         ok: outcome.ok,
+        ...JSON_ENVELOPE_MARKER,
         ...sandboxField,
         ...logsField,
         ...(outcome.ok ? {} : { error: errorSummary }),
@@ -1092,6 +1115,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ? {
         ...spillField,
         ok: true,
+        ...JSON_ENVELOPE_MARKER,
         ...sandboxField,
         result: envelope.result,
         ...unavailableField,
@@ -1106,6 +1130,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       ? {
         ...spillField,
         ok: true,
+        ...JSON_ENVELOPE_MARKER,
         result: envelope.result,
         ...unavailableCountField,
         truncated: true,
@@ -1123,6 +1148,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
       compactNoLogsWithShape,
       compactNoLogs,
       coreWithHint,
+      coreWithHintMinimal,
       core,
       coreMinimal,
     ];
@@ -1167,6 +1193,9 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const unavailableField = Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
     ? { unavailable: envelope.unavailable }
     : {};
+  const unavailableCountField = Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
+    ? { unavailableCount: envelope.unavailable.length }
+    : {};
   const statsField = envelope.stats && typeof envelope.stats === 'object'
     ? { stats: envelope.stats }
     : {};
@@ -1187,6 +1216,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const bare = {
     spill: { path: outcome.spillPath },
     ok: outcome.ok,
+    ...JSON_ENVELOPE_MARKER,
     ...(outcome.ok ? {} : { error: bareError }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
     ...(envelope.cancelled ? { cancelled: true } : {}),
@@ -1197,6 +1227,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const core = {
     spill: { path: outcome.spillPath },
     ok: outcome.ok,
+    ...JSON_ENVELOPE_MARKER,
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
     ...(envelope.cancelled ? { cancelled: true } : {}),
@@ -1206,9 +1237,20 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   };
   // Success only: core plus the actionable hint (errors prioritize the real message).
   const coreWithHint = outcome.ok && hint ? { ...core, hint } : null;
+  const coreWithHintMinimal = outcome.ok && hint
+    ? {
+      spill: { path: outcome.spillPath },
+      ok: outcome.ok,
+      ...JSON_ENVELOPE_MARKER,
+      ...unavailableCountField,
+      truncated: true,
+      hint,
+    }
+    : null;
   const compact = {
     spill: { path: outcome.spillPath },
     ok: outcome.ok,
+    ...JSON_ENVELOPE_MARKER,
     version: envelope.version,
     program: envelope.program,
     ...(outcome.ok ? {} : { error: errorSummary }),
@@ -1226,6 +1268,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const full = {
     spill: { path: outcome.spillPath },
     ok: outcome.ok,
+    ...JSON_ENVELOPE_MARKER,
     version: envelope.version,
     program: envelope.program,
     startedAt: envelope.startedAt,
@@ -1270,7 +1313,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
     compactWithShape,
     compact,
   ].filter(Boolean);
-  const minimalBase = [coreWithHint, core].filter(Boolean);
+  const minimalBase = [coreWithHint, coreWithHintMinimal, core].filter(Boolean);
   const primaryCandidates = [
     ...interleaveWithErrorFields(richBase),
     ...(enrichedBare ? [enrichedBare] : []),
@@ -1292,6 +1335,7 @@ export function formatBoundedEnvelope(outcome, { hint, compact: isCompact = fals
   const minimalEnvelope = {
     ...(outcome.spillPath ? { spill: { path: outcome.spillPath } } : {}),
     ok: outcome.ok,
+    ...JSON_ENVELOPE_MARKER,
     truncated: true,
   };
   const minimalEnvelopeText = safeJsonStringify(minimalEnvelope);
@@ -3342,6 +3386,7 @@ export async function executeProgram({
     const envelope = {
       ...(spillPath ? { spill: { path: spillPath } } : {}),
       ok: !failed,
+      ...JSON_ENVELOPE_MARKER,
       version,
       program: label,
       ...(sandboxMode !== 'none' ? { sandbox: sandboxMode } : {}),
@@ -3370,6 +3415,7 @@ export async function executeProgram({
       const fallback = {
         ...(spillPath ? { spill: { path: spillPath } } : {}),
         ok: false,
+        ...JSON_ENVELOPE_MARKER,
         version,
         program: label,
         ...(sandboxMode !== 'none' ? { sandbox: sandboxMode } : {}),

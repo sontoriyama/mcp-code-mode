@@ -5,6 +5,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { buildSpawnSpec } from './core.mjs';
 import { redactText } from './redact.mjs';
 import { safeJsonStringify } from './serializer.mjs';
+import { JSON_ENVELOPE_MARKER } from './envelope-marker.mjs';
 import { computeEnvelopeSavingsWithText } from './savings.mjs';
 import { createSpillStreamWriter, writeSpillArtifact } from './spill.mjs';
 import { computeWrapDiff, hasRecipeHistory, historyKey, lastTestKey, loadRecipeHistory, saveRecipeHistory, withRecipeHistoryLock } from './recipe-history.mjs';
@@ -885,6 +886,7 @@ async function executeRecipeInner({
   maxResultChars = RECIPE_MAX_RESULT_CHARS,
   maxSpillChars = RECIPE_MAX_SPILL_CHARS,
   externalPlugins = [],
+  format = 'auto',
 } = {}, state) {
   const externalRecipe = findPluginRecipe(externalPlugins, name);
   if (!externalRecipe && !isRecipeName(name)) throw new Error(`unknown recipe: ${name}`);
@@ -966,6 +968,7 @@ async function executeRecipeInner({
         return {
           payload: {
             ok: false,
+            ...JSON_ENVELOPE_MARKER,
             recipe: 'test',
             command: scrubFn(baseCommand.join(' ')).slice(0, 120),
             exitCode: 1,
@@ -983,6 +986,7 @@ async function executeRecipeInner({
         return {
           payload: {
             ok: true,
+            ...JSON_ENVELOPE_MARKER,
             recipe: 'test',
             command: scrubFn(baseCommand.join(' ')).slice(0, 120),
             exitCode: 0,
@@ -1115,6 +1119,7 @@ async function executeRecipeInner({
 
     const payload = {
       ok: outcome.exitCode === 0,
+      ...JSON_ENVELOPE_MARKER,
       recipe: name,
       command: label,
       exitCode: outcome.exitCode,
@@ -1150,6 +1155,7 @@ async function executeRecipeInner({
       return {
         payload: {
           ok: false,
+          ...JSON_ENVELOPE_MARKER,
           recipe: name,
           repo: repoOut,
           exitCode: outcome.exitCode,
@@ -1164,11 +1170,11 @@ async function executeRecipeInner({
     try {
       parsed = JSON.parse(outcome.stdout);
     } catch (e) {
-      return { payload: { ok: false, recipe: name, repo: repoOut, error: 'gh returned invalid JSON' }, exitCode: 1 };
+      return { payload: { ok: false, ...JSON_ENVELOPE_MARKER, recipe: name, repo: repoOut, error: 'gh returned invalid JSON' }, exitCode: 1 };
     }
     if (!Array.isArray(parsed)) {
       return {
-        payload: { ok: false, recipe: name, repo: repoOut, error: 'gh returned an unexpected payload (expected a list)' },
+        payload: { ok: false, ...JSON_ENVELOPE_MARKER, recipe: name, repo: repoOut, error: 'gh returned an unexpected payload (expected a list)' },
         exitCode: 1,
       };
     }
@@ -1216,6 +1222,7 @@ async function executeRecipeInner({
     return {
       payload: {
         ok: true,
+        ...JSON_ENVELOPE_MARKER,
         recipe: name,
         repo: repoOut,
         ...summary,
@@ -1397,6 +1404,7 @@ async function executeRecipeInner({
     return {
       payload: {
         ok: okCount === lines.length && !stopped,
+        ...JSON_ENVELOPE_MARKER,
         recipe: 'mcp-batch',
         tool: qName,
         counts: {
@@ -1444,6 +1452,7 @@ async function executeRecipeInner({
             const spill = spillFullOutput({ text: ghSummarySource, label: 'wrap', spillDir, redact, patterns, noSpill, preScrubbed: true });
             const basePayload = {
               ok: exitCode === 0,
+              ...JSON_ENVELOPE_MARKER,
               recipe: 'wrap',
               preset: 'gh',
               command: label,
@@ -1460,6 +1469,7 @@ async function executeRecipeInner({
               passthrough: false,
               payload: {
                 ok: exitCode === 0,
+                ...JSON_ENVELOPE_MARKER,
                 recipe: 'wrap',
                 preset: 'gh',
                 command: label,
@@ -1478,15 +1488,52 @@ async function executeRecipeInner({
         }
       }
       // Do not normalize line endings in passthrough mode so output stays identical to direct execution.
-      const safeStdout = redact ? redactText(rawOut, { patterns }).text : rawOut;
-      const safeStderr = redact ? redactText(rawErr, { patterns }).text : rawErr;
-      return {
-        passthrough: true,
-        stdout: safeStdout,
-        stderr: safeStderr,
-        ...(redact ? {} : { stdoutBytes: rawOutBytes, stderrBytes: rawErrBytes }),
-        exitCode,
-      };
+      const redactedOut = redact ? redactText(rawOut, { patterns }) : null;
+      const redactedErr = redact ? redactText(rawErr, { patterns }) : null;
+      const safeStdout = redactedOut ? redactedOut.text : rawOut;
+      const safeStderr = redactedErr ? redactedErr.text : rawErr;
+      if (format === 'json') {
+        // Fidelity notes: `stdout`/`stderr` are UTF-8 strings (JSON cannot carry arbitrary bytes),
+        // so `stdoutBytes`/`stderrBytes` keep the raw captured byte counts (`bytes` is their sum)
+        // and `lossyUtf8` marks raw streams that were not valid UTF-8. `redacted` counts the
+        // secrets scrubbed from the wrapped streams, like the compact envelope's count.
+        const redactedCount = (redactedOut ? redactedOut.count : 0) + (redactedErr ? redactedErr.count : 0);
+        const lossyUtf8 = !Buffer.from(rawOutBytes.toString('utf8'), 'utf8').equals(rawOutBytes)
+          || !Buffer.from(rawErrBytes.toString('utf8'), 'utf8').equals(rawErrBytes);
+        const wrapper = {
+          ok: exitCode === 0,
+          envelope: 'passthrough',
+          passthrough: true,
+          recipe: 'wrap',
+          command: label,
+          exitCode,
+          ...(outcome.signal ? { signal: outcome.signal } : {}),
+          ...(outcome.timedOut || state.timedOut ? { timedOut: true } : {}),
+          bytes: totalBytes,
+          stdoutBytes: rawOutBytes.length,
+          stderrBytes: rawErrBytes.length,
+          ...(redactedCount > 0 ? { redacted: redactedCount } : {}),
+          ...(lossyUtf8 ? { lossyUtf8: true } : {}),
+          stdout: safeStdout,
+          stderr: safeStderr,
+        };
+        // JSON escaping (\n, control chars) can grow well past the raw byte threshold; only emit
+        // the wrapper when the serialized envelope still fits the same `--threshold` budget,
+        // otherwise fall through to the bounded JSON summary plus spill below.
+        const wrapperText = safeJsonStringify(wrapper);
+        if (typeof wrapperText === 'string' && Buffer.byteLength(wrapperText, 'utf8') <= thresholdBytes) {
+          return { passthrough: false, payload: wrapper, exitCode };
+        }
+      } else {
+        return {
+          passthrough: true,
+          stdout: safeStdout,
+          stderr: safeStderr,
+          ...(redact ? {} : { stdoutBytes: rawOutBytes, stderrBytes: rawErrBytes }),
+          exitCode,
+        };
+      }
+      // fall through: wrapper too large once escaped -> bounded JSON summary + spill
     }
     const combined = combineOutput(rawOut, rawErr);
     const spill = spillFullOutput({ text: combined, label: 'wrap', spillDir, redact, patterns, noSpill });
@@ -1607,6 +1654,7 @@ async function executeRecipeInner({
       };
       const basePayload = {
         ok: exitCode === 0,
+        ...JSON_ENVELOPE_MARKER,
         recipe: 'wrap',
         ...(resolvedPreset ? { preset: resolvedPreset } : {}),
         command: label,
@@ -1630,6 +1678,7 @@ async function executeRecipeInner({
         passthrough: false,
         payload: {
           ok: exitCode === 0,
+          ...JSON_ENVELOPE_MARKER,
           recipe: 'wrap',
           ...(resolvedPreset ? { preset: resolvedPreset } : {}),
           command: label,
@@ -1654,6 +1703,7 @@ async function executeRecipeInner({
     }
     const basePayload = {
       ok: exitCode === 0,
+      ...JSON_ENVELOPE_MARKER,
       recipe: 'wrap',
       ...(resolvedPreset ? { preset: resolvedPreset } : {}),
       command: label,
@@ -1679,6 +1729,7 @@ async function executeRecipeInner({
       passthrough: false,
       payload: {
         ok: exitCode === 0,
+        ...JSON_ENVELOPE_MARKER,
         recipe: 'wrap',
         ...(resolvedPreset ? { preset: resolvedPreset } : {}),
         command: label,
