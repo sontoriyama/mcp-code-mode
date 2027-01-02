@@ -190,7 +190,7 @@ test('recipe JSON payloads carry envelope:"json" (wrap summary and test)', () =>
   assert.equal(wrapPayload.ok, true);
 
   writeFileSync(join(dir, 'sample.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('passes', () => { assert.equal(1, 1); });\n");
-  const recipe = runCli(['--no-spill', '--no-telemetry', 'test', '--', process.execPath, '--test', 'sample.test.mjs'], { cwd: dir });
+  const recipe = runCli(['--no-spill', '--no-telemetry', 'test', '--', 'node', '--test', 'sample.test.mjs'], { cwd: dir });
   assert.equal(recipe.status, 0, recipe.stderr);
   const recipePayload = parseSingleLineJson(recipe.stdout);
   assert.equal(recipePayload.envelope, 'json');
