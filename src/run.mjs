@@ -6,7 +6,7 @@
 // Output is spilled to CODEMODE_OUT_DIR when truncated or with --always-spill
 // (default: <tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/).
 // NOTE: This is a workflow/output-bounding runner, NOT a security sandbox.
-import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
@@ -154,7 +154,7 @@ export const DEFAULT_CLI_LIST_TOOLS_LIMIT = 50;
 const SUPPORTED_CLI_FLAGS = [
   '--absorb-mcps', '--agents', '--agents-rule', '--all', '--allow-cli-plugins', '--allow-destructive', '--allow-exec', '--allow-remote', '--allow-tools',
   '--always-spill', '--apply', '--args-file', '--audit-actor', '--audit-log', '--backup', '--backup-dir', '--body-file', '--cache', '--cache-ttl',
-  '--call-trace-limit', '--catalog-limit', '--check-profile', '--code', '--compact', '--config', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
+  '--call-trace-limit', '--catalog-limit', '--check-profile', '--code', '--compact', '--config', '--daemon', '--daemon-idle-ms', '--daemon-socket', '--deny-exec', '--deny-servers', '--deny-tools', '--dir',
   '--direct-node', '--doctor', '--dry-run', '--estimate-cost', '--execute-plan', '--filter', '--force', '--format', '--full', '--global', '--grep', '--guards-only', '--head', '--help',
   '--help-all', '--host', '--http', '--http-lock', '--http-token', '--include-stack', '--install-skill', '--json', '--keep-direct', '--limit', '--list-tools', '--manifest',
   '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--no-cache',
@@ -407,6 +407,10 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     recipeMaxItems: null,
     spillSearchQuery: null,
     digestFile: null,
+    daemonForward: false,
+    daemonSocket: null,
+    daemonIdleMs: null,
+    daemonAction: null,
     spillSearchName: null,
     spillSearchPath: null,
     recipeGrep: null,
@@ -1224,11 +1228,34 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       opts.force = true;
     } else if (arg === '--json') {
       opts.json = true;
+    } else if (arg === '--daemon') {
+      opts.daemonForward = true;
+    } else if (arg === '--daemon-socket') {
+      if (i + 1 >= argv.length) throw new Error('--daemon-socket requires a non-empty socket path');
+      const socketValue = argv[++i];
+      if (socketValue.trim().length === 0 || socketValue.startsWith('--')) {
+        throw new Error('--daemon-socket requires a non-empty socket path');
+      }
+      opts.daemonSocket = socketValue;
+    } else if (arg.startsWith('--daemon-socket=')) {
+      const socketValue = arg.slice('--daemon-socket='.length);
+      if (socketValue.trim().length === 0 || socketValue.startsWith('--')) {
+        throw new Error('--daemon-socket requires a non-empty socket path');
+      }
+      opts.daemonSocket = socketValue;
+    } else if (arg === '--daemon-idle-ms' || arg.startsWith('--daemon-idle-ms=')) {
+      const raw = arg === '--daemon-idle-ms' ? argv[++i] : arg.slice('--daemon-idle-ms='.length);
+      if (typeof raw !== 'string' || !/^\d+$/.test(raw)) throw new Error('--daemon-idle-ms requires a non-negative integer number of milliseconds');
+      const parsedIdle = Number(raw);
+      if (!Number.isSafeInteger(parsedIdle) || parsedIdle > 2_147_483_647) {
+        throw new Error('--daemon-idle-ms must be between 0 and 2147483647 (Node timer limit)');
+      }
+      opts.daemonIdleMs = parsedIdle;
     } else if (arg === '--version' || arg === '-v') {
       // An explicit help request wins over a later --version in the same invocation.
       if (opts.mode !== 'help') opts.mode = 'version';
     } else if (arg === '--help' || arg === '-h') {
-      if (opts.mode === 'init' || opts.mode === 'migrate' || opts.mode === 'spill-search' || opts.mode === 'verify-audit' || opts.mode === 'digest') {
+      if (opts.mode === 'init' || opts.mode === 'migrate' || opts.mode === 'spill-search' || opts.mode === 'verify-audit' || opts.mode === 'digest' || opts.mode === 'daemon') {
         opts.helpTopic = opts.mode;
       }
       opts.mode = 'help';
@@ -1346,6 +1373,9 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     } else if (arg === 'digest' && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
       if (opts.mode === 'help') opts.helpTopic = 'digest';
       else opts.mode = 'digest';
+    } else if (arg === 'daemon' && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
+      if (opts.mode === 'help') opts.helpTopic = 'daemon';
+      else opts.mode = 'daemon';
     } else if (arg === 'spill.search' && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
       if (opts.mode === 'help') opts.helpTopic = 'spill-search';
       else opts.mode = 'spill-search';
@@ -1440,8 +1470,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
   if (opts.dir !== null && opts.mode !== 'setup' && opts.mode !== 'init' && opts.mode !== 'install-skill') {
     throw new Error('--dir requires --setup or --install-skill');
   }
-  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats' && opts.mode !== 'spill-search' && opts.mode !== 'digest' && opts.mode !== 'migrate' && opts.mode !== 'estimate-cost') {
-    throw new Error('--json is only supported with init, stats, spill.search, digest, migrate, and --estimate-cost');
+  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats' && opts.mode !== 'spill-search' && opts.mode !== 'digest' && opts.mode !== 'daemon' && opts.mode !== 'migrate' && opts.mode !== 'estimate-cost') {
+    throw new Error('--json is only supported with init, stats, spill.search, digest, daemon, migrate, and --estimate-cost');
   }
   if ((opts.spillSearchName !== null || opts.spillSearchPath !== null) && opts.mode !== 'spill-search') {
     throw new Error('--name / --path require spill.search');
@@ -1792,6 +1822,18 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       throw new Error('--validate / --dry-run cannot be combined with digest');
     }
     opts.digestFile = positional[0];
+    return opts;
+  }
+
+  if (opts.mode === 'daemon') {
+    if (positional.length === 0) throw new Error('daemon requires an action: start, stop, or status');
+    if (positional.length > 1) throw new Error('daemon takes a single action argument');
+    const action = positional[0];
+    if (action !== 'start' && action !== 'stop' && action !== 'status' && action !== 'serve') {
+      throw new Error(`unknown daemon action: ${action} (expected start, stop, or status)`);
+    }
+    if (opts.daemonForward) throw new Error('--daemon cannot be combined with the daemon subcommand');
+    opts.daemonAction = action;
     return opts;
   }
 
@@ -2159,6 +2201,12 @@ const HELP_TOPICS = Object.freeze({
     '  mcp-code-mode digest <file>',
     '      Heuristic source digest of one file: exports, top-level signatures, approximate cyclomatic complexity and the line ranges worth reading, in one JSON envelope (envelope: "json") of at most 4096 serialized UTF-8 bytes (DIGEST_DEFAULT_MAX_BYTES); entries that do not fit are dropped blocks -> signatures -> exports and counted in omitted. Language comes from the extension (javascript, python, go, rust); anything else degrades to language: "text" with only TODO/FIXME/HACK/XXX markers. It is a line scanner, not a parser: comments and string literals are masked before complexity is counted, so the numbers are approximate. Files larger than 2 MiB are read up to that limit and marked truncated: true. Errors (missing argument, unreadable file, flags of other subcommands) exit 2 with a [codemode] line on stderr and nothing on stdout; --json is accepted as an explicit no-op because stdout is always one JSON envelope.',
   ]),
+  daemon: Object.freeze([
+    '  mcp-code-mode daemon start|stop|status [--daemon-socket <path>] [--daemon-idle-ms <n>]',
+    '      Optional local daemon (Unix socket, Windows named pipe) that reuses one warm server process and loaded module graph for forwarded CLI invocations (each CLI call still starts a short-lived Node client process and imports the CLI before forwarding). start spawns it detached and waits until the socket accepts; stop asks it to shut down and verifies it stopped; status prints one JSON line with pid, version, socket, jobs, queue and idleMs. The socket directory is 0700, the socket 0600 and every request carries a random token stored in a per-endpoint daemon-<hash>.token (0600) beside it; on Windows the token file DACL is restricted to the current user via icacls, which does not by itself protect pre-existing permissive directories or named pipes. One job runs at a time (FIFO, up to 16 waiting) because the program executor swaps process.stdout/exit; each request env is capped at 128 KiB and a stalled connection is destroyed after 30 s. It exits after --daemon-idle-ms of inactivity (default 300000, 0 disables) and removes its socket and token. Path precedence: --daemon-socket > CODEMODE_DAEMON_SOCKET > <tmpdir>/mcp-code-mode-daemon-<uid|user>/daemon.sock. Exit codes: status and stop exit 1 when no daemon answers; --daemon and usage errors exit 2. A forwarded job that swallows every exception can also swallow the process.exit signal the daemon uses, and jobs must not leave pending timers/handles behind.',
+    '  mcp-code-mode --daemon <args...>',
+    '      Forwards the same invocation to the running daemon and prints its stdout, stderr and exit code byte for byte. It never auto-starts a daemon: without one it exits 2 naming daemon start. daemon, --serve-mcp, --http, hook-eval, print-hook, init, setup, migrate, install-skill, stdin program modes (- / --stdin), and --plugin-dir / CODEMODE_PLUGIN_DIR / MCP_CODE_MODE_PLUGIN_DIRS are refused (DAEMON_FORWARD_REJECTED).',
+  ]),
   'spill-search': Object.freeze([
     '  mcp-code-mode spill.search <query> [--limit <n>] [--offset <n>] [--name <file> | --path <file>] [--json]',
     '      Ranks spill lines by BM25 relevance (pure JS, deterministic, zero network; JSON schema { matches: [{ index, score, text, offset }], total, query }). Same containment as spill.read/spill.grep; also available in run_code as spill.search(query, { limit?, offset?, name?, path? }) and under --sandbox quickjs.',
@@ -2273,6 +2321,7 @@ function usageText() {
     '      Prints the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 tokens at $3/1M input tokens). --json prints the same report without decoration; --since <epochMs|ISO> windows it to runs recorded at or after that instant (bounded per-run ledger, last 500 runs; older runs predate per-run timestamps and are not attributable, so an empty window reports samples 0 with a note); --no-telemetry or CODEMODE_NO_TELEMETRY=1 shows the disabled notice.',
     ...HELP_TOPICS['spill-search'],
     ...HELP_TOPICS.digest,
+    ...HELP_TOPICS.daemon,
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--guards-only] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      Pass --guards-only to install or repair only the Pi/Gentle Shell guard extensions without reading or modifying any MCP config entry.',
@@ -2523,6 +2572,16 @@ async function main() {
   let opts;
   let externalPlugins = [];
   const argv = process.argv.slice(2);
+  const daemonClient = extractDaemonClientArgs(argv);
+  if (daemonClient.error) {
+    console.error(`[codemode] ${daemonClient.error}`);
+    process.exit(EXIT_CODES.USAGE_ERROR);
+    return;
+  }
+  if (daemonClient.forward) {
+    await runDaemonForward(daemonClient.args, daemonClient.socket);
+    return;
+  }
   const wantsHelpOnly = argvHasAnyFlag(argv, ['--help', '-h', '--help-all']);
   const wantsVersionOnly = argvHasAnyFlag(argv, ['--version', '-v']);
 
@@ -3155,6 +3214,11 @@ async function main() {
       return;
     }
     process.exitCode = EXIT_CODES.OK;
+    return;
+  }
+
+  if (opts.mode === 'daemon') {
+    await runDaemonCli(opts);
     return;
   }
 
@@ -4065,10 +4129,580 @@ async function main() {
     }
     rawExit(exitCode);
   } catch (e) {
+    // The daemon replaces process.exit with a sentinel throw: let it unwind untouched instead
+    // of reporting it as a fatal program error and exiting with code 1.
+    if (e && e[DAEMON_EXIT_SENTINEL]) throw e;
     process.exitCode = EXIT_CODES.PROGRAM_ERROR;
     await writeAndFlush(process.stderr, stderrWrite, `[codemode] fatal: ${e instanceof Error ? e.message : String(e)}\n`);
     rawExit(EXIT_CODES.PROGRAM_ERROR);
   }
+}
+
+const DAEMON_EXIT_SENTINEL = Symbol('codemode.daemon.exit');
+
+// Module-private flag table used only by daemon forwarding to avoid mistaking flag values
+// (e.g. `wrap --grep '--daemon'` or `--daemon wrap --grep '--http'`) for CLI options.
+const DAEMON_VALUE_TAKING_FLAGS = new Set([
+  '--agents', '--allow-exec', '--allow-tools', '--args-file', '--audit-actor', '--audit-log',
+  '--backup', '--backup-dir', '--body-file', '--cache', '--cache-ttl', '--call-trace-limit',
+  '--catalog-limit', '--check-profile', '--code', '-e', '--config', '--daemon-idle-ms',
+  '--daemon-socket', '--deny-exec', '--deny-servers', '--deny-tools', '--dir', '--enforce-mode',
+  '--estimate-cost', '--execute-plan', '--filter', '--format', '--grep', '--head', '--hook-eval',
+  '--host', '--http-lock', '--http-token', '--install-skill', '--keep-direct', '--limit',
+  '--manifest', '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls',
+  '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--offset', '--pack', '--path',
+  '--plugin-dir', '--plugins', '--policy', '--port', '--preset', '--print-hook', '--profile',
+  '--readonly-tools', '--redact-pattern', '--replay-store', '--sandbox', '--sandbox-memory-mb',
+  '--sandbox-stack-kb', '--since', '--skill-path', '--skills', '--spill-dir',
+  '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms',
+  '--upstreams-file', '--verify-audit', '--verify-plan',
+]);
+
+const DAEMON_OPTIONAL_VALUE_FLAGS = new Set([
+  '--agents-rule', '--list-tools', '--print-profile', '--print-skill',
+]);
+
+function daemonConsumesNextValue(token, nextToken) {
+  if (DAEMON_VALUE_TAKING_FLAGS.has(token)) return true;
+  if (DAEMON_OPTIONAL_VALUE_FLAGS.has(token)) {
+    return typeof nextToken === 'string' && !nextToken.startsWith('-') && nextToken.trim().length > 0;
+  }
+  return false;
+}
+
+function isInvalidDaemonSocketValue(value) {
+  return typeof value !== 'string' || value.trim().length === 0 || value.startsWith('--');
+}
+
+function isImplicitRecipeBoundary(tokens, index, state) {
+  const tok = tokens[index];
+  if (typeof tok !== 'string') return false;
+  if (!state.recipe) {
+    if (tok === 'test' || tok === 'build' || tok === 'wrap') {
+      state.recipe = tok;
+    }
+    return false;
+  }
+  if (tok.startsWith('-')) return false;
+  const cmdBase = basename(tok).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '');
+  return RECIPE_IMPLICIT_COMMANDS.has(cmdBase) || (cmdBase === 'node' && state.recipe === 'test');
+}
+
+function extractDaemonClientArgs(argv) {
+  let forward = false;
+  const args = [];
+  let socket = null;
+  const recipeState = { recipe: null };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--' || isImplicitRecipeBoundary(argv, i, recipeState)) {
+      args.push(...argv.slice(i));
+      break;
+    }
+    if (a === '--daemon') {
+      forward = true;
+      continue;
+    }
+    if (a === '--daemon-socket') {
+      const value = argv[i + 1];
+      if (isInvalidDaemonSocketValue(value)) {
+        return { forward: false, args, socket, error: '--daemon-socket requires a non-empty socket path' };
+      }
+      socket = value;
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('--daemon-socket=')) {
+      const value = a.slice('--daemon-socket='.length);
+      if (isInvalidDaemonSocketValue(value)) {
+        return { forward: false, args, socket, error: '--daemon-socket requires a non-empty socket path' };
+      }
+      socket = value;
+      continue;
+    }
+    if (a === '--daemon-idle-ms') {
+      const value = argv[i + 1];
+      if (typeof value !== 'string' || value.length === 0) {
+        return { forward: false, args, socket, error: '--daemon-idle-ms requires a value' };
+      }
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('--daemon-idle-ms=')) {
+      const value = a.slice('--daemon-idle-ms='.length);
+      if (value.length === 0) return { forward: false, args, socket, error: '--daemon-idle-ms requires a value' };
+      continue;
+    }
+    args.push(a);
+    if (daemonConsumesNextValue(a, argv[i + 1]) && i + 1 < argv.length) {
+      args.push(argv[++i]);
+    }
+  }
+  if (!forward) return { forward: false, args: argv, socket: null, error: null };
+  return { forward: true, args, socket, error: null };
+}
+
+const DAEMON_FORBIDDEN_COMMAND_MODES = new Set(['daemon', 'hook-eval', 'print-hook', 'install-skill', 'init', 'setup', 'migrate']);
+
+// Returns the offending token/mode when the inner invocation must not run inside the daemon.
+// Skips values consumed by value-taking options (stopping at `--`) so e.g. `--grep '--http'`
+// is never mistaken for a server flag.
+function forbiddenDaemonForward(args, env = process.env) {
+  if (env && typeof env === 'object') {
+    for (const key of ['CODEMODE_PLUGIN_DIR', 'MCP_CODE_MODE_PLUGIN_DIRS']) {
+      if (typeof env[key] === 'string' && env[key].trim().length > 0) return key;
+    }
+  }
+  const stop = args.indexOf('--');
+  const head = stop === -1 ? args : args.slice(0, stop);
+  const scanHead = [];
+  const recipeState = { recipe: null };
+  for (let i = 0; i < head.length; i += 1) {
+    const token = head[i];
+    if (isImplicitRecipeBoundary(head, i, recipeState)) break;
+    scanHead.push(token);
+    if (token === '-' || token === '--stdin') return token === '-' ? '-' : '--stdin';
+    if (token.startsWith('--')) {
+      const name = token.slice(2).split('=')[0];
+      if (name === 'serve-mcp' || name === 'http') return token;
+      if (name === 'plugin-dir') return '--plugin-dir';
+    }
+    if (daemonConsumesNextValue(token, head[i + 1]) && i + 1 < head.length) {
+      scanHead.push(head[i + 1]);
+      i += 1;
+      continue;
+    }
+  }
+  let parsed = null;
+  try {
+    parsed = parseCliArgs(args, env);
+  } catch {
+    parsed = null;
+  }
+  if (parsed && parsed.mode === 'stdin') return scanHead.includes('--stdin') ? '--stdin' : '-';
+  if (parsed && DAEMON_FORBIDDEN_COMMAND_MODES.has(parsed.mode)) return parsed.mode;
+  if (!parsed) {
+    for (let i = 0; i < scanHead.length; i += 1) {
+      const token = scanHead[i];
+      if (token === '-') return '-';
+      if (daemonConsumesNextValue(token, scanHead[i + 1]) && i + 1 < scanHead.length) {
+        i += 1;
+      }
+    }
+  }
+  return null;
+}
+
+function formatDaemonForwardRejection(blocked) {
+  if (blocked === '-' || blocked === '--stdin') {
+    return `cannot forward stdin program mode (${blocked}) through --daemon; run it directly without --daemon`;
+  }
+  if (blocked === '--plugin-dir' || blocked === 'CODEMODE_PLUGIN_DIR' || blocked === 'MCP_CODE_MODE_PLUGIN_DIRS') {
+    return `cannot forward ${blocked} through --daemon; external plugin module state is not isolated across warm jobs — run it directly without --daemon`;
+  }
+  return `cannot forward ${blocked} through --daemon; run it directly without --daemon`;
+}
+
+function computeDaemonJobTimeoutMs(args, env = process.env) {
+  const rawOverride = env && typeof env.CODEMODE_DAEMON_REQUEST_TIMEOUT_MS === 'string'
+    ? env.CODEMODE_DAEMON_REQUEST_TIMEOUT_MS.trim()
+    : '';
+  if (/^[1-9]\d*$/.test(rawOverride)) {
+    return Number(rawOverride);
+  }
+  let requestedTimeoutMs = 120_000;
+  let isHeavyRecipe = false;
+  try {
+    const parsed = parseCliArgs(args, env);
+    if (Number.isFinite(parsed.timeoutMs) && parsed.timeoutMs > 0) {
+      requestedTimeoutMs = parsed.timeoutMs;
+    }
+    if (parsed.mode === 'recipe' && (parsed.recipeName === 'test' || parsed.recipeName === 'build')) {
+      isHeavyRecipe = true;
+    }
+  } catch {
+    /* keep default 120s budget if args fail parsing */
+  }
+  // Default wait budget covers one job's allowance plus a 60s margin.
+  // For deep FIFO queues, callers can raise it via CODEMODE_DAEMON_REQUEST_TIMEOUT_MS.
+  const baseFloor = isHeavyRecipe ? 300_000 : 180_000;
+  return Math.max(baseFloor, requestedTimeoutMs + 60_000);
+}
+
+async function runDaemonForward(args, socketPath) {
+  const daemon = await import('./daemon.mjs');
+  const blocked = forbiddenDaemonForward(args, process.env);
+  if (blocked) {
+    console.error(`[codemode] ${formatDaemonForwardRejection(blocked)}`);
+    process.exitCode = EXIT_CODES.USAGE_ERROR;
+    return;
+  }
+  const paths = daemon.resolveDaemonPaths({ socketPath, env: process.env });
+  const token = daemon.readDaemonToken(paths.tokenFile);
+  if (!token || !(await daemon.probeDaemon(paths.socket, 300))) {
+    console.error(`[codemode] daemon is not running at ${paths.socket}; start it with: mcp-code-mode daemon start`);
+    process.exitCode = EXIT_CODES.USAGE_ERROR;
+    return;
+  }
+  let response;
+  try {
+    response = await daemon.daemonRequest({
+      socketPath: paths.socket,
+      timeoutMs: computeDaemonJobTimeoutMs(args, process.env),
+      connectTimeoutMs: daemon.DAEMON_DEFAULT_CONNECT_TIMEOUT_MS,
+      request: {
+        v: daemon.DAEMON_PROTOCOL_VERSION,
+        token,
+        method: 'run',
+        argv: args,
+        cwd: process.cwd(),
+        env: { ...process.env },
+      },
+    });
+  } catch (e) {
+    console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+    process.exitCode = EXIT_CODES.USAGE_ERROR;
+    return;
+  }
+  if (!response || response.ok !== true) {
+    const code = response && response.code ? ` (${response.code})` : '';
+    console.error(`[codemode] ${response && response.error ? response.error : 'daemon request failed'}${code}`);
+    process.exitCode = EXIT_CODES.USAGE_ERROR;
+    return;
+  }
+  const decodeStream = (data, enc) => {
+    if (typeof data !== 'string' || data.length === 0) return null;
+    return Buffer.from(data, enc === 'base64' ? 'base64' : 'utf8');
+  };
+  const outBuf = decodeStream(response.stdout, response.stdoutEncoding);
+  if (outBuf && outBuf.length > 0) {
+    await writeAndFlush(process.stdout, process.stdout.write.bind(process.stdout), outBuf);
+  }
+  const errBuf = decodeStream(response.stderr, response.stderrEncoding);
+  if (errBuf && errBuf.length > 0) {
+    await writeAndFlush(process.stderr, process.stderr.write.bind(process.stderr), errBuf);
+  }
+  const jobExitCode = Number.isInteger(response.exitCode) ? response.exitCode : EXIT_CODES.PROGRAM_ERROR;
+  if (response.stdoutTruncated || response.stderrTruncated) {
+    const streams = [response.stdoutTruncated ? 'stdout' : null, response.stderrTruncated ? 'stderr' : null].filter(Boolean).join('/');
+    await writeAndFlush(
+      process.stderr,
+      process.stderr.write.bind(process.stderr),
+      `[codemode] warning: daemon ${streams} truncated at 4 MiB per stream; run without --daemon for untruncated output\n`,
+    );
+    process.exitCode = jobExitCode !== 0 ? jobExitCode : EXIT_CODES.PROGRAM_ERROR;
+    return;
+  }
+  process.exitCode = jobExitCode;
+}
+
+async function runDaemonCli(opts) {
+  const daemon = await import('./daemon.mjs');
+  const paths = daemon.resolveDaemonPaths({ socketPath: opts.daemonSocket ?? null, env: process.env });
+  const idleMs = opts.daemonIdleMs === null || opts.daemonIdleMs === undefined ? daemon.DAEMON_DEFAULT_IDLE_MS : opts.daemonIdleMs;
+  const fail = (message, code = EXIT_CODES.USAGE_ERROR) => {
+    console.error(`[codemode] ${message}`);
+    process.exitCode = code;
+  };
+
+  if (opts.daemonAction === 'serve') {
+    // Capture the original exit function before any job can swap process.exit.
+    const daemonExit = process.exit.bind(process);
+    let server;
+    try {
+      server = daemon.createDaemonServer({
+        socketPath: paths.socket,
+        tokenFile: paths.tokenFile,
+        idleMs,
+        version: VERSION,
+        runJob: executeDaemonJob,
+        validateArgv: (jobArgv, jobEnv) => forbiddenDaemonForward(jobArgv, jobEnv),
+        onShutdown: () => daemonExit(0),
+      });
+      await server.ready;
+    } catch (e) {
+      const usage = e && e.code === daemon.DAEMON_CODES.ALREADY_RUNNING;
+      fail(e instanceof Error ? e.message : String(e), usage ? EXIT_CODES.USAGE_ERROR : EXIT_CODES.PROGRAM_ERROR);
+      return;
+    }
+    // Leave no stale socket or token behind on an unexpected process exit (idempotent, best effort).
+    process.on('exit', () => { daemon.removeDaemonFiles({ socketPath: paths.socket, tokenFile: paths.tokenFile }); });
+    const shutdown = () => { void server.close().then(() => daemonExit(0)); };
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+    // A stray error in one job must never take the shared daemon down: log one sanitized
+    // line to the real stderr (captured before jobs swap process.stderr.write) and stay alive.
+    const daemonStderrWrite = process.stderr.write.bind(process.stderr);
+    const reportFatal = (kind) => (e) => {
+      const raw = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+      const line = raw.replace(/\s+/g, ' ').trim().slice(0, 300);
+      try { daemonStderrWrite(`[codemode] daemon ignored ${kind}: ${line}\n`); } catch { /* ignore */ }
+    };
+    process.on('uncaughtException', reportFatal('uncaughtException'));
+    process.on('unhandledRejection', reportFatal('unhandledRejection'));
+    process.exitCode = EXIT_CODES.OK;
+    return;
+  }
+
+  if (opts.daemonAction === 'start') {
+    if (!paths.isPipe) {
+      let st = null;
+      try {
+        st = lstatSync(paths.socket);
+      } catch (e) {
+        if (!e || e.code !== 'ENOENT') throw e;
+      }
+      if (st && !st.isSocket()) {
+        fail(`refusing to replace a path that is not a socket: ${paths.socket}`);
+        return;
+      }
+    }
+    if (await daemon.probeDaemon(paths.socket, 300)) {
+      fail(`daemon already running at ${paths.socket}`);
+      return;
+    }
+    const { spawn } = await import('node:child_process');
+    const existedBefore = (p) => {
+      try { lstatSync(p); return true; } catch { return false; }
+    };
+    const preexistingSocket = existedBefore(paths.socket);
+    const preexistingToken = existedBefore(paths.tokenFile);
+    const childSocketArg = typeof paths.requested === 'string' && paths.requested.length > 0 && !/^\\\\\.\\pipe\\/i.test(paths.requested)
+      ? resolve(paths.requested)
+      : (paths.requested ?? paths.socket);
+    const childArgs = [process.argv[1], 'daemon', 'serve', '--daemon-socket', childSocketArg, '--daemon-idle-ms', String(idleMs)];
+    const child = spawn(process.execPath, childArgs, { detached: true, stdio: 'ignore', env: process.env, cwd: process.cwd() });
+    let childExited = false;
+    child.once('exit', () => { childExited = true; });
+    child.unref();
+    const deadline = Date.now() + 5000;
+    let status = null;
+    while (Date.now() < deadline) {
+      await new Promise((res) => setTimeout(res, 25));
+      if (childExited) break;
+      if (!(await daemon.probeDaemon(paths.socket, 200))) continue;
+      const token = daemon.readDaemonToken(paths.tokenFile);
+      if (!token) continue;
+      try {
+        const probe = await daemon.daemonRequest({ socketPath: paths.socket, request: { v: daemon.DAEMON_PROTOCOL_VERSION, token, method: 'status' }, timeoutMs: 2000 });
+        if (probe && probe.ok === true) {
+          if (child.pid && probe.pid && probe.pid !== child.pid) {
+            break;
+          }
+          status = probe;
+          break;
+        }
+      } catch {
+        /* socket still warming up */
+      }
+    }
+    if (!status) {
+      // Never leave an untracked daemon or half-created socket/token behind after a failed start.
+      if (!childExited) {
+        try { child.kill('SIGTERM'); } catch { /* already gone */ }
+        const killDeadline = Date.now() + 1000;
+        while (!childExited && Date.now() < killDeadline) {
+          await new Promise((res) => setTimeout(res, 25));
+        }
+        if (!childExited) {
+          try { child.kill('SIGKILL'); } catch { /* already gone */ }
+          await new Promise((res) => setTimeout(res, 25));
+        }
+      }
+      // Only clean up entries this start created, and only when nothing is actually listening
+      // (a concurrent start may have won the race; a pre-existing symlink must stay untouched).
+      if (!(await daemon.probeDaemon(paths.socket, 200))) {
+        daemon.removeDaemonFiles({
+          socketPath: preexistingSocket ? null : paths.socket,
+          tokenFile: preexistingToken ? null : paths.tokenFile,
+        });
+      }
+      fail(`daemon did not start at ${paths.socket}`);
+      return;
+    }
+    if (opts.json) {
+      console.log(JSON.stringify(status && status.ok === true ? status : { ok: true, socket: paths.socket }));
+    } else {
+      console.log(`daemon listening on ${paths.socket}${status && status.pid ? ` (pid ${status.pid})` : ''}`);
+    }
+    process.exitCode = EXIT_CODES.OK;
+    return;
+  }
+
+  if (opts.daemonAction === 'stop') {
+    const token = daemon.readDaemonToken(paths.tokenFile);
+    if (!token || !(await daemon.probeDaemon(paths.socket, 300))) {
+      fail('daemon is not running', EXIT_CODES.PROGRAM_ERROR);
+      return;
+    }
+    let response = null;
+    try {
+      response = await daemon.daemonRequest({ socketPath: paths.socket, request: { v: daemon.DAEMON_PROTOCOL_VERSION, token, method: 'shutdown' }, timeoutMs: 5000 });
+    } catch (e) {
+      response = { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+    if (!response || response.ok !== true) {
+      fail(response && response.error ? response.error : 'daemon shutdown failed');
+      return;
+    }
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (!(await daemon.probeDaemon(paths.socket, 100))) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (await daemon.probeDaemon(paths.socket, 200)) {
+      fail(`daemon did not stop within 5000 ms at ${paths.socket}`, EXIT_CODES.PROGRAM_ERROR);
+      return;
+    }
+    if (opts.json) console.log(JSON.stringify({ ok: true, stopping: true, socket: paths.socket }));
+    else console.log(`daemon stopped (${paths.socket})`);
+    process.exitCode = EXIT_CODES.OK;
+    return;
+  }
+
+  const token = daemon.readDaemonToken(paths.tokenFile);
+  let status = null;
+  if (token && (await daemon.probeDaemon(paths.socket, 300))) {
+    try {
+      status = await daemon.daemonRequest({ socketPath: paths.socket, request: { v: daemon.DAEMON_PROTOCOL_VERSION, token, method: 'status' } });
+    } catch {
+      status = null;
+    }
+  }
+  if (!status || status.ok !== true) {
+    if (opts.json) console.log(JSON.stringify({ ok: false, code: daemon.DAEMON_CODES.NOT_RUNNING, error: 'daemon is not running', socket: paths.socket }));
+    else console.error('[codemode] daemon is not running');
+    process.exitCode = EXIT_CODES.PROGRAM_ERROR;
+    return;
+  }
+  console.log(JSON.stringify(status));
+  process.exitCode = EXIT_CODES.OK;
+}
+
+function makeCaptureSink(limit) {
+  const sink = { chunks: [], bytes: 0, truncated: false };
+  sink.write = (chunk, encoding, callback) => {
+    let enc = encoding;
+    let cb = callback;
+    if (typeof enc === 'function') {
+      cb = enc;
+      enc = undefined;
+    }
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : chunk instanceof Uint8Array
+        ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+        : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8');
+    if (sink.bytes < limit) {
+      const room = limit - sink.bytes;
+      if (buf.length > room) {
+        sink.chunks.push(buf.subarray(0, room));
+        sink.bytes += room;
+        sink.truncated = true;
+      } else {
+        sink.chunks.push(buf);
+        sink.bytes += buf.length;
+      }
+    } else {
+      sink.truncated = true;
+    }
+    if (typeof cb === 'function') cb();
+    return true;
+  };
+  sink.buffer = () => (sink.chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(sink.chunks, sink.bytes));
+  sink.text = () => sink.buffer().toString('utf8');
+  return sink;
+}
+
+async function executeDaemonJob({ argv, cwd, env }) {
+  const daemon = await import('./daemon.mjs');
+  const { format: utilFormat } = await import('node:util');
+  const out = makeCaptureSink(daemon.DAEMON_MAX_OUTPUT_BYTES);
+  const err = makeCaptureSink(daemon.DAEMON_MAX_OUTPUT_BYTES);
+  const prevArgv = process.argv;
+  // Keep the same process.env object (modules holding a reference must never see a stale or
+  // another job's snapshot): mutate keys in place and restore the original set/values in finally.
+  const prevEnvEntries = new Map();
+  for (const [key, value] of Object.entries(process.env)) prevEnvEntries.set(key, value);
+  const prevCwd = process.cwd();
+  const prevOutWrite = process.stdout.write;
+  const prevErrWrite = process.stderr.write;
+  const prevConsole = {
+    log: console.log,
+    info: console.info,
+    warn: console.warn,
+    error: console.error,
+  };
+  const prevExit = process.exit;
+  const prevExitCode = process.exitCode;
+  const prevUmask = process.umask();
+  const prevListeners = new Map();
+  for (const name of process.eventNames()) prevListeners.set(name, new Set(process.rawListeners(name)));
+  let exitCode = null;
+  try {
+    process.argv = [prevArgv[0], prevArgv[1], ...argv];
+    if (cwd && cwd !== prevCwd) process.chdir(cwd);
+    for (const key of Object.keys(process.env)) {
+      if (!(key in env)) delete process.env[key];
+    }
+    for (const [key, value] of Object.entries(env)) {
+      if (process.env[key] !== value) process.env[key] = value;
+    }
+    process.stdout.write = out.write;
+    process.stderr.write = err.write;
+    // Bun's console.* writes bypass process.stdout/stderr.write, so redirect them explicitly.
+    console.log = (...a) => { out.write(`${utilFormat(...a)}\n`); };
+    console.info = (...a) => { out.write(`${utilFormat(...a)}\n`); };
+    console.warn = (...a) => { err.write(`${utilFormat(...a)}\n`); };
+    console.error = (...a) => { err.write(`${utilFormat(...a)}\n`); };
+    process.exit = (code = 0) => {
+      const signal = new Error('daemon job exit');
+      signal[DAEMON_EXIT_SENTINEL] = true;
+      signal.exitCode = Number.isFinite(Number(code)) ? Number(code) : 0;
+      throw signal;
+    };
+    await runCliMain();
+  } catch (e) {
+    if (e && e[DAEMON_EXIT_SENTINEL]) {
+      exitCode = e.exitCode;
+    } else {
+      err.write(`[codemode] fatal: ${e instanceof Error ? e.message : String(e)}\n`);
+      exitCode = EXIT_CODES.PROGRAM_ERROR;
+    }
+  } finally {
+    if (exitCode === null && Number.isInteger(process.exitCode)) exitCode = process.exitCode;
+    process.argv = prevArgv;
+    for (const key of Object.keys(process.env)) {
+      if (!prevEnvEntries.has(key)) delete process.env[key];
+    }
+    for (const [key, value] of prevEnvEntries) {
+      if (process.env[key] !== value) process.env[key] = value;
+    }
+    process.stdout.write = prevOutWrite;
+    process.stderr.write = prevErrWrite;
+    console.log = prevConsole.log;
+    console.info = prevConsole.info;
+    console.warn = prevConsole.warn;
+    console.error = prevConsole.error;
+    process.exit = prevExit;
+    process.exitCode = prevExitCode;
+    // Drop every event listener the job registered (SIGINT/SIGTERM/exit hooks) so they never
+    // accumulate across warm jobs; listeners present before the job (the daemon's own) stay.
+    for (const name of process.eventNames()) {
+      const before = prevListeners.get(name);
+      for (const listener of process.rawListeners(name)) {
+        if (!before || !before.has(listener)) {
+          try { process.removeListener(name, listener); } catch { /* ignore */ }
+        }
+      }
+    }
+    try { process.umask(prevUmask); } catch { /* ignore */ }
+    if (process.cwd() !== prevCwd) {
+      try { process.chdir(prevCwd); } catch { /* ignore */ }
+    }
+  }
+  if (exitCode === null) exitCode = 0;
+  return { exitCode, stdout: out.buffer(), stderr: err.buffer(), stdoutTruncated: out.truncated, stderrTruncated: err.truncated };
 }
 
 export async function runCliMain() {

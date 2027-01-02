@@ -444,6 +444,87 @@ export interface DigestEnvelope {
   omitted: { exports: number; signatures: number; blocks: number; markers: number };
 }
 
+/**
+ * Local warm-start daemon (`mcp-code-mode daemon start|stop|status`, `--daemon <args...>`).
+ * One NDJSON request and one NDJSON response per connection over a Unix domain socket
+ * (POSIX) or a named pipe `\\.\pipe\mcp-code-mode-daemon-<hex>` (Windows); never TCP.
+ */
+export type DaemonErrorCode =
+  | 'DAEMON_UNAUTHORIZED'
+  | 'DAEMON_BAD_REQUEST'
+  | 'DAEMON_BUSY'
+  | 'DAEMON_FORWARD_REJECTED'
+  | 'DAEMON_NOT_RUNNING'
+  | 'DAEMON_ALREADY_RUNNING'
+  | 'DAEMON_BAD_DIR'
+  | 'DAEMON_BAD_PATH'
+  | 'DAEMON_TIMEOUT'
+  | 'DAEMON_CLIENT_ERROR';
+
+/** One NDJSON request; capped at 1 MiB (`DAEMON_MAX_REQUEST_BYTES`). */
+export interface DaemonRequest {
+  v: 1;
+  /** Random 32-byte hex token read from the per-endpoint `daemon-<hash>.token` (0600) beside the socket. */
+  token: string;
+  /** Default `'run'`. */
+  method?: 'run' | 'status' | 'shutdown';
+  /** CLI argv forwarded to `runCliMain` (`method: 'run'`). */
+  argv?: string[];
+  /** Working directory for the job (non-empty string). */
+  cwd?: string;
+  /** Environment for the job (string values only; never written to disk by the daemon). */
+  env?: Record<string, string>;
+}
+
+/** JSON payload printed by `mcp-code-mode daemon status` (one line; `--json` accepted). */
+export interface DaemonStatus {
+  ok: true;
+  pid: number;
+  startedAt: string;
+  version: string | null;
+  /** Unix socket path on POSIX; named pipe (`\\.\pipe\...`) on Windows. */
+  socket: string;
+  jobs: number;
+  queue: number;
+  running: boolean;
+  lastActivityAt: number;
+  idleMs: number;
+}
+
+/** One NDJSON response. `stdout`/`stderr` are each capped at 4 MiB (`DAEMON_MAX_OUTPUT_BYTES`). */
+export type DaemonResponse =
+  | {
+      ok: true;
+      exitCode: number;
+      stdout: string;
+      stdoutEncoding?: 'utf8' | 'base64';
+      stderr: string;
+      stderrEncoding?: 'utf8' | 'base64';
+      stdoutTruncated: boolean;
+      stderrTruncated: boolean;
+    }
+  | { ok: true; shuttingDown: true }
+  | { ok: false; code: DaemonErrorCode; error: string; socket?: string };
+
+export declare const DAEMON_PROTOCOL_VERSION: 1;
+export declare const DAEMON_MAX_REQUEST_BYTES: number;
+export declare const DAEMON_MAX_OUTPUT_BYTES: number;
+export declare const DAEMON_MAX_QUEUE: number;
+export declare const DAEMON_DEFAULT_IDLE_MS: number;
+export declare const DAEMON_SOCKET_ENV: 'CODEMODE_DAEMON_SOCKET';
+export declare const DAEMON_CODES: Readonly<{
+  UNAUTHORIZED: 'DAEMON_UNAUTHORIZED';
+  BAD_REQUEST: 'DAEMON_BAD_REQUEST';
+  BUSY: 'DAEMON_BUSY';
+  FORWARD_REJECTED: 'DAEMON_FORWARD_REJECTED';
+  NOT_RUNNING: 'DAEMON_NOT_RUNNING';
+  ALREADY_RUNNING: 'DAEMON_ALREADY_RUNNING';
+  BAD_DIR: 'DAEMON_BAD_DIR';
+  BAD_PATH: 'DAEMON_BAD_PATH';
+  TIMEOUT: 'DAEMON_TIMEOUT';
+  CLIENT_ERROR: 'DAEMON_CLIENT_ERROR';
+}>;
+
 export interface SpillReadResult {
   text: string;
   totalChars: number;

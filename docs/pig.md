@@ -60,6 +60,29 @@ script and external side effects in explicit tool calls, exactly as `SKILL.md` s
 Limits worth knowing: 256 MB per VM, at most two live VMs per `pig` process
 (`PI_CODEMODE_MAX_WORKERS`), no nested `codemode` calls.
 
+## Warm CLI daemon (`daemon` / `--daemon`)
+
+When PiG falls back to calling `mcp-code-mode` repeatedly, you can run one opt-in local daemon
+(`mcp-code-mode daemon start`) and prefix forwardable invocations with `mcp-code-mode --daemon <args...>`:
+
+- **What it actually reuses:** each invocation still starts a short-lived Node client process and
+  imports the CLI before forwarding; the daemon reuses the warm server process and loaded module
+  graph over a Unix domain socket (POSIX) or named pipe (Windows), authenticated by a per-endpoint
+  `daemon-<hash>.token` (`0600`).
+- **Supported use case:** repeated forwardable CLI invocations (`digest`, `-e`, `--body-file`,
+  `wrap`, `test`, `build`, etc.) with byte-identical stdout, stderr (explicit `utf8`/`base64`
+  framing), and exit code, serialized FIFO (1 running, 16 queued).
+- **Limitations:**
+  - Not a replacement for PiG's native QuickJS `codemode` tool when enabled.
+  - Stdin program modes (`-` / `--stdin`) and external host plugins (`--plugin-dir`,
+    `CODEMODE_PLUGIN_DIR`, `MCP_CODE_MODE_PLUGIN_DIRS`) are refused fail-closed with
+    `DAEMON_FORWARD_REJECTED` — run those directly without `--daemon`.
+  - Shared process state: jobs execute inside one warm Node process, so leaked timers, handles,
+    sockets, or module-level state can affect later jobs.
+  - Windows ACL caveat: the daemon restricts the token file DACL to the current user via `icacls`
+    (failing closed on error), which does not by itself protect pre-existing permissive directories
+    or named pipes.
+
 ## One-line recipes
 
 The runner's `test -- <cmd>` (`node --test`, `go test`, `pytest`, `cargo test`, `vitest`, `jest`, `playwright`, `bun test`), `build -- <cmd>`, `gh-prs [repo]`, `gh-ci [repo]`, `mcp-batch`, `wrap --preset <name|auto> -- <cmd>` (with streaming ANSI/OSC/CR/dedup/vendor-frame normalization before clipping) and
