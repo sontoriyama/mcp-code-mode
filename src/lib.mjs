@@ -25,6 +25,15 @@ export {
   verifyAuditContent,
   verifyAuditLog,
 };
+export {
+  DAEMON_CODES,
+  DAEMON_DEFAULT_IDLE_MS,
+  DAEMON_MAX_OUTPUT_BYTES,
+  DAEMON_MAX_QUEUE,
+  DAEMON_MAX_REQUEST_BYTES,
+  DAEMON_PROTOCOL_VERSION,
+  DAEMON_SOCKET_ENV,
+} from './daemon.mjs';
 import {
   COMPLIANCE_CODES,
   COMPLIANCE_PROFILES,

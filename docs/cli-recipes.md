@@ -246,6 +246,91 @@ Real output on a 21-line module (path shortened):
 {"ok":true,"envelope":"json","file":"sample.mjs","language":"javascript","bytes":296,"lines":21,"exports":[{"name":"alpha","kind":"function","line":2},{"name":"Gamma","kind":"class","line":15},{"name":"BETA","kind":"const","line":21}],"signatures":[{"name":"alpha","line":2,"signature":"export function alpha(x, y)","complexity":3,"exported":true},{"name":"helper","line":11,"signature":"function helper(value)","complexity":2,"exported":false}],"complexity":{"total":5,"max":3},"blocks":[{"name":"alpha","kind":"function","line":2,"endLine":9},{"name":"helper","kind":"function","line":11,"endLine":13},{"name":"Gamma","kind":"class","line":15,"endLine":19},{"name":"BETA","kind":"const","line":21,"endLine":21}],"digestBytes":855,"omitted":{"exports":0,"signatures":0,"blocks":0,"markers":0}}
 ```
 
+## Warm server with the local daemon (`daemon` / `--daemon`)
+
+Each CLI invocation still starts a short-lived Node client process and imports the CLI (`src/cli.mjs` -> `src/run.mjs`) before forwarding; `daemon` reuses one warm server process and loaded module graph while keeping the same invocation, output and exit code. Opt-in and additive: without `daemon` and without `--daemon`, nothing spawns and no socket is read.
+
+```bash
+mcp-code-mode daemon start                       # detached server; returns once the socket accepts
+mcp-code-mode daemon status [--json]             # { ok, pid, startedAt, version, socket, jobs, queue, lastActivityAt, idleMs }
+mcp-code-mode --daemon digest src/recipes.mjs    # same stdout, stderr and exit code as the direct run
+mcp-code-mode daemon stop                        # graceful shutdown, verifies the daemon stopped
+```
+
+- **Transport:** a `node:net` server (zero dependencies, never TCP) on a Unix domain socket file
+  (POSIX) or a named pipe `\\.\pipe\mcp-code-mode-daemon-<hex>` (Windows). Path precedence:
+  `--daemon-socket <path>` > `CODEMODE_DAEMON_SOCKET` >
+  `<tmpdir>/mcp-code-mode-daemon-<uid|user>/daemon.sock` (Windows derives the pipe from the hash of
+  that same path).
+- **Protocol:** one connection = one request + one response, NDJSON. Request
+  `{ "v": 1, "token": "<hex>", "method": "run|status|shutdown", "argv": [...], "cwd": "...", "env": {...} }`
+  capped at 1 MiB; over the cap or invalid JSON answers `{ ok: false, code: "DAEMON_BAD_REQUEST" }`
+  without running anything. The request `env` object is capped at 128 KiB (`DAEMON_MAX_ENV_BYTES`)
+  and over that also answers `DAEMON_BAD_REQUEST` with nothing queued. A connection that never
+  finishes its request line is destroyed after 30 s (`DAEMON_CONNECTION_TIMEOUT_MS`) without running
+  a job. Response `{ ok: true, exitCode, stdout, stdoutEncoding, stderr, stderrEncoding, stdoutTruncated, stderrTruncated }`
+  with each stream capped at 4 MiB, or `{ ok: false, code, error }`. Streams declare explicit
+  encoding (`"utf8"` only on exact lossless UTF-8 round-trip, otherwise `"base64"` so raw binary
+  bytes and split multibyte writes are preserved byte-for-byte). Client timeouts separate connection
+  establishment (`5 s`) from wall-clock job wait (default `max(180 s, timeoutMs + 60 s)`, or
+  `max(300 s, timeoutMs + 60 s)` for `test`/`build`; override via
+  `CODEMODE_DAEMON_REQUEST_TIMEOUT_MS`). Error codes:
+  `DAEMON_UNAUTHORIZED`, `DAEMON_BAD_REQUEST`, `DAEMON_BUSY`, `DAEMON_FORWARD_REJECTED`, `DAEMON_NOT_RUNNING`.
+- **Security:** socket directory `0700` (a symlink, a non-directory or a group/world-accessible
+  directory is refused before listening), socket `0600` on POSIX, and a 32-byte random token in a
+  per-endpoint `daemon-<hash>.token` (`0600`, where `<hash>` is the first 16 hex chars of SHA-256
+  over the normalized resolved socket path or lowercased Windows pipe name) beside it; every request
+  must present the token, compared in constant time (`DAEMON_UNAUTHORIZED` otherwise, nothing runs).
+  Startup is serialized with an `O_EXCL` per-endpoint `${tokenFile}.lock` (dead-PID and 15 s TTL
+  recovery) and re-probes the socket after acquiring the lock before unlinking stale entries. The
+  daemon itself never writes `env`, `argv` or job output to disk. On Windows, after writing the
+  token file, the daemon restricts its DACL to the current user via `icacls` (no shell,
+  locale-independent SID via `whoami`, failing closed with `DAEMON_BAD_PATH` on error). That token
+  file DACL does **not** by itself protect pre-existing permissive directories or named pipes. On
+  Windows an explicit filesystem `--daemon-socket <path>` maps to a pipe name derived from that
+  path and the token file lives next to the requested path (`<dirname(path)>/daemon-<hash>.token`);
+  with no path given the token lives in `<tmpdir>/mcp-code-mode-daemon-<user>/`.
+- **Lifecycle:** `start` pre-checks non-pipe paths before spawning (refusing non-sockets untouched
+  with exit `2`), spawns a `detached` child and waits for the socket; an already running daemon
+  exits `2`, a stale socket (left by a killed daemon) is unlinked and replaced under the startup
+  lock. If token creation fails, the listener is closed and only the newly created socket is
+  removed (leaving any rejected/symlink token entry untouched). `stop` asks for an orderly
+  shutdown and performs a final liveness probe after the 5 s wait (returning exit `1` on timeout;
+  nothing running exits `1`). `status` exits `1` when no daemon answers (with `--json`, an
+  `ok: false` envelope). Idle exit after `--daemon-idle-ms` (default `300000`, `0` disables; the
+  timer resets on every job) removes the socket and the token.
+- **Concurrency:** one job at a time, FIFO queue of up to 16 waiting connections (beyond that,
+  immediate `DAEMON_BUSY`), because the program executor swaps `process.stdout.write` and
+  `process.exit` while a job runs.
+- **Forwarding (`--daemon <args...>`):** the whole invocation (`argv`, `cwd`, `env`) runs the same
+  `runCliMain` in the daemon, so stdout, stderr and exit code are byte-identical to the direct call
+  for forwardable modes. Both client and server enforce forwarding restrictions before queueing:
+  `daemon` (nested), `--serve-mcp`, `--http`, `hook-eval`, `print-hook`, `install-skill`, `init`,
+  `setup`, `migrate`, stdin program modes (`-` / `--stdin`), and `--plugin-dir` /
+  `CODEMODE_PLUGIN_DIR` / `MCP_CODE_MODE_PLUGIN_DIRS` are refused with `DAEMON_FORWARD_REJECTED`
+  (exit `2`). Option values consumed by flags (e.g. `wrap --grep '--daemon'` or
+  `--daemon wrap --grep '--http'`) are never mistaken for forwarding or forbidden flags. It never
+  auto-starts a daemon: with none listening, `--daemon` exits `2` naming `mcp-code-mode daemon start`.
+- **Residual limitation:** a forwarded job runs inside the daemon process, not in a fresh one, so a
+  job that leaves pending timers, handles or open sockets behind can still affect later jobs. Between
+  jobs the daemon restores `env`, `argv`, `cwd`, `stdout`/`stderr` writers, `process.exit`, the umask
+  and removes event listeners added by the job, and jobs are serialized one at a time (FIFO), so
+  nothing else leaks by design — but the process stays shared. A forwarded job that swallows every
+  exception could also swallow the `process.exit` signal the daemon uses to end the job, so jobs must
+  not catch-and-ignore everything nor leave pending timers or handles behind.
+- **Exit codes:**
+
+  | Invocation | No daemon listening | Daemon already running |
+  | --- | --- | --- |
+  | `daemon status` | exit `1`, `[codemode] daemon is not running` (`--json`: `ok: false` envelope on stdout) | exit `0`, status JSON |
+  | `daemon stop` | exit `1`, `[codemode] daemon is not running` | exit `0` |
+  | `daemon start` | exit `0`, spawns the daemon | exit `2`, `[codemode] daemon already running at <socket>` |
+  | `daemon serve` | exit `0` (runs in the foreground) | exit `2`, `[codemode] daemon already running at <socket>` |
+  | `--daemon <args...>` | exit `2` naming `mcp-code-mode daemon start` | exit `0` or the forwarded job's own exit code |
+  | usage errors (e.g. `--daemon-idle-ms` / `--daemon-socket` without a value) | exit `2` | exit `2` |
+
+  Usage errors print a `[codemode] ...` line on stderr and nothing on stdout.
+
 ## Guardrails shared by every recipe
 
 - **No shell:** the command is spawned with `shell: false` and the argument vector is passed verbatim, so nothing is interpolated by a shell.

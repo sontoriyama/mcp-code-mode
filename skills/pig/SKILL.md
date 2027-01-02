@@ -71,7 +71,8 @@ Reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) inside PiG when 
 3. you need a declarative `--manifest` with typed validation instead of a shell command string;
 4. the spill must live at a stable path inside the repo via `CODEMODE_OUT_DIR=.agent/out` (by default `mcp-code-mode` spills to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/`);
 5. you need `--list-tools` as a committed, diffable catalog;
-6. you are triaging noisy test/build output (> 8 KB) or broad cross-file sweeps with `--compact --always-spill` to avoid `O(N²)` context bloat while keeping local file edits native.
+6. you are triaging noisy test/build output (> 8 KB) or broad cross-file sweeps with `--compact --always-spill` to avoid `O(N²)` context bloat while keeping local file edits native;
+7. a harness invokes the CLI repeatedly and wants to reuse one warm server process and loaded module graph: start `mcp-code-mode daemon start` once and prefix calls with `mcp-code-mode --daemon <args...>` (each invocation still starts a short-lived Node client and imports the CLI before forwarding; byte-identical output and exit code, per-endpoint token auth, opt-in; no stdin modes or `--plugin-dir`).
 
 Full comparison and verification recipe: `docs/pig.md` in that repository.
 
