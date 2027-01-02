@@ -37,6 +37,13 @@ import {
 import { resolveEffectiveConfig } from './config.mjs';
 import { collectRequestedPackPaths, loadDeclarativePacks, parsePackPathList } from './pack-loader.mjs';
 import { collectExtraRules, collectPluginProjectors, collectRequestedPluginDirs, loadExternalPlugins, parsePluginDirList } from './plugin-loader.mjs';
+import {
+  CLI_OPTIONAL_VALUE_FLAGS,
+  CLI_VALUE_TAKING_FLAGS,
+  RECIPE_IMPLICIT_COMMANDS,
+  cliOptionConsumesNextValue,
+  isImplicitRecipeBoundary,
+} from './cli-flags.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec, validateMcpAlias } from './mcp-client.mjs';
 import { DEFAULT_CALL_TRACE_LIMIT, createCallTrace } from './call-trace.mjs';
 import { createPolicyState, gateUpstreamTool, parseExecPolicyList, parsePolicyMode, parseReadOnlyToolSpecs, validatePolicyConfig } from './policy.mjs';
@@ -138,15 +145,7 @@ export const EXIT_CODES = Object.freeze({
 // Known CLI executables allowed immediately after `test`, `build`, or `wrap` without `--`
 // (improves DX in Windows PowerShell where npm's .ps1 shim swallows a bare `--`).
 // `node` is intentionally excluded from `wrap` so `wrap node x.mjs` preserves its `--` hint.
-const RECIPE_IMPLICIT_COMMANDS = Object.freeze(new Set([
-  'npm', 'pnpm', 'yarn', 'bun', 'bunx', 'npx',
-  'vitest', 'jest', 'mocha', 'ava', 'playwright', 'pytest', 'python', 'python3', 'uv', 'poetry', 'pip',
-  'cargo', 'go', 'dotnet', 'mvn', 'gradle', 'gradlew', 'bazel',
-  'tsc', 'vite', 'next', 'nuxt', 'astro', 'nx', 'turbo', 'biome', 'eslint', 'oxlint', 'ruff', 'mypy',
-  'fly', 'flyctl', 'wrangler', 'docker', 'docker-compose', 'kubectl', 'helm', 'journalctl', 'kiri',
-  'git', 'gh', 'terraform', 'aws', 'gcloud', 'az', 'curl', 'psql', 'mysql', 'sqlite3', 'rg',
-  'make', 'just', 'deno',
-]));
+// RECIPE_IMPLICIT_COMMANDS is imported from ./cli-flags.mjs.
 
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
@@ -1787,8 +1786,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     if (positional.length > 1) {
       throw new Error('digest takes a single file path argument');
     }
-    if (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote) {
-      throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http), not digest');
+    if (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote || opts.httpToken !== null || opts.httpLock !== null) {
+      throw new Error('--host / --port / --allow-remote / --http-token / --http-lock require --http (or --serve-mcp --http), not digest');
     }
     if (opts.hasCliMcpConfig || opts.mcpSpecs.length > 0) {
       throw new Error('--mcp-config / --mcp cannot be combined with digest');
@@ -1820,6 +1819,9 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     if (opts.validate) {
       // --validate and --dry-run both set opts.validate (see flag parsing above).
       throw new Error('--validate / --dry-run cannot be combined with digest');
+    }
+    if (opts.recipeMaxItems !== null) {
+      throw new Error('--max-items requires a recipe (test, build, gh-prs, gh-ci, mcp-batch, wrap)');
     }
     opts.digestFile = positional[0];
     return opts;
@@ -2199,7 +2201,7 @@ const HELP_TOPICS = Object.freeze({
   ]),
   digest: Object.freeze([
     '  mcp-code-mode digest <file>',
-    '      Heuristic source digest of one file: exports, top-level signatures, approximate cyclomatic complexity and the line ranges worth reading, in one JSON envelope (envelope: "json") of at most 4096 serialized UTF-8 bytes (DIGEST_DEFAULT_MAX_BYTES); entries that do not fit are dropped blocks -> signatures -> exports and counted in omitted. Language comes from the extension (javascript, python, go, rust); anything else degrades to language: "text" with only TODO/FIXME/HACK/XXX markers. It is a line scanner, not a parser: comments and string literals are masked before complexity is counted, so the numbers are approximate. Files larger than 2 MiB are read up to that limit and marked truncated: true. Errors (missing argument, unreadable file, flags of other subcommands) exit 2 with a [codemode] line on stderr and nothing on stdout; --json is accepted as an explicit no-op because stdout is always one JSON envelope.',
+    '      Heuristic source digest of one file: exports, top-level signatures, approximate cyclomatic complexity and the line ranges worth reading, in one JSON envelope (envelope: "json") of at most 4096 serialized UTF-8 bytes (DIGEST_DEFAULT_MAX_BYTES); entries that do not fit are dropped blocks -> signatures -> exports and counted in omitted. Language comes from the extension (javascript, python, go, rust); anything else degrades to language: "text" with only TODO/FIXME/HACK/XXX markers. It is a line scanner, not a parser: comments and string literals are masked before complexity is counted, so the numbers are approximate. Files larger than 2 MiB are read up to that limit and marked truncated: true. Extracted names, signatures and markers honor --redact (default on), --redact=off and --redact-pattern without rewriting file. Errors (missing argument, unreadable file, flags of other subcommands) exit 2 with a [codemode] line on stderr and nothing on stdout; --json is accepted as an explicit no-op because stdout is always one JSON envelope.',
   ]),
   daemon: Object.freeze([
     '  mcp-code-mode daemon start|stop|status [--daemon-socket <path>] [--daemon-idle-ms <n>]',
@@ -2464,22 +2466,6 @@ function writeAndFlush(stream, writer, text) {
   });
 }
 
-// Options that consume the following argument. Used only to locate the first positional token
-// (the recipe name) when deciding whether --help needs external plugins loaded.
-const VALUE_TAKING_OPTIONS = new Set([
-  '--plugin-dir', '--plugins', '--manifest', '--mcp', '--mcp-config', '--sandbox', '--preset',
-  '--cache', '--cache-ttl', '--max-items', '--spill-dir', '--profile', '--check-profile',
-  '--allow-exec', '--deny-exec', '-R', '--repo', '--hostname', '-e', '--code',
-  '--agents', '--allow-tools', '--deny-tools', '--deny-servers', '--args-file', '--audit-actor',
-  '--audit-log', '--body-file', '--call-trace-limit', '--catalog-limit', '--dir', '--enforce-mode',
-  '--execute-plan', '--filter', '--grep', '--head', '--hook-eval', '--host', '--install-skill',
-  '--limit', '--list-tools', '--max-inflight', '--max-line-chars', '--max-tool-calls', '--max-upstream-bytes',
-  '--name', '--offset', '--path', '--policy', '--port', '--print-hook', '--print-skill', '--readonly-tools', '--redact-pattern', '--replay-store',
-  '--sandbox-memory-mb', '--sandbox-stack-kb', '--since', '--skill-path', '--skills', '--spill-index',
-  '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms', '--verify-audit',
-  '--verify-plan',
-]);
-
 function argvHasFlag(argv, option) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = String(argv[i]);
@@ -2499,16 +2485,14 @@ function argvHasAnyFlag(argv, options) {
   return false;
 }
 
-const OPTIONAL_VALUE_OPTIONS = new Set(['--list-tools', '--print-profile']);
-
 function argvFirstPositional(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = String(argv[i]);
     if (arg === '--') break;
     if (arg.startsWith('-')) {
-      if (!arg.includes('=') && VALUE_TAKING_OPTIONS.has(arg) && i + 1 < argv.length) {
+      if (!arg.includes('=') && (CLI_VALUE_TAKING_FLAGS.has(arg) || CLI_OPTIONAL_VALUE_FLAGS.has(arg)) && i + 1 < argv.length) {
         const next = String(argv[i + 1]);
-        if (next !== '--' && (!OPTIONAL_VALUE_OPTIONS.has(arg) || !next.startsWith('-'))) i += 1;
+        if (next !== '--' && cliOptionConsumesNextValue(arg, next)) i += 1;
       }
       continue;
     }
@@ -3205,7 +3189,10 @@ async function main() {
   if (opts.mode === 'digest') {
     try {
       const { digestFile } = await import('./digest.mjs');
-      const payload = digestFile(opts.digestFile);
+      const payload = digestFile(opts.digestFile, {
+        redact: opts.redact,
+        redactPatterns: opts.redactPatterns,
+      });
       console.log(JSON.stringify(payload));
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -4140,52 +4127,8 @@ async function main() {
 
 const DAEMON_EXIT_SENTINEL = Symbol('codemode.daemon.exit');
 
-// Module-private flag table used only by daemon forwarding to avoid mistaking flag values
-// (e.g. `wrap --grep '--daemon'` or `--daemon wrap --grep '--http'`) for CLI options.
-const DAEMON_VALUE_TAKING_FLAGS = new Set([
-  '--agents', '--allow-exec', '--allow-tools', '--args-file', '--audit-actor', '--audit-log',
-  '--backup', '--backup-dir', '--body-file', '--cache', '--cache-ttl', '--call-trace-limit',
-  '--catalog-limit', '--check-profile', '--code', '-e', '--config', '--daemon-idle-ms',
-  '--daemon-socket', '--deny-exec', '--deny-servers', '--deny-tools', '--dir', '--enforce-mode',
-  '--estimate-cost', '--execute-plan', '--filter', '--format', '--grep', '--head', '--hook-eval',
-  '--host', '--http-lock', '--http-token', '--install-skill', '--keep-direct', '--limit',
-  '--manifest', '--max-inflight', '--max-items', '--max-line-chars', '--max-tool-calls',
-  '--max-upstream-bytes', '--mcp', '--mcp-config', '--name', '--offset', '--pack', '--path',
-  '--plugin-dir', '--plugins', '--policy', '--port', '--preset', '--print-hook', '--profile',
-  '--readonly-tools', '--redact-pattern', '--replay-store', '--sandbox', '--sandbox-memory-mb',
-  '--sandbox-stack-kb', '--since', '--skill-path', '--skills', '--spill-dir',
-  '--subcall-timeout-ms', '--tail', '--target', '--threshold', '--timeout-ms',
-  '--upstreams-file', '--verify-audit', '--verify-plan',
-]);
-
-const DAEMON_OPTIONAL_VALUE_FLAGS = new Set([
-  '--agents-rule', '--list-tools', '--print-profile', '--print-skill',
-]);
-
-function daemonConsumesNextValue(token, nextToken) {
-  if (DAEMON_VALUE_TAKING_FLAGS.has(token)) return true;
-  if (DAEMON_OPTIONAL_VALUE_FLAGS.has(token)) {
-    return typeof nextToken === 'string' && !nextToken.startsWith('-') && nextToken.trim().length > 0;
-  }
-  return false;
-}
-
 function isInvalidDaemonSocketValue(value) {
   return typeof value !== 'string' || value.trim().length === 0 || value.startsWith('--');
-}
-
-function isImplicitRecipeBoundary(tokens, index, state) {
-  const tok = tokens[index];
-  if (typeof tok !== 'string') return false;
-  if (!state.recipe) {
-    if (tok === 'test' || tok === 'build' || tok === 'wrap') {
-      state.recipe = tok;
-    }
-    return false;
-  }
-  if (tok.startsWith('-')) return false;
-  const cmdBase = basename(tok).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '');
-  return RECIPE_IMPLICIT_COMMANDS.has(cmdBase) || (cmdBase === 'node' && state.recipe === 'test');
 }
 
 function extractDaemonClientArgs(argv) {
@@ -4234,7 +4177,7 @@ function extractDaemonClientArgs(argv) {
       continue;
     }
     args.push(a);
-    if (daemonConsumesNextValue(a, argv[i + 1]) && i + 1 < argv.length) {
+    if (cliOptionConsumesNextValue(a, argv[i + 1]) && i + 1 < argv.length && argv[i + 1] !== '--') {
       args.push(argv[++i]);
     }
   }
@@ -4267,7 +4210,7 @@ function forbiddenDaemonForward(args, env = process.env) {
       if (name === 'serve-mcp' || name === 'http') return token;
       if (name === 'plugin-dir') return '--plugin-dir';
     }
-    if (daemonConsumesNextValue(token, head[i + 1]) && i + 1 < head.length) {
+    if (cliOptionConsumesNextValue(token, head[i + 1]) && i + 1 < head.length && head[i + 1] !== '--') {
       scanHead.push(head[i + 1]);
       i += 1;
       continue;
@@ -4285,7 +4228,7 @@ function forbiddenDaemonForward(args, env = process.env) {
     for (let i = 0; i < scanHead.length; i += 1) {
       const token = scanHead[i];
       if (token === '-') return '-';
-      if (daemonConsumesNextValue(token, scanHead[i + 1]) && i + 1 < scanHead.length) {
+      if (cliOptionConsumesNextValue(token, scanHead[i + 1]) && i + 1 < scanHead.length && scanHead[i + 1] !== '--') {
         i += 1;
       }
     }
@@ -4426,7 +4369,7 @@ async function runDaemonCli(opts) {
       return;
     }
     // Leave no stale socket or token behind on an unexpected process exit (idempotent, best effort).
-    process.on('exit', () => { daemon.removeDaemonFiles({ socketPath: paths.socket, tokenFile: paths.tokenFile }); });
+    process.on('exit', () => { server.cleanupFiles(); });
     const shutdown = () => { void server.close().then(() => daemonExit(0)); };
     process.on('SIGTERM', shutdown);
     process.on('SIGINT', shutdown);

@@ -209,7 +209,6 @@ Real output on a 62 KB spill (6 relevant lines planted among 900 noise lines):
 Compare before claiming a saving: `npm run bench:search` prints top-5 relevance and context
 tokens for `spill.grep` vs `spill.search` (grep 0/5 relevant top-5 hits, ~361 tokens; search
 5/5, ~273 tokens on the fixture spill).
-```
 
 ## Digest one file with `digest <file>`
 
@@ -238,6 +237,7 @@ Contract details:
 - **Line scanner, not a parser.** Comments and string/char literals are masked to spaces first (offsets and newlines preserved), so decision keywords inside them never inflate a complexity number and a declaration that only exists inside a comment or docstring is never reported; rust raw strings (`r#"..."#`, any number of `#`) are recognised, and JavaScript template literal interpolations (`${...}`) count as string content, so the numbers stay approximate and only top-level declarations (column 0; python indent 0) are reported.
 - **Languages:** `javascript` (`.js/.mjs/.cjs/.jsx/.ts/.tsx/.mts/.cts`), `python` (`.py`), `go` (`.go`), `rust` (`.rs`); any other file degrades to `language: "text"` with empty `exports`/`signatures` and only marker blocks.
 - **Bounded read:** only regular files are accepted; files larger than 2 MiB are read up to that limit and marked `truncated: true` (`bytes` still reports the full file size), and a cut that lands inside a multi-byte UTF-8 character steps back to the previous boundary so the text never gains a replacement character.
+- **Redaction:** extracted `exports` names, `signatures` names/text, `blocks` names and comment `markers` honor `--redact` (default on), `--redact=off` and `--redact-pattern` without rewriting `file`; `digestBytes` is computed after redaction and stays within 4096 serialized bytes.
 - **Errors:** `file` is always emitted exactly as given (never trimmed or shortened); a budget that cannot hold the real path fails. A missing argument, extra positionals, an unreadable file (`[codemode] digest: cannot read <file>: ENOENT` — the path is used verbatim, never trimmed), a directory/FIFO/device (`... : ENOTFILE`; the file is opened with `O_NONBLOCK`, so a POSIX FIFO is rejected instead of blocking the open), or flags belonging to other commands exit `2` with nothing on stdout. `--json` (stdout is always one JSON envelope) and `--no-telemetry` are accepted as explicit no-ops. A programmatic `maxBytes` too small for the payload skeleton surfaces as a `RangeError`, never as an ENOENT-style read error.
 
 Real output on a 21-line module (path shortened):
@@ -308,7 +308,9 @@ mcp-code-mode daemon stop                        # graceful shutdown, verifies t
   `daemon` (nested), `--serve-mcp`, `--http`, `hook-eval`, `print-hook`, `install-skill`, `init`,
   `setup`, `migrate`, stdin program modes (`-` / `--stdin`), and `--plugin-dir` /
   `CODEMODE_PLUGIN_DIR` / `MCP_CODE_MODE_PLUGIN_DIRS` are refused with `DAEMON_FORWARD_REJECTED`
-  (exit `2`). Option values consumed by flags (e.g. `wrap --grep '--daemon'` or
+  (exit `2`). Note: if `MCP_CODE_MODE_PLUGIN_DIRS` (or `CODEMODE_PLUGIN_DIR`) is set in your global
+  user or shell environment, `--daemon` fails closed with `DAEMON_FORWARD_REJECTED` until unset for
+  that invocation (e.g. `MCP_CODE_MODE_PLUGIN_DIRS=`) or run without `--daemon`. Option values consumed by flags (e.g. `wrap --grep '--daemon'` or
   `--daemon wrap --grep '--http'`) are never mistaken for forwarding or forbidden flags. It never
   auto-starts a daemon: with none listening, `--daemon` exits `2` naming `mcp-code-mode daemon start`.
 - **Residual limitation:** a forwarded job runs inside the daemon process, not in a fresh one, so a

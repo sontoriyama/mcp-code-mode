@@ -17,6 +17,9 @@ function cliEnv(extra = {}) {
   delete env.CODEMODE_NO_TELEMETRY;
   delete env.CODEMODE_TELEMETRY;
   delete env.CODEMODE_OUT_DIR;
+  delete env.NODE_TEST_CONTEXT;
+  delete env.MCP_CODE_MODE_PLUGIN_DIRS;
+  delete env.CODEMODE_PLUGIN_DIR;
   return { ...env, CODEMODE_QUIET: '1', ...extra };
 }
 
@@ -196,6 +199,7 @@ test('recipe JSON payloads carry envelope:"json" (wrap summary and test)', () =>
   assert.equal(recipePayload.envelope, 'json');
   assert.equal(recipePayload.recipe, 'test');
   assert.equal(recipePayload.ok, true);
+  assert.equal(recipePayload.counts?.passed, 1);
 }));
 
 test('--format json redacts wrapper streams and carries no savings or byte buffers', () => withTempDir((dir) => {

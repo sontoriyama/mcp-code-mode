@@ -4,6 +4,7 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
 import { isUnsafeRegexSource } from './plugin-loader.mjs';
+import { cliOptionConsumesNextValue, isImplicitRecipeBoundary } from './cli-flags.mjs';
 import { WRAP_PRESETS } from './recipes.mjs';
 
 export const PACKS_ENV = 'MCP_CODE_MODE_PACKS';
@@ -116,9 +117,10 @@ export function parsePackPathList(raw) {
 export function collectRequestedPackPaths(argv = [], env = process.env) {
   const paths = parsePackPathList(env?.[PACKS_ENV] ?? '');
   const args = Array.isArray(argv) ? argv : [];
+  const recipeState = { recipe: null };
   for (let i = 0; i < args.length; i += 1) {
     const arg = String(args[i]);
-    if (arg === '--') break;
+    if (arg === '--' || isImplicitRecipeBoundary(args, i, recipeState)) break;
     if (arg === '--pack') {
       const value = args[i + 1];
       if (value === undefined || String(value).trim() === '' || String(value).startsWith('-')) {
@@ -130,6 +132,8 @@ export function collectRequestedPackPaths(argv = [], env = process.env) {
       const value = arg.slice('--pack='.length);
       if (value.trim() === '') throw new Error('--pack requires a path to a pack.json file or directory');
       paths.push(value.trim());
+    } else if (!arg.includes('=') && cliOptionConsumesNextValue(arg, args[i + 1]) && i + 1 < args.length && String(args[i + 1]) !== '--') {
+      i += 1;
     }
   }
   return paths;

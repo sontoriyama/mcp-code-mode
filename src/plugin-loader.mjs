@@ -6,6 +6,7 @@ import { realpathSync, statSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BUILTIN_PLUGIN_NAMES, BUILTIN_RECIPE_NAMES } from './builtin-plugins.mjs';
+import { cliOptionConsumesNextValue, isImplicitRecipeBoundary } from './cli-flags.mjs';
 
 export const PLUGIN_DIRS_ENV = 'MCP_CODE_MODE_PLUGIN_DIRS';
 export const PI_RULES_FILE_ENV = 'MCP_CODE_MODE_PI_RULES_FILE';
@@ -111,9 +112,10 @@ export function parsePluginDirList(raw) {
 export function collectRequestedPluginDirs(argv = [], env = process.env) {
   const dirs = parsePluginDirList(env?.[PLUGIN_DIRS_ENV] ?? '');
   const args = Array.isArray(argv) ? argv : [];
+  const recipeState = { recipe: null };
   for (let i = 0; i < args.length; i += 1) {
     const arg = String(args[i]);
-    if (arg === '--') break;
+    if (arg === '--' || isImplicitRecipeBoundary(args, i, recipeState)) break;
     if (arg === '--plugin-dir') {
       const value = args[i + 1];
       if (value === undefined || String(value).trim() === '' || String(value).startsWith('-')) {
@@ -125,6 +127,8 @@ export function collectRequestedPluginDirs(argv = [], env = process.env) {
       const value = arg.slice('--plugin-dir='.length);
       if (value.trim() === '') throw new Error('--plugin-dir requires a directory path');
       dirs.push(value.trim());
+    } else if (!arg.includes('=') && cliOptionConsumesNextValue(arg, args[i + 1]) && i + 1 < args.length && String(args[i + 1]) !== '--') {
+      i += 1;
     }
   }
   return dirs;

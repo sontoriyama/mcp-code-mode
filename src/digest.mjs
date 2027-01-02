@@ -8,6 +8,7 @@
 // number is an honest approximation and the contract is orientation, not AST fidelity.
 import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from 'node:fs';
 import { JSON_ENVELOPE_MARKER } from './envelope-marker.mjs';
+import { parseRedactPatterns, redactText } from './redact.mjs';
 
 export const DIGEST_DEFAULT_MAX_BYTES = 4096;
 export const DIGEST_MAX_INPUT_BYTES = 2 * 1024 * 1024;
@@ -30,7 +31,7 @@ const EXTENSION_LANGUAGE = new Map([
 const LANGUAGE_NOISE = Object.freeze({
   javascript: Object.freeze({
     lineComment: '//', blockComment: ['/*', '*/'], quotes: new Set(["'", '"', '`']),
-    multilineQuotes: new Set(['`']), braces: true,
+    multilineQuotes: new Set(['`']), braces: true, regexLiterals: true,
   }),
   go: Object.freeze({
     lineComment: '//', blockComment: ['/*', '*/'], quotes: new Set(["'", '"', '`']),
@@ -83,6 +84,44 @@ function rustRawOpen(text, index, length) {
   return { openLength: cursor - index + 1, close: `"${'#'.repeat(hashes)}` };
 }
 
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'else', 'do', 'in', 'instanceof', 'typeof',
+  'void', 'delete', 'new', 'yield', 'await', 'of',
+]);
+const BLOCK_KEYWORD_HEADERS = new Set([
+  'if', 'for', 'while', 'switch', 'catch', 'with', 'function',
+]);
+const EXPR_BRACE_KEYWORDS = new Set([
+  'return', 'throw', 'yield', 'await', 'in', 'instanceof', 'typeof',
+  'void', 'delete', 'new', 'of',
+]);
+
+/** Scans a single-line JS regex literal starting at `/` and returns its end index, or -1. */
+function scanJsRegexLiteral(text, start, length) {
+  let inClass = false;
+  let cursor = start + 1;
+  while (cursor < length) {
+    const ch = text[cursor];
+    if (ch === '\n' || ch === '\r') return -1;
+    if (ch === '\\') {
+      if (cursor + 1 >= length) return -1;
+      const next = text[cursor + 1];
+      if (next === '\n' || next === '\r') return -1;
+      cursor += 2;
+      continue;
+    }
+    if (ch === '[') { inClass = true; cursor += 1; continue; }
+    if (ch === ']') { inClass = false; cursor += 1; continue; }
+    if (ch === '/' && !inClass) {
+      let end = cursor + 1;
+      while (end < length && /[a-z]/i.test(text[end])) end += 1;
+      return end;
+    }
+    cursor += 1;
+  }
+  return -1;
+}
+
 /**
  * Replaces comments and string/char literals with spaces, keeping newlines and therefore every
  * offset, and records the comment spans so markers can be read from real comments only.
@@ -102,6 +141,13 @@ function maskNoise(text, cfg) {
     plainStart = stop;
   };
   let i = 0;
+  let canStartRegex = true;
+  let prevWasDot = false;
+  let nextBraceIsExpr = false;
+  let pendingParenIsBlock = false;
+  let failedRegexUntil = -1;
+  const braceKinds = [];
+  const parenBlockFlags = [];
   while (i < length) {
     const ch = text[i];
     if (cfg.lineComment && text.startsWith(cfg.lineComment, i)) {
@@ -124,6 +170,22 @@ function maskNoise(text, cfg) {
       i = end;
       continue;
     }
+    if (cfg.regexLiterals && ch === '/' && canStartRegex && i >= failedRegexUntil) {
+      const end = scanJsRegexLiteral(text, i, length);
+      if (end > i) {
+        emitMasked(i, end);
+        i = end;
+        canStartRegex = false;
+        prevWasDot = false;
+        nextBraceIsExpr = false;
+        pendingParenIsBlock = false;
+        continue;
+      }
+      // Once a regex candidate hits EOL/EOF unclosed, stop re-scanning the rest of this line.
+      let lineEnd = text.indexOf('\n', i);
+      if (lineEnd < 0) lineEnd = length;
+      failedRegexUntil = lineEnd;
+    }
     if (cfg.tripleQuotes && (text.startsWith('"""', i) || text.startsWith("'''", i))) {
       const quote = text.slice(i, i + 3);
       const contentStart = i + 3;
@@ -133,6 +195,8 @@ function maskNoise(text, cfg) {
       comments.push({ start: contentStart, end: contentEnd });
       emitMasked(i, end);
       i = end;
+      canStartRegex = false;
+      prevWasDot = false;
       continue;
     }
     if (cfg.rustRaw) {
@@ -167,7 +231,127 @@ function maskNoise(text, cfg) {
       }
       emitMasked(i, end);
       i = Math.min(end, length);
+      canStartRegex = false;
+      prevWasDot = false;
+      nextBraceIsExpr = false;
+      pendingParenIsBlock = false;
       continue;
+    }
+    if (cfg.regexLiterals) {
+      if (/\s/.test(ch)) {
+        i += 1;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        let end = i + 1;
+        while (end < length && /[A-Za-z0-9_$]/.test(text[end])) end += 1;
+        const word = text.slice(i, end);
+        const isProp = prevWasDot;
+        canStartRegex = !isProp && REGEX_PREFIX_KEYWORDS.has(word);
+        nextBraceIsExpr = !isProp && EXPR_BRACE_KEYWORDS.has(word);
+        pendingParenIsBlock = !isProp && BLOCK_KEYWORD_HEADERS.has(word);
+        prevWasDot = false;
+        i = end;
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        let end = i + 1;
+        while (end < length && /[0-9A-Za-z_.]/.test(text[end])) end += 1;
+        canStartRegex = false;
+        prevWasDot = false;
+        nextBraceIsExpr = false;
+        pendingParenIsBlock = false;
+        i = end;
+        continue;
+      }
+      if ((ch === '+' && text[i + 1] === '+') || (ch === '-' && text[i + 1] === '-')) {
+        prevWasDot = false;
+        nextBraceIsExpr = false;
+        pendingParenIsBlock = false;
+        i += 2;
+        continue;
+      }
+      if (ch === '=' && text[i + 1] === '>') {
+        canStartRegex = true;
+        prevWasDot = false;
+        nextBraceIsExpr = false;
+        pendingParenIsBlock = false;
+        i += 2;
+        continue;
+      }
+      if (ch === '.') {
+        canStartRegex = true;
+        prevWasDot = true;
+        nextBraceIsExpr = false;
+        pendingParenIsBlock = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '(') {
+        parenBlockFlags.push(pendingParenIsBlock);
+        pendingParenIsBlock = false;
+        canStartRegex = true;
+        prevWasDot = false;
+        nextBraceIsExpr = true;
+        i += 1;
+        continue;
+      }
+      if (ch === ')') {
+        const wasBlockHeader = parenBlockFlags.pop() === true;
+        canStartRegex = wasBlockHeader;
+        prevWasDot = false;
+        nextBraceIsExpr = false;
+        pendingParenIsBlock = false;
+        i += 1;
+        continue;
+      }
+      if (ch === ']') {
+        canStartRegex = false;
+        prevWasDot = false;
+        nextBraceIsExpr = false;
+        pendingParenIsBlock = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '{') {
+        braceKinds.push(nextBraceIsExpr ? 'expr' : 'block');
+        canStartRegex = true;
+        prevWasDot = false;
+        nextBraceIsExpr = false;
+        pendingParenIsBlock = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        const kind = braceKinds.pop();
+        canStartRegex = kind !== 'expr';
+        prevWasDot = false;
+        nextBraceIsExpr = false;
+        pendingParenIsBlock = false;
+        i += 1;
+        continue;
+      }
+      if (ch === ';') {
+        canStartRegex = true;
+        prevWasDot = false;
+        nextBraceIsExpr = false;
+        pendingParenIsBlock = false;
+        i += 1;
+        continue;
+      }
+      if (ch === ':') {
+        const enclosing = braceKinds[braceKinds.length - 1];
+        canStartRegex = true;
+        prevWasDot = false;
+        nextBraceIsExpr = enclosing === 'expr';
+        pendingParenIsBlock = false;
+        i += 1;
+        continue;
+      }
+      canStartRegex = true;
+      prevWasDot = false;
+      nextBraceIsExpr = true;
+      pendingParenIsBlock = false;
     }
     i += 1;
   }
@@ -204,7 +388,7 @@ function countDecisions(value, language) {
 }
 
 // A column-0 line that starts another declaration ends the search for this one's opening brace.
-const DECLARATION_START_RE = /^(?:export|function|class|abstract|const|let|var|type|interface|enum|async|func|pub|impl|struct|trait|fn)\b/;
+const DECLARATION_START_RE = /^(?:(?:module\.)?exports(?:\s*[.=])|(?:export|function|class|abstract|const|let|var|type|interface|enum|async|func|pub|impl|struct|trait|fn)\b)/;
 
 /** One linear pass: every matched `{` offset maps to its `}` offset (unbalanced braces are absent). */
 function buildBraceMatches(masked) {
@@ -219,14 +403,18 @@ function buildBraceMatches(masked) {
 }
 
 /** Last line of a brace-delimited declaration: the matching `}` line, or the declaration line. */
-function braceEndLine(masked, starts, declLine, braceMatches) {
+function braceEndLine(masked, starts, declLine, braceMatches, maxSearchLine = starts.length + 1) {
   const start = starts[declLine - 1];
   const lineCount = starts.length;
   let open = -1;
-  for (let ln = declLine; ln <= lineCount && open < 0; ln += 1) {
+  let paramsDepth = 0;
+  let bracketDepth = 0;
+  let expectFnParams = false;
+  const parenKinds = [];
+  for (let ln = declLine; ln <= lineCount && ln < maxSearchLine && open < 0; ln += 1) {
     const lineStart = ln === declLine ? start : starts[ln - 1];
     const lineEnd = ln < lineCount ? starts[ln] : masked.length;
-    if (ln > declLine) {
+    if (ln > declLine && paramsDepth === 0 && bracketDepth === 0) {
       const rawLine = masked.slice(lineStart, lineEnd);
       const trimmed = rawLine.trimStart();
       if (trimmed.trim() === '') continue;
@@ -234,8 +422,33 @@ function braceEndLine(masked, starts, declLine, braceMatches) {
     }
     for (let i = lineStart; i < lineEnd; i += 1) {
       const c = masked[i];
-      if (c === '{') { open = i; break; }
-      if (c === ';') return declLine;
+      if (/[A-Za-z_$]/.test(c)) {
+        let end = i + 1;
+        while (end < lineEnd && /[A-Za-z0-9_$]/.test(masked[end])) end += 1;
+        const word = masked.slice(i, end);
+        if (word === 'function') expectFnParams = true;
+        i = end - 1;
+        continue;
+      }
+      if (c === '(') {
+        const isGroup = !expectFnParams && /^(?:async\s+)?function\b/.test(masked.slice(i + 1, i + 24).trimStart());
+        const kind = isGroup ? 'group' : 'params';
+        parenKinds.push(kind);
+        if (kind === 'params') paramsDepth += 1;
+        expectFnParams = false;
+        continue;
+      }
+      if (c === ')') {
+        const kind = parenKinds.pop();
+        if (kind === 'params' && paramsDepth > 0) paramsDepth -= 1;
+        continue;
+      }
+      if (c === '[') { bracketDepth += 1; continue; }
+      if (c === ']') { if (bracketDepth > 0) bracketDepth -= 1; continue; }
+      if (paramsDepth === 0 && bracketDepth === 0) {
+        if (c === '{') { open = i; break; }
+        if (c === ';') return declLine;
+      }
     }
   }
   if (open < 0) return declLine;
@@ -245,19 +458,42 @@ function braceEndLine(masked, starts, declLine, braceMatches) {
 }
 
 /** Last line of an indentation-delimited python block. */
-function pythonEndLine(rawLines, declLine) {
+function pythonEndLine(rawLines, maskedLines, declLine, maxSearchLine = rawLines.length + 1) {
   const declIndent = indentOf(rawLines[declLine - 1] ?? '');
-  let end = declLine;
-  for (let ln = declLine + 1; ln <= rawLines.length; ln += 1) {
+  let sigEndLine = declLine;
+  let foundColon = false;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  for (let ln = declLine; ln <= rawLines.length && ln < maxSearchLine && !foundColon; ln += 1) {
+    const maskedLine = maskedLines[ln - 1] ?? '';
+    for (let i = 0; i < maskedLine.length; i += 1) {
+      const c = maskedLine[i];
+      if (c === '(') parenDepth += 1;
+      else if (c === ')') { if (parenDepth > 0) parenDepth -= 1; }
+      else if (c === '[') bracketDepth += 1;
+      else if (c === ']') { if (bracketDepth > 0) bracketDepth -= 1; }
+      else if (c === '{') braceDepth += 1;
+      else if (c === '}') { if (braceDepth > 0) braceDepth -= 1; }
+      else if (c === ':' && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+        sigEndLine = ln;
+        foundColon = true;
+        break;
+      }
+    }
+  }
+  let end = sigEndLine;
+  for (let ln = sigEndLine + 1; ln <= rawLines.length; ln += 1) {
     const line = rawLines[ln - 1];
-    if (line.trim() === '') continue;
+    const trimmed = line.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) continue;
     if (indentOf(line) <= declIndent) break;
     end = ln;
   }
   return end;
 }
 
-function signatureText(rawLines, declLine, cfg) {
+function signatureText(rawLines, declLine, cfg, scrub = (v) => v) {
   let text = collapseSpace(rawLines[declLine - 1] ?? '');
   let ln = declLine;
   while (ln < rawLines.length && ln - declLine < 4) {
@@ -270,7 +506,7 @@ function signatureText(rawLines, declLine, cfg) {
     ln += 1;
   }
   text = text.replace(/\s*\{$/, '').replace(/:\s*$/, ':');
-  return clipText(collapseSpace(text), DIGEST_MAX_SIGNATURE_CHARS);
+  return clipText(collapseSpace(scrub(text)), DIGEST_MAX_SIGNATURE_CHARS);
 }
 
 function pushDeclaration(list, declaration) {
@@ -406,12 +642,12 @@ function scanRust(lines) {
   return { declarations, reexports: [] };
 }
 
-function findMarkers(text, comments, starts, language, rawLines) {
+function findMarkers(text, comments, starts, language, rawLines, scrub = (v) => v) {
   const markers = [];
   if (language === 'text') {
     for (let index = 0; index < rawLines.length; index += 1) {
       if (!MARKER_RE.test(rawLines[index])) continue;
-      markers.push({ name: clipText(collapseSpace(rawLines[index]), DIGEST_MAX_BLOCK_NAME_CHARS), line: index + 1 });
+      markers.push({ name: clipText(collapseSpace(scrub(rawLines[index])), DIGEST_MAX_BLOCK_NAME_CHARS), line: index + 1 });
     }
     return markers;
   }
@@ -419,7 +655,7 @@ function findMarkers(text, comments, starts, language, rawLines) {
     const raw = text.slice(comment.start, comment.end);
     if (!MARKER_RE.test(raw)) continue;
     const line = offsetToLine(starts, comment.start);
-    const name = clipText(collapseSpace(raw) || 'marker', DIGEST_MAX_BLOCK_NAME_CHARS);
+    const name = clipText(collapseSpace(scrub(raw)) || 'marker', DIGEST_MAX_BLOCK_NAME_CHARS);
     markers.push({ name, line });
   }
   return markers;
@@ -430,7 +666,21 @@ function findMarkers(text, comments, starts, language, rawLines) {
  * `maxBytes` UTF-8 bytes of its serialized JSON form (entries dropped last-first by priority
  * blocks → signatures → exports and counted in `omitted`).
  */
-export function buildDigest({ text, file, language = detectLanguage(file), bytes, truncated = false, maxBytes = DIGEST_DEFAULT_MAX_BYTES }) {
+export function buildDigest({
+  text,
+  file,
+  language = detectLanguage(file),
+  bytes,
+  truncated = false,
+  maxBytes = DIGEST_DEFAULT_MAX_BYTES,
+  redact = false,
+  redactPatterns = [],
+}) {
+  const shouldRedact = redact === true || (redact !== false && Array.isArray(redactPatterns) && redactPatterns.length > 0);
+  const compiledPatterns = shouldRedact ? parseRedactPatterns(redactPatterns) : [];
+  const scrub = shouldRedact
+    ? (value) => redactText(String(value ?? ''), { patterns: compiledPatterns }).text
+    : (value) => String(value ?? '');
   const source = String(text ?? '');
   const rawLines = source.split('\n');
   const starts = lineStarts(source);
@@ -456,14 +706,17 @@ export function buildDigest({ text, file, language = detectLanguage(file), bytes
   // One end-of-block strategy per language, shared by every declaration kind; brace pairs are
   // computed once for the whole file so a malformed or truncated file stays linear.
   const braceMatches = cfg?.braces ? buildBraceMatches(noise.masked) : null;
-  const blockEndLine = (declLine) => (cfg?.braces
-    ? braceEndLine(noise.masked, starts, declLine, braceMatches)
-    : pythonEndLine(rawLines, declLine));
-  for (const declaration of declarations) {
+  const blockEndLine = (declLine, maxSearchLine) => (cfg?.braces
+    ? braceEndLine(noise.masked, starts, declLine, braceMatches, maxSearchLine)
+    : pythonEndLine(rawLines, maskedLines, declLine, maxSearchLine));
+  for (let idx = 0; idx < declarations.length; idx += 1) {
+    const declaration = declarations[idx];
     const declLine = declaration.line;
-    const endLine = blockEndLine(declLine);
+    const maxSearchLine = declarations[idx + 1]?.line ?? (rawLines.length + 1);
+    const endLine = blockEndLine(declLine, maxSearchLine);
+    const cleanName = scrub(declaration.name);
     if (declaration.exported) {
-      exportsList.push({ name: declaration.name, kind: declaration.kind, line: declLine });
+      exportsList.push({ name: cleanName, kind: declaration.kind, line: declLine });
     }
     let complexity = 0;
     if (declaration.functionLike) {
@@ -471,15 +724,15 @@ export function buildDigest({ text, file, language = detectLanguage(file), bytes
       const bodyEnd = endLine < starts.length ? starts[endLine] : source.length;
       complexity = 1 + countDecisions(noise.masked.slice(bodyStart, bodyEnd), language);
       signatures.push({
-        name: declaration.name,
+        name: cleanName,
         line: declLine,
-        signature: signatureText(rawLines, declLine, cfg ?? { braces: false }),
+        signature: signatureText(rawLines, declLine, cfg ?? { braces: false }, scrub),
         complexity,
         exported: declaration.exported,
       });
     }
     blocks.push({
-      name: declaration.name,
+      name: cleanName,
       kind: declaration.kind,
       line: declLine,
       endLine,
@@ -487,10 +740,10 @@ export function buildDigest({ text, file, language = detectLanguage(file), bytes
     });
   }
   for (const reexport of reexports) {
-    exportsList.push({ name: reexport.name, kind: reexport.kind, line: reexport.line });
+    exportsList.push({ name: scrub(reexport.name), kind: reexport.kind, line: reexport.line });
   }
 
-  const allMarkers = findMarkers(source, noise.comments, starts, language, rawLines);
+  const allMarkers = findMarkers(source, noise.comments, starts, language, rawLines, scrub);
   const markers = allMarkers
     .slice(0, DIGEST_MAX_MARKERS)
     .map((marker) => ({ name: marker.name, kind: 'marker', line: marker.line, endLine: marker.line }));
@@ -655,5 +908,14 @@ export function digestFile(file, options = {}) {
     // A close failure after a completed (or failed) read must not replace its outcome.
     try { closeSync(fd); } catch { /* fd is unusable either way */ }
   }
-  return buildDigest({ text, file, language: detectLanguage(file), bytes, truncated, maxBytes });
+  return buildDigest({
+    text,
+    file,
+    language: detectLanguage(file),
+    bytes,
+    truncated,
+    maxBytes,
+    redact: options.redact,
+    redactPatterns: options.redactPatterns,
+  });
 }

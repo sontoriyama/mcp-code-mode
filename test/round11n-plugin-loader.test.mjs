@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   collectExtraRules,
   collectPiRules,
+  collectRequestedPluginDirs,
   isUnsafeRegexSource,
   loadExternalPlugins,
   parsePluginDirList,
@@ -415,4 +416,36 @@ test('R11n Pi guard: reads optional local JSON rules from the env path without e
   } finally {
     cleanup(root);
   }
+});
+
+test('R11n loader: collectRequestedPluginDirs skips values of other options and stops at recipe boundaries', () => {
+  assert.deepEqual(
+    collectRequestedPluginDirs(['wrap', '--grep', '--plugin-dir', '--', 'node'], {}),
+    [],
+  );
+  assert.deepEqual(
+    collectRequestedPluginDirs(['wrap', '--grep', '--plugin-dir=missing', '--', 'node'], {}),
+    [],
+  );
+  assert.deepEqual(
+    collectRequestedPluginDirs(['--list-tools', '--plugin-dir', '/tmp/a'], {}),
+    ['/tmp/a'],
+  );
+  assert.deepEqual(
+    collectRequestedPluginDirs(['test', 'node', 'x.mjs', '--plugin-dir'], {}),
+    [],
+  );
+  // Operands of non-recipe commands like mcp-batch must not activate recipe parsing.
+  assert.deepEqual(
+    collectRequestedPluginDirs(['mcp-batch', 'test', 'git', 'calls.jsonl', '--plugin-dir', '/tmp/b'], {}),
+    ['/tmp/b'],
+  );
+
+  const grepPluginDir = runCli(['wrap', '--grep', '--plugin-dir', '--', process.execPath, '-e', "console.log('--plugin-dir')"]);
+  assert.equal(grepPluginDir.status, 0, grepPluginDir.stderr);
+  assert.match(grepPluginDir.stdout, /--plugin-dir/);
+
+  const grepPluginDirEq = runCli(['wrap', '--grep', '--plugin-dir=missing', '--', process.execPath, '-e', "console.log('--plugin-dir=missing')"]);
+  assert.equal(grepPluginDirEq.status, 0, grepPluginDirEq.stderr);
+  assert.match(grepPluginDirEq.stdout, /--plugin-dir=missing/);
 });

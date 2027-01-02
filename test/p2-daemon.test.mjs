@@ -12,6 +12,7 @@ import {
   trimUtf8Tail,
   resolveDaemonPaths,
   readDaemonToken,
+  removeDaemonFiles,
   createDaemonServer,
   daemonRequest,
   writeDaemonToken,
@@ -21,6 +22,7 @@ import {
   DAEMON_CONNECTION_TIMEOUT_MS,
   DAEMON_PROTOCOL_VERSION,
 } from '../src/daemon.mjs';
+import { CLI_VALUE_TAKING_FLAGS, CLI_OPTIONAL_VALUE_FLAGS } from '../src/cli-flags.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -698,25 +700,17 @@ test('flag values matching --daemon or --http are not misclassified', () => {
   assert.equal(fwd.code, 0, fwd.stderr);
   assert.match(fwd.stdout, /--http/);
 
-  // Also ensure --grep '--stdin' is allowed, and --grep '--plugin-dir' is NOT rejected by daemon forwarding.
-  // (The CLI's pre-parser collectRequestedPluginDirs in src/plugin-loader.mjs separately misreads
-  // `--plugin-dir` inside `--grep`'s value; that pre-existing issue is outside daemon scope.)
+  // Also ensure --grep '--stdin' and --grep '--plugin-dir' are allowed end-to-end.
   const fwdStdin = cli(['--daemon', '--daemon-socket', sock, 'wrap', '--grep', '--stdin', '--', process.execPath, '-e', "console.log('--stdin')"]);
   assert.equal(fwdStdin.code, 0, fwdStdin.stderr);
   const fwdPlugin = cli(['--daemon', '--daemon-socket', sock, 'wrap', '--grep', '--plugin-dir', '--', process.execPath, '-e', "console.log('--plugin-dir')"]);
-  assert.doesNotMatch(fwdPlugin.stderr, /cannot forward|DAEMON_FORWARD_REJECTED/);
+  assert.equal(fwdPlugin.code, 0, fwdPlugin.stderr);
+  assert.match(fwdPlugin.stdout, /--plugin-dir/);
 });
 
-test('DAEMON_VALUE_TAKING_FLAGS covers every value-taking flag in parseCliArgs', () => {
+test('CLI_VALUE_TAKING_FLAGS covers every value-taking flag in parseCliArgs', () => {
   const runSrc = fs.readFileSync(path.join(ROOT, 'src', 'run.mjs'), 'utf8');
-  const setMatch = runSrc.match(/const DAEMON_VALUE_TAKING_FLAGS = new Set\(\[([\s\S]*?)\]\);/);
-  const optMatch = runSrc.match(/const DAEMON_OPTIONAL_VALUE_FLAGS = new Set\(\[([\s\S]*?)\]\);/);
-  assert.ok(setMatch, 'DAEMON_VALUE_TAKING_FLAGS must exist in src/run.mjs');
-  assert.ok(optMatch, 'DAEMON_OPTIONAL_VALUE_FLAGS must exist in src/run.mjs');
-  const declared = new Set([
-    ...[...setMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]),
-    ...[...optMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]),
-  ]);
+  const declared = new Set([...CLI_VALUE_TAKING_FLAGS, ...CLI_OPTIONAL_VALUE_FLAGS]);
 
   const fnStart = runSrc.indexOf('export function parseCliArgs(');
   const fnEnd = runSrc.indexOf('\nexport ', fnStart + 10);
@@ -734,7 +728,7 @@ test('DAEMON_VALUE_TAKING_FLAGS covers every value-taking flag in parseCliArgs',
       }
     }
   }
-  assert.deepEqual([...new Set(missing)].sort(), [], 'missing value-taking flags in DAEMON_VALUE_TAKING_FLAGS');
+  assert.deepEqual([...new Set(missing)].sort(), [], 'missing value-taking flags in CLI_VALUE_TAKING_FLAGS');
 });
 
 test('server rejects forbidden raw NDJSON requests before enqueueing without blocking later jobs', async () => {
@@ -956,4 +950,71 @@ test('lib entry exports daemon constants matching types.d.ts', async () => {
   assert.equal(lib.DAEMON_MAX_OUTPUT_BYTES, DAEMON_MAX_OUTPUT_BYTES);
   assert.equal(lib.DAEMON_MAX_REQUEST_BYTES, DAEMON_MAX_REQUEST_BYTES);
   assert.equal(lib.DAEMON_CODES.FORWARD_REJECTED, 'DAEMON_FORWARD_REJECTED');
+});
+
+test('removeDaemonFiles verifies token identity/inode and refuses symlinks', async (t) => {
+  const sock = freshSocket('remove-identity');
+  const paths = resolveDaemonPaths({ socketPath: sock, env: {} });
+  const server = createDaemonServer({
+    socketPath: paths.socket,
+    tokenFile: paths.tokenFile,
+    idle: false,
+    runJob: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+  });
+  await server.ready;
+  const oldToken = server.token;
+  assert.ok(oldToken);
+
+  // Simulate a new daemon replacing the token file before the old one closes.
+  const newToken = writeDaemonToken(paths.tokenFile);
+  assert.notEqual(newToken, oldToken);
+  await server.close();
+  assert.equal(fs.existsSync(paths.tokenFile), true, 'close() must not unlink a token file replaced by another daemon');
+  assert.equal(readDaemonToken(paths.tokenFile), newToken);
+
+  // Simulate an in-place overwrite (same inode, different content).
+  const statBefore = fs.lstatSync(paths.tokenFile, { bigint: true });
+  fs.writeFileSync(paths.tokenFile, 'different-token-content', 'utf8');
+  removeDaemonFiles({ tokenFile: paths.tokenFile, expectedToken: newToken, expectedTokenStat: statBefore });
+  assert.equal(fs.existsSync(paths.tokenFile), true, 'removeDaemonFiles must not unlink a token file whose content changed');
+  try { fs.unlinkSync(paths.tokenFile); } catch { /* ignore */ }
+
+  // Normal close with an untouched token file must still delete it.
+  const sock2 = freshSocket('remove-normal');
+  const paths2 = resolveDaemonPaths({ socketPath: sock2, env: {} });
+  const server2 = createDaemonServer({
+    socketPath: paths2.socket,
+    tokenFile: paths2.tokenFile,
+    idle: false,
+    runJob: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+  });
+  await server2.ready;
+  await server2.close();
+  assert.equal(fs.existsSync(paths2.tokenFile), false, 'normal close must remove its own token file');
+
+  // Passing a non-bigint Stats object with a matching token must still remove the untouched file.
+  const sock3 = freshSocket('remove-number-stat');
+  const paths3 = resolveDaemonPaths({ socketPath: sock3, env: {} });
+  const tok3 = writeDaemonToken(paths3.tokenFile);
+  const numStat = fs.lstatSync(paths3.tokenFile);
+  removeDaemonFiles({ tokenFile: paths3.tokenFile, expectedToken: tok3, expectedTokenStat: numStat });
+  assert.equal(fs.existsSync(paths3.tokenFile), false, 'non-bigint Stats must match bigint Stats for untouched token files');
+
+  // Symlinks at tokenFile must never be unlinked.
+  const targetDir = fs.mkdtempSync(path.join(scratch, 'sym-target-'));
+  const target = path.join(targetDir, 'real.token');
+  fs.writeFileSync(target, 'keep-me', 'utf8');
+  const sym = path.join(targetDir, 'link.token');
+  try {
+    fs.symlinkSync(target, sym, 'file');
+  } catch (e) {
+    if (process.platform === 'win32' && ['EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP'].includes(e?.code)) {
+      t.skip(`symlinks unavailable on win32: ${e.code}`);
+      return;
+    }
+    throw e;
+  }
+  removeDaemonFiles({ tokenFile: sym });
+  assert.equal(fs.lstatSync(sym).isSymbolicLink(), true, 'removeDaemonFiles must not unlink a symlink tokenFile');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'keep-me');
 });

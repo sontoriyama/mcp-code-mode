@@ -178,13 +178,67 @@ export function ensureDaemonDir(dir, platform = process.platform) {
   if (platform !== 'win32') fs.chmodSync(dir, 0o700);
 }
 
+function sameFileIdentity(a, b) {
+  if (!a || !b) return false;
+  const devA = typeof a.dev === 'bigint' ? a.dev : BigInt(Math.trunc(a.dev ?? 0));
+  const devB = typeof b.dev === 'bigint' ? b.dev : BigInt(Math.trunc(b.dev ?? 0));
+  if (devA !== devB) return false;
+  const inoA = typeof a.ino === 'bigint' ? a.ino : BigInt(Math.trunc(a.ino ?? 0));
+  const inoB = typeof b.ino === 'bigint' ? b.ino : BigInt(Math.trunc(b.ino ?? 0));
+  if (inoA !== 0n && inoB !== 0n) return inoA === inoB;
+  const mA = typeof a.mtimeNs === 'bigint' ? a.mtimeNs : BigInt(Math.trunc((a.mtimeMs ?? 0) * 1e6));
+  const mB = typeof b.mtimeNs === 'bigint' ? b.mtimeNs : BigInt(Math.trunc((b.mtimeMs ?? 0) * 1e6));
+  const sA = typeof a.size === 'bigint' ? a.size : BigInt(Math.trunc(a.size ?? 0));
+  const sB = typeof b.size === 'bigint' ? b.size : BigInt(Math.trunc(b.size ?? 0));
+  return mA === mB && sA === sB;
+}
+
 // Idempotent, best-effort removal of the socket file and the token file (never a pipe).
-export function removeDaemonFiles({ socketPath, tokenFile, platform = process.platform }) {
+// When expected identity stats or token content are supplied, refuses to unlink replacements.
+export function removeDaemonFiles({
+  socketPath,
+  tokenFile,
+  expectedToken = null,
+  expectedTokenStat = null,
+  expectedSocketStat = null,
+  platform = process.platform,
+} = {}) {
   if (socketPath && !isPipePath(socketPath, platform)) {
-    try { fs.unlinkSync(socketPath); } catch { /* already gone */ }
+    try {
+      const st = fs.lstatSync(socketPath, { bigint: true });
+      if (st.isSocket() && (!expectedSocketStat || sameFileIdentity(st, expectedSocketStat))) {
+        fs.unlinkSync(socketPath);
+      }
+    } catch { /* already gone or replaced */ }
   }
   if (tokenFile) {
-    try { fs.unlinkSync(tokenFile); } catch { /* already gone */ }
+    try {
+      const st = fs.lstatSync(tokenFile, { bigint: true });
+      if (st.isSymbolicLink() || !st.isFile()) return;
+      if (expectedTokenStat && !sameFileIdentity(st, expectedTokenStat)) return;
+      if (typeof expectedToken === 'string' && expectedToken.length > 0) {
+        const openFlags = fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0);
+        let fd = null;
+        let current = '';
+        let fdStat = null;
+        try {
+          fd = fs.openSync(tokenFile, openFlags);
+          fdStat = fs.fstatSync(fd, { bigint: true });
+          if (!fdStat.isFile() || !sameFileIdentity(fdStat, st)) return;
+          if (expectedTokenStat && !sameFileIdentity(fdStat, expectedTokenStat)) return;
+          current = fs.readFileSync(fd, 'utf8').trim();
+        } finally {
+          // Always close the handle before unlinkSync (mandatory on Windows).
+          if (fd !== null) {
+            try { fs.closeSync(fd); } catch { /* ignore */ }
+          }
+        }
+        if (!tokensEqual(current, expectedToken)) return;
+        const after = fs.lstatSync(tokenFile, { bigint: true });
+        if (after.isSymbolicLink() || !after.isFile() || !sameFileIdentity(after, st)) return;
+      }
+      fs.unlinkSync(tokenFile);
+    } catch { /* already gone or replaced */ }
   }
 }
 
@@ -243,7 +297,7 @@ function restrictWindowsTokenAcl(tokenFile) {
   }
 }
 
-export function writeDaemonToken(tokenFile, { platform = process.platform } = {}) {
+function writeDaemonTokenWithStat(tokenFile, { platform = process.platform } = {}) {
   const token = crypto.randomBytes(DAEMON_TOKEN_BYTES).toString('hex');
   const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL;
   let fd = null;
@@ -283,7 +337,17 @@ export function writeDaemonToken(tokenFile, { platform = process.platform } = {}
   if (platform === 'win32') {
     restrictWindowsTokenAcl(tokenFile);
   }
-  return token;
+  let stat = null;
+  try {
+    stat = fs.lstatSync(tokenFile, { bigint: true });
+  } catch {
+    stat = null;
+  }
+  return { token, stat };
+}
+
+export function writeDaemonToken(tokenFile, options = {}) {
+  return writeDaemonTokenWithStat(tokenFile, options).token;
 }
 
 export function tokensEqual(a, b) {
@@ -597,9 +661,22 @@ export function createDaemonServer(options = {}) {
   };
 
   let token = null;
+  let tokenStat = null;
+  let socketStat = null;
   let server = null;
   let closed = false;
   const connections = new Set();
+
+  function cleanupFiles() {
+    removeDaemonFiles({
+      socketPath,
+      tokenFile,
+      expectedToken: token,
+      expectedTokenStat: tokenStat,
+      expectedSocketStat: socketStat,
+      platform,
+    });
+  }
 
   function statusPayload() {
     return {
@@ -854,7 +931,7 @@ export function createDaemonServer(options = {}) {
           }
         });
       }
-      removeDaemonFiles({ socketPath, tokenFile, platform });
+      cleanupFiles();
     })();
     return state.closing;
   }
@@ -891,12 +968,15 @@ export function createDaemonServer(options = {}) {
       }
       if (!isPipePath(socketPath, platform)) {
         try { fs.chmodSync(socketPath, 0o600); } catch { /* best effort */ }
+        try { socketStat = fs.lstatSync(socketPath, { bigint: true }); } catch { socketStat = null; }
       }
       // Write the token only once the socket is ours: a concurrent `daemon start` that fails
       // to listen must never overwrite the live daemon's token file. If token creation fails,
       // close the listener and unlink only the socket we created, leaving the rejected tokenFile intact.
       try {
-        token = writeDaemonToken(tokenFile, { platform });
+        const written = writeDaemonTokenWithStat(tokenFile, { platform });
+        token = written.token;
+        tokenStat = written.stat;
       } catch (e) {
         await new Promise((resolveClose) => {
           let done = false;
@@ -905,9 +985,7 @@ export function createDaemonServer(options = {}) {
           if (typeof t.unref === 'function') t.unref();
           try { server.close(finish); } catch { finish(); }
         });
-        if (!isPipePath(socketPath, platform)) {
-          try { fs.unlinkSync(socketPath); } catch { /* already gone */ }
-        }
+        removeDaemonFiles({ socketPath, tokenFile: null, expectedSocketStat: socketStat, platform });
         closed = true;
         throw e;
       }
@@ -921,8 +999,10 @@ export function createDaemonServer(options = {}) {
   return {
     ready,
     close,
+    cleanupFiles,
     status: statusPayload,
     get server() { return server; },
     get token() { return token; },
+    get tokenStat() { return tokenStat; },
   };
 }
