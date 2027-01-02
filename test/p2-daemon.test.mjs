@@ -929,18 +929,25 @@ test('daemon CLI rejects --daemon-idle-ms above Node setTimeout limit and preser
   assert.match(badIdle.stderr, /2147483647/);
 
   // Implicit recipe command tail must not trigger --daemon extraction or forbidden-flag rejection.
+  // Use `test` + `process.execPath` so the test runs identically on Node (without Bun installed) and Bun.
   const echoScript = path.join(scratch, 'echo-args.mjs');
-  fs.writeFileSync(echoScript, 'console.log(process.argv.slice(2).join(","));\n', 'utf8');
-  const implicitNoDaemon = cli(['wrap', 'bun', echoScript, '--daemon']);
+  const seenFile = path.join(scratch, 'seen-args.txt');
+  fs.writeFileSync(
+    echoScript,
+    `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(seenFile)}, process.argv.slice(2).join(',')); console.log(process.argv.slice(2).join(','));\n`,
+    'utf8',
+  );
+  const implicitNoDaemon = cli(['test', process.execPath, echoScript, '--daemon']);
   assert.equal(implicitNoDaemon.code, 0, implicitNoDaemon.stderr);
   assert.doesNotMatch(implicitNoDaemon.stderr, /daemon is not running/);
-  assert.match(implicitNoDaemon.stdout, /--daemon/);
+  assert.equal(fs.readFileSync(seenFile, 'utf8'), '--daemon');
 
   const sock = freshSocket('imp-http');
   assert.equal(startDaemon(sock).code, 0);
-  const implicitHttp = cli(['--daemon', '--daemon-socket', sock, 'wrap', 'bun', echoScript, '--http']);
+  const implicitHttp = cli(['--daemon', '--daemon-socket', sock, 'test', process.execPath, echoScript, '--http']);
   assert.equal(implicitHttp.code, 0, implicitHttp.stderr);
-  assert.match(implicitHttp.stdout, /--http/);
+  assert.doesNotMatch(implicitHttp.stderr, /DAEMON_FORWARD_REJECTED/);
+  assert.equal(fs.readFileSync(seenFile, 'utf8'), '--http');
 });
 
 test('lib entry exports daemon constants matching types.d.ts', async () => {
