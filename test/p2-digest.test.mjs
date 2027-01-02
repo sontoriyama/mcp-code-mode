@@ -9,8 +9,14 @@ import { buildDigest, digestFile } from '../src/digest.mjs';
 
 const RUN_MJS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'run.mjs');
 
-function runCli(args) {
-  const res = spawnSync(process.execPath, [RUN_MJS, ...args], { encoding: 'utf8' });
+function runCli(args, extraEnv = {}) {
+  const env = {
+    ...process.env,
+    MCP_CODE_MODE_PLUGIN_DIRS: '',
+    CODEMODE_PLUGIN_DIR: '',
+    ...extraEnv,
+  };
+  const res = spawnSync(process.execPath, [RUN_MJS, ...args], { encoding: 'utf8', env });
   return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
 }
 
@@ -481,4 +487,208 @@ test('digest help topics document the command and existing subcommands are uncha
   const spillHelp = runCli(['spill.search', '--help']);
   assert.equal(spillHelp.status, 0);
   assert.match(spillHelp.stdout, /spill\.search <query>/);
+});
+
+test('digest applies --redact-pattern and default redaction to names, signatures and markers while honoring --redact=off', (t) => {
+  const ghpToken = `ghp_${'A'.repeat(32)}`;
+  const file = withTempFile(t, 'secret.mjs', [
+    '// TODO: PRIVATE_SENTINEL cleanup',
+    `export function PRIVATE_SENTINEL(apiKey = "${ghpToken}") {`,
+    '  return apiKey;',
+    '}',
+    '',
+  ].join('\n'));
+
+  const redactedRes = runCli(['digest', file, '--redact-pattern', 'PRIVATE_SENTINEL']);
+  assert.equal(redactedRes.status, 0, redactedRes.stderr);
+  assert.equal(redactedRes.stderr, '');
+  assert.equal(redactedRes.stdout.includes('PRIVATE_SENTINEL'), false, 'custom redact pattern must scrub names, signatures and markers');
+  assert.equal(redactedRes.stdout.includes(ghpToken), false, 'default redaction must scrub secret tokens in signatures');
+  const redacted = JSON.parse(redactedRes.stdout);
+  assert.equal(redacted.file, file);
+  assert.equal(redacted.digestBytes, Buffer.byteLength(JSON.stringify(redacted), 'utf8'));
+  assert.ok(redacted.digestBytes <= 4096);
+  assert.equal(redacted.exports[0].name, '[redacted]');
+  assert.equal(redacted.signatures[0].name, '[redacted]');
+  assert.match(redacted.signatures[0].signature, /\[redacted\]/);
+  assert.match(redacted.blocks[0].name, /\[redacted\]/);
+
+  const rawRes = runCli(['digest', file, '--redact=off']);
+  assert.equal(rawRes.status, 0, rawRes.stderr);
+  const raw = JSON.parse(rawRes.stdout);
+  assert.equal(raw.exports[0].name, 'PRIVATE_SENTINEL');
+  assert.equal(raw.signatures[0].name, 'PRIVATE_SENTINEL');
+});
+
+test('digest rejects incompatible recipe and HTTP flags while preserving --json no-op', (t) => {
+  const file = withTempFile(t, 'ok.mjs', 'export function ok() { return 1; }\n');
+
+  const maxItems = runCli(['digest', file, '--max-items', '1']);
+  assert.equal(maxItems.status, 2);
+  assert.equal(maxItems.stdout, '');
+  assert.match(maxItems.stderr, /--max-items requires a recipe/);
+
+  const httpToken = runCli(['digest', file, '--http-token', 'secret']);
+  assert.equal(httpToken.status, 2);
+  assert.equal(httpToken.stdout, '');
+  assert.match(httpToken.stderr, /--http-token.*require --http/);
+
+  const httpLock = runCli(['digest', file, '--http-lock', 'some.lock']);
+  assert.equal(httpLock.status, 2);
+  assert.equal(httpLock.stdout, '');
+  assert.match(httpLock.stderr, /--http-lock.*require --http/);
+
+  const jsonNoop = runCli(['digest', file, '--json']);
+  assert.equal(jsonNoop.status, 0, jsonNoop.stderr);
+  const payload = JSON.parse(jsonNoop.stdout);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.envelope, 'json');
+});
+
+test('digest scans semicolon-free CommonJS exports in linear time', (t) => {
+  const lines = [];
+  for (let i = 0; i < 2000; i += 1) {
+    lines.push(`exports.e${i} = ${i}`);
+  }
+  lines.push('exports.last = function last(x) { if (x) return 1; return 0; }');
+  const source = `${lines.join('\n')}\n`;
+  const file = withTempFile(t, 'cjs.cjs', source);
+
+  const start = Date.now();
+  const direct = buildDigest({ text: source, file: 'cjs.cjs' });
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed < 1000, `expected linear buildDigest, took ${elapsed} ms`);
+  assert.equal(direct.exports.length + direct.omitted.exports, 2001);
+
+  const res = runCli(['digest', file]);
+  assert.equal(res.status, 0, res.stderr);
+  const payload = JSON.parse(res.stdout);
+  assert.equal(payload.exports.length + payload.omitted.exports, 2001);
+  // Confirm the trailing CommonJS function's complexity is computed accurately.
+  const tail = buildDigest({
+    text: 'exports.e0 = 0\nexports.last = function last(x) { if (x) return 1; return 0; }\n',
+    file: 'tail.cjs',
+  });
+  const lastSig = byName(tail.signatures, 'last');
+  assert.ok(lastSig);
+  assert.equal(lastSig.complexity, 2);
+});
+
+test('digest tracks JavaScript regex literals so /* and // inside them do not mask later code', (t) => {
+  const payload = digest(t, 'regex.mjs', [
+    'const matcher = /[/*]/;',
+    'const urlRe = /https?:\\/\\//;',
+    'const ratio = a / b / c;',
+    'export function afterRegex(x) {',
+    '  if (x) return 1;',
+    '  return 0;',
+    '}',
+    '',
+  ].join('\n'));
+
+  assert.deepEqual(payload.exports.map((e) => [e.name, e.line]), [['afterRegex', 4]]);
+  const sig = byName(payload.signatures, 'afterRegex');
+  assert.ok(sig);
+  assert.equal(sig.complexity, 2);
+  assert.deepEqual(payload.blocks.find((b) => b.name === 'afterRegex'), {
+    name: 'afterRegex', kind: 'function', line: 4, endLine: 7,
+  });
+});
+
+test('digest selects the function body brace after destructured or default-object parameters', (t) => {
+  const payload = digest(t, 'params.mjs', [
+    'export function buildLike({ text, file }, options = {}) {',
+    '  if (text) {',
+    '    return file;',
+    '  }',
+    "  return '';",
+    '}',
+    '',
+  ].join('\n'));
+
+  const sig = byName(payload.signatures, 'buildLike');
+  assert.ok(sig);
+  assert.equal(sig.complexity, 2);
+  assert.deepEqual(payload.blocks.find((b) => b.name === 'buildLike'), {
+    name: 'buildLike', kind: 'function', line: 1, endLine: 6,
+  });
+});
+
+test('digest ignores column-zero comments inside Python function bodies', (t) => {
+  const payload = digest(t, 'pycomment.py', [
+    'def with_comment(a):',
+    '    if a:',
+    '        x = 1',
+    '# column-zero comment',
+    '    if not a:',
+    '        return 2',
+    '    return x',
+    '',
+  ].join('\n'));
+
+  const sig = byName(payload.signatures, 'with_comment');
+  assert.ok(sig);
+  assert.equal(sig.complexity, 3);
+  assert.deepEqual(payload.blocks.find((b) => b.name === 'with_comment'), {
+    name: 'with_comment', kind: 'function', line: 1, endLine: 7,
+  });
+});
+
+test('digest finishes multiline Python signatures before applying the dedent check', (t) => {
+  const payload = digest(t, 'pymulti.py', [
+    'def multi(',
+    '    a: int,',
+    '    b: int,',
+    ') -> int:',
+    '    if a and b:',
+    '        return 1',
+    '    return 0',
+    '',
+  ].join('\n'));
+
+  const sig = byName(payload.signatures, 'multi');
+  assert.ok(sig);
+  assert.equal(sig.complexity, 3);
+  assert.deepEqual(payload.blocks.find((b) => b.name === 'multi'), {
+    name: 'multi', kind: 'function', line: 1, endLine: 7,
+  });
+});
+
+test('digest does not treat closing object-literal braces as regex prefixes', (t) => {
+  const payload = digest(t, 'brace-div.mjs', [
+    'export function f(flag) {',
+    '  return { valueOf() { return 6; } } / (flag ? 1 : 2) / 3;',
+    '}',
+    '',
+  ].join('\n'));
+
+  const sig = byName(payload.signatures, 'f');
+  assert.ok(sig);
+  assert.equal(sig.complexity, 2);
+});
+
+test('digest preserves function bodies inside parenthesized function initializers', (t) => {
+  const payload = digest(t, 'paren-fn.mjs', [
+    'export const f = (function (x) {',
+    '  if (x) return 1;',
+    '  return 0;',
+    '});',
+    '',
+  ].join('\n'));
+
+  const sig = byName(payload.signatures, 'f');
+  assert.ok(sig);
+  assert.equal(sig.complexity, 2);
+  assert.deepEqual(payload.blocks.find((b) => b.name === 'f'), {
+    name: 'f', kind: 'function', line: 1, endLine: 4,
+  });
+});
+
+test('digest handles repeated unclosed /[ candidates in linear time', () => {
+  const source = `${'/['.repeat(5000)}\nexport function after(x) { if (x) return 1; return 0; }\n`;
+  const start = Date.now();
+  const payload = buildDigest({ text: source, file: 'unclosed.mjs' });
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed < 500, `expected linear regex masking, took ${elapsed} ms`);
+  assert.equal(payload.exports.some((e) => e.name === 'after'), true);
 });
