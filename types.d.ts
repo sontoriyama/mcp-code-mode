@@ -423,6 +423,27 @@ export interface WrapPassthroughEnvelope {
   stderr: string;
 }
 
+/** JSON envelope emitted by `mcp-code-mode digest <file>` (always one envelope, <= 4096 serialized bytes). */
+export interface DigestEnvelope {
+  ok: true;
+  envelope: 'json';
+  /** File path exactly as passed on the command line. */
+  file: string;
+  language: 'javascript' | 'python' | 'go' | 'rust' | 'text';
+  /** Full file size in bytes (even when the read was bounded). */
+  bytes: number;
+  lines: number;
+  /** Present when the file was larger than DIGEST_MAX_INPUT_BYTES (2 MiB) and only the head was read. */
+  truncated?: true;
+  exports: { name: string; kind: string; line: number }[];
+  signatures: { name: string; line: number; signature: string; complexity: number; exported: boolean }[];
+  complexity: { total: number; max: number };
+  blocks: { name: string; kind: string; line: number; endLine: number }[];
+  /** Exact UTF-8 byte length of this payload's serialized JSON (always <= 4096). */
+  digestBytes: number;
+  omitted: { exports: number; signatures: number; blocks: number; markers: number };
+}
+
 export interface SpillReadResult {
   text: string;
   totalChars: number;

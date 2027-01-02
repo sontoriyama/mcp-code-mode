@@ -211,6 +211,41 @@ tokens for `spill.grep` vs `spill.search` (grep 0/5 relevant top-5 hits, ~361 to
 5/5, ~273 tokens on the fixture spill).
 ```
 
+## Digest one file with `digest <file>`
+
+`digest` answers "what is in this file?" in one command instead of four search round trips: exported
+symbols, top-level signatures, approximate cyclomatic complexity and the line ranges worth reading,
+all inside one JSON envelope (`ok`, `envelope: "json"`, `file`, `language`, `bytes`, `lines`,
+`exports`, `signatures`, `complexity`, `blocks`, `digestBytes`, `omitted`).
+
+```bash
+mcp-code-mode digest src/recipes.mjs
+```
+
+Schema:
+
+- `exports`: public symbols `{ name, kind, line }` (`function|class|const|let|var|type|interface|enum|struct|trait|reexport`).
+- `signatures`: top-level function declarations `{ name, line, signature, complexity, exported }`; `complexity` is `1 + decision points` counted over the masked body, with exactly these tokens per language: javascript `if`, `for`, `while`, `case`, `catch`, `&&`, `||`, `??`, ternary `?` (not `?.`, `??`, `?[`); python `if`, `elif`, `for`, `while`, `except`, `and`, `or`; go `if`, `for`, `case`, `select`, `&&`, `||`; rust `if`, `while`, `for`, `match`, `&&`, `||`, `=>` (match arms).
+- `complexity`: `{ total, max }` over the signatures actually emitted (recomputed whenever the count bound or the byte cap drops entries, so it always reconciles with `signatures`).
+- `blocks`: line ranges worth reading — up to 20 `TODO`/`FIXME`/`HACK`/`XXX` markers first (kind `marker`), then the 12 highest-ranked top-level declarations (by complexity, then span size, then line), each `{ name, kind, line, endLine }`; the byte cap trims from the end of the list.
+- `omitted`: entries left out by the bounds and the byte cap (`{ exports, signatures, blocks, markers }`, with markers counted apart from declarations so each category stays traceable). For every category `emitted + omitted` equals the file total exactly once; `blocks` and `signatures` are independent lists, so the cap may keep a block line range whose signature entry was dropped.
+- **Synchronous by design:** the read is a single bounded `openSync`/`fstatSync`/`readSync`/`closeSync` sequence of at most 2 MiB per CLI invocation (the `fd` is closed in `finally`); import `buildDigest` instead if you need a pure function inside a long-lived process.
+- **Linear scan:** each declaration's brace match stops at its own closing `}`, so every line is visited a constant number of times (no rescan of the rest of the file per declaration). Measured: a 2.00 MiB file with 14,574 top-level functions digests in ~357 ms end to end including Node startup, `truncated: true`, `digestBytes: 4021`.
+
+Contract details:
+
+- **Hard 4096-byte cap** (`DIGEST_DEFAULT_MAX_BYTES`), measured on the serialized JSON of the whole payload (`digestBytes` is that exact number). Entries keep file order and are dropped from the lowest-priority list first — `blocks`, then `signatures`, then `exports` — and every dropped entry increments `omitted`. There is no `--budget` flag: the cap is the promise.
+- **Line scanner, not a parser.** Comments and string/char literals are masked to spaces first (offsets and newlines preserved), so decision keywords inside them never inflate a complexity number and a declaration that only exists inside a comment or docstring is never reported; rust raw strings (`r#"..."#`, any number of `#`) are recognised, and JavaScript template literal interpolations (`${...}`) count as string content, so the numbers stay approximate and only top-level declarations (column 0; python indent 0) are reported.
+- **Languages:** `javascript` (`.js/.mjs/.cjs/.jsx/.ts/.tsx/.mts/.cts`), `python` (`.py`), `go` (`.go`), `rust` (`.rs`); any other file degrades to `language: "text"` with empty `exports`/`signatures` and only marker blocks.
+- **Bounded read:** only regular files are accepted; files larger than 2 MiB are read up to that limit and marked `truncated: true` (`bytes` still reports the full file size), and a cut that lands inside a multi-byte UTF-8 character steps back to the previous boundary so the text never gains a replacement character.
+- **Errors:** `file` is always emitted exactly as given (never trimmed or shortened); a budget that cannot hold the real path fails. A missing argument, extra positionals, an unreadable file (`[codemode] digest: cannot read <file>: ENOENT` — the path is used verbatim, never trimmed), a directory/FIFO/device (`... : ENOTFILE`; the file is opened with `O_NONBLOCK`, so a POSIX FIFO is rejected instead of blocking the open), or flags belonging to other commands exit `2` with nothing on stdout. `--json` (stdout is always one JSON envelope) and `--no-telemetry` are accepted as explicit no-ops. A programmatic `maxBytes` too small for the payload skeleton surfaces as a `RangeError`, never as an ENOENT-style read error.
+
+Real output on a 21-line module (path shortened):
+
+```json
+{"ok":true,"envelope":"json","file":"sample.mjs","language":"javascript","bytes":296,"lines":21,"exports":[{"name":"alpha","kind":"function","line":2},{"name":"Gamma","kind":"class","line":15},{"name":"BETA","kind":"const","line":21}],"signatures":[{"name":"alpha","line":2,"signature":"export function alpha(x, y)","complexity":3,"exported":true},{"name":"helper","line":11,"signature":"function helper(value)","complexity":2,"exported":false}],"complexity":{"total":5,"max":3},"blocks":[{"name":"alpha","kind":"function","line":2,"endLine":9},{"name":"helper","kind":"function","line":11,"endLine":13},{"name":"Gamma","kind":"class","line":15,"endLine":19},{"name":"BETA","kind":"const","line":21,"endLine":21}],"digestBytes":855,"omitted":{"exports":0,"signatures":0,"blocks":0,"markers":0}}
+```
+
 ## Guardrails shared by every recipe
 
 - **No shell:** the command is spawned with `shell: false` and the argument vector is passed verbatim, so nothing is interpolated by a shell.

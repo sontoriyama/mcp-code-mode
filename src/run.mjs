@@ -405,6 +405,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     recipeOperands: [],
     recipeMaxItems: null,
     spillSearchQuery: null,
+    digestFile: null,
     spillSearchName: null,
     spillSearchPath: null,
     recipeGrep: null,
@@ -1224,7 +1225,7 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       // An explicit help request wins over a later --version in the same invocation.
       if (opts.mode !== 'help') opts.mode = 'version';
     } else if (arg === '--help' || arg === '-h') {
-      if (opts.mode === 'init' || opts.mode === 'migrate' || opts.mode === 'spill-search' || opts.mode === 'verify-audit') {
+      if (opts.mode === 'init' || opts.mode === 'migrate' || opts.mode === 'spill-search' || opts.mode === 'verify-audit' || opts.mode === 'digest') {
         opts.helpTopic = opts.mode;
       }
       opts.mode = 'help';
@@ -1339,6 +1340,9 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
     } else if (opts.mode === null && positional.length === 0 && opts.recipeName === null && isRecipeName(arg, opts.externalPlugins)) {
       opts.recipeName = arg;
       opts.mode = 'recipe';
+    } else if (arg === 'digest' && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
+      if (opts.mode === 'help') opts.helpTopic = 'digest';
+      else opts.mode = 'digest';
     } else if (arg === 'spill.search' && (opts.mode === null || opts.mode === 'help') && positional.length === 0 && opts.recipeName === null) {
       if (opts.mode === 'help') opts.helpTopic = 'spill-search';
       else opts.mode = 'spill-search';
@@ -1430,8 +1434,8 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
   if (opts.dir !== null && opts.mode !== 'setup' && opts.mode !== 'init' && opts.mode !== 'install-skill') {
     throw new Error('--dir requires --setup or --install-skill');
   }
-  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats' && opts.mode !== 'spill-search' && opts.mode !== 'migrate' && opts.mode !== 'estimate-cost') {
-    throw new Error('--json is only supported with init, stats, spill.search, migrate, and --estimate-cost');
+  if (opts.json && opts.mode !== 'init' && opts.mode !== 'stats' && opts.mode !== 'spill-search' && opts.mode !== 'digest' && opts.mode !== 'migrate' && opts.mode !== 'estimate-cost') {
+    throw new Error('--json is only supported with init, stats, spill.search, digest, migrate, and --estimate-cost');
   }
   if ((opts.spillSearchName !== null || opts.spillSearchPath !== null) && opts.mode !== 'spill-search') {
     throw new Error('--name / --path require spill.search');
@@ -1737,6 +1741,51 @@ export function parseCliArgs(argv, env = process.env, { externalPlugins = [], ex
       throw new Error('--validate / --dry-run cannot be combined with spill.search');
     }
     opts.spillSearchQuery = positional[0];
+    return opts;
+  }
+
+  if (opts.mode === 'digest') {
+    if (positional.length === 0 || positional[0].trim() === '') {
+      throw new Error('digest requires a file path argument');
+    }
+    if (positional.length > 1) {
+      throw new Error('digest takes a single file path argument');
+    }
+    if (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote) {
+      throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http), not digest');
+    }
+    if (opts.hasCliMcpConfig || opts.mcpSpecs.length > 0) {
+      throw new Error('--mcp-config / --mcp cannot be combined with digest');
+    }
+    if (opts.policy !== 'default') {
+      throw new Error('--policy cannot be combined with digest');
+    }
+    if (opts.sandboxExplicit) {
+      throw new Error('--sandbox cannot be combined with digest');
+    }
+    if (opts.auditLog !== null) {
+      throw new Error('--audit-log cannot be combined with digest');
+    }
+    if (opts.alwaysSpill) {
+      throw new Error('--always-spill cannot be combined with digest');
+    }
+    if (opts.spillIndex) {
+      throw new Error('--spill-index cannot be combined with digest');
+    }
+    if (opts.cacheTtlMs > 0 || opts.noCache) {
+      throw new Error('--cache / --no-cache cannot be combined with digest');
+    }
+    if (opts.allowTools !== null || opts.denyTools !== null || opts.denyServers !== null) {
+      throw new Error('--allow-tools / --deny-tools / --deny-servers cannot be combined with digest');
+    }
+    if (opts.compactExplicit || opts.fullExplicit) {
+      throw new Error('--compact / --full cannot be combined with digest');
+    }
+    if (opts.validate) {
+      // --validate and --dry-run both set opts.validate (see flag parsing above).
+      throw new Error('--validate / --dry-run cannot be combined with digest');
+    }
+    opts.digestFile = positional[0];
     return opts;
   }
 
@@ -2100,6 +2149,10 @@ const HELP_TOPICS = Object.freeze({
     '  mcp-code-mode verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off] | mcp-code-mode --verify-audit <file> [--summary] [--check-profile <name>] [--redact=on|off]',
     '      Verifies NDJSON audit log schema, per-receipt HMAC (receiptMac), and per-run callId completeness offline using MCP_AUDIT_HMAC_KEY (and optional comma-separated MCP_AUDIT_HMAC_KEYS for key rotation). Pass --summary for per-status/server/budget counters, and --check-profile <name> to enforce profile budgets. Exit codes: 0 verified, 1 tampered/invalid/non-compliant log, 2 missing key or bad CLI usage.',
   ]),
+  digest: Object.freeze([
+    '  mcp-code-mode digest <file>',
+    '      Heuristic source digest of one file: exports, top-level signatures, approximate cyclomatic complexity and the line ranges worth reading, in one JSON envelope (envelope: "json") of at most 4096 serialized UTF-8 bytes (DIGEST_DEFAULT_MAX_BYTES); entries that do not fit are dropped blocks -> signatures -> exports and counted in omitted. Language comes from the extension (javascript, python, go, rust); anything else degrades to language: "text" with only TODO/FIXME/HACK/XXX markers. It is a line scanner, not a parser: comments and string literals are masked before complexity is counted, so the numbers are approximate. Files larger than 2 MiB are read up to that limit and marked truncated: true. Errors (missing argument, unreadable file, flags of other subcommands) exit 2 with a [codemode] line on stderr and nothing on stdout; --json is accepted as an explicit no-op because stdout is always one JSON envelope.',
+  ]),
   'spill-search': Object.freeze([
     '  mcp-code-mode spill.search <query> [--limit <n>] [--offset <n>] [--name <file> | --path <file>] [--json]',
     '      Ranks spill lines by BM25 relevance (pure JS, deterministic, zero network; JSON schema { matches: [{ index, score, text, offset }], total, query }). Same containment as spill.read/spill.grep; also available in run_code as spill.search(query, { limit?, offset?, name?, path? }) and under --sandbox quickjs.',
@@ -2165,6 +2218,7 @@ function usageShortText() {
     '  mcp-code-mode init [--agents <csv|all>] [--enforce-mode deny|rewrite] [--no-enforce]  MCP+skill+hook (rewrite default)',
     '  mcp-code-mode stats|gain [--json]  Local savings summary',
     '  mcp-code-mode spill.search <query> [options] [--json]  BM25-ranked spill search',
+    '  mcp-code-mode digest <file>  Source digest',
     '  mcp-code-mode --install-skill <target|all> [--force]  Sync SKILL.md (antigravity, commandcode, pig, muse)',
     '  mcp-code-mode --doctor [--mcp-config <file>] [--compact]  Verify environment, node command, skill drift',
     ...recipeUsageLines(),
@@ -2212,6 +2266,7 @@ function usageText() {
     '  mcp-code-mode stats|gain [--json] [--since <epochMs|ISO>]',
     '      Prints the local savings summary for this workspace from the local telemetry store (zero network, no payloads): runs, collapsed calls, compact/spill/cache savings, and a token/USD estimate (bytes/4 tokens at $3/1M input tokens). --json prints the same report without decoration; --since <epochMs|ISO> windows it to runs recorded at or after that instant (bounded per-run ledger, last 500 runs; older runs predate per-run timestamps and are not attributable, so an empty window reports samples 0 with a note); --no-telemetry or CODEMODE_NO_TELEMETRY=1 shows the disabled notice.',
     ...HELP_TOPICS['spill-search'],
+    ...HELP_TOPICS.digest,
     '  mcp-code-mode --setup [--agents <csv|all> | --target generic --dir <dir>] [--sandbox quickjs] [--mcp-config <file>] [--catalog-limit <n>] [--policy <default|readonly>] [--plugins <csv>] [--allow-tools <csv>] [--deny-tools <csv>] [--deny-servers <csv>] [--call-trace-limit <n>] [--direct-node | --no-direct-node] [--dry-run] [--force]',
     '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp", ...]) into the config of each known agent.',
     '      On Windows (npm package), --direct-node (node.exe + absolute path to src/run.mjs) is automatic; pass --no-direct-node to write the .cmd shim instead.',
@@ -3077,6 +3132,21 @@ async function main() {
     }
     console.log(safeJsonStringify(report, 2));
     process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
+    return;
+  }
+
+  if (opts.mode === 'digest') {
+    try {
+      const { digestFile } = await import('./digest.mjs');
+      const payload = digestFile(opts.digestFile);
+      console.log(JSON.stringify(payload));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error(`[codemode] ${msg}`);
+      process.exitCode = EXIT_CODES.USAGE_ERROR;
+      return;
+    }
+    process.exitCode = EXIT_CODES.OK;
     return;
   }
 
