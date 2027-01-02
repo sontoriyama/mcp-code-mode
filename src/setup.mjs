@@ -1943,8 +1943,42 @@ export function setupMcpEntries({
   directNode = undefined,
   force = false,
   dryRun = false,
+  guardsOnly = false,
+  guardTargets = null,
+  guardEnforce = true,
+  guardEnforceMode = 'rewrite',
 } = {}) {
   const { targets, detected } = resolveSetupTargets({ agents, dir, homeDir });
+  if (guardsOnly) {
+    if (dir) {
+      throw new SetupUsageError('--dir cannot be combined with --guards-only');
+    }
+    const targetIds = Array.isArray(guardTargets)
+      ? guardTargets.filter((id) => Object.hasOwn(PI_EXTENSION_TARGETS, id))
+      : targets.map((t) => t.id).filter((id) => Object.hasOwn(PI_EXTENSION_TARGETS, id));
+    const guard = targetIds.length > 0
+      ? setupGuardExtensions({
+          targets: targetIds,
+          homeDir,
+          force,
+          dryRun,
+          enforce: guardEnforce,
+          enforceMode: guardEnforceMode,
+        })
+      : null;
+    const guardResults = guard ? guard.results : [];
+    return {
+      ok: guardResults.every((g) => g.ok),
+      guardsOnly: true,
+      dryRun,
+      detected,
+      ...(guard ? { guard: { enforce: guard.enforce, enforceMode: guard.enforceMode, results: guardResults } } : {}),
+      ...(guardResults.length === 0
+        ? { message: 'no Pi-style guard target was detected or requested (supported: pi, gentle-shell)' }
+        : {}),
+      results: guardResults,
+    };
+  }
   const hasPassthrough = mcpConfig !== null
     || catalogLimit !== null
     || (policy !== null && policy !== undefined && policy !== 'default')
@@ -2067,9 +2101,18 @@ export function setupMcpEntries({
     return spec.form === 'toml' ? setupTomlTarget(common) : setupJsonTarget(common);
   });
   // Pi and Gentle Shell read Pi-style extensions: install the recipe guard alongside the MCP entry.
-  const guardTargets = targets.map((t) => t.id).filter((id) => Object.hasOwn(PI_EXTENSION_TARGETS, id));
-  const guard = guardTargets.length > 0
-    ? setupGuardExtensions({ targets: guardTargets, homeDir, force, dryRun })
+  const resolvedGuardTargets = Array.isArray(guardTargets)
+    ? guardTargets.filter((id) => Object.hasOwn(PI_EXTENSION_TARGETS, id))
+    : targets.map((t) => t.id).filter((id) => Object.hasOwn(PI_EXTENSION_TARGETS, id));
+  const guard = resolvedGuardTargets.length > 0
+    ? setupGuardExtensions({
+        targets: resolvedGuardTargets,
+        homeDir,
+        force,
+        dryRun,
+        enforce: guardEnforce,
+        enforceMode: guardEnforceMode,
+      })
     : null;
   const resultsWithGuard = guard
     ? results.map((r) => {
@@ -2082,7 +2125,7 @@ export function setupMcpEntries({
     ok: resultsWithGuard.every((r) => r.ok || r.status === 'unsupported')
       && (guard === null || guard.results.every((g) => g.ok)),
     ...header,
-    ...(guard ? { guard: { enforce: guard.enforce, enforceMode: guard.enforceMode } } : {}),
+    ...(guard ? { guard: { enforce: guard.enforce, enforceMode: guard.enforceMode, results: guard.results } } : {}),
     ...(resultsWithGuard.length === 0 ? { message: 'no known agent configuration was detected; pass --agents <csv> or --agents all' } : {}),
     results: resultsWithGuard,
   };

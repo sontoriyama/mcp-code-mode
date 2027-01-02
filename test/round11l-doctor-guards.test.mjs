@@ -1,6 +1,7 @@
 // Ronda 11L / T4 (S5, S6): --doctor reports the recipe guard installed per harness.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -50,15 +51,21 @@ test('doctor flags a Pi harness without the guard, then verifies it once install
     mkdirSync(join(s.home, '.pi', 'agent'), { recursive: true });
     const missing = s.doctor();
     assert.equal(missing.guards.pi.status, 'not-installed');
+    assert.equal(missing.guards.pi.installed, false);
+    assert.equal(missing.guards.pi.enabled, false);
+    assert.equal(missing.guards.pi.path, join(s.home, '.pi', 'agent', 'extensions', 'mcp-code-mode-guard.js'));
+    assert.equal(missing.guards.pi.expectedPath, missing.guards.pi.path);
     const warn = (missing.warnings ?? []).find((w) => w.code === 'GUARD_NOT_INSTALLED');
     assert.ok(warn, 'GUARD_NOT_INSTALLED warning expected');
     assert.equal(warn.target, 'pi');
-    assert.match(warn.fix, /--setup --agents pi/);
+    assert.equal(warn.fix, 'mcp-code-mode --setup --guards-only --agents pi');
     assert.equal(projectCompactDoctor(missing).guards.pi, 'not-installed');
 
     setupMcpEntries({ agents: ['pi'], homeDir: s.home, force: true });
     const installed = s.doctor();
     assert.equal(installed.guards.pi.status, 'verified');
+    assert.equal(installed.guards.pi.installed, true);
+    assert.equal(installed.guards.pi.enabled, true);
     assert.equal((installed.warnings ?? []).some((w) => w.code === 'GUARD_NOT_INSTALLED'), false);
     assert.equal(projectCompactDoctor(installed).guards.pi, 'verified');
   } finally {
@@ -78,8 +85,66 @@ test('doctor warns when the guard is advisory-only', () => {
     );
     const report = s.doctor();
     assert.equal(report.guards['gentle-shell'].status, 'advisory-only');
+    assert.equal(report.guards['gentle-shell'].installed, true);
+    assert.equal(report.guards['gentle-shell'].enabled, false);
     const warn = (report.warnings ?? []).find((w) => w.code === 'GUARD_ADVISORY_ONLY');
     assert.ok(warn, 'GUARD_ADVISORY_ONLY warning expected');
+    assert.equal(warn.fix, 'mcp-code-mode --setup --guards-only --agents gentle-shell --force');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('doctor warns when the guard extension was tampered with', () => {
+  const s = sandbox();
+  try {
+    mkdirSync(join(s.home, '.pi', 'agent'), { recursive: true });
+    setupMcpEntries({ agents: ['pi'], homeDir: s.home, force: true });
+    writeFileSync(
+      join(s.home, '.pi', 'agent', 'extensions', 'mcp-code-mode-guard.js'),
+      renderGuardExtensionSource({ enforce: true, enforceMode: 'rewrite' }).replace('mcp-code-mode guard:', 'mcp-code-mode GUARD:'),
+      'utf8',
+    );
+    const report = s.doctor();
+    assert.equal(report.guards.pi.status, 'modified');
+    assert.equal(report.guards.pi.installed, true);
+    assert.equal(report.guards.pi.enabled, true, 'enabled reflects the installed config marker');
+    const warn = (report.warnings ?? []).find((w) => w.code === 'GUARD_MODIFIED');
+    assert.ok(warn, 'GUARD_MODIFIED warning expected');
+    assert.equal(warn.fix, 'mcp-code-mode --setup --guards-only --agents pi --force');
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('doctor reports an older intact guard as outdated but keeps enabled from its config', () => {
+  const s = sandbox();
+  try {
+    mkdirSync(join(s.home, '.pi', 'agent', 'extensions'), { recursive: true });
+    const file = join(s.home, '.pi', 'agent', 'extensions', 'mcp-code-mode-guard.js');
+    for (const enforce of [true, false]) {
+      const current = renderGuardExtensionSource({ enforce, enforceMode: 'rewrite' });
+      const lines = current.split(/\r?\n/);
+      const hashIndex = lines.findIndex((line) => line.startsWith('// codemode-guard-hash '));
+      const withoutHash = lines.filter((_line, i) => i !== hashIndex);
+      const older = withoutHash.map((line) => (
+        line.includes('// Compiled once at load time')
+          ? line.replace('// Compiled once at load time', '// Compiled once at load time (older rules)')
+          : line
+      ));
+      const hash = createHash('sha256').update(older.join('\n')).digest('hex');
+      const content = [...older.slice(0, 5), `// codemode-guard-hash ${hash}`, ...older.slice(5)].join('\n');
+      writeFileSync(file, content, 'utf8');
+      const report = s.doctor();
+      assert.equal(report.guards.pi.status, 'outdated');
+      assert.equal(report.guards.pi.installed, true);
+      assert.equal(report.guards.pi.enabled, enforce, `enabled must mirror enforce=${enforce}`);
+      assert.equal(report.guards.pi.enforce, enforce);
+      assert.equal(report.guards.pi.enforceMode, 'rewrite');
+      const warn = (report.warnings ?? []).find((w) => w.code === 'GUARD_OUTDATED');
+      assert.ok(warn, 'GUARD_OUTDATED warning expected');
+      assert.equal(warn.fix, 'mcp-code-mode --setup --guards-only --agents pi --force');
+    }
   } finally {
     s.cleanup();
   }

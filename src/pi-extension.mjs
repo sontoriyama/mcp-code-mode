@@ -10,9 +10,9 @@
 //
 // Zero external dependencies; Node.js >=20 ESM.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { isUnsafeRegexSource } from './plugin-loader.mjs';
-import { existsSync, mkdirSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -21,6 +21,8 @@ import {
   VALID_ENFORCE_MODES,
   VERSION_OR_HELP_ONLY_RE,
   isEnforceBypassed,
+  parseShellCommand,
+  segmentAndClassifyShellCommand,
 } from './recipe-rules.mjs';
 
 export const GUARD_EXTENSION_FILENAME = 'mcp-code-mode-guard.js';
@@ -144,25 +146,6 @@ function guardTokenize(command) {
   return tokens;
 }
 
-function guardFindCompound(str) {
-  let quote = null;
-  for (let i = 0; i < str.length; i += 1) {
-    const ch = str[i];
-    if (quote === "'") { if (ch === "'") quote = null; continue; }
-    if (quote === '"') {
-      if (ch === '\\' && i + 1 < str.length) { i += 1; continue; }
-      if (ch === '"') { quote = null; continue; }
-      if (ch === '\u0060' || (ch === '$' && str[i + 1] === '(')) return i;
-      continue;
-    }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
-    if (ch === '\\' && i + 1 < str.length) { i += 1; continue; }
-    if (ch === ';' || ch === '<' || ch === '>' || ch === '\u0060' || ch === '\r' || ch === '\n'
-      || ch === '|' || ch === '&' || (ch === '$' && str[i + 1] === '(')) return i;
-  }
-  return -1;
-}
-
 function guardMatchGhRunLog(segment) {
   const tokens = guardTokenize(segment);
   if (tokens[0] !== 'gh') return false;
@@ -196,31 +179,21 @@ function guardExtractRepo(segment) {
   return null;
 }
 
-/** Classify a raw shell command. Returns null when it is not a noisy command. */
-export function classifyGuardCommand(rawCommand, extraRules) {
-  if (typeof rawCommand !== 'string') return null;
-  const trimmed = rawCommand.trim();
-  if (!trimmed) return null;
-  if (ALREADY_WRAPPED_RE.test(trimmed)) return null;
-  if (NO_FLAG_RE.test(trimmed)) return null;
+function guardClassifySegment(segment, rawSource, canRewrite, localRules) {
+  if (!segment) return null;
+  if (VERSION_OR_HELP_RE.test(segment)) return null;
 
-  const compoundIdx = guardFindCompound(trimmed);
-  const canRewrite = compoundIdx === -1;
-  const firstSegment = (compoundIdx === -1 ? trimmed : trimmed.slice(0, compoundIdx)).trim();
-  if (!firstSegment) return null;
-  if (VERSION_OR_HELP_RE.test(firstSegment)) return null;
-  const localRules = extraRules === undefined ? guardLoadLocalPiRules() : extraRules;
-
-  if (guardMatchGhRunLog(firstSegment)) {
-    const repo = guardExtractRepo(firstSegment);
+  if (guardMatchGhRunLog(segment)) {
+    const repo = guardExtractRepo(segment);
     return { recipe: 'gh-ci', suggestedCommand: repo ? 'mcp-code-mode gh-ci ' + repo : 'mcp-code-mode gh-ci', canRewrite: false };
   }
 
   for (const rule of COMPILED_RULES) {
-    if (rule.re.test(firstSegment)) {
+    if (rule.re.test(segment)) {
+      const targetCommand = canRewrite ? rawSource : segment;
       const suggestedCommand = (rule.preset && rule.recipe === 'wrap')
-        ? 'mcp-code-mode wrap --preset ' + rule.preset + ' -- ' + trimmed
-        : 'mcp-code-mode ' + rule.recipe + ' -- ' + trimmed;
+        ? 'mcp-code-mode wrap --preset ' + rule.preset + ' -- ' + targetCommand
+        : 'mcp-code-mode ' + rule.recipe + ' -- ' + targetCommand;
       return {
         recipe: rule.recipe,
         suggestedCommand: suggestedCommand,
@@ -231,7 +204,7 @@ export function classifyGuardCommand(rawCommand, extraRules) {
 
   for (const rule of localRules || []) {
     if (!rule || !(rule.re instanceof RegExp)) continue;
-    const match = rule.re.exec(firstSegment);
+    const match = rule.re.exec(segment);
     if (!match) continue;
     const template = String(rule.suggestedCommand || ('mcp-code-mode ' + rule.recipe));
     const suggestion = template.replace(/\$(\$|[1-9])/g, function (whole, digit) {
@@ -242,6 +215,19 @@ export function classifyGuardCommand(rawCommand, extraRules) {
     return { recipe: rule.recipe, suggestedCommand: suggestion, canRewrite: false };
   }
   return null;
+}
+
+/** Classify a raw shell command. Returns null when it is not a noisy command. */
+export function classifyGuardCommand(rawCommand, extraRules) {
+  if (typeof rawCommand !== 'string') return null;
+  const trimmed = rawCommand.trim();
+  if (!trimmed) return null;
+  if (ALREADY_WRAPPED_RE.test(trimmed)) return null;
+  if (NO_FLAG_RE.test(trimmed)) return null;
+  const localRules = extraRules === undefined ? guardLoadLocalPiRules() : extraRules;
+  return segmentAndClassifyShellCommand(trimmed, function (segment, rawSource, canRewrite) {
+    return guardClassifySegment(segment, rawSource, canRewrite, localRules);
+  });
 }
 
 export function isGuardBypassed(env) {
@@ -315,10 +301,18 @@ const GH_PRE_VALUE_FLAGS = ${JSON.stringify(GH_PRE_VALUE_FLAGS)};
 const GH_VIEW_VALUE_FLAGS = ${JSON.stringify(GH_VIEW_VALUE_FLAGS)};
 const REPO_RE = ${'/^(?:[A-Za-z0-9_.-]+\\/)?[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/'};
 const guardIsUnsafePattern = ${isUnsafeRegexSource.toString()};
+const parseShellCommand = ${parseShellCommand.toString()};
+const segmentAndClassifyShellCommand = ${segmentAndClassifyShellCommand.toString()};
 ${ENGINE_SOURCE}`;
   // The hash covers the configuration marker AND the body, so neither can be edited unnoticed.
   const hash = createHash('sha256').update(head + body).digest('hex');
   return `${head}// codemode-guard-hash ${hash}\n${body}`;
+}
+
+function guardBackupStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
 /**
@@ -338,19 +332,76 @@ export function setupGuardExtensions({
     .filter((id) => Object.hasOwn(PI_EXTENSION_TARGETS, id))
     .map((targetId) => {
       const filePath = guardExtensionPath(targetId, homeDir);
-      const existing = existsSync(filePath) ? readFileSync(filePath, 'utf8') : null;
+      let existing = null;
+      let fileStat = null;
+      try {
+        fileStat = lstatSync(filePath);
+      } catch (e) {
+        if (e?.code !== 'ENOENT') {
+          return { ok: false, target: targetId, path: filePath, status: 'unreadable', written: false, message: 'could not inspect ' + filePath + ': ' + (e instanceof Error ? e.message : String(e)) };
+        }
+      }
+      if (fileStat) {
+        if (fileStat.isSymbolicLink()) {
+          try {
+            existing = readFileSync(filePath, 'utf8');
+          } catch (e) {
+            return {
+              ok: false,
+              target: targetId,
+              path: filePath,
+              status: 'unreadable',
+              written: false,
+              message: 'broken or unreadable symbolic link at ' + filePath + ': ' + (e instanceof Error ? e.message : String(e)),
+            };
+          }
+        } else if (!fileStat.isFile()) {
+          return {
+            ok: false,
+            target: targetId,
+            path: filePath,
+            status: 'unreadable',
+            written: false,
+            message: 'guard path exists and is not a regular file: ' + filePath,
+          };
+        } else {
+          try {
+            existing = readFileSync(filePath, 'utf8');
+          } catch (e) {
+            return {
+              ok: false,
+              target: targetId,
+              path: filePath,
+              status: 'unreadable',
+              written: false,
+              message: 'could not read ' + filePath + ': ' + (e instanceof Error ? e.message : String(e)),
+            };
+          }
+        }
+      }
       if (existing === source) {
         return { ok: true, target: targetId, path: filePath, status: 'ok', written: false };
       }
       if (existing !== null && !force) {
         // Same contract as an MCP entry: never overwrite a file we did not write without --force.
         return {
-          ok: true,
+          ok: false,
           target: targetId,
           path: filePath,
-          status: dryRun ? 'would-update' : 'differs',
+          status: 'differs',
           written: false,
-          ...(dryRun ? {} : { fix: 'mcp-code-mode --setup --agents ' + targetId + ' --force' }),
+          requiresForce: true,
+          fix: 'mcp-code-mode --setup --guards-only --agents ' + targetId + ' --force',
+        };
+      }
+      if (fileStat?.isSymbolicLink()) {
+        return {
+          ok: false,
+          target: targetId,
+          path: filePath,
+          status: 'symlink',
+          written: false,
+          message: 'refusing to write ' + filePath + ': it is a symbolic link (dotfile managers own the real file)',
         };
       }
       if (dryRun) {
@@ -362,25 +413,14 @@ export function setupGuardExtensions({
           written: false,
         };
       }
+      let backup = null;
+      const tmp = filePath + '.' + process.pid + '.' + randomBytes(8).toString('hex') + '.tmp';
       try {
-        if (lstatSync(filePath).isSymbolicLink()) {
-          return {
-            ok: false,
-            target: targetId,
-            path: filePath,
-            status: 'symlink',
-            written: false,
-            message: 'refusing to write ' + filePath + ': it is a symbolic link (dotfile managers own the real file)',
-          };
+        mkdirSync(join(filePath, '..'), { recursive: true });
+        if (existing !== null && force) {
+          backup = `${filePath}.bak-${guardBackupStamp()}-${randomBytes(3).toString('hex')}`;
+          copyFileSync(filePath, backup);
         }
-      } catch (e) {
-        if (e?.code !== 'ENOENT') {
-          return { ok: false, target: targetId, path: filePath, status: 'unreadable', written: false, message: e instanceof Error ? e.message : String(e) };
-        }
-      }
-      mkdirSync(join(filePath, '..'), { recursive: true });
-      const tmp = filePath + '.' + process.pid + '.tmp';
-      try {
         writeFileSync(tmp, source, 'utf8');
         renameSync(tmp, filePath);
       } catch (e) {
@@ -393,6 +433,7 @@ export function setupGuardExtensions({
         path: filePath,
         status: existing === null ? 'added' : 'updated',
         written: true,
+        ...(backup ? { backup } : {}),
       };
     });
   return { ok: true, enforce: Boolean(enforce), enforceMode, results };
@@ -401,50 +442,77 @@ export function setupGuardExtensions({
 /** Read-only probe for --doctor: is the guard extension present and enforcing? */
 export function probeGuardExtension({ targetId, homeDir = homedir() } = {}) {
   const filePath = guardExtensionPath(targetId, homeDir);
-  if (!existsSync(filePath)) {
-    return { status: 'not-installed', path: filePath, fix: 'mcp-code-mode --setup --agents ' + targetId };
+  const base = { path: filePath, expectedPath: filePath, target: targetId };
+  try {
+    lstatSync(filePath);
+  } catch (e) {
+    if (e?.code === 'ENOENT') {
+      return {
+        ...base,
+        status: 'not-installed',
+        installed: false,
+        enabled: false,
+        fix: 'mcp-code-mode --setup --guards-only --agents ' + targetId,
+      };
+    }
+    return {
+      ...base,
+      status: 'unreadable',
+      installed: true,
+      enabled: false,
+      message: e instanceof Error ? e.message : String(e),
+    };
   }
   let text;
   try {
     text = readFileSync(filePath, 'utf8');
   } catch (e) {
-    return { status: 'unreadable', path: filePath, message: e instanceof Error ? e.message : String(e) };
+    return {
+      ...base,
+      status: 'unreadable',
+      installed: true,
+      enabled: false,
+      message: e instanceof Error ? e.message : String(e),
+    };
   }
   // Parse the single-line marker written by renderGuardExtensionSource; never guess from code shape.
   const lines = text.split(/\r?\n/);
   const markerLine = lines.find((line) => line.startsWith(CONFIG_MARKER_PREFIX));
   if (!markerLine) {
-    return { status: 'modified', path: filePath, message: 'guard extension has no config marker; reinstall with --setup --force' };
+    return { ...base, status: 'modified', installed: true, enabled: false, message: 'guard extension has no config marker; reinstall with --setup --guards-only --agents ' + targetId + ' --force' };
   }
   let parsed;
   try {
     parsed = JSON.parse(markerLine.slice(CONFIG_MARKER_PREFIX.length));
   } catch {
-    return { status: 'modified', path: filePath, message: 'guard extension config marker is not valid JSON; reinstall with --setup --force' };
+    return { ...base, status: 'modified', installed: true, enabled: false, message: 'guard extension config marker is not valid JSON; reinstall with --setup --guards-only --agents ' + targetId + ' --force' };
   }
   if (!parsed || typeof parsed !== 'object' || typeof parsed.enforce !== 'boolean'
     || (parsed.enforceMode !== 'deny' && parsed.enforceMode !== 'rewrite')) {
-    return { status: 'modified', path: filePath, message: 'guard extension config marker has an invalid shape; reinstall with --setup --force' };
+    return { ...base, status: 'modified', installed: true, enabled: false, message: 'guard extension config marker has an invalid shape; reinstall with --setup --guards-only --agents ' + targetId + ' --force' };
   }
   const enforce = parsed.enforce;
   const enforceMode = parsed.enforceMode;
+  const enabled = Boolean(enforce);
   const hashIndex = lines.findIndex((line) => line.startsWith(HASH_MARKER_PREFIX));
   if (hashIndex === -1) {
-    return { status: 'modified', path: filePath, message: 'guard extension has no integrity hash; reinstall with --setup --force' };
+    return { ...base, status: 'modified', installed: true, enabled, enforce, enforceMode, message: 'guard extension has no integrity hash; reinstall with --setup --guards-only --agents ' + targetId + ' --force' };
   }
   const withoutHash = lines.filter((_line, index) => index !== hashIndex).join('\n');
   const actualHash = createHash('sha256').update(withoutHash).digest('hex');
   if (actualHash !== lines[hashIndex].slice(HASH_MARKER_PREFIX.length).trim()) {
-    return { status: 'modified', path: filePath, message: 'guard extension body does not match its integrity hash; reinstall with --setup --force' };
+    return { ...base, status: 'modified', installed: true, enabled, enforce, enforceMode, message: 'guard extension body does not match its integrity hash; reinstall with --setup --guards-only --agents ' + targetId + ' --force' };
   }
   const expected = renderGuardExtensionSource({ enforce, enforceMode });
   if (text !== expected) {
     // Intact generated file from another package version: rules changed, not tampered.
-    return { status: 'outdated', path: filePath, enforce, enforceMode, fix: 'mcp-code-mode --setup --agents ' + targetId + ' --force' };
+    return { ...base, status: 'outdated', installed: true, enabled, enforce, enforceMode, fix: 'mcp-code-mode --setup --guards-only --agents ' + targetId + ' --force' };
   }
   return {
+    ...base,
     status: enforce ? 'verified' : 'advisory-only',
-    path: filePath,
+    installed: true,
+    enabled,
     enforce,
     enforceMode,
   };

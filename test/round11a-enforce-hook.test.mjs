@@ -107,7 +107,7 @@ test('R11a classifier: detects conservative noisy test/build/log commands and ig
 
   const ordinary = [
     'ls -la',
-    'git status',
+    'git status --short',
     'git diff --stat',
     'cat README.md',
     'rg foo',
@@ -222,7 +222,7 @@ test('R11a --hook-eval: claude and codex deny/rewrite/compound/bypass semantics'
   const safePayload = JSON.stringify({
     hook_event_name: 'PreToolUse',
     tool_name: 'Bash',
-    tool_input: { command: 'git status' },
+    tool_input: { command: 'git status --short' },
   });
 
   // Claude deny (default)

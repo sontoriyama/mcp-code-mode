@@ -14,8 +14,9 @@ import {
 import { resolveInstallTargetPath } from './doctor.mjs';
 import { renderSlimSkill } from './skills-source.mjs';
 import { probeInstalledHooks, renderHookConfig } from './hook-enforce.mjs';
+import { PI_EXTENSION_TARGETS, probeGuardExtension } from './pi-extension.mjs';
 
-export const INIT_HOSTS = Object.freeze(['claude', 'codex', 'gemini']);
+export const INIT_HOSTS = Object.freeze(['claude', 'codex', 'gemini', 'pi', 'gentle-shell']);
 
 // Gemini gets no skill: ~/.gemini/skills/mcp-code-mode/SKILL.md is antigravity's FULL skill location
 // (--doctor detects it as antigravity), so a slim skill there would make `--doctor --skills strict` fail.
@@ -23,7 +24,7 @@ const HOST_SKILL_DIRS = Object.freeze({
   claude: ['.claude', 'skills', 'mcp-code-mode'],
   codex: ['.codex', 'skills', 'mcp-code-mode'],
 });
-const NO_SKILL_HOSTS = Object.freeze(['gemini']);
+const NO_SKILL_HOSTS = Object.freeze(['gemini', 'pi', 'gentle-shell']);
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -147,7 +148,9 @@ function writeSlimSkill({ target, homeDir, dir, force, dryRun }) {
       ok: true,
       path: null,
       written: false,
-      message: `no skill for ${target}: --install-skill has no ${target} target (use --install-skill antigravity for ~/.gemini/skills)`,
+      message: target === 'gemini'
+        ? `no skill for ${target}: --install-skill has no ${target} target (use --install-skill antigravity for ~/.gemini/skills)`
+        : `no slim skill for ${target}: Pi-style harnesses keep their own skills (use --install-skill generic --dir <dir> or --print-skill)`,
     };
   }
   const destPath = skillDestination(target, { homeDir, dir });
@@ -406,6 +409,7 @@ export function runInit({
   const { targets, detected } = resolveInitTargets({ agents, dir, homeDir });
   const targetIds = targets.map((t) => t.id);
   const generic = targetIds.includes('generic');
+  const hasPiStyle = targetIds.some((id) => Object.hasOwn(PI_EXTENSION_TARGETS, id));
 
   let mcpReport = { ok: true, results: [] };
   if (targetIds.length > 0) {
@@ -427,17 +431,48 @@ export function runInit({
       directNode,
       force,
       dryRun,
+      // Pi and Gentle Shell share the same guard extension contract: install it
+      // for both harness paths whenever init targets either one.
+      ...(hasPiStyle ? {
+        guardTargets: Object.keys(PI_EXTENSION_TARGETS),
+        guardEnforce: !noEnforce,
+        guardEnforceMode: enforceMode,
+      } : {}),
     });
   }
   const mcpById = new Map((mcpReport.results ?? []).map((r) => [r.target, r]));
+  const guardResults = Array.isArray(mcpReport.guard?.results) ? mcpReport.guard.results : [];
 
   const written = [];
   for (const spec of targets) {
     const target = spec.id;
-    const mcp = mapMcpResult(mcpById.get(target));
+    const rawMcp = mcpById.get(target);
+    const mcp = mapMcpResult(rawMcp);
+    const guard = rawMcp && rawMcp.guard ? { ...rawMcp.guard } : undefined;
+    const guardTargets = Object.hasOwn(PI_EXTENSION_TARGETS, target) && guardResults.length > 0
+      ? guardResults.map((g) => ({
+          target: g.target,
+          path: g.path,
+          status: g.status,
+          ok: g.ok !== false,
+          written: g.written,
+          ...(g.requiresForce ? { requiresForce: true } : {}),
+          ...(g.message ? { message: g.message } : {}),
+          ...(g.fix ? { fix: g.fix } : {}),
+        }))
+      : undefined;
     const skill = writeSlimSkill({ target, homeDir, dir, force, dryRun });
     const hook = mergeHostHook({ target, homeDir, env, enforceMode, noEnforce, force, dryRun });
-    written.push({ target, id: target, label: spec.label ?? target, mcp, skill, hook });
+    written.push({
+      target,
+      id: target,
+      label: spec.label ?? target,
+      mcp,
+      skill,
+      hook,
+      ...(guard ? { guard } : {}),
+      ...(guardTargets ? { guardTargets } : {}),
+    });
   }
 
   const liveProbe = probeInstalledHooks({ homeDir, cwd, env });
@@ -447,6 +482,7 @@ export function runInit({
 
   const results = [];
   const summary = [];
+  const warnings = [];
   for (const entry of written) {
     const { target } = entry;
     let probe;
@@ -460,6 +496,19 @@ export function runInit({
       };
     } else if (target === 'gemini') {
       probe = { ...geminiProbe };
+    } else if (Object.hasOwn(PI_EXTENSION_TARGETS, target)) {
+      const p = probeGuardExtension({ targetId: target, homeDir });
+      probe = {
+        status: p.status ?? 'not-installed',
+        ...(p.path ? { path: p.path } : {}),
+        ...(p.expectedPath ? { expectedPath: p.expectedPath } : {}),
+        ...(p.installed !== undefined ? { installed: p.installed } : {}),
+        ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
+        ...(p.enforce !== undefined ? { enforce: p.enforce } : {}),
+        ...(p.enforceMode ? { enforceMode: p.enforceMode } : {}),
+        ...(p.fix ? { fix: p.fix } : {}),
+        ...(p.message ? { message: p.message } : {}),
+      };
     } else {
       probe = { status: 'not-installed', ...(entry.hook.path ? { path: entry.hook.path } : {}) };
     }
@@ -475,10 +524,39 @@ export function runInit({
           : (probe.status === 'verified' || probe.status === 'bypassed');
       } else if (target === 'gemini') {
         probeOk = probe.status === 'advisory-only';
+      } else if (Object.hasOwn(PI_EXTENSION_TARGETS, target)) {
+        probeOk = noEnforce
+          ? (probe.status === 'advisory-only' || probe.status === 'bypassed')
+          : (probe.status === 'verified' || probe.status === 'bypassed');
       }
     }
-    const ok = Boolean(entry.mcp.ok && entry.skill.ok && entry.hook.ok && probeOk);
-    results.push({ ...entry, ok, probe, ...(probeSkipped ? { probeSkipped: true } : {}) });
+    const ok = Boolean(entry.mcp.ok && entry.skill.ok && entry.hook.ok && (entry.guard?.ok ?? true) && probeOk);
+    const failedSiblings = Array.isArray(entry.guardTargets)
+      ? entry.guardTargets.filter((g) => g.target !== target && g.ok === false)
+      : [];
+    const guardSibling = failedSiblings.length > 0
+      ? {
+          code: 'GUARD_SIBLING_FAILED',
+          target: failedSiblings[0].target,
+          path: failedSiblings[0].path,
+          status: failedSiblings[0].status,
+          ...(failedSiblings[0].message ? { message: failedSiblings[0].message } : {}),
+        }
+      : undefined;
+    if (guardSibling) {
+      warnings.push({
+        ...guardSibling,
+        requested: target,
+        message: `guard install for sibling target "${guardSibling.target}" failed (${guardSibling.message ?? guardSibling.status}); requested host "${target}" is unaffected`,
+      });
+    }
+    results.push({
+      ...entry,
+      ok,
+      probe,
+      ...(guardSibling ? { guardSibling, guardSiblings: failedSiblings, guardWarning: warnings[warnings.length - 1] } : {}),
+      ...(probeSkipped ? { probeSkipped: true } : {}),
+    });
     // --dry-run writes nothing, so planned changes speak in the future tense. A `differs`
     // status is a refusal (conflict without --force), so it stays as-is.
     const word = (status) => {
@@ -490,24 +568,30 @@ export function runInit({
       return status;
     };
     const probeWord = probeSkipped ? 'skipped(not-installed)' : probe.status;
+    const guardPart = entry.guard ? ` guard=${word(entry.guard.status)}` : '';
+    const guardTargetsPart = Array.isArray(entry.guardTargets) && entry.guardTargets.length > 1
+      ? ` guardTargets=${entry.guardTargets.map((g) => `${g.target}:${word(g.status)}`).join(',')}`
+      : '';
+    const guardSiblingPart = guardSibling ? ` guardSibling=${guardSibling.target}:${word(guardSibling.status)}` : '';
     summary.push(
-      `${target}: mcp=${word(entry.mcp.status)} skill=${word(entry.skill.status)} hook=${word(entry.hook.status)} probe=${probeWord}`,
+      `${target}: mcp=${word(entry.mcp.status)} skill=${word(entry.skill.status)} hook=${word(entry.hook.status)}${guardPart}${guardTargetsPart}${guardSiblingPart} probe=${probeWord}`,
     );
   }
 
   const ok = results.every((r) => r.ok);
   const onlyForceConflicts = !ok && Boolean(dryRun) && results.every((r) => {
-    const parts = [r.mcp, r.skill, r.hook];
+    const parts = [r.mcp, r.skill, r.hook, r.guard, ...(r.guardTargets ?? [])];
     return parts.every((p) => !p || p.ok || (p.status === 'differs' && p.requiresForce === true));
   });
   summary.push(`init: ${ok ? 'ok' : (onlyForceConflicts ? 'would require --force' : 'failed')}`);
-  // Only claude/codex can enforce; a gemini-only run never reports an enforce mode.
-  const anyEnforcedHost = !noEnforce && results.some((r) => r.target === 'claude' || r.target === 'codex');
+  // Claude, Codex and Pi-style guards can enforce; a gemini-only run never reports an enforce mode.
+  const anyEnforcedHost = !noEnforce && results.some((r) => r.target === 'claude' || r.target === 'codex' || Object.hasOwn(PI_EXTENSION_TARGETS, r.target));
   return {
     ok,
     dryRun: Boolean(dryRun),
     enforceMode: anyEnforcedHost ? enforceMode : null,
     detected,
+    ...(warnings.length > 0 ? { warnings } : {}),
     ...(results.length === 0 ? { message: 'no supported host configuration was detected; pass --agents claude,codex,gemini (or --target generic --dir <dir>)' } : {}),
     results,
     summary,

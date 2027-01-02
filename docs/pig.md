@@ -181,6 +181,15 @@ It says: use native `codemode`; fall back to `mcp-code-mode` only for the five c
 above. Check it loads with `pig --skill mcp-code-mode-pig -p 'say ok'`, or just look at the
 skill list in a session.
 
+## Guard-only repair (`--guards-only`)
+
+To install or repair the Pi / Gentle Shell recipe-guard extension (`~/.pi/agent/extensions/mcp-code-mode-guard.js` and `~/.gentle-shell/agent/extensions/mcp-code-mode-guard.js`) without reading, creating, or modifying existing MCP entries (preserving custom `--mcp-config`, `--policy`, or `--sandbox` flags), run:
+
+```bash
+mcp-code-mode --setup --guards-only --agents pi --force
+# or --agents gentle-shell (omit --force for fresh installs; existing files get a .bak-* backup)
+```
+
 ## What a genuinely PiG-native variant would be
 
 Not implemented, and probably not worth it now that `codemode` exists: a Go extension that

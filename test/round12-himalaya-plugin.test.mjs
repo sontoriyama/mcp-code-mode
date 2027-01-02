@@ -655,7 +655,7 @@ test('himalaya plugin: rules and piRules match noisy read commands conservativel
     'himalaya envelope list --help',
     'himalaya message read -h',
     'himalaya --version',
-    'git status',
+    'git status --short',
   ]) {
     assert.equal(classifyNoisyCommand(nonNoisy, { extraRules }), null, `should not match ${nonNoisy}`);
     assert.equal(matchNoisyHimalaya(nonNoisy), null);
