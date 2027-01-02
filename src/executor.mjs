@@ -1832,7 +1832,7 @@ export function normalizeError(err, { includeStack = false } = {}) {
       || isStateLimitErrorCode(err.code)
       || err.code === READONLY_POLICY_BLOCKED
       || err.code === EXEC_POLICY_DENIED
-      || errorNext(err.code) !== undefined
+      || err.code === 'SPILL_OUTSIDE'
     )
       ? { code: err.code }
       : {};
